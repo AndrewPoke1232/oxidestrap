@@ -134,6 +134,20 @@ impl Default for SoundTheme {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmartFpsBackup {
+    pub target_fps: u32,
+    pub rendering_api: RenderingApi,
+    pub lighting_technology: LightingTech,
+    pub texture_quality: TextureQuality,
+    pub msaa_antialiasing: MsaaLevel,
+    pub disable_post_fx: bool,
+    pub disable_terrain_grass: bool,
+    pub high_priority_process: bool,
+    pub high_res_timer_enabled: bool,
+    pub active_network_boost: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -188,6 +202,10 @@ pub struct AppConfig {
 
     // Optional Pinned Roblox Player Version (Strictly Player Only; Never Studio)
     pub pinned_player_version: Option<String>,
+
+    // Smart Hardware-Aware 1-Click FPS Maximizer Backup & Summary
+    pub smart_fps_backup: Option<SmartFpsBackup>,
+    pub smart_fps_summary: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -242,6 +260,10 @@ impl Default for AppConfig {
             // Independent Studio Flags & Player Version Pinning
             studio_custom_flags: HashMap::new(),
             pinned_player_version: None,
+
+            // Smart Hardware-Aware FPS Maximizer State
+            smart_fps_backup: None,
+            smart_fps_summary: None,
         }
     }
 }
@@ -307,6 +329,7 @@ pub struct AppState {
     pub last_place_id: Option<u64>,
     pub last_job_id: Option<String>,
     pub last_notified_roblox_version: Option<String>,
+    pub last_notified_studio_version: Option<String>,
     pub cached_studio_dir: Option<PathBuf>,
     pub cached_studio_exe: Option<PathBuf>,
     pub cached_studio_version: Option<String>,

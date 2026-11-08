@@ -3,6 +3,7 @@ pub mod cpu_features;
 pub mod crash_doctor;
 pub mod display;
 pub mod fast_launch;
+pub mod fps_optimizer;
 pub mod gpu_driver;
 pub mod installer;
 pub mod log_watcher;

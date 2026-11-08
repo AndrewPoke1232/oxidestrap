@@ -156,9 +156,31 @@ impl RobloxUpdater {
         Ok(())
     }
 
-    /// Maps Roblox package zip file to its relative subdirectory inside the Roblox version folder
+    /// Maps Roblox Player or Studio package zip file to its relative subdirectory inside the version folder
     pub fn package_destination(pkg_name: &str) -> &'static str {
-        if pkg_name.starts_with("content-avatar") {
+        if pkg_name.starts_with("ApplicationConfig") {
+            "ApplicationConfig"
+        } else if pkg_name.starts_with("BuiltInStandalonePlugins") {
+            "BuiltInStandalonePlugins"
+        } else if pkg_name.starts_with("BuiltInPlugins") {
+            "BuiltInPlugins"
+        } else if pkg_name.starts_with("Plugins") {
+            "Plugins"
+        } else if pkg_name.starts_with("StudioFonts") {
+            "StudioFonts"
+        } else if pkg_name.starts_with("WebView2RuntimeInstaller") {
+            "WebView2RuntimeInstaller"
+        } else if pkg_name.starts_with("studiocontent-models") {
+            "StudioContent/models"
+        } else if pkg_name.starts_with("studiocontent-textures") {
+            "StudioContent/textures"
+        } else if pkg_name.starts_with("content-qt_translations") {
+            "content/qt_translations"
+        } else if pkg_name.starts_with("content-studio_svg_textures") {
+            "content/studio_svg_textures"
+        } else if pkg_name.starts_with("content-api-docs") || pkg_name.starts_with("content-api_docs") {
+            "content/api_docs"
+        } else if pkg_name.starts_with("content-avatar") {
             "content/avatar"
         } else if pkg_name.starts_with("content-configs") {
             "content/configs"
@@ -190,12 +212,14 @@ impl RobloxUpdater {
             "ExtraContent/textures"
         } else if pkg_name.starts_with("extracontent-places") {
             "ExtraContent/places"
+        } else if pkg_name.starts_with("extracontent-scripts") {
+            "ExtraContent/scripts"
         } else if pkg_name.starts_with("shaders") {
             "shaders"
         } else if pkg_name.starts_with("ssl") {
             "ssl"
         } else {
-            "" // Target root for RobloxApp.zip, RobloxPlayer.zip, WebView2.zip, etc.
+            "" // Target root for RobloxApp.zip, RobloxStudio.zip, Libraries.zip, LibrariesQt5.zip, WebView2.zip, redist.zip, etc.
         }
     }
 
@@ -709,6 +733,379 @@ impl RobloxUpdater {
     }
 }
 
+pub struct RobloxStudioUpdater;
+
+impl RobloxStudioUpdater {
+    pub const STUDIO_API_URL_64: &'static str =
+        "https://clientsettings.roblox.com/v2/client-version/WindowsStudio64";
+    pub const STUDIO_API_URL_LEGACY: &'static str =
+        "https://clientsettings.roblox.com/v2/client-version/WindowsStudio";
+    pub const CDN_BASE: &'static str = RobloxUpdater::CDN_BASE;
+
+    pub const STUDIO_PACKAGES: &'static [&'static str] = &[
+        "RobloxStudio.zip",
+        "ApplicationConfig.zip",
+        "Libraries.zip",
+        "LibrariesQt5.zip",
+        "BuiltInPlugins.zip",
+        "BuiltInStandalonePlugins.zip",
+        "Plugins.zip",
+        "StudioFonts.zip",
+        "WebView2.zip",
+        "redist.zip",
+        "shaders.zip",
+        "ssl.zip",
+        "content-avatar.zip",
+        "content-configs.zip",
+        "content-fonts.zip",
+        "content-models.zip",
+        "content-qt_translations.zip",
+        "content-sky.zip",
+        "content-sounds.zip",
+        "content-studio_svg_textures.zip",
+        "content-terrain.zip",
+        "content-textures2.zip",
+        "content-textures3.zip",
+        "content-api-docs.zip",
+        "content-platform-fonts.zip",
+        "content-platform-dictionaries.zip",
+        "extracontent-luapackages.zip",
+        "extracontent-models.zip",
+        "extracontent-scripts.zip",
+        "extracontent-textures.zip",
+        "extracontent-translations.zip",
+        "studiocontent-models.zip",
+        "studiocontent-textures.zip",
+    ];
+
+    /// Maps a Roblox Studio package `.zip` archive to its relative target folder inside the Studio installation directory.
+    pub fn package_destination(pkg_name: &str) -> &'static str {
+        RobloxUpdater::package_destination(pkg_name)
+    }
+
+    /// Queries Roblox CDN for the latest official 64-bit Roblox Studio version (`WindowsStudio64`, with `WindowsStudio` fallback).
+    pub fn fetch_latest_studio_version() -> Result<ClientVersionResponse, String> {
+        let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
+            .unwrap_or_else(|_| ureq::agent());
+
+        let try_url = |url: &str| -> Result<ClientVersionResponse, String> {
+            let resp = agent
+                .get(url)
+                .set(
+                    "User-Agent",
+                    "OxideStrap/0.2.0 (Windows NT 10.0; Win64; x64; RobloxStudioBootstrapper)",
+                )
+                .timeout(std::time::Duration::from_secs(8))
+                .call()
+                .map_err(|e| format!("Network request failed: {}", e))?;
+
+            resp.into_json::<ClientVersionResponse>()
+                .map_err(|e| format!("Failed to parse Studio version JSON: {}", e))
+        };
+
+        match try_url(Self::STUDIO_API_URL_64) {
+            Ok(parsed) => Ok(parsed),
+            Err(_) => try_url(Self::STUDIO_API_URL_LEGACY),
+        }
+    }
+
+    /// Queries `{version_hash}-rbxPkgManifest.txt` on `setup.rbxcdn.com` for all Studio `.zip` packages.
+    pub fn fetch_studio_package_list(version_hash: &str) -> Vec<String> {
+        let manifest_url = format!("{}/{}-rbxPkgManifest.txt", Self::CDN_BASE, version_hash);
+        let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
+            .unwrap_or_else(|_| ureq::agent());
+        if let Ok(resp) = agent
+            .get(&manifest_url)
+            .timeout(std::time::Duration::from_secs(8))
+            .call()
+        {
+            if let Ok(text) = resp.into_string() {
+                let mut pkgs = Vec::new();
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.ends_with(".zip") {
+                        // Skip executing or downloading redundant standalone WebView2 runtime installer exe archive
+                        if trimmed.eq_ignore_ascii_case("WebView2RuntimeInstaller.zip") {
+                            continue;
+                        }
+                        pkgs.push(trimmed.to_string());
+                    }
+                }
+                if !pkgs.is_empty() {
+                    return pkgs;
+                }
+            }
+        }
+        Self::STUDIO_PACKAGES.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[cfg(windows)]
+    fn update_studio_registry(version_hash: &str, studio_dir: &std::path::Path) {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return;
+        }
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            KEY_WRITE, REG_SZ,
+        };
+
+        let wide_null = |s: &str| -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        };
+
+        let set_sz = |hkey: HKEY, name: Option<&str>, val: &str| unsafe {
+            let name_w = name.map(wide_null);
+            let name_ptr = name_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+            let val_w = wide_null(val);
+            let _ = RegSetValueExW(
+                hkey,
+                name_ptr,
+                0,
+                REG_SZ,
+                val_w.as_ptr() as *const u8,
+                (val_w.len() * 2) as u32,
+            );
+        };
+
+        unsafe {
+            // 1. Update HKCU\Software\Roblox\RobloxStudio metadata
+            let studio_key = wide_null(r"Software\Roblox\RobloxStudio");
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let mut disp = 0u32;
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                studio_key.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_WRITE | KEY_READ,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disp,
+            ) == 0
+            {
+                set_sz(hkey, Some("PreviousVersion"), version_hash);
+                set_sz(hkey, Some("StudioDirectory"), &studio_dir.to_string_lossy());
+                set_sz(
+                    hkey,
+                    Some("ContentFolder"),
+                    &studio_dir.join("content").to_string_lossy(),
+                );
+                RegCloseKey(hkey);
+            }
+
+            // 2. Register HKCU\Software\Classes\roblox-studio\shell\open\command to the installed RobloxStudioBeta.exe
+            let studio_exe = studio_dir.join("RobloxStudioBeta.exe");
+            if studio_exe.is_file() {
+                let proto_base = wide_null(r"Software\Classes\roblox-studio");
+                let mut hp_base: HKEY = std::ptr::null_mut();
+                if RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    proto_base.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    KEY_WRITE | KEY_READ,
+                    std::ptr::null(),
+                    &mut hp_base,
+                    &mut disp,
+                ) == 0
+                {
+                    set_sz(hp_base, None, "URL: Roblox Studio Protocol");
+                    set_sz(hp_base, Some("URL Protocol"), "");
+                    RegCloseKey(hp_base);
+                }
+
+                let proto_cmd = wide_null(r"Software\Classes\roblox-studio\shell\open\command");
+                let mut hp_cmd: HKEY = std::ptr::null_mut();
+                if RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    proto_cmd.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    KEY_WRITE | KEY_READ,
+                    std::ptr::null(),
+                    &mut hp_cmd,
+                    &mut disp,
+                ) == 0
+                {
+                    let cmd_str = format!("\"{}\" %1", studio_exe.to_string_lossy());
+                    set_sz(hp_cmd, None, &cmd_str);
+                    RegCloseKey(hp_cmd);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn update_studio_registry(_version_hash: &str, _studio_dir: &std::path::Path) {}
+
+    /// Downloads and extracts a specific Roblox Studio build (`RobloxStudioBeta.exe` and all Studio packages)
+    /// into `%LocalAppData%\Roblox\Versions\{version_hash}`, preserving Studio `ClientAppSettings.json`.
+    pub fn download_and_install_studio<F>(version_hash: &str, mut progress_cb: F) -> Result<PathBuf, String>
+    where
+        F: FnMut(f32, &str) + Send,
+    {
+        let previous_studio = RobloxUpdater::find_local_studio();
+        let target_dir = Paths::roblox_versions_dir().join(version_hash);
+        fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+
+        let package_list = Self::fetch_studio_package_list(version_hash);
+        let total_pkgs = package_list.len().max(1);
+        let completed_counter = std::sync::atomic::AtomicUsize::new(0);
+
+        for pkg_name in &package_list {
+            let sub_dir = Self::package_destination(pkg_name);
+            let extract_root = if sub_dir.is_empty() {
+                target_dir.clone()
+            } else {
+                target_dir.join(sub_dir)
+            };
+            let _ = fs::create_dir_all(&extract_root);
+        }
+
+        progress_cb(
+            0.12,
+            &format!(
+                "Downloading & extracting {} Roblox Studio packages in parallel...",
+                total_pkgs
+            ),
+        );
+
+        let cb_mutex = std::sync::Mutex::new(&mut progress_cb);
+
+        use rayon::prelude::*;
+        let target_dir_ref = &target_dir;
+        let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
+            .unwrap_or_else(|_| ureq::agent());
+        let agent_ref = &agent;
+        let cb_ref = &cb_mutex;
+        let counter_ref = &completed_counter;
+
+        let results: Result<(), String> = package_list.par_iter().try_for_each(|pkg_name| {
+            let url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
+            let response = match agent_ref
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(90))
+                .call()
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    if pkg_name == "RobloxStudio.zip" {
+                        return Err(format!("Failed to download core {}: {}", pkg_name, e));
+                    }
+                    return Ok(());
+                }
+            };
+
+            let mut bytes = Vec::new();
+            if let Err(e) = response.into_reader().read_to_end(&mut bytes) {
+                return Err(format!("Failed to read Studio package {}: {}", pkg_name, e));
+            }
+
+            let cursor = Cursor::new(bytes);
+            let mut archive = ZipArchive::new(cursor)
+                .map_err(|e| format!("Zip error in Studio package {}: {}", pkg_name, e))?;
+
+            let sub_dir = Self::package_destination(pkg_name);
+            let extract_root = if sub_dir.is_empty() {
+                target_dir_ref.clone()
+            } else {
+                target_dir_ref.join(sub_dir)
+            };
+
+            for i in 0..archive.len() {
+                let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+                let rel_name = match file.enclosed_name() {
+                    Some(path) => path.to_path_buf(),
+                    None => continue,
+                };
+
+                let outpath = extract_root.join(rel_name);
+
+                if file.is_dir() {
+                    fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
+                } else {
+                    if let Some(p) = outpath.parent() {
+                        if !p.exists() {
+                            let _ = fs::create_dir_all(p);
+                        }
+                    }
+                    let mut outfile = File::create(&outpath).map_err(|e| e.to_string())?;
+                    io::copy(&mut file, &mut outfile).map_err(|e| e.to_string())?;
+                }
+            }
+
+            let done = counter_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if let Ok(mut cb_guard) = cb_ref.try_lock() {
+                let pct = 0.12 + 0.85 * (done as f32 / total_pkgs as f32);
+                (**cb_guard)(
+                    pct.clamp(0.12, 0.98),
+                    &format!("Extracted Studio package ({}/{}) - {}", done, total_pkgs, pkg_name),
+                );
+            }
+
+            Ok(())
+        });
+
+        results?;
+
+        let studio_exe = target_dir.join("RobloxStudioBeta.exe");
+        if !studio_exe.is_file() {
+            return Err("Studio installation finished without RobloxStudioBeta.exe.".to_string());
+        }
+
+        // Preserve any previous Studio ClientAppSettings.json if the new version folder doesn't have one yet
+        let new_client_settings = target_dir.join("ClientSettings").join("ClientAppSettings.json");
+        if !new_client_settings.exists() {
+            if let Some(prev) = previous_studio {
+                let old_settings = prev.version_dir.join("ClientSettings").join("ClientAppSettings.json");
+                if old_settings.is_file() {
+                    if let Some(parent) = new_client_settings.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::copy(&old_settings, &new_client_settings);
+                }
+            }
+        }
+
+        let _ = RobloxUpdater::ensure_app_settings_xml(&target_dir);
+        Self::update_studio_registry(version_hash, &target_dir);
+
+        let mut state = AppState::load_raw();
+        state.cached_studio_dir = Some(target_dir.clone());
+        state.cached_studio_exe = Some(studio_exe);
+        state.cached_studio_version = Some(version_hash.to_string());
+        state.last_notified_studio_version = None;
+        let _ = state.save();
+
+        progress_cb(1.0, "Roblox Studio installation completed!");
+        Ok(target_dir)
+    }
+
+    /// Queries the latest official 64-bit Roblox Studio version and downloads/installs it from `setup.rbxcdn.com`.
+    pub fn install_latest_studio<F>(mut progress_cb: F) -> Result<(String, PathBuf), String>
+    where
+        F: FnMut(f32, &str) + Send,
+    {
+        progress_cb(0.05, "Connecting to Roblox Studio CDN...");
+        let remote = Self::fetch_latest_studio_version()?;
+        let guid = remote.client_version_upload.clone();
+        progress_cb(
+            0.10,
+            &format!("Found latest Roblox Studio build {}; preparing packages...", guid),
+        );
+        let path = Self::download_and_install_studio(&guid, |pct, msg| {
+            let overall = 0.10 + pct * 0.90;
+            progress_cb(overall, msg);
+        })?;
+        Ok((guid, path))
+    }
+}
+
 pub struct OxideStrapUpdater;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -721,7 +1118,7 @@ pub struct OxideStrapReleaseInfo {
 }
 
 impl OxideStrapUpdater {
-    pub const CURRENT_VERSION: &'static str = "v0.1.0";
+    pub const CURRENT_VERSION: &'static str = "v0.2.0";
     pub const GITHUB_REPO: &'static str = "AndrewPoke1232/oxidestrap";
     #[allow(dead_code)]
     pub const GITHUB_RELEASES_URL: &'static str = "https://github.com/AndrewPoke1232/oxidestrap/releases";
@@ -884,7 +1281,7 @@ impl OxideStrapUpdater {
             .unwrap_or_else(|_| ureq::agent());
         let resp = agent
             .get(&api_url)
-            .set("User-Agent", "OxideStrap-Launcher/0.1.0 (Windows NT 10.0; Win64; x64; EarlyTesting; OxideStrapUpdater)")
+            .set("User-Agent", "OxideStrap-Launcher/0.2.0 (Windows NT 10.0; Win64; x64; EarlyTesting; OxideStrapUpdater)")
             .set("Accept", "application/vnd.github.v3+json")
             .timeout(std::time::Duration::from_secs(6))
             .call();
@@ -902,7 +1299,7 @@ impl OxideStrapUpdater {
                 let list_url = format!("https://api.github.com/repos/{}/releases?per_page=5", slug);
                 if let Ok(list_resp) = agent
                     .get(&list_url)
-                    .set("User-Agent", "OxideStrap-Launcher/0.1.0 (Windows NT 10.0; Win64; x64; EarlyTesting; OxideStrapUpdater)")
+                    .set("User-Agent", "OxideStrap-Launcher/0.2.0 (Windows NT 10.0; Win64; x64; EarlyTesting; OxideStrapUpdater)")
                     .set("Accept", "application/vnd.github.v3+json")
                     .timeout(std::time::Duration::from_secs(6))
                     .call()
@@ -946,7 +1343,7 @@ impl OxideStrapUpdater {
             .unwrap_or_else(|_| ureq::agent());
         let resp = agent
             .get(download_url)
-            .set("User-Agent", "OxideStrap-Launcher/0.1.0 (Windows; EarlyTesting; SelfUpdater)")
+            .set("User-Agent", "OxideStrap-Launcher/0.2.0 (Windows; EarlyTesting; SelfUpdater)")
             .timeout(std::time::Duration::from_secs(45))
             .call()
             .map_err(|e| format!("Failed to download release binary: {}", e))?;
@@ -1203,5 +1600,63 @@ mod tests {
         valid_pe[0] = b'M';
         valid_pe[1] = b'Z';
         assert!(OxideStrapUpdater::validate_pe_executable_bytes(&valid_pe).is_ok());
+    }
+
+    #[test]
+    fn test_roblox_studio_package_destinations_complete() {
+        assert_eq!(RobloxStudioUpdater::package_destination("RobloxStudio.zip"), "");
+        assert_eq!(RobloxStudioUpdater::package_destination("Libraries.zip"), "");
+        assert_eq!(RobloxStudioUpdater::package_destination("LibrariesQt5.zip"), "");
+        assert_eq!(RobloxStudioUpdater::package_destination("WebView2.zip"), "");
+        assert_eq!(RobloxStudioUpdater::package_destination("redist.zip"), "");
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("ApplicationConfig.zip"),
+            "ApplicationConfig"
+        );
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("BuiltInPlugins.zip"),
+            "BuiltInPlugins"
+        );
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("BuiltInStandalonePlugins.zip"),
+            "BuiltInStandalonePlugins"
+        );
+        assert_eq!(RobloxStudioUpdater::package_destination("Plugins.zip"), "Plugins");
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("StudioFonts.zip"),
+            "StudioFonts"
+        );
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("content-qt_translations.zip"),
+            "content/qt_translations"
+        );
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("content-studio_svg_textures.zip"),
+            "content/studio_svg_textures"
+        );
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("content-api-docs.zip"),
+            "content/api_docs"
+        );
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("extracontent-scripts.zip"),
+            "ExtraContent/scripts"
+        );
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("studiocontent-models.zip"),
+            "StudioContent/models"
+        );
+        assert_eq!(
+            RobloxStudioUpdater::package_destination("studiocontent-textures.zip"),
+            "StudioContent/textures"
+        );
+    }
+
+    #[test]
+    fn test_fetch_latest_studio_version_safe() {
+        if let Ok(resp) = RobloxStudioUpdater::fetch_latest_studio_version() {
+            assert!(resp.client_version_upload.starts_with("version-"));
+            assert!(!resp.version.is_empty());
+        }
     }
 }

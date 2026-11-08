@@ -6,6 +6,31 @@ use std::path::{Path, PathBuf};
 use crate::config::{AppState, Paths};
 use crate::installer::registry::RegistryManager;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutOptions {
+    pub create_desktop: bool,
+    pub pin_taskbar: bool,
+    pub overwrite_existing_desktop: bool,
+    pub overwrite_existing_taskbar: bool,
+}
+
+impl Default for ShortcutOptions {
+    fn default() -> Self {
+        Self {
+            create_desktop: true,
+            pin_taskbar: false,
+            overwrite_existing_desktop: true,
+            overwrite_existing_taskbar: true,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DESKTOP_DIR: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+    static TEST_TASKBAR_DIR: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+}
+
 pub struct Installer;
 
 impl Installer {
@@ -88,7 +113,16 @@ impl Installer {
 
     /// Installs a specific architecture executable payload (`x64` or `x32`) into `%LocalAppData%\OxideStrap\OxideStrap.exe`,
     /// writes embedded icon assets, registers `roblox-player:` protocols, and creates Desktop & Start Menu shortcuts.
+    #[allow(dead_code)]
     pub fn install_payload_bytes(payload_bytes: &[u8]) -> Result<PathBuf, String> {
+        Self::install_payload_bytes_with_options(payload_bytes, ShortcutOptions::default())
+    }
+
+    /// Installs an embedded executable payload with explicit Desktop & Taskbar shortcut options.
+    pub fn install_payload_bytes_with_options(
+        payload_bytes: &[u8],
+        options: ShortcutOptions,
+    ) -> Result<PathBuf, String> {
         let _ = Paths::ensure_directories();
         let target_exe = Self::get_target_exe_path();
 
@@ -100,8 +134,14 @@ impl Installer {
 
         RegistryManager::register_protocols(&target_exe)?;
         let _ = RegistryManager::register_aumid();
-        let _ = Self::create_desktop_shortcut(&target_exe);
         let _ = Self::create_start_menu_shortcut(&target_exe);
+
+        if options.create_desktop && (options.overwrite_existing_desktop || !Self::has_desktop_shortcut()) {
+            let _ = Self::send_shortcut_to_desktop(&target_exe);
+        }
+        if options.pin_taskbar && (options.overwrite_existing_taskbar || !Self::has_taskbar_shortcut()) {
+            let _ = Self::pin_shortcut_to_taskbar(&target_exe);
+        }
 
         let mut state = AppState::load();
         state.is_installed = true;
@@ -174,6 +214,11 @@ impl Installer {
 
     /// Performs self-installation into %localappdata%\OxideStrap
     pub fn install() -> Result<PathBuf, String> {
+        Self::install_with_options(ShortcutOptions::default())
+    }
+
+    /// Performs self-installation into %localappdata%\OxideStrap with explicit Desktop & Taskbar shortcut options.
+    pub fn install_with_options(options: ShortcutOptions) -> Result<PathBuf, String> {
         let _ = Paths::ensure_directories();
         let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let target_exe = Self::get_target_exe_path();
@@ -187,9 +232,15 @@ impl Installer {
         // Register AppUserModelId for Windows notifications
         let _ = RegistryManager::register_aumid();
 
-        // Create Desktop and Start Menu shortcuts
-        let _ = Self::create_desktop_shortcut(&target_exe);
+        // Always maintain Start Menu shortcut for Windows Toast AUMID resolution
         let _ = Self::create_start_menu_shortcut(&target_exe);
+
+        if options.create_desktop && (options.overwrite_existing_desktop || !Self::has_desktop_shortcut()) {
+            let _ = Self::send_shortcut_to_desktop(&target_exe);
+        }
+        if options.pin_taskbar && (options.overwrite_existing_taskbar || !Self::has_taskbar_shortcut()) {
+            let _ = Self::pin_shortcut_to_taskbar(&target_exe);
+        }
 
         // Update state
         let mut state = AppState::load();
@@ -204,6 +255,7 @@ impl Installer {
         crate::launcher::gpu_driver::restore_default_gpu_presentation();
         let _ = RegistryManager::unregister_protocols();
         let _ = Self::remove_desktop_shortcut();
+        let _ = Self::remove_taskbar_shortcut();
         let _ = Self::remove_start_menu_shortcut();
 
         let mut state = AppState::load();
@@ -218,33 +270,262 @@ impl Installer {
         target_exe.exists() && RegistryManager::is_registered(&target_exe)
     }
 
-    fn get_desktop_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    pub fn set_test_shortcut_dirs(desktop: Option<PathBuf>, taskbar: Option<PathBuf>) {
+        TEST_DESKTOP_DIR.with(|d| *d.borrow_mut() = desktop);
+        TEST_TASKBAR_DIR.with(|t| *t.borrow_mut() = taskbar);
+    }
+
+    pub fn get_desktop_dir() -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_DESKTOP_DIR.with(|d| d.borrow().clone()) {
+                return Some(dir);
+            }
+        }
+        if let Some(raw) = crate::launcher::updater::query_hkcu_string(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            Some("Desktop"),
+        ) {
+            let expanded = if raw.to_ascii_lowercase().contains("%userprofile%") {
+                if let Ok(up) = std::env::var("USERPROFILE") {
+                    let idx_opt = raw.to_ascii_lowercase().find("%userprofile%");
+                    if let Some(idx) = idx_opt {
+                        format!(
+                            "{}{}{}",
+                            &raw[..idx],
+                            up,
+                            &raw[idx + "%userprofile%".len()..]
+                        )
+                    } else {
+                        raw
+                    }
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            };
+            let p = PathBuf::from(expanded);
+            if p.exists() {
+                return Some(p);
+            }
+        }
         std::env::var("USERPROFILE")
             .ok()
             .map(|p| PathBuf::from(p).join("Desktop"))
     }
 
-    fn create_desktop_shortcut(target_exe: &Path) -> std::io::Result<()> {
+    pub fn get_taskbar_pinned_dir() -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_TASKBAR_DIR.with(|t| t.borrow().clone()) {
+                return Some(dir);
+            }
+        }
+        std::env::var("APPDATA").ok().map(|p| {
+            PathBuf::from(p)
+                .join("Microsoft")
+                .join("Internet Explorer")
+                .join("Quick Launch")
+                .join("User Pinned")
+                .join("TaskBar")
+        })
+    }
+
+    /// Returns `true` if an OxideStrap shortcut (`OxideStrap.lnk` or `OxideStrap.url`) already exists on the user's Desktop.
+    pub fn has_desktop_shortcut() -> bool {
         if let Some(desktop) = Self::get_desktop_dir() {
-            if desktop.exists() {
-                let shortcut_path = desktop.join("OxideStrap.url");
-                let exe_str = target_exe.to_string_lossy();
-                let content = format!(
-                    "[InternetShortcut]\nURL=file:///{}\nIconIndex=0\nIconFile={}\n",
-                    exe_str.replace('\\', "/"),
-                    exe_str
-                );
-                fs::write(shortcut_path, content)?;
+            desktop.join("OxideStrap.lnk").exists() || desktop.join("OxideStrap.url").exists()
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `OxideStrap.lnk` already exists in the user's Windows Taskbar pinned shortcuts directory.
+    pub fn has_taskbar_shortcut() -> bool {
+        if let Some(taskbar) = Self::get_taskbar_pinned_dir() {
+            taskbar.join("OxideStrap.lnk").exists()
+        } else {
+            false
+        }
+    }
+
+    /// Resolves the best OxideStrap executable path to point Desktop/Taskbar shortcuts at.
+    pub fn resolve_shortcut_target_exe() -> PathBuf {
+        let installed = Self::get_target_exe_path();
+        if installed.is_file() {
+            return installed;
+        }
+        std::env::current_exe().unwrap_or(installed)
+    }
+
+    fn write_windows_lnk_file(shortcut_path: &Path, target_exe: &Path, invoke_taskbar_verb: bool) -> bool {
+        #[cfg(test)]
+        {
+            let is_sandbox = TEST_DESKTOP_DIR.with(|d| d.borrow().is_some())
+                || TEST_TASKBAR_DIR.with(|t| t.borrow().is_some());
+            if is_sandbox {
+                if let Some(parent) = shortcut_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let content = format!("LNK_TARGET={}", target_exe.display());
+                return fs::write(shortcut_path, content).is_ok();
+            }
+        }
+
+        if let Some(parent) = shortcut_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = Paths::ensure_directories();
+        let ico_path = Paths::icon_ico_file();
+        let work_dir = target_exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(Paths::oxidestrap_dir);
+
+        let pin_snippet = if invoke_taskbar_verb {
+            format!(
+                "try {{ \
+                    $sh = New-Object -ComObject Shell.Application; \
+                    $folder = $sh.Namespace('{parent}'); \
+                    if ($folder) {{ \
+                        $item = $folder.ParseName('{fname}'); \
+                        if ($item) {{ \
+                            foreach ($v in $item.Verbs()) {{ \
+                                $vn = $v.Name.Replace('&','').ToLower(); \
+                                if ($vn -like '*taskbar*' -and $vn -notlike '*unpin*') {{ $v.DoIt() }} \
+                            }} \
+                        }} \
+                    }} \
+                }} catch {{}}",
+                parent = shortcut_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_string_lossy()
+                    .replace('\'', "''"),
+                fname = shortcut_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .replace('\'', "''"),
+            )
+        } else {
+            String::new()
+        };
+
+        let script = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $s = $ws.CreateShortcut('{lnk}'); \
+             $s.TargetPath = '{exe}'; \
+             $s.IconLocation = '{ico},0'; \
+             $s.Description = 'OxideStrap Roblox Bootstrapper & Launcher'; \
+             $s.WorkingDirectory = '{workdir}'; \
+             $s.Save(); {pin}",
+            lnk = shortcut_path.to_string_lossy().replace('\'', "''"),
+            exe = target_exe.to_string_lossy().replace('\'', "''"),
+            ico = ico_path.to_string_lossy().replace('\'', "''"),
+            workdir = work_dir.to_string_lossy().replace('\'', "''"),
+            pin = pin_snippet,
+        );
+
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", &script]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // 0x08000000: Suppresses console allocation in CreateProcessW to eliminate window flashing
+            cmd.creation_flags(0x08000000);
+        }
+        let _ = cmd.status();
+        shortcut_path.is_file()
+    }
+
+    /// Creates or refreshes the OxideStrap shortcut on the user's Desktop (`OxideStrap.lnk`, with `.url` fallback).
+    pub fn send_shortcut_to_desktop(target_exe: &Path) -> Result<PathBuf, String> {
+        let desktop = Self::get_desktop_dir()
+            .ok_or_else(|| "Could not locate Windows Desktop directory.".to_string())?;
+        if !desktop.exists() {
+            fs::create_dir_all(&desktop)
+                .map_err(|e| format!("Failed to access Desktop directory: {}", e))?;
+        }
+
+        let lnk_path = desktop.join("OxideStrap.lnk");
+        let url_path = desktop.join("OxideStrap.url");
+
+        if Self::write_windows_lnk_file(&lnk_path, target_exe, false) {
+            if url_path.exists() {
+                let _ = fs::remove_file(&url_path);
+            }
+            return Ok(lnk_path);
+        }
+
+        // Fallback to InternetShortcut (.url) if COM WScript.Shell is restricted
+        let exe_str = target_exe.to_string_lossy();
+        let content = format!(
+            "[InternetShortcut]\nURL=file:///{}\nIconIndex=0\nIconFile={}\n",
+            exe_str.replace('\\', "/"),
+            exe_str
+        );
+        fs::write(&url_path, content)
+            .map_err(|e| format!("Failed to create Desktop shortcut: {}", e))?;
+        Ok(url_path)
+    }
+
+    /// Pins or refreshes the OxideStrap shortcut in the Windows Taskbar (`User Pinned\TaskBar\OxideStrap.lnk` + Shell pin verb).
+    pub fn pin_shortcut_to_taskbar(target_exe: &Path) -> Result<PathBuf, String> {
+        let _ = Self::create_start_menu_shortcut(target_exe);
+        let taskbar_dir = Self::get_taskbar_pinned_dir()
+            .ok_or_else(|| "Could not locate Windows Taskbar pinned directory.".to_string())?;
+        fs::create_dir_all(&taskbar_dir)
+            .map_err(|e| format!("Failed to access Taskbar pinned directory: {}", e))?;
+
+        let taskbar_lnk = taskbar_dir.join("OxideStrap.lnk");
+        if !Self::write_windows_lnk_file(&taskbar_lnk, target_exe, true) {
+            return Err("Failed to create Taskbar shortcut (.lnk).".to_string());
+        }
+
+        // Also invoke taskbar pin verb on the Start Menu shortcut if present so Windows Explorer refreshes live
+        if let Some(programs_dir) = Self::get_start_menu_programs_dir() {
+            let start_lnk = programs_dir.join("OxideStrap.lnk");
+            if start_lnk.is_file() {
+                let _ = Self::write_windows_lnk_file(&start_lnk, target_exe, true);
+            }
+        }
+
+        #[cfg(windows)]
+        unsafe {
+            // SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0x0000
+            windows_sys::Win32::UI::Shell::SHChangeNotify(
+                0x08000000,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+
+        Ok(taskbar_lnk)
+    }
+
+    fn remove_desktop_shortcut() -> std::io::Result<()> {
+        if let Some(desktop) = Self::get_desktop_dir() {
+            let url_path = desktop.join("OxideStrap.url");
+            if url_path.exists() {
+                let _ = fs::remove_file(url_path);
+            }
+            let lnk_path = desktop.join("OxideStrap.lnk");
+            if lnk_path.exists() {
+                let _ = fs::remove_file(lnk_path);
             }
         }
         Ok(())
     }
 
-    fn remove_desktop_shortcut() -> std::io::Result<()> {
-        if let Some(desktop) = Self::get_desktop_dir() {
-            let shortcut_path = desktop.join("OxideStrap.url");
-            if shortcut_path.exists() {
-                fs::remove_file(shortcut_path)?;
+    fn remove_taskbar_shortcut() -> std::io::Result<()> {
+        if let Some(taskbar) = Self::get_taskbar_pinned_dir() {
+            let lnk_path = taskbar.join("OxideStrap.lnk");
+            if lnk_path.exists() {
+                let _ = fs::remove_file(lnk_path);
             }
         }
         Ok(())
@@ -351,5 +632,42 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"new binary version 2.0");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_desktop_and_taskbar_shortcut_detection_and_creation() {
+        let sandbox = std::env::temp_dir().join(format!("oxidestrap_shortcut_test_{}", std::process::id()));
+        let desktop_dir = sandbox.join("Desktop");
+        let taskbar_dir = sandbox.join("TaskBar");
+        let _ = fs::create_dir_all(&desktop_dir);
+        let _ = fs::create_dir_all(&taskbar_dir);
+        let dummy_exe = sandbox.join("OxideStrap.exe");
+        fs::write(&dummy_exe, b"MZdummy").unwrap();
+
+        Installer::set_test_shortcut_dirs(Some(desktop_dir.clone()), Some(taskbar_dir.clone()));
+
+        assert!(!Installer::has_desktop_shortcut());
+        assert!(!Installer::has_taskbar_shortcut());
+
+        // 1. Create Desktop shortcut only
+        let desk_lnk = Installer::send_shortcut_to_desktop(&dummy_exe).expect("desktop shortcut");
+        assert!(desk_lnk.is_file());
+        assert!(Installer::has_desktop_shortcut());
+        assert!(!Installer::has_taskbar_shortcut());
+
+        // 2. Pin Taskbar shortcut
+        let task_lnk = Installer::pin_shortcut_to_taskbar(&dummy_exe).expect("taskbar shortcut");
+        assert!(task_lnk.is_file());
+        assert!(Installer::has_desktop_shortcut());
+        assert!(Installer::has_taskbar_shortcut());
+
+        // 3. Removal cleans both
+        let _ = Installer::remove_desktop_shortcut();
+        let _ = Installer::remove_taskbar_shortcut();
+        assert!(!Installer::has_desktop_shortcut());
+        assert!(!Installer::has_taskbar_shortcut());
+
+        Installer::set_test_shortcut_dirs(None, None);
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

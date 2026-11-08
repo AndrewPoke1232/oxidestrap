@@ -1,0 +1,828 @@
+//! Smart Hardware-Aware 1-Click FPS Maximizer (`SmartFpsOptimizer`)
+//!
+//! Inspects real PC hardware components (CPU model, logical thread count, AVX2/SSE SIMD tier,
+//! physical RAM via `GlobalMemoryStatusEx`, GPU model & dedicated VRAM from the Windows Display
+//! Class registry, and connected monitor refresh rate `Hz`) to unlock and maximize Roblox FPS
+//! intelligently without thermal-throttling weak laptops, forcing unstable APIs on integrated
+//! graphics, or locking the player's in-game Roblox Graphics Quality slider (1-10).
+
+use crate::config::{
+    AppConfig, LightingTech, MsaaLevel, RenderingApi, SmartFpsBackup, TextureQuality, UNLIMITED_FPS,
+};
+use crate::fastflags::manager::{FastFlagManager, NetworkBoostProfile};
+use crate::launcher::cpu_features::CpuFeatures;
+use crate::launcher::display::DisplayManager;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwarePerfTier {
+    /// Entry-level PC or Laptop with Integrated Graphics / <=4 Threads / <=6 GB RAM
+    EntryOrIntegrated,
+    /// Mid-Range Gaming PC or Modern Laptop (Dedicated 2-5 GB GPU or Strong Multi-Core APU)
+    MidRangeGaming,
+    /// High-Performance Gaming PC (Dedicated 6+ GB GPU, 8+ Threads, 16+ GB RAM)
+    HighPerformanceGaming,
+    /// High-End / Esports Gaming Rig (Dedicated 8+ GB GPU, 12+ Threads, 16+ GB RAM)
+    EnthusiastUncapped,
+}
+
+impl HardwarePerfTier {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            HardwarePerfTier::EntryOrIntegrated => "Entry / Integrated Graphics Profile",
+            HardwarePerfTier::MidRangeGaming => "Balanced Mid-Range Gaming Profile",
+            HardwarePerfTier::HighPerformanceGaming => "High-Performance Gaming Profile",
+            HardwarePerfTier::EnthusiastUncapped => "High-End / Esports Uncapped Profile",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareFpsSpecs {
+    pub cpu_brand: String,
+    pub cpu_threads: u32,
+    pub has_avx2: bool,
+    pub total_ram_mb: u64,
+    pub avail_ram_mb: u64,
+    pub gpu_name: String,
+    pub gpu_vram_mb: u32,
+    pub gpu_is_dedicated: bool,
+    pub gpu_vendor: String,
+    pub max_monitor_hz: u32,
+}
+
+impl HardwareFpsSpecs {
+    pub fn total_ram_gb_rounded(&self) -> u32 {
+        ((self.total_ram_mb as f64 / 1024.0).round() as u32).max(1)
+    }
+
+    pub fn gpu_vram_label(&self) -> String {
+        if self.gpu_vram_mb >= 1024 {
+            let gb = (self.gpu_vram_mb as f64 / 1024.0).round() as u32;
+            format!("{} GB VRAM", gb.max(1))
+        } else if self.gpu_vram_mb > 0 {
+            format!("{} MB VRAM", self.gpu_vram_mb)
+        } else if self.gpu_is_dedicated {
+            "Dedicated GPU".to_string()
+        } else {
+            "Shared System Memory".to_string()
+        }
+    }
+
+    pub fn hardware_summary_line(&self) -> String {
+        format!(
+            "CPU: {} ({} Threads) | RAM: {} GB | GPU: {} ({}) | Display: {} Hz",
+            sanitize_ascii(&self.cpu_brand),
+            self.cpu_threads,
+            self.total_ram_gb_rounded(),
+            sanitize_ascii(&self.gpu_name),
+            self.gpu_vram_label(),
+            self.max_monitor_hz
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartFpsPlan {
+    pub tier: HardwarePerfTier,
+    pub specs: HardwareFpsSpecs,
+    pub target_fps: u32,
+    pub rendering_api: RenderingApi,
+    pub lighting_technology: LightingTech,
+    pub texture_quality: TextureQuality,
+    pub msaa_antialiasing: MsaaLevel,
+    pub disable_post_fx: bool,
+    pub disable_terrain_grass: bool,
+    pub high_priority_process: bool,
+    pub high_res_timer_enabled: bool,
+    pub boost_profile: NetworkBoostProfile,
+    pub plain_english_summary: String,
+}
+
+pub struct SmartFpsOptimizer;
+
+fn sanitize_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else if ch == '\t' {
+            out.push(' ');
+        }
+    }
+    let collapsed: Vec<&str> = out.split_whitespace().collect();
+    collapsed.join(" ")
+}
+
+impl SmartFpsOptimizer {
+    /// Probes the current computer's real CPU, RAM, GPU, VRAM, and Monitor Hz components.
+    pub fn detect_hardware_specs() -> HardwareFpsSpecs {
+        let cpu_features = CpuFeatures::detect();
+        let cpu_threads = detect_logical_cores();
+        let cpu_brand = query_cpu_brand_string();
+        let (total_ram_mb, avail_ram_mb) = query_system_memory_mb();
+        let (gpu_name, gpu_vram_mb, gpu_is_dedicated, gpu_vendor) = query_best_gpu_adapter();
+        let max_monitor_hz = DisplayManager::get_max_refresh_rate().max(60);
+
+        HardwareFpsSpecs {
+            cpu_brand,
+            cpu_threads,
+            has_avx2: cpu_features.avx2,
+            total_ram_mb,
+            avail_ram_mb,
+            gpu_name,
+            gpu_vram_mb,
+            gpu_is_dedicated,
+            gpu_vendor,
+            max_monitor_hz,
+        }
+    }
+
+    /// Classifies hardware components into a realistic performance tier and builds a smart FPS plan.
+    /// Pure deterministic function so all hardware combinations can be verified in unit tests.
+    pub fn compute_plan_for_specs(
+        specs: &HardwareFpsSpecs,
+        current_rendering_api: &RenderingApi,
+    ) -> SmartFpsPlan {
+        let hz = specs.max_monitor_hz.max(60);
+        let ram_mb = specs.total_ram_mb;
+        let threads = specs.cpu_threads;
+        let vram_mb = specs.gpu_vram_mb;
+        let is_dgpu = specs.gpu_is_dedicated;
+
+        // Classify PC tier realistically from actual CPU, RAM, and GPU components
+        let tier = if !is_dgpu || threads <= 4 || ram_mb < 7000 {
+            // Exception: Modern 8+ thread APU with >=16 GB RAM and >=2 GB carved-out VRAM can run Mid-Range smoothly
+            if !is_dgpu && threads >= 8 && ram_mb >= 15000 && vram_mb >= 2048 {
+                HardwarePerfTier::MidRangeGaming
+            } else {
+                HardwarePerfTier::EntryOrIntegrated
+            }
+        } else if threads >= 12 && ram_mb >= 15000 && vram_mb >= 7500 {
+            HardwarePerfTier::EnthusiastUncapped
+        } else if threads >= 8 && ram_mb >= 14000 && vram_mb >= 5500 {
+            HardwarePerfTier::HighPerformanceGaming
+        } else {
+            HardwarePerfTier::MidRangeGaming
+        };
+
+        // Preserve Vulkan only when user already chose Vulkan on a dedicated NVIDIA/AMD GPU;
+        // otherwise select Direct3D 11 (paired with DXGI Independent Flip-Model tearing bypass)
+        // for rock-solid driver stability across Intel, AMD, and NVIDIA.
+        let keep_vulkan = *current_rendering_api == RenderingApi::Vulkan
+            && is_dgpu
+            && (specs.gpu_vendor == "NVIDIA" || specs.gpu_vendor == "AMD");
+        let chosen_api = if keep_vulkan {
+            RenderingApi::Vulkan
+        } else {
+            RenderingApi::Direct3D11
+        };
+
+        match tier {
+            HardwarePerfTier::EntryOrIntegrated => {
+                // Smart FPS ceiling: unlocks above 60 FPS (120-165 FPS matched to monitor Hz)
+                // without pegging laptop VRMs/iGPUs at 9999 FPS and causing thermal throttling drops.
+                let smart_fps = (hz.saturating_mul(2)).clamp(120, 165);
+                let tex = if ram_mb <= 8500 || (vram_mb > 0 && vram_mb < 1536) {
+                    TextureQuality::Low
+                } else {
+                    TextureQuality::Medium
+                };
+                let lighting = if ram_mb <= 8500 || vram_mb < 1536 {
+                    LightingTech::Voxel
+                } else {
+                    LightingTech::Default
+                };
+                let summary = format!(
+                    "{}: Unlocked FPS to {} FPS (matched to your {} Hz screen without overheating), enabled Direct3D 11 Fast Flip-Model, turned off heavy MSAA/Post-FX/3D Grass for smooth integrated GPU framerates, and enabled Anti-Stutter Frame Pacing. Your in-game Roblox Graphics slider stays unlocked!",
+                    tier.display_name(),
+                    smart_fps,
+                    hz
+                );
+                SmartFpsPlan {
+                    tier,
+                    specs: specs.clone(),
+                    target_fps: smart_fps,
+                    rendering_api: RenderingApi::Direct3D11,
+                    lighting_technology: lighting,
+                    texture_quality: tex,
+                    msaa_antialiasing: MsaaLevel::Off,
+                    disable_post_fx: true,
+                    disable_terrain_grass: true,
+                    high_priority_process: true,
+                    high_res_timer_enabled: true,
+                    boost_profile: NetworkBoostProfile::SmoothAntiJitter,
+                    plain_english_summary: summary,
+                }
+            }
+            HardwarePerfTier::MidRangeGaming => {
+                let smart_fps = (hz.saturating_mul(2)).clamp(180, 240);
+                let tex = if vram_mb > 0 && vram_mb < 3800 {
+                    TextureQuality::Medium
+                } else {
+                    TextureQuality::Default
+                };
+                let summary = format!(
+                    "{}: Unlocked FPS to {} FPS for your {} Hz display, enabled Fast Flip-Model VSync bypass, turned off costly MSAA/Post-FX/3D Grass while keeping crisp textures & in-game Graphics slider control, and applied 18 Low-Latency Engine Tweaks.",
+                    tier.display_name(),
+                    smart_fps,
+                    hz
+                );
+                SmartFpsPlan {
+                    tier,
+                    specs: specs.clone(),
+                    target_fps: smart_fps,
+                    rendering_api: chosen_api,
+                    lighting_technology: LightingTech::Default,
+                    texture_quality: tex,
+                    msaa_antialiasing: MsaaLevel::Off,
+                    disable_post_fx: true,
+                    disable_terrain_grass: true,
+                    high_priority_process: true,
+                    high_res_timer_enabled: true,
+                    boost_profile: NetworkBoostProfile::CompetitiveHitReg,
+                    plain_english_summary: summary,
+                }
+            }
+            HardwarePerfTier::HighPerformanceGaming => {
+                let smart_fps = if hz >= 200 {
+                    UNLIMITED_FPS
+                } else {
+                    (hz.saturating_mul(2)).max(360)
+                };
+                let fps_label = if smart_fps >= UNLIMITED_FPS {
+                    "Uncapped (Max Throughput)".to_string()
+                } else {
+                    format!("{} FPS", smart_fps)
+                };
+                let summary = format!(
+                    "{}: Unlocked FPS to {} for ultra-low input lag on your {} Hz monitor, synced GPU Fast Flip-Model presentation, disabled MSAA & 3D Grass overhead while keeping 100% full visual quality & Post-FX, and applied 18 Competitive Engine Tweaks.",
+                    tier.display_name(),
+                    fps_label,
+                    hz
+                );
+                SmartFpsPlan {
+                    tier,
+                    specs: specs.clone(),
+                    target_fps: smart_fps,
+                    rendering_api: chosen_api,
+                    lighting_technology: LightingTech::Default,
+                    texture_quality: TextureQuality::Default,
+                    msaa_antialiasing: MsaaLevel::Off,
+                    disable_post_fx: false,
+                    disable_terrain_grass: true,
+                    high_priority_process: true,
+                    high_res_timer_enabled: true,
+                    boost_profile: NetworkBoostProfile::CompetitiveHitReg,
+                    plain_english_summary: summary,
+                }
+            }
+            HardwarePerfTier::EnthusiastUncapped => {
+                let summary = format!(
+                    "{}: Fully unlocked FPS (Uncapped) for your high-end GPU & {} Hz display, synced GPU VSync-Off + DXGI Fast Flip-Model, disabled unnecessary MSAA while keeping 100% native Graphics, Lighting & Post-FX, and applied 28 Max-Responsiveness Engine Tweaks + 1.0ms Timer.",
+                    tier.display_name(),
+                    hz
+                );
+                SmartFpsPlan {
+                    tier,
+                    specs: specs.clone(),
+                    target_fps: UNLIMITED_FPS,
+                    rendering_api: chosen_api,
+                    lighting_technology: LightingTech::Default,
+                    texture_quality: TextureQuality::Default,
+                    msaa_antialiasing: MsaaLevel::Off,
+                    disable_post_fx: false,
+                    disable_terrain_grass: false,
+                    high_priority_process: true,
+                    high_res_timer_enabled: true,
+                    boost_profile: NetworkBoostProfile::MaxResponsiveness,
+                    plain_english_summary: summary,
+                }
+            }
+        }
+    }
+
+    /// Runs live hardware detection, saves a 1-click undo backup of previous user settings (if not already backed up),
+    /// applies the tailored `SmartFpsPlan` to `AppConfig` + FastFlags JSON + `ClientAppSettings.json` + GPU driver sync,
+    /// and returns `(SmartFpsPlan, updated_flags_json)`.
+    pub fn apply_smart_maximize_fps(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        let specs = Self::detect_hardware_specs();
+        let plan = Self::compute_plan_for_specs(&specs, &config.rendering_api);
+
+        // Preserve original pre-optimization settings so the user can restore in 1 click anytime
+        if config.smart_fps_backup.is_none() {
+            config.smart_fps_backup = Some(SmartFpsBackup {
+                target_fps: config.target_fps,
+                rendering_api: config.rendering_api.clone(),
+                lighting_technology: config.lighting_technology.clone(),
+                texture_quality: config.texture_quality.clone(),
+                msaa_antialiasing: config.msaa_antialiasing.clone(),
+                disable_post_fx: config.disable_post_fx,
+                disable_terrain_grass: config.disable_terrain_grass,
+                high_priority_process: config.high_priority_process,
+                high_res_timer_enabled: config.high_res_timer_enabled,
+                active_network_boost: config.active_network_boost.clone(),
+            });
+        }
+
+        let (boosted_json, _) = FastFlagManager::apply_network_boost_profile(
+            current_flags_json,
+            config,
+            plan.boost_profile,
+        )?;
+
+        // Apply all computed SmartFpsPlan fields AFTER apply_network_boost_profile
+        // (since apply_network_boost_profile syncs from current_flags_json) so the new
+        // hardware-tuned target_fps and graphics settings always take precedence!
+        config.target_fps = plan.target_fps;
+        config.rendering_api = plan.rendering_api.clone();
+        config.lighting_technology = plan.lighting_technology.clone();
+        config.texture_quality = plan.texture_quality.clone();
+        config.msaa_antialiasing = plan.msaa_antialiasing.clone();
+        config.disable_post_fx = plan.disable_post_fx;
+        config.disable_terrain_grass = plan.disable_terrain_grass;
+        config.high_priority_process = plan.high_priority_process;
+        config.high_res_timer_enabled = plan.high_res_timer_enabled;
+        config.active_network_boost = plan.boost_profile.as_config_key().map(|s| s.to_string());
+        config.smart_fps_summary = Some(format!(
+            "{}  --  {}",
+            specs.hardware_summary_line(),
+            plan.plain_english_summary
+        ));
+
+        // Regenerate full Player FastFlags map so FPS, Rendering API, MSAA, Textures, PostFX & Grass all sync cleanly
+        let full_map: serde_json::Map<String, serde_json::Value> =
+            FastFlagManager::generate_flags(config).into_iter().collect();
+        let mut merged: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&FastFlagManager::strip_json_comments(&boosted_json))
+                .unwrap_or_default();
+
+        // Sync preset keys from `config`
+        merged.remove("FFlagDebugGraphicsPreferVulkan");
+        merged.remove("FFlagDebugGraphicsPreferD3D11");
+        merged.remove("FFlagDebugGraphicsPreferD3D11FL10");
+        merged.remove("FFlagDebugForceFutureIsBrightPhase3");
+        merged.remove("DFFlagDebugRenderForceTechnologyVoxel");
+        merged.remove("DFFlagTextureQualityOverrideEnabled");
+        merged.remove("DFIntTextureQualityOverride");
+        merged.remove("FIntAntialiasingQuality");
+        merged.remove("FFlagDisablePostFx");
+        merged.remove("FIntFRMMaxGrassDistance");
+        merged.remove("FIntFRMMinGrassDistance");
+        // Never lock DFIntDebugFRMQualityLevelOverride so the user's 1-10 in-game graphics slider always works!
+        merged.remove("DFIntDebugFRMQualityLevelOverride");
+        for (k, v) in full_map {
+            merged.insert(k, v);
+        }
+        let formatted_json = FastFlagManager::format_flags_map_categorized(&merged);
+
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+            let _ = FastFlagManager::apply_engine_xml_boost_profile(
+                config.target_fps,
+                Some(plan.boost_profile),
+            );
+        }
+
+        Ok((plan, formatted_json))
+    }
+
+    /// Restores the user's previous FPS & Graphics configuration saved before clicking Maximize FPS.
+    pub fn restore_previous_settings(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+    ) -> Result<String, String> {
+        let backup = config
+            .smart_fps_backup
+            .take()
+            .ok_or_else(|| "No previous Smart FPS backup found to restore.".to_string())?;
+
+        let target_profile = backup
+            .active_network_boost
+            .as_deref()
+            .and_then(NetworkBoostProfile::from_config_key)
+            .unwrap_or(NetworkBoostProfile::VanillaDefault);
+
+        let (restored_boost_json, _) = FastFlagManager::apply_network_boost_profile(
+            current_flags_json,
+            config,
+            target_profile,
+        )?;
+
+        // Restore all backed-up user fields AFTER apply_network_boost_profile so
+        // sync_config_from_flags_map does not retain the optimized FPS/graphics values.
+        config.target_fps = backup.target_fps;
+        config.rendering_api = backup.rendering_api;
+        config.lighting_technology = backup.lighting_technology;
+        config.texture_quality = backup.texture_quality;
+        config.msaa_antialiasing = backup.msaa_antialiasing;
+        config.disable_post_fx = backup.disable_post_fx;
+        config.disable_terrain_grass = backup.disable_terrain_grass;
+        config.high_priority_process = backup.high_priority_process;
+        config.high_res_timer_enabled = backup.high_res_timer_enabled;
+        config.active_network_boost = backup.active_network_boost.clone();
+        config.smart_fps_summary = None;
+
+        let mut merged: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&FastFlagManager::strip_json_comments(&restored_boost_json))
+                .unwrap_or_default();
+        merged.remove("FFlagDebugGraphicsPreferVulkan");
+        merged.remove("FFlagDebugGraphicsPreferD3D11");
+        merged.remove("FFlagDebugGraphicsPreferD3D11FL10");
+        merged.remove("FFlagDebugForceFutureIsBrightPhase3");
+        merged.remove("DFFlagDebugRenderForceTechnologyVoxel");
+        merged.remove("DFFlagTextureQualityOverrideEnabled");
+        merged.remove("DFIntTextureQualityOverride");
+        merged.remove("FIntAntialiasingQuality");
+        merged.remove("FFlagDisablePostFx");
+        merged.remove("FIntFRMMaxGrassDistance");
+        merged.remove("FIntFRMMinGrassDistance");
+
+        for (k, v) in FastFlagManager::generate_flags(config) {
+            merged.insert(k, v);
+        }
+        let formatted_json = FastFlagManager::format_flags_map_categorized(&merged);
+
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+            let active_opt = config
+                .active_network_boost
+                .as_deref()
+                .and_then(NetworkBoostProfile::from_config_key);
+            let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, active_opt);
+        }
+
+        Ok(formatted_json)
+    }
+}
+
+fn detect_logical_cores() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GetNativeSystemInfo, SYSTEM_INFO};
+        let mut sys_info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetNativeSystemInfo(&mut sys_info);
+        }
+        if sys_info.dwNumberOfProcessors > 0 {
+            return sys_info.dwNumberOfProcessors;
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4)
+}
+
+fn query_system_memory_mb() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{
+            GlobalMemoryStatusEx, MEMORYSTATUSEX,
+        };
+        unsafe {
+            let mut mem: MEMORYSTATUSEX = std::mem::zeroed();
+            mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut mem) != 0 && mem.ullTotalPhys > 0 {
+                let total_mb = mem.ullTotalPhys / (1024 * 1024);
+                let avail_mb = mem.ullAvailPhys / (1024 * 1024);
+                return (total_mb.max(1024), avail_mb);
+            }
+        }
+    }
+    (8192, 4096)
+}
+
+fn query_cpu_brand_string() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(brand) = query_hklm_string(
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "ProcessorNameString",
+        ) {
+            let clean = sanitize_ascii(&brand);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    "x86/x64 Processor".to_string()
+}
+
+pub fn classify_gpu_adapter(name: &str, vram_mb: u32) -> (bool, String) {
+    let lower = name.to_ascii_lowercase();
+    let vendor = if lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("quadro")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+    {
+        "NVIDIA"
+    } else if lower.contains("amd") || lower.contains("radeon") {
+        "AMD"
+    } else if lower.contains("intel") || lower.contains("arc") || lower.contains("iris") {
+        "Intel"
+    } else {
+        "Generic"
+    };
+
+    let explicit_igpu = lower.contains("uhd graphics")
+        || lower.contains("hd graphics")
+        || lower.contains("iris")
+        || lower.contains("intel(r) graphics")
+        || lower.contains("radeon(tm) graphics")
+        || (lower.contains("radeon graphics") && !lower.contains("rx "))
+        || lower.contains("vega 3")
+        || lower.contains("vega 6")
+        || lower.contains("vega 7")
+        || lower.contains("vega 8")
+        || lower.contains("vega 11")
+        || lower.contains("780m")
+        || lower.contains("760m")
+        || lower.contains("740m")
+        || lower.contains("680m")
+        || lower.contains("660m")
+        || lower.contains("610m")
+        || lower.contains("microsoft basic");
+
+    let explicit_dgpu = lower.contains("geforce")
+        || lower.contains("rtx ")
+        || lower.contains("gtx ")
+        || lower.contains("quadro")
+        || lower.contains("radeon rx")
+        || lower.contains("radeon pro")
+        || lower.contains("intel(r) arc")
+        || lower.contains("arc a")
+        || lower.contains("arc b");
+
+    let is_dedicated = if explicit_dgpu {
+        true
+    } else if explicit_igpu {
+        false
+    } else {
+        vram_mb >= 2048
+    };
+
+    (is_dedicated, vendor.to_string())
+}
+
+fn query_best_gpu_adapter() -> (String, u32, bool, String) {
+    #[cfg(windows)]
+    {
+        let class_base =
+            r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        let mut best: Option<(u64, String, u32, bool, String)> = None;
+
+        for idx in 0..16 {
+            let subkey = format!("{}\\{:04}", class_base, idx);
+            let desc_opt = query_hklm_string(&subkey, "DriverDesc")
+                .or_else(|| query_hklm_string(&subkey, "HardwareInformation.AdapterString"));
+            let Some(raw_desc) = desc_opt else {
+                continue;
+            };
+            let clean_desc = sanitize_ascii(&raw_desc);
+            if clean_desc.is_empty() {
+                continue;
+            }
+            let lower = clean_desc.to_ascii_lowercase();
+            let is_software_fallback = lower.contains("microsoft basic render")
+                || lower.contains("remote display")
+                || lower.contains("hyper-v video");
+
+            let vram_bytes = query_hklm_u64_or_binary(&subkey, "HardwareInformation.qwMemorySize")
+                .or_else(|| query_hklm_u64_or_binary(&subkey, "HardwareInformation.MemorySize"))
+                .unwrap_or(0);
+            let vram_mb = (vram_bytes / (1024 * 1024)) as u32;
+            let (is_dedicated, vendor) = classify_gpu_adapter(&clean_desc, vram_mb);
+
+            let score = if is_software_fallback {
+                1
+            } else {
+                (if is_dedicated { 1_000_000_u64 } else { 10_000_u64 }) + (vram_mb as u64)
+            };
+
+            if best.as_ref().map_or(true, |(b_score, _, _, _, _)| score > *b_score) {
+                best = Some((score, clean_desc, vram_mb, is_dedicated, vendor));
+            }
+        }
+
+        if let Some((_, name, vram_mb, is_dedicated, vendor)) = best {
+            return (name, vram_mb, is_dedicated, vendor);
+        }
+    }
+
+    (
+        "Standard Windows Graphics Adapter".to_string(),
+        0,
+        false,
+        "Generic".to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn query_hklm_string(subkey: &str, value_name: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let sub_w: Vec<u16> = OsStr::new(subkey).encode_wide().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = OsStr::new(value_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut size = (buf.len() * 2) as u32;
+        let mut val_type = 0u32;
+        let status = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if status == 0 && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) {
+            let len = (size as usize / 2).saturating_sub(1);
+            let s = String::from_utf16_lossy(&buf[..len]);
+            let trimmed = s.trim_matches('\0').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_hklm_u64_or_binary(subkey: &str, value_name: &str) -> Option<u64> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_BINARY, REG_DWORD, REG_QWORD,
+    };
+
+    let sub_w: Vec<u16> = OsStr::new(subkey).encode_wide().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = OsStr::new(value_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut buf = [0u8; 16];
+        let mut size = buf.len() as u32;
+        let mut val_type = 0u32;
+        let status = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr(),
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if status != 0 {
+            return None;
+        }
+        if (val_type == REG_QWORD || val_type == REG_BINARY) && size >= 8 {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&buf[..8]);
+            return Some(u64::from_le_bytes(arr));
+        }
+        if (val_type == REG_DWORD || val_type == REG_BINARY) && size >= 4 {
+            let mut arr = [0u8; 4];
+            arr.copy_from_slice(&buf[..4]);
+            return Some(u32::from_le_bytes(arr) as u64);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_live_hardware_detection_returns_valid_specs() {
+        let specs = SmartFpsOptimizer::detect_hardware_specs();
+        assert!(specs.cpu_threads >= 1);
+        assert!(specs.total_ram_mb >= 1024);
+        assert!(specs.max_monitor_hz >= 60);
+        assert!(!specs.cpu_brand.is_empty());
+        assert!(!specs.gpu_name.is_empty());
+        assert!(specs.hardware_summary_line().is_ascii());
+    }
+
+    #[test]
+    fn test_smart_plan_entry_integrated_laptop_avoids_thermal_throttle() {
+        let laptop = HardwareFpsSpecs {
+            cpu_brand: "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz".to_string(),
+            cpu_threads: 4,
+            has_avx2: true,
+            total_ram_mb: 8192,
+            avail_ram_mb: 3500,
+            gpu_name: "Intel(R) UHD Graphics".to_string(),
+            gpu_vram_mb: 128,
+            gpu_is_dedicated: false,
+            gpu_vendor: "Intel".to_string(),
+            max_monitor_hz: 60,
+        };
+        let plan = SmartFpsOptimizer::compute_plan_for_specs(&laptop, &RenderingApi::Vulkan);
+        assert_eq!(plan.tier, HardwarePerfTier::EntryOrIntegrated);
+        // Smartly unlocks to 120 FPS (2x 60Hz) instead of pegging weak dual-core at 9999 FPS
+        assert_eq!(plan.target_fps, 120);
+        // Switches unstable Vulkan on legacy Intel iGPU to stable Direct3D 11
+        assert_eq!(plan.rendering_api, RenderingApi::Direct3D11);
+        assert_eq!(plan.msaa_antialiasing, MsaaLevel::Off);
+        assert!(plan.disable_post_fx);
+        assert!(plan.disable_terrain_grass);
+        assert_eq!(plan.boost_profile, NetworkBoostProfile::SmoothAntiJitter);
+    }
+
+    #[test]
+    fn test_smart_plan_mid_range_pc_balances_fps_and_clarity() {
+        let mid_pc = HardwareFpsSpecs {
+            cpu_brand: "AMD Ryzen 5 5600X 6-Core Processor".to_string(),
+            cpu_threads: 12,
+            has_avx2: true,
+            total_ram_mb: 16384,
+            avail_ram_mb: 10000,
+            gpu_name: "NVIDIA GeForce GTX 1650".to_string(),
+            gpu_vram_mb: 4096,
+            gpu_is_dedicated: true,
+            gpu_vendor: "NVIDIA".to_string(),
+            max_monitor_hz: 120,
+        };
+        let plan = SmartFpsOptimizer::compute_plan_for_specs(&mid_pc, &RenderingApi::Direct3D11);
+        assert_eq!(plan.tier, HardwarePerfTier::MidRangeGaming);
+        assert_eq!(plan.target_fps, 240);
+        assert_eq!(plan.texture_quality, TextureQuality::Default);
+        assert_eq!(plan.msaa_antialiasing, MsaaLevel::Off);
+        assert_eq!(plan.boost_profile, NetworkBoostProfile::CompetitiveHitReg);
+    }
+
+    #[test]
+    fn test_smart_plan_high_end_rig_uncaps_and_preserves_visuals() {
+        let enthusiast = HardwareFpsSpecs {
+            cpu_brand: "AMD Ryzen 7 7800X3D 8-Core Processor".to_string(),
+            cpu_threads: 16,
+            has_avx2: true,
+            total_ram_mb: 32768,
+            avail_ram_mb: 24000,
+            gpu_name: "NVIDIA GeForce RTX 4070 SUPER".to_string(),
+            gpu_vram_mb: 12288,
+            gpu_is_dedicated: true,
+            gpu_vendor: "NVIDIA".to_string(),
+            max_monitor_hz: 240,
+        };
+        let plan = SmartFpsOptimizer::compute_plan_for_specs(&enthusiast, &RenderingApi::Vulkan);
+        assert_eq!(plan.tier, HardwarePerfTier::EnthusiastUncapped);
+        assert_eq!(plan.target_fps, UNLIMITED_FPS);
+        // Preserves Vulkan on dedicated NVIDIA GPU
+        assert_eq!(plan.rendering_api, RenderingApi::Vulkan);
+        assert_eq!(plan.texture_quality, TextureQuality::Default);
+        assert!(!plan.disable_post_fx);
+        assert_eq!(plan.boost_profile, NetworkBoostProfile::MaxResponsiveness);
+    }
+
+    #[test]
+    fn test_apply_and_restore_smart_fps_roundtrip_never_locks_graphics_slider() {
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 60;
+        cfg.msaa_antialiasing = MsaaLevel::X4;
+
+        let initial_json = r#"{"DFIntTaskSchedulerTargetFps": 60}"#;
+        let (plan, optimized_json) =
+            SmartFpsOptimizer::apply_smart_maximize_fps(initial_json, &mut cfg)
+                .expect("apply should succeed");
+
+        assert!(cfg.target_fps >= 120);
+        assert_eq!(cfg.target_fps, plan.target_fps);
+        assert!(cfg.smart_fps_backup.is_some());
+        assert!(cfg.smart_fps_summary.is_some());
+        assert!(!optimized_json.contains("DFIntDebugFRMQualityLevelOverride"));
+
+        let restored_json =
+            SmartFpsOptimizer::restore_previous_settings(&optimized_json, &mut cfg)
+                .expect("restore should succeed");
+        assert_eq!(cfg.target_fps, 60);
+        assert_eq!(cfg.msaa_antialiasing, MsaaLevel::X4);
+        assert!(cfg.smart_fps_backup.is_none());
+        assert!(restored_json.contains("\"DFIntTaskSchedulerTargetFps\": 60"));
+    }
+}

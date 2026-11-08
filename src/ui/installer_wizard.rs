@@ -14,7 +14,7 @@ use crate::config::Paths;
 use crate::installer::hardware_probe::{
     HardwareDiagnosticReport, NativeOsArch, RecommendedBinary,
 };
-use crate::installer::Installer;
+use crate::installer::{Installer, ShortcutOptions};
 use crate::ui::style;
 
 pub struct InstallerPayloads {
@@ -31,15 +31,22 @@ pub struct InstallerWizardApp {
     installed_path: Option<PathBuf>,
     extracted_path: Option<PathBuf>,
     icon_tex: Option<egui::TextureHandle>,
+    opt_desktop_shortcut: bool,
+    opt_taskbar_shortcut: bool,
+    desktop_already_exists: bool,
+    taskbar_already_exists: bool,
+    pending_shortcut_confirm_launch: Option<bool>,
 }
 
 impl InstallerWizardApp {
     pub fn run(payloads: InstallerPayloads) -> Result<(), eframe::Error> {
         let report = HardwareDiagnosticReport::gather();
         let selected_binary = report.recommended_binary;
+        let desktop_already_exists = Installer::has_desktop_shortcut();
+        let taskbar_already_exists = Installer::has_taskbar_shortcut();
 
         let win_w = 780.0;
-        let win_h = 680.0;
+        let win_h = 720.0;
         let (screen_w, screen_h) = unsafe {
             let w = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
                 windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
@@ -55,10 +62,10 @@ impl InstallerWizardApp {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([win_w, win_h])
-                .with_min_inner_size([700.0, 580.0])
+                .with_min_inner_size([700.0, 600.0])
                 .with_position([pos_x, pos_y])
                 .with_icon(crate::assets::icon_data::get_icon_data())
-                .with_title("OxideStrap Windows Installer (v0.1.0 Early Testing) - OS (x32/x64) & CPU Compatibility Checker")
+                .with_title("OxideStrap Windows Installer (v0.2.0 Early Testing) - OS (x32/x64) & CPU Compatibility Checker")
                 .with_active(true),
             vsync: true,
             ..Default::default()
@@ -79,6 +86,11 @@ impl InstallerWizardApp {
                     installed_path: None,
                     extracted_path: None,
                     icon_tex: None,
+                    opt_desktop_shortcut: true,
+                    opt_taskbar_shortcut: true,
+                    desktop_already_exists,
+                    taskbar_already_exists,
+                    pending_shortcut_confirm_launch: None,
                 }))
             }),
         )
@@ -131,7 +143,21 @@ impl InstallerWizardApp {
         None
     }
 
-    fn perform_install(&mut self, launch_after: bool) {
+    fn request_install(&mut self, launch_after: bool) {
+        self.desktop_already_exists = Installer::has_desktop_shortcut();
+        self.taskbar_already_exists = Installer::has_taskbar_shortcut();
+
+        let conflict_desktop = self.opt_desktop_shortcut && self.desktop_already_exists;
+        let conflict_taskbar = self.opt_taskbar_shortcut && self.taskbar_already_exists;
+
+        if conflict_desktop || conflict_taskbar {
+            self.pending_shortcut_confirm_launch = Some(launch_after);
+        } else {
+            self.perform_install(launch_after, true);
+        }
+    }
+
+    fn perform_install(&mut self, launch_after: bool, overwrite_existing_shortcuts: bool) {
         if self.selected_binary == RecommendedBinary::X64 && !self.report.x64_binary_compatible {
             self.status_message = Some((
                 "Cannot install the 64-Bit (x64) executable on a 32-Bit (x32) Windows OS. Please select the Recommended 32-Bit (x32) executable.".to_string(),
@@ -154,9 +180,18 @@ impl InstallerWizardApp {
             }
         };
 
-        match Installer::install_payload_bytes(&payload) {
+        let shortcut_opts = ShortcutOptions {
+            create_desktop: self.opt_desktop_shortcut,
+            pin_taskbar: self.opt_taskbar_shortcut,
+            overwrite_existing_desktop: overwrite_existing_shortcuts,
+            overwrite_existing_taskbar: overwrite_existing_shortcuts,
+        };
+
+        match Installer::install_payload_bytes_with_options(&payload, shortcut_opts) {
             Ok(target_exe) => {
                 self.installed_path = Some(target_exe.clone());
+                self.desktop_already_exists = Installer::has_desktop_shortcut();
+                self.taskbar_already_exists = Installer::has_taskbar_shortcut();
                 let arch_tag = match self.selected_binary {
                     RecommendedBinary::X64 => "x64 (64-Bit Native)",
                     RecommendedBinary::X32 => "x32 (32-Bit Native)",
@@ -283,7 +318,7 @@ impl eframe::App for InstallerWizardApp {
                                     );
                                     ui.colored_label(
                                         egui::Color32::from_rgb(0, 210, 255),
-                                        egui::RichText::new("[EARLY TESTING v0.1.0 | WINDOWS x32 / x64 PROBE]")
+                                        egui::RichText::new("[EARLY TESTING v0.2.0 | WINDOWS x32 / x64 PROBE]")
                                             .size(11.0)
                                             .strong(),
                                     );
@@ -305,6 +340,8 @@ impl eframe::App for InstallerWizardApp {
                                 {
                                     self.report = HardwareDiagnosticReport::gather();
                                     self.selected_binary = self.report.recommended_binary;
+                                    self.desktop_already_exists = Installer::has_desktop_shortcut();
+                                    self.taskbar_already_exists = Installer::has_taskbar_shortcut();
                                     self.scan_start = Instant::now();
                                 }
                             });
@@ -706,7 +743,7 @@ impl eframe::App for InstallerWizardApp {
                         ui.add_space(6.0);
 
                         // =========================================================================
-                        // SECTION 4: INSTALL & LAUNCH ACTIONS
+                        // SECTION 4: SHORTCUT OPTIONS & INSTALL ACTIONS
                         // =========================================================================
                         let target_install_path = Installer::get_target_exe_path();
                         egui::Frame::none()
@@ -724,6 +761,70 @@ impl eframe::App for InstallerWizardApp {
                                     .monospace()
                                     .color(egui::Color32::from_rgb(175, 190, 215)),
                                 );
+                                ui.add_space(6.0);
+
+                                // Desktop & Taskbar Shortcut Selection (Either, Both, or Neither)
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgb(15, 20, 30))
+                                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 54, 78)))
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Shortcut Placement (Choose Desktop, Taskbar, or Both):")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(115, 215, 255)),
+                                            );
+                                            if ui.small_button("Both").clicked() {
+                                                self.opt_desktop_shortcut = true;
+                                                self.opt_taskbar_shortcut = true;
+                                            }
+                                            if ui.small_button("Desktop Only").clicked() {
+                                                self.opt_desktop_shortcut = true;
+                                                self.opt_taskbar_shortcut = false;
+                                            }
+                                            if ui.small_button("Taskbar Only").clicked() {
+                                                self.opt_desktop_shortcut = false;
+                                                self.opt_taskbar_shortcut = true;
+                                            }
+                                            if ui.small_button("None").clicked() {
+                                                self.opt_desktop_shortcut = false;
+                                                self.opt_taskbar_shortcut = false;
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.checkbox(
+                                                &mut self.opt_desktop_shortcut,
+                                                "Send Shortcut to Desktop",
+                                            );
+                                            if self.desktop_already_exists {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(255, 200, 85),
+                                                    egui::RichText::new("(Already on Desktop)").size(11.0),
+                                                );
+                                            }
+                                            ui.add_space(16.0);
+                                            ui.checkbox(
+                                                &mut self.opt_taskbar_shortcut,
+                                                "Pin Shortcut to Windows Taskbar",
+                                            );
+                                            if self.taskbar_already_exists {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(255, 200, 85),
+                                                    egui::RichText::new("(Already on Taskbar)").size(11.0),
+                                                );
+                                            }
+                                        });
+                                        ui.label(
+                                            egui::RichText::new("Missed this option? You can also send OxideStrap to your Desktop or Taskbar anytime inside the OxideStrap menu.")
+                                                .size(10.5)
+                                                .color(egui::Color32::from_rgb(145, 160, 185)),
+                                        );
+                                    });
+
                                 ui.add_space(8.0);
 
                                 ui.horizontal_wrapped(|ui| {
@@ -746,11 +847,11 @@ impl eframe::App for InstallerWizardApp {
                                     if ui
                                         .add(primary_btn)
                                         .on_hover_text(
-                                            "Install the selected OxideStrap executable to %LocalAppData%\\OxideStrap, register Roblox protocols, create shortcuts, and open OxideStrap",
+                                            "Install the selected OxideStrap executable to %LocalAppData%\\OxideStrap, register Roblox protocols, create selected shortcuts, and open OxideStrap",
                                         )
                                         .clicked()
                                     {
-                                        self.perform_install(true);
+                                        self.request_install(true);
                                     }
 
                                     let install_only_btn = egui::Button::new(
@@ -773,7 +874,7 @@ impl eframe::App for InstallerWizardApp {
                                         )
                                         .clicked()
                                     {
-                                        self.perform_install(false);
+                                        self.request_install(false);
                                     }
 
                                     if ui
@@ -820,5 +921,68 @@ impl eframe::App for InstallerWizardApp {
                             });
                     });
             });
+
+        // Confirmation dialog if selected shortcut(s) already exist on Desktop / Taskbar
+        if let Some(launch_after) = self.pending_shortcut_confirm_launch {
+            let mut action: Option<bool> = None;
+            let mut cancel = false;
+            let where_str = match (
+                self.opt_desktop_shortcut && self.desktop_already_exists,
+                self.opt_taskbar_shortcut && self.taskbar_already_exists,
+            ) {
+                (true, true) => "Desktop and Taskbar",
+                (true, false) => "Desktop",
+                (false, true) => "Taskbar",
+                (false, false) => "Desktop/Taskbar",
+            };
+
+            egui::Window::new("Shortcut Already Exists")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 200, 80),
+                        egui::RichText::new(format!(
+                            "OxideStrap is already on your {}!",
+                            where_str
+                        ))
+                        .size(13.5)
+                        .strong(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "An OxideStrap shortcut is already present on your {}. Would you like to replace/refresh it, or keep your existing shortcut as is?",
+                        where_str
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new("Yes, Replace Shortcut & Install")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(80, 240, 150)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(true);
+                        }
+                        if ui.button("Keep Existing Shortcut & Install").clicked() {
+                            action = Some(false);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+
+            if let Some(overwrite) = action {
+                self.pending_shortcut_confirm_launch = None;
+                self.perform_install(launch_after, overwrite);
+            } else if cancel {
+                self.pending_shortcut_confirm_launch = None;
+            }
+        }
     }
 }

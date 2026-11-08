@@ -9,8 +9,21 @@ use crate::config::{
 use crate::fastflags::manager::FastFlagManager;
 use crate::installer::Installer;
 use crate::launcher::display::DisplayManager;
-use crate::launcher::updater::{OxideStrapReleaseInfo, OxideStrapUpdater, RobloxUpdater};
+use crate::launcher::fps_optimizer::{HardwareFpsSpecs, SmartFpsOptimizer};
+use crate::launcher::updater::{
+    OxideStrapReleaseInfo, OxideStrapUpdater, RobloxStudioUpdater, RobloxUpdater,
+};
 use crate::mods::asset_manager::AssetModManager;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingShortcutPrompt {
+    Desktop,
+    Taskbar,
+    Both {
+        desktop_exists: bool,
+        taskbar_exists: bool,
+    },
+}
 
 #[cfg(windows)]
 pub fn pick_json_file() -> Option<PathBuf> {
@@ -210,6 +223,7 @@ pub struct MainWindow {
     state: AppState,
     current_tab: ActiveTab,
     installed_version: Option<String>,
+    installed_studio_version: Option<String>,
     is_registered: bool,
     status_msg: Option<(String, bool, Instant)>, // (message, is_error, timestamp)
     is_maximized: bool,
@@ -250,6 +264,21 @@ pub struct MainWindow {
     update_check_result: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     roblox_update_checked: Option<Result<String, String>>,
     roblox_update_checked_time: Option<Instant>,
+    // Async Roblox Studio installer & update checker state
+    studio_install_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    studio_install_pct: std::sync::Arc<std::sync::Mutex<f32>>,
+    studio_install_msg: std::sync::Arc<std::sync::Mutex<String>>,
+    studio_install_result: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    studio_update_check_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    studio_update_check_result: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    studio_update_checked: Option<Result<String, String>>,
+    studio_update_checked_time: Option<Instant>,
+    // Desktop & Taskbar shortcut state + "Already Exists" prompt
+    cached_desktop_shortcut_exists: bool,
+    cached_taskbar_shortcut_exists: bool,
+    pending_shortcut_prompt: Option<PendingShortcutPrompt>,
+    // Detected PC components for 1-Click Smart Maximize FPS
+    cached_hw_specs: HardwareFpsSpecs,
     launcher_update_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     launcher_update_result: std::sync::Arc<std::sync::Mutex<Option<Result<OxideStrapReleaseInfo, String>>>>,
     launcher_update_status: Option<Result<OxideStrapReleaseInfo, String>>,
@@ -313,6 +342,10 @@ impl MainWindow {
         let state = AppState::load();
         let is_registered = Installer::is_installed();
         let installed_version = RobloxUpdater::get_installed_version_fast().map(|(v, _)| v);
+        let installed_studio_version = RobloxUpdater::find_local_studio().map(|s| s.version_name);
+        let cached_desktop_shortcut_exists = Installer::has_desktop_shortcut();
+        let cached_taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
+        let cached_hw_specs = SmartFpsOptimizer::detect_hardware_specs();
         let (mut flags_editor_text, flags_disk_path) = FastFlagManager::get_live_flags_json(&config, None);
         if flags_disk_path.as_ref().map_or(false, |p| p.exists()) {
             if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&flags_editor_text) {
@@ -367,6 +400,7 @@ impl MainWindow {
             state,
             current_tab: ActiveTab::Dashboard,
             installed_version,
+            installed_studio_version,
             is_registered,
             status_msg: None,
             is_maximized: false,
@@ -413,6 +447,18 @@ impl MainWindow {
             update_check_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             roblox_update_checked: None,
             roblox_update_checked_time: None,
+            studio_install_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            studio_install_pct: std::sync::Arc::new(std::sync::Mutex::new(0.0)),
+            studio_install_msg: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+            studio_install_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            studio_update_check_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            studio_update_check_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            studio_update_checked: None,
+            studio_update_checked_time: None,
+            cached_desktop_shortcut_exists,
+            cached_taskbar_shortcut_exists,
+            pending_shortcut_prompt: None,
+            cached_hw_specs,
             launcher_update_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             launcher_update_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             launcher_update_status: None,
@@ -472,6 +518,7 @@ impl MainWindow {
             let _ = AssetModManager::apply_sound_theme_to_installed(&win.config);
             if win.config.auto_alert_roblox_update {
                 win.start_update_check();
+                win.start_studio_update_check();
             }
         }
         win.refresh_flags_disk_timestamp();
@@ -479,8 +526,8 @@ impl MainWindow {
     }
 
     pub fn run() -> Result<(), eframe::Error> {
-        let win_w = 760.0;
-        let win_h = 540.0;
+        let win_w = 780.0;
+        let win_h = 580.0;
         let (screen_w, screen_h) = unsafe {
             let w = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
                 windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
@@ -502,7 +549,7 @@ impl MainWindow {
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_icon(crate::assets::icon_data::get_icon_data())
-                .with_title("OxideStrap - Early Testing & Early Access (v0.1.0)")
+                .with_title("OxideStrap - Early Testing & Early Access (v0.2.0)")
                 .with_active(true),
             vsync: true,
             ..Default::default()
@@ -1599,6 +1646,392 @@ impl MainWindow {
         });
     }
 
+    fn start_studio_install_task(&self) {
+        if self
+            .studio_install_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        self.studio_install_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut p) = self.studio_install_pct.lock() {
+            *p = 0.05;
+        }
+        if let Ok(mut m) = self.studio_install_msg.lock() {
+            *m = "Connecting to Roblox Studio CDN...".to_string();
+        }
+        if let Ok(mut r) = self.studio_install_result.lock() {
+            *r = None;
+        }
+
+        let active_flag = self.studio_install_active.clone();
+        let pct_arc = self.studio_install_pct.clone();
+        let msg_arc = self.studio_install_msg.clone();
+        let res_arc = self.studio_install_result.clone();
+
+        std::thread::spawn(move || {
+            let res = RobloxStudioUpdater::install_latest_studio(|pct, msg| {
+                if let Ok(mut p) = pct_arc.lock() {
+                    *p = pct;
+                }
+                if let Ok(mut m) = msg_arc.lock() {
+                    *m = msg.to_string();
+                }
+            });
+            if let Ok(mut r) = res_arc.lock() {
+                *r = Some(res.map(|(guid, _)| guid));
+            }
+            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    fn start_studio_update_check(&self) {
+        if self
+            .studio_update_check_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        self.studio_update_check_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let active_flag = self.studio_update_check_active.clone();
+        let res_arc = self.studio_update_check_result.clone();
+        let auto_alert = self.config.auto_alert_roblox_update;
+        let installed = self.installed_studio_version.clone();
+
+        std::thread::spawn(move || {
+            let res = RobloxStudioUpdater::fetch_latest_studio_version();
+            if let Ok(ref remote) = res {
+                let latest_guid = &remote.client_version_upload;
+                let is_newer = match installed {
+                    Some(ref inst) => inst != latest_guid,
+                    None => false,
+                };
+                if is_newer && auto_alert {
+                    let mut state = AppState::load();
+                    if state.last_notified_studio_version.as_deref() != Some(latest_guid) {
+                        state.last_notified_studio_version = Some(latest_guid.clone());
+                        let _ = state.save();
+                        crate::launcher::notification::OsNotifier::send_notification(
+                            "Roblox Studio Update Available",
+                            &format!(
+                                "A new Roblox Studio build ({}) is available! Open OxideStrap to update.",
+                                latest_guid
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Ok(mut r) = res_arc.lock() {
+                *r = Some(res.map(|r| r.client_version_upload));
+            }
+            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    fn request_shortcut_action(&mut self, want_desktop: bool, want_taskbar: bool) {
+        self.cached_desktop_shortcut_exists = Installer::has_desktop_shortcut();
+        self.cached_taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
+
+        match (want_desktop, want_taskbar) {
+            (true, false) => {
+                if self.cached_desktop_shortcut_exists {
+                    self.pending_shortcut_prompt = Some(PendingShortcutPrompt::Desktop);
+                } else {
+                    self.execute_shortcut_action(true, false);
+                }
+            }
+            (false, true) => {
+                if self.cached_taskbar_shortcut_exists {
+                    self.pending_shortcut_prompt = Some(PendingShortcutPrompt::Taskbar);
+                } else {
+                    self.execute_shortcut_action(false, true);
+                }
+            }
+            (true, true) => {
+                if self.cached_desktop_shortcut_exists || self.cached_taskbar_shortcut_exists {
+                    self.pending_shortcut_prompt = Some(PendingShortcutPrompt::Both {
+                        desktop_exists: self.cached_desktop_shortcut_exists,
+                        taskbar_exists: self.cached_taskbar_shortcut_exists,
+                    });
+                } else {
+                    self.execute_shortcut_action(true, true);
+                }
+            }
+            (false, false) => {}
+        }
+    }
+
+    fn execute_shortcut_action(&mut self, do_desktop: bool, do_taskbar: bool) {
+        let target_exe = Installer::resolve_shortcut_target_exe();
+        let mut errs = Vec::new();
+        let mut done = Vec::new();
+
+        if do_desktop {
+            match Installer::send_shortcut_to_desktop(&target_exe) {
+                Ok(_) => done.push("Desktop"),
+                Err(e) => errs.push(e),
+            }
+        }
+        if do_taskbar {
+            match Installer::pin_shortcut_to_taskbar(&target_exe) {
+                Ok(_) => done.push("Taskbar"),
+                Err(e) => errs.push(e),
+            }
+        }
+
+        self.cached_desktop_shortcut_exists = Installer::has_desktop_shortcut();
+        self.cached_taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
+
+        if !errs.is_empty() {
+            self.status_msg = Some((errs.join(" | "), true, Instant::now()));
+        } else if !done.is_empty() {
+            self.status_msg = Some((
+                format!(
+                    "OxideStrap shortcut added to {}!",
+                    done.join(" and ")
+                ),
+                false,
+                Instant::now(),
+            ));
+        }
+    }
+
+    fn trigger_smart_maximize_fps(&mut self) {
+        if self.editing_studio_flags {
+            self.switch_fastflags_profile_target(false);
+        }
+        self.cached_hw_specs = SmartFpsOptimizer::detect_hardware_specs();
+        match SmartFpsOptimizer::apply_smart_maximize_fps(&self.flags_editor_text, &mut self.config) {
+            Ok((plan, updated_json)) => {
+                self.flags_editor_text = updated_json;
+                self.flags_syntax_error = None;
+                self.trigger_flags_highlight(vec![
+                    "DFIntTaskSchedulerTargetFps".to_string(),
+                    "FFlagTaskSchedulerLimitTargetFpsTo240".to_string(),
+                    "FFlagDebugGraphicsPreferD3D11".to_string(),
+                    "FFlagDebugGraphicsPreferVulkan".to_string(),
+                    "FIntAntialiasingQuality".to_string(),
+                    "DFIntS2PhysicsSenderRate".to_string(),
+                    "FIntTaskSchedulerThreadMin".to_string(),
+                ]);
+
+                let preserved_config = self.config.clone();
+                if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                    self.config = preserved_config;
+                    self.flags_disk_path = Some(target_path);
+                    self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                }
+                if let Some((_, ref path)) = RobloxUpdater::get_installed_version_fast() {
+                    let _ = FastFlagManager::apply_to_version(path, &self.config);
+                }
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+                self.refresh_flags_disk_timestamp();
+
+                let fps_str = if plan.target_fps >= crate::config::UNLIMITED_FPS {
+                    "Uncapped (Max Throughput)".to_string()
+                } else {
+                    format!("{} FPS", plan.target_fps)
+                };
+                self.status_msg = Some((
+                    format!(
+                        "Maximized FPS for your PC ({} -> {})!",
+                        plan.tier.display_name(),
+                        fps_str
+                    ),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            Err(e) => {
+                self.status_msg = Some((
+                    format!("Smart FPS Optimizer error: {}", e),
+                    true,
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
+    fn trigger_restore_smart_fps(&mut self) {
+        if self.editing_studio_flags {
+            self.switch_fastflags_profile_target(false);
+        }
+        match SmartFpsOptimizer::restore_previous_settings(&self.flags_editor_text, &mut self.config) {
+            Ok(restored_json) => {
+                self.flags_editor_text = restored_json;
+                self.flags_syntax_error = None;
+                let preserved_config = self.config.clone();
+                if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                    self.config = preserved_config;
+                    self.flags_disk_path = Some(target_path);
+                    self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                }
+                if let Some((_, ref path)) = RobloxUpdater::get_installed_version_fast() {
+                    let _ = FastFlagManager::apply_to_version(path, &self.config);
+                }
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+                self.refresh_flags_disk_timestamp();
+                self.status_msg = Some((
+                    "Restored your previous FPS & Graphics settings!".to_string(),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            Err(e) => {
+                self.status_msg = Some((e, true, Instant::now()));
+            }
+        }
+    }
+
+    fn render_smart_fps_card(&mut self, ui: &mut egui::Ui) {
+        let mut do_maximize = false;
+        let mut do_restore = false;
+
+        egui::Frame::none()
+            .fill(egui::Color32::from_rgb(15, 28, 36))
+            .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(0, 200, 175)))
+            .rounding(7.0)
+            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("1-Click Smart FPS Maximizer & Unlocker (Easy Auto-Tune for Your PC)")
+                            .strong()
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(80, 245, 190)),
+                    );
+                    if self.config.smart_fps_backup.is_some() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(0, 220, 255),
+                            egui::RichText::new("[ACTIVE - TUNED FOR YOUR HARDWARE]")
+                                .size(11.0)
+                                .strong(),
+                        );
+                    }
+                });
+
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Not sure how to unlock or boost FPS? Click Maximize FPS below -- OxideStrap reads your CPU, RAM, Graphics Card, and Monitor Hz to unlock FPS safely without overheating weak laptops or locking your in-game Roblox Graphics slider.",
+                    )
+                    .size(11.0)
+                    .color(egui::Color32::from_rgb(190, 205, 220)),
+                );
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Detected PC Components: {}",
+                        self.cached_hw_specs.hardware_summary_line()
+                    ))
+                    .size(10.5)
+                    .monospace()
+                    .color(egui::Color32::from_rgb(135, 210, 250)),
+                );
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let max_btn = egui::Button::new(
+                        egui::RichText::new("[Maximize FPS] Smart Unlock & Optimize for My PC")
+                            .size(12.5)
+                            .strong()
+                            .color(egui::Color32::BLACK),
+                    )
+                    .fill(egui::Color32::from_rgb(75, 238, 155))
+                    .min_size(egui::vec2(310.0, 30.0));
+
+                    if ui
+                        .add(max_btn)
+                        .on_hover_text(
+                            "Automatically detects your CPU, RAM, GPU VRAM, and Monitor Hz, unlocks FPS to the best target for your hardware, enables Fast Flip-Model & low-latency engine tuning, and keeps your 1-10 in-game Roblox Graphics slider unlocked",
+                        )
+                        .clicked()
+                    {
+                        do_maximize = true;
+                    }
+
+                    if self.config.smart_fps_backup.is_some() {
+                        if ui
+                            .add_sized(
+                                [195.0, 30.0],
+                                egui::Button::new("Undo / Restore Previous Settings"),
+                            )
+                            .on_hover_text("Revert back to the exact FPS and Graphics settings you had before clicking Maximize FPS")
+                            .clicked()
+                        {
+                            do_restore = true;
+                        }
+                    }
+                });
+
+                if let Some(ref summary) = self.config.smart_fps_summary {
+                    ui.add_space(5.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(145, 240, 180),
+                        egui::RichText::new(format!("Applied Smart Tuning: {}", summary)).size(10.5),
+                    );
+                }
+            });
+
+        if do_maximize {
+            self.trigger_smart_maximize_fps();
+        } else if do_restore {
+            self.trigger_restore_smart_fps();
+        }
+    }
+
+    fn render_shortcut_buttons_inline(&mut self, ui: &mut egui::Ui) {
+        let mut req: Option<(bool, bool)> = None;
+        ui.horizontal_wrapped(|ui| {
+            let desk_label = if self.cached_desktop_shortcut_exists {
+                "Send to Desktop (Already There)"
+            } else {
+                "Send Shortcut to Desktop"
+            };
+            if ui
+                .button(egui::RichText::new(desk_label).size(11.5))
+                .on_hover_text("Place an OxideStrap shortcut on your Windows Desktop (prompts first if already present)")
+                .clicked()
+            {
+                req = Some((true, false));
+            }
+
+            let task_label = if self.cached_taskbar_shortcut_exists {
+                "Pin to Taskbar (Already There)"
+            } else {
+                "Pin Shortcut to Taskbar"
+            };
+            if ui
+                .button(egui::RichText::new(task_label).size(11.5))
+                .on_hover_text("Pin an OxideStrap shortcut to your Windows Taskbar (prompts first if already present)")
+                .clicked()
+            {
+                req = Some((false, true));
+            }
+
+            if ui
+                .button(
+                    egui::RichText::new("Send to Both (Desktop & Taskbar)")
+                        .size(11.5)
+                        .strong()
+                        .color(egui::Color32::from_rgb(95, 215, 255)),
+                )
+                .on_hover_text("Place OxideStrap on both your Desktop and Windows Taskbar (prompts if either is already there)")
+                .clicked()
+            {
+                req = Some((true, true));
+            }
+        });
+        if let Some((want_d, want_t)) = req {
+            self.request_shortcut_action(want_d, want_t);
+        }
+    }
+
     fn start_launcher_update_check(&self) {
         if self.launcher_update_active.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -1770,6 +2203,15 @@ impl MainWindow {
         if self.config.autosave_enabled {
             let _ = self.save_active_editor_flags();
         }
+        if crate::launcher::updater::RobloxUpdater::find_local_studio().is_none() {
+            self.start_studio_install_task();
+            self.status_msg = Some((
+                "Roblox Studio is not installed yet -- downloading & installing Roblox Studio from setup.rbxcdn.com now...".to_string(),
+                false,
+                Instant::now(),
+            ));
+            return;
+        }
         match crate::launcher::fast_launch::FastLaunchEngine::launch_studio(place, &self.config) {
             Ok(res) => {
                 self.cached_studio_running = true;
@@ -1869,9 +2311,85 @@ impl MainWindow {
         // Check background installation progress and results
         if self.install_task_active.load(std::sync::atomic::Ordering::SeqCst)
             || self.update_check_active.load(std::sync::atomic::Ordering::SeqCst)
+            || self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst)
+            || self.studio_update_check_active.load(std::sync::atomic::Ordering::SeqCst)
             || self.launcher_update_active.load(std::sync::atomic::Ordering::SeqCst)
         {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Ok(mut res_guard) = self.studio_install_result.lock() {
+            if let Some(res) = res_guard.take() {
+                match res {
+                    Ok(guid) => {
+                        self.installed_studio_version = Some(guid.clone());
+                        let mut state = AppState::load();
+                        state.last_notified_studio_version = None;
+                        let _ = state.save();
+                        self.state = state;
+                        if let Some(studio_info) = RobloxUpdater::find_local_studio() {
+                            let _ = FastFlagManager::apply_to_studio_version(
+                                &studio_info.version_dir,
+                                &self.config,
+                            );
+                        }
+                        self.status_msg = Some((
+                            format!("Roblox Studio {} installed successfully!", guid),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_msg = Some((
+                            format!("Roblox Studio installation failed: {}", e),
+                            true,
+                            Instant::now(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut res_guard) = self.studio_update_check_result.lock() {
+            if let Some(res) = res_guard.take() {
+                match &res {
+                    Ok(ver) => {
+                        if self.installed_studio_version.as_deref() == Some(ver.as_str()) {
+                            self.status_msg = Some((
+                                format!("Roblox Studio is up to date ({})", ver),
+                                false,
+                                Instant::now(),
+                            ));
+                        } else if self.installed_studio_version.is_some() {
+                            self.status_msg = Some((
+                                format!(
+                                    "New Roblox Studio build available ({})! [Download & Update Studio Now]",
+                                    ver
+                                ),
+                                false,
+                                Instant::now(),
+                            ));
+                        } else {
+                            self.status_msg = Some((
+                                format!(
+                                    "Roblox Studio is not installed yet (Latest official build: {}).",
+                                    ver
+                                ),
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        self.status_msg = Some((
+                            format!("Roblox Studio update check failed: {}", e),
+                            true,
+                            Instant::now(),
+                        ));
+                    }
+                }
+                self.studio_update_checked = Some(res);
+                self.studio_update_checked_time = Some(Instant::now());
+            }
         }
         if let Ok(mut res_guard) = self.install_result.lock() {
             if let Some(res) = res_guard.take() {
@@ -1990,6 +2508,19 @@ impl MainWindow {
             }
         }
 
+        if let Some(t) = self.studio_update_checked_time {
+            if t.elapsed() >= Duration::from_secs(4) {
+                if let Some(Ok(ref ver)) = self.studio_update_checked {
+                    if self.installed_studio_version.as_deref() == Some(ver.as_str()) {
+                        self.studio_update_checked = None;
+                        self.studio_update_checked_time = None;
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+
         if let Some(t) = self.launcher_update_status_time {
             if t.elapsed() >= Duration::from_secs(4) {
                 if let Some(Ok(ref info)) = self.launcher_update_status {
@@ -2016,6 +2547,131 @@ impl MainWindow {
         if self.last_monitor_scan.elapsed() >= Duration::from_secs(5) {
             self.cached_monitors = DisplayManager::get_connected_monitors();
             self.last_monitor_scan = Instant::now();
+        }
+
+        // Render "Shortcut Already Exists" confirmation dialog if triggered from the menu
+        if let Some(prompt) = self.pending_shortcut_prompt {
+            let mut exec_pair: Option<(bool, bool)> = None;
+            let mut close_prompt = false;
+
+            egui::Window::new("Shortcut Already Exists")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(450.0);
+                    match prompt {
+                        PendingShortcutPrompt::Desktop => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 200, 80),
+                                egui::RichText::new("OxideStrap is already on your Desktop!")
+                                    .strong()
+                                    .size(14.0),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                "An OxideStrap shortcut already exists on your Windows Desktop. Would you like to replace/refresh it anyway, or keep the existing shortcut?",
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Yes, Replace Desktop Shortcut")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(80, 240, 150)),
+                                    )
+                                    .clicked()
+                                {
+                                    exec_pair = Some((true, false));
+                                }
+                                if ui.button("No, Keep Existing").clicked() {
+                                    close_prompt = true;
+                                }
+                            });
+                        }
+                        PendingShortcutPrompt::Taskbar => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 200, 80),
+                                egui::RichText::new("OxideStrap is already on your Taskbar!")
+                                    .strong()
+                                    .size(14.0),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                "An OxideStrap shortcut is already pinned in your Windows Taskbar folder. Would you like to replace/refresh it anyway, or keep the existing shortcut?",
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Yes, Replace Taskbar Shortcut")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(80, 240, 150)),
+                                    )
+                                    .clicked()
+                                {
+                                    exec_pair = Some((false, true));
+                                }
+                                if ui.button("No, Keep Existing").clicked() {
+                                    close_prompt = true;
+                                }
+                            });
+                        }
+                        PendingShortcutPrompt::Both {
+                            desktop_exists,
+                            taskbar_exists,
+                        } => {
+                            let loc_label = match (desktop_exists, taskbar_exists) {
+                                (true, true) => "both your Desktop and Taskbar",
+                                (true, false) => "your Desktop",
+                                (false, true) => "your Taskbar",
+                                (false, false) => "your Desktop/Taskbar",
+                            };
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 200, 80),
+                                egui::RichText::new(format!(
+                                    "OxideStrap is already on {}!",
+                                    loc_label
+                                ))
+                                .strong()
+                                .size(14.0),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(format!(
+                                "OxideStrap already has a shortcut on {}. Would you like to replace/refresh both shortcuts, or only add what is missing?",
+                                loc_label
+                            ));
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Replace & Refresh Both")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(80, 240, 150)),
+                                    )
+                                    .clicked()
+                                {
+                                    exec_pair = Some((true, true));
+                                }
+                                if !(desktop_exists && taskbar_exists) {
+                                    if ui.button("Only Add Missing Shortcut").clicked() {
+                                        exec_pair = Some((!desktop_exists, !taskbar_exists));
+                                    }
+                                }
+                                if ui.button("Cancel (Keep Existing)").clicked() {
+                                    close_prompt = true;
+                                }
+                            });
+                        }
+                    }
+                });
+
+            if let Some((do_d, do_t)) = exec_pair {
+                self.pending_shortcut_prompt = None;
+                self.execute_shortcut_action(do_d, do_t);
+            } else if close_prompt {
+                self.pending_shortcut_prompt = None;
+            }
         }
 
         // Render OS Compatibility Warning modal if triggered on Windows 7/8
@@ -2336,7 +2992,7 @@ impl MainWindow {
                 };
                 badge_frame.show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("EARLY TESTING v0.1.0 | {}", arch_label))
+                        egui::RichText::new(format!("EARLY TESTING v0.2.0 | {}", arch_label))
                             .size(10.5)
                             .color(egui::Color32::from_rgb(120, 185, 255))
                             .strong(),
@@ -2418,6 +3074,9 @@ impl MainWindow {
     fn render_dashboard(&mut self, ui: &mut egui::Ui) {
         ui.heading("System & Launch Overview");
         ui.add_space(8.0);
+
+        self.render_smart_fps_card(ui);
+        ui.add_space(10.0);
 
         egui::Grid::new("dash_grid").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
             ui.label("Default Protocol Handler:");
@@ -2513,22 +3172,95 @@ impl MainWindow {
             ui.end_row();
 
             ui.label("Roblox Studio Status:");
-            if let Some(studio_info) = crate::launcher::updater::RobloxUpdater::find_local_studio() {
-                let studio_state = if self.cached_studio_running {
-                    format!("Running | Installed ({})", studio_info.version_name)
-                } else {
-                    format!("Installed ({})", studio_info.version_name)
-                };
-                ui.colored_label(
-                    egui::Color32::from_rgb(80, 220, 120),
-                    studio_state,
-                );
-            } else {
-                ui.colored_label(
-                    egui::Color32::from_rgb(140, 145, 160),
-                    "Not Detected (RobloxStudioBeta.exe not found)",
-                );
-            }
+            ui.vertical(|ui| {
+                let is_installing_studio = self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst);
+                let is_checking_studio = self.studio_update_check_active.load(std::sync::atomic::Ordering::SeqCst);
+                let studio_info_opt = crate::launcher::updater::RobloxUpdater::find_local_studio();
+                if let Some(ref info) = studio_info_opt {
+                    self.installed_studio_version = Some(info.version_name.clone());
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(ref studio_info) = studio_info_opt {
+                        let studio_state = if self.cached_studio_running {
+                            format!("Running | Installed ({})", studio_info.version_name)
+                        } else {
+                            format!("Installed ({})", studio_info.version_name)
+                        };
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 220, 120),
+                            studio_state,
+                        );
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(140, 145, 160),
+                            "No local Studio build detected",
+                        );
+                        let inst_studio_btn = egui::Button::new(egui::RichText::new("Install Roblox Studio").size(11.5));
+                        if ui.add_enabled(!is_installing_studio, inst_studio_btn).clicked() {
+                            self.start_studio_install_task();
+                        }
+                    }
+
+                    let check_studio_btn = egui::Button::new(egui::RichText::new("Check for Studio Updates").size(11.5));
+                    if ui.add_enabled(!is_checking_studio && !is_installing_studio, check_studio_btn).clicked() {
+                        self.start_studio_update_check();
+                    }
+
+                    if is_checking_studio {
+                        ui.spinner();
+                        ui.weak("Checking Studio CDN...");
+                    }
+                });
+
+                if let Some(ref res) = self.studio_update_checked {
+                    ui.add_space(2.0);
+                    match res {
+                        Ok(latest_studio_hash) => {
+                            let local_ver = studio_info_opt.as_ref().map(|s| s.version_name.as_str());
+                            if local_ver == Some(latest_studio_hash.as_str()) {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(80, 220, 120),
+                                    format!("Roblox Studio is up to date ({})", latest_studio_hash),
+                                );
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    let prompt_txt = if local_ver.is_some() {
+                                        format!("New Roblox Studio build available ({})!", latest_studio_hash)
+                                    } else {
+                                        format!("Latest Roblox Studio ready to install ({})", latest_studio_hash)
+                                    };
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 200, 80),
+                                        prompt_txt,
+                                    );
+                                    let btn_lbl = if local_ver.is_some() {
+                                        "Download & Update Studio Now"
+                                    } else {
+                                        "Download & Install Studio Now"
+                                    };
+                                    let upd_studio_btn = egui::Button::new(
+                                        egui::RichText::new(btn_lbl).size(11.5).strong(),
+                                    );
+                                    if ui.add_enabled(!is_installing_studio, upd_studio_btn).clicked() {
+                                        self.start_studio_install_task();
+                                    }
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 100, 100),
+                                format!("Studio update check failed: {}", err),
+                            );
+                        }
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Shortcuts (Desktop / Taskbar):");
+            self.render_shortcut_buttons_inline(ui);
             ui.end_row();
 
             ui.label("Roblox Player Version Mode:");
@@ -2570,6 +3302,24 @@ impl MainWindow {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(egui::RichText::new("Downloading & Installing Roblox Client...").strong());
+                });
+                ui.add_space(4.0);
+                ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
+                ui.add_space(2.0);
+                ui.weak(msg);
+            });
+        }
+
+        // Background Roblox Studio installer feedback if active
+        let is_installing_studio = self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst);
+        if is_installing_studio {
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                let pct = *self.studio_install_pct.lock().unwrap_or_else(|e| e.into_inner());
+                let msg = self.studio_install_msg.lock().map(|m| m.clone()).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Downloading & Installing Roblox Studio...").strong());
                 });
                 ui.add_space(4.0);
                 ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
@@ -3284,6 +4034,9 @@ impl MainWindow {
         ui.add_space(4.0);
         ui.label("Configure engine parameters for Roblox Player and Roblox Studio independently without memory injection.");
         ui.add_space(8.0);
+
+        self.render_smart_fps_card(ui);
+        ui.add_space(10.0);
 
         // --- Target Application Profile Switcher (Roblox Player vs Roblox Studio) ---
         egui::Frame::none()
@@ -6099,6 +6852,35 @@ impl MainWindow {
         ui.separator();
         ui.add_space(12.0);
 
+        ui.heading("Desktop & Taskbar Shortcuts");
+        ui.add_space(4.0);
+        ui.label(
+            "Missed the shortcut option during installation? Send OxideStrap to your Desktop, pin it to your Taskbar, or both. \
+            If a shortcut is already there, OxideStrap will let you know and ask before replacing it.",
+        );
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Current Shortcut Status:").strong());
+                if self.cached_desktop_shortcut_exists {
+                    ui.colored_label(egui::Color32::from_rgb(80, 225, 130), "[Desktop: Present]");
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(150, 160, 175), "[Desktop: Not Added]");
+                }
+                if self.cached_taskbar_shortcut_exists {
+                    ui.colored_label(egui::Color32::from_rgb(80, 225, 130), "[Taskbar: Pinned]");
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(150, 160, 175), "[Taskbar: Not Pinned]");
+                }
+            });
+            ui.add_space(6.0);
+            self.render_shortcut_buttons_inline(ui);
+        });
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(12.0);
+
         ui.heading("Vanilla Roblox Client Deployment");
         ui.add_space(4.0);
         ui.label("Download and extract the latest official 64-bit Roblox player packages directly from setup.rbxcdn.com.");
@@ -6147,6 +6929,115 @@ impl MainWindow {
         if let Some(ref ver) = self.installed_version {
             ui.add_space(6.0);
             ui.label(format!("Currently Installed Build: {}", ver));
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(12.0);
+
+        ui.heading("Roblox Studio Deployment & Updates");
+        ui.add_space(4.0);
+        ui.label("Download, install, and check for official 64-bit Roblox Studio (RobloxStudioBeta.exe) updates directly from setup.rbxcdn.com, just like Roblox Player Beta.");
+        ui.add_space(8.0);
+
+        let is_installing_studio = self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst);
+        let is_checking_studio = self.studio_update_check_active.load(std::sync::atomic::Ordering::SeqCst);
+        let local_studio_opt = crate::launcher::updater::RobloxUpdater::find_local_studio();
+        if let Some(ref s_info) = local_studio_opt {
+            self.installed_studio_version = Some(s_info.version_name.clone());
+        }
+
+        if is_installing_studio {
+            ui.group(|ui| {
+                let pct = *self.studio_install_pct.lock().unwrap_or_else(|e| e.into_inner());
+                let msg = self.studio_install_msg.lock().map(|m| m.clone()).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Downloading & Extracting Roblox Studio Packages...").strong());
+                });
+                ui.add_space(4.0);
+                ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
+                ui.add_space(2.0);
+                ui.weak(msg);
+            });
+            ui.add_space(8.0);
+        }
+
+        if let Some(ref studio_res) = self.studio_update_checked {
+            match studio_res {
+                Ok(latest_studio_hash) => {
+                    let cur_studio_ver = local_studio_opt.as_ref().map(|s| s.version_name.as_str());
+                    if cur_studio_ver == Some(latest_studio_hash.as_str()) {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 225, 130),
+                            format!("Roblox Studio is up to date ({})", latest_studio_hash),
+                        );
+                        ui.add_space(6.0);
+                    } else {
+                        ui.group(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let notice = if cur_studio_ver.is_some() {
+                                    format!("Notice: A new Roblox Studio build ({}) is available!", latest_studio_hash)
+                                } else {
+                                    format!("Latest Roblox Studio build ({}) is ready to download!", latest_studio_hash)
+                                };
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 200, 80),
+                                    egui::RichText::new(notice).strong(),
+                                );
+                                let btn_lbl = if cur_studio_ver.is_some() {
+                                    "Download & Update Studio Now"
+                                } else {
+                                    "Download & Install Studio Now"
+                                };
+                                let upd_s_btn = egui::Button::new(egui::RichText::new(btn_lbl).strong());
+                                if ui.add_enabled(!is_installing_studio, upd_s_btn).clicked() {
+                                    self.start_studio_install_task();
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                    }
+                }
+                Err(err) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 100, 100),
+                        format!("Roblox Studio update check failed: {}", err),
+                    );
+                    ui.add_space(6.0);
+                }
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            let dl_studio_label = if local_studio_opt.is_some() {
+                "Reinstall / Update Roblox Studio"
+            } else {
+                "Download & Install Roblox Studio"
+            };
+            let dl_studio_btn = egui::Button::new(egui::RichText::new(dl_studio_label).size(15.0));
+            if ui.add_enabled(!is_installing_studio, dl_studio_btn).clicked() {
+                self.start_studio_install_task();
+            }
+
+            let chk_studio_btn = egui::Button::new(egui::RichText::new("Check for Studio Updates").size(14.0));
+            if ui.add_enabled(!is_checking_studio && !is_installing_studio, chk_studio_btn).clicked() {
+                self.start_studio_update_check();
+            }
+
+            if is_checking_studio {
+                ui.spinner();
+                ui.weak("Checking Studio CDN...");
+            }
+        });
+
+        if let Some(ref s_info) = local_studio_opt {
+            ui.add_space(6.0);
+            ui.label(format!(
+                "Currently Installed Studio Build: {} ({})",
+                s_info.version_name,
+                s_info.version_dir.display()
+            ));
         }
 
         ui.add_space(16.0);
@@ -6287,7 +7178,7 @@ impl MainWindow {
     fn render_about_donate(&mut self, ui: &mut egui::Ui) {
         ui.heading("Support & Donate / About");
         ui.add_space(8.0);
-        ui.label("OxideStrap (v0.1.0 - Early Testing & Early Access) is an open-source bootstrapper, FastFlag tuner, and Studio companion for Roblox, built natively in Rust. Currently in early testing and early access.");
+        ui.label("OxideStrap (v0.2.0 - Early Testing & Early Access) is an open-source bootstrapper, FastFlag tuner, and Studio companion for Roblox, built natively in Rust. Currently in early testing and early access.");
         ui.add_space(16.0);
 
         ui.group(|ui| {

@@ -378,16 +378,23 @@ impl FastLaunchEngine {
             crate::launcher::process::enable_high_resolution_timer();
         }
 
-        // 4. Update cached state asynchronously
+        // 4. Update cached state and check for Studio updates asynchronously
         let version_dir_clone = studio.version_dir.clone();
         let exe_path_clone = studio.exe_path.clone();
         let version_name_clone = studio.version_name.clone();
+        let config_clone = config.clone();
         thread::spawn(move || {
             let mut state = AppState::load();
             state.cached_studio_dir = Some(version_dir_clone);
             state.cached_studio_exe = Some(exe_path_clone);
-            state.cached_studio_version = Some(version_name_clone);
+            state.cached_studio_version = Some(version_name_clone.clone());
             let _ = state.save();
+
+            if config_clone.fast_launch_cache_enabled
+                && !crate::launcher::gpu_driver::is_test_harness_active()
+            {
+                Self::background_studio_version_verifier(version_name_clone, &config_clone);
+            }
         });
 
         Ok(LaunchResult {
@@ -396,6 +403,35 @@ impl FastLaunchEngine {
             message: "Roblox Studio launched successfully with pre-configured FastFlags.".to_string(),
             child_pid: Some(pid),
         })
+    }
+
+    /// Background thread to verify Roblox Studio version without delaying launch
+    pub fn background_studio_version_verifier(current_studio_version: String, config: &AppConfig) {
+        if let Ok(remote) =
+            crate::launcher::updater::RobloxStudioUpdater::fetch_latest_studio_version()
+        {
+            if remote.client_version_upload != current_studio_version {
+                println!(
+                    "[OxideStrap Background] Newer Roblox Studio build available: {} (currently running: {})",
+                    remote.client_version_upload, current_studio_version
+                );
+                let mut state = AppState::load();
+                if config.auto_alert_roblox_update
+                    && state.last_notified_studio_version.as_deref()
+                        != Some(&remote.client_version_upload)
+                {
+                    state.last_notified_studio_version =
+                        Some(remote.client_version_upload.clone());
+                    let _ = state.save();
+                    let title = "Roblox Studio Update Available";
+                    let msg = format!(
+                        "A new Roblox Studio build ({}) has been released! Open OxideStrap to update.",
+                        remote.client_version_upload
+                    );
+                    crate::launcher::notification::OsNotifier::send_notification(title, &msg);
+                }
+            }
+        }
     }
 }
 

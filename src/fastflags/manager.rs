@@ -1805,7 +1805,9 @@ impl FastFlagManager {
         let target_file = settings_dir.join("ClientAppSettings.json");
 
         let studio_profile_file = Paths::studio_flags_file();
-        let is_live_studio = studio_dir == Paths::roblox_studio_dir();
+        let is_live_studio = studio_dir == Paths::roblox_studio_dir()
+            || studio_dir.starts_with(Paths::roblox_versions_dir())
+            || studio_dir.starts_with(Paths::bloxstrap_versions_dir());
         let has_dedicated_studio_profile = !config.studio_custom_flags.is_empty()
             || (is_live_studio && studio_profile_file.exists());
 

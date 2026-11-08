@@ -359,7 +359,7 @@ impl eframe::App for SplashApp {
                 };
                 badge_frame.show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("EARLY TESTING v0.1.0 | {}", arch_label))
+                        egui::RichText::new(format!("EARLY TESTING v0.2.0 | {}", arch_label))
                             .size(10.5)
                             .color(egui::Color32::from_rgb(120, 185, 255))
                             .strong(),
