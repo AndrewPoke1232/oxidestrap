@@ -797,24 +797,34 @@ impl MainWindow {
         });
     }
 
-    fn trigger_flags_highlight(&mut self, keys: Vec<String>) {
+    fn trigger_flags_highlight(&mut self, keys: Vec<String>, scroll_for_engine_boost: bool) {
         if keys.is_empty() {
             return;
         }
-        let merge_with_recent = self
-            .flags_highlight_start
-            .map_or(false, |t| t.elapsed() < Duration::from_millis(80));
-        if merge_with_recent {
-            for k in keys {
-                if !self.flags_highlighted_keys.contains(&k) {
-                    self.flags_highlighted_keys.push(k);
-                }
+        if !self.config.highlight_updated_flags {
+            self.flags_highlighted_keys.clear();
+            self.flags_highlight_start = None;
+            if scroll_for_engine_boost && self.config.auto_scroll_on_engine_boost {
+                self.flags_pending_scroll_to_editor = true;
             }
-        } else {
-            self.flags_highlighted_keys = keys;
+            return;
+        }
+        // Keep accumulating all newly clicked/modified flags until the user focuses the editor or dismisses the highlight
+        for k in keys {
+            if !self.flags_highlighted_keys.contains(&k) {
+                self.flags_highlighted_keys.push(k);
+            }
         }
         self.flags_highlight_start = Some(Instant::now());
-        self.flags_pending_scroll_to_editor = true;
+        if scroll_for_engine_boost && self.config.auto_scroll_on_engine_boost {
+            self.flags_pending_scroll_to_editor = true;
+        }
+    }
+
+    fn clear_flags_highlight(&mut self) {
+        self.flags_highlighted_keys.clear();
+        self.flags_highlight_start = None;
+        self.flags_pending_scroll_to_editor = false;
     }
 
     fn apply_preset_update(&mut self, update: crate::fastflags::manager::PresetUpdate) {
@@ -871,7 +881,7 @@ impl MainWindow {
                     vec!["DFIntLargePacketQueueSizeCutoffMB".to_string()]
                 }
             };
-            self.trigger_flags_highlight(highlight_keys);
+            self.trigger_flags_highlight(highlight_keys, false);
 
             if self.config.autosave_enabled {
                 let preserved_config = self.config.clone();
@@ -974,7 +984,7 @@ impl MainWindow {
         let formatted = FastFlagManager::format_flags_map_categorized(&map);
         self.flags_editor_text = formatted;
         self.flags_syntax_error = None;
-        self.trigger_flags_highlight(vec![key.to_string()]);
+        self.trigger_flags_highlight(vec![key.to_string()], false);
         if self.config.autosave_enabled {
             if let Ok((_, target_path)) = self.save_active_editor_flags() {
                 self.flags_disk_path = Some(target_path);
@@ -984,7 +994,7 @@ impl MainWindow {
             }
         }
         self.status_msg = Some((
-            format!("Applied preset flag '{}' (scrolled & highlighted in editor).", key),
+            format!("Applied preset flag '{}' (highlighted in Live Code Editor).", key),
             false,
             Instant::now(),
         ));
@@ -1065,7 +1075,7 @@ impl MainWindow {
         let formatted = FastFlagManager::format_flags_map_categorized(&map);
         self.flags_editor_text = formatted;
         self.flags_syntax_error = None;
-        self.trigger_flags_highlight(vec![flag_name.to_string()]);
+        self.trigger_flags_highlight(vec![flag_name.to_string()], false);
         if !self.editing_studio_flags {
             FastFlagManager::sync_config_from_flags_map(&map, &mut self.config);
         }
@@ -1078,7 +1088,7 @@ impl MainWindow {
             }
         }
         self.status_msg = Some((
-            format!("Added {} to FastFlags (scrolled & highlighted in editor)!", flag_name),
+            format!("Added {} to FastFlags (highlighted in Live Code Editor)!", flag_name),
             false,
             Instant::now(),
         ));
@@ -1807,15 +1817,18 @@ impl MainWindow {
             Ok((plan, updated_json)) => {
                 self.flags_editor_text = updated_json;
                 self.flags_syntax_error = None;
-                self.trigger_flags_highlight(vec![
-                    "DFIntTaskSchedulerTargetFps".to_string(),
-                    "FFlagTaskSchedulerLimitTargetFpsTo240".to_string(),
-                    "FFlagDebugGraphicsPreferD3D11".to_string(),
-                    "FFlagDebugGraphicsPreferVulkan".to_string(),
-                    "FIntAntialiasingQuality".to_string(),
-                    "DFIntS2PhysicsSenderRate".to_string(),
-                    "FIntTaskSchedulerThreadMin".to_string(),
-                ]);
+                self.trigger_flags_highlight(
+                    vec![
+                        "DFIntTaskSchedulerTargetFps".to_string(),
+                        "FFlagTaskSchedulerLimitTargetFpsTo240".to_string(),
+                        "FFlagDebugGraphicsPreferD3D11".to_string(),
+                        "FFlagDebugGraphicsPreferVulkan".to_string(),
+                        "FIntAntialiasingQuality".to_string(),
+                        "DFIntS2PhysicsSenderRate".to_string(),
+                        "FIntTaskSchedulerThreadMin".to_string(),
+                    ],
+                    false,
+                );
 
                 let preserved_config = self.config.clone();
                 if let Ok((_, target_path)) = self.save_active_editor_flags() {
@@ -2466,10 +2479,14 @@ impl MainWindow {
             }
         }
 
-        if let Ok(mut self_upd_guard) = self.self_update_result.lock() {
-            if let Some(res) = self_upd_guard.take() {
-                match res {
-                    Ok(updated_path) => {
+        let self_upd_res = self.self_update_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = self_upd_res {
+            match res {
+                Ok(updated_path) => {
+                    self.flush_pending_autosave_on_exit();
+                    if std::process::Command::new(&updated_path).spawn().is_ok() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
                         self.status_msg = Some((
                             format!(
                                 "Self-update complete ({})! Restart OxideStrap to run the new version.",
@@ -2479,9 +2496,9 @@ impl MainWindow {
                             Instant::now(),
                         ));
                     }
-                    Err(e) => {
-                        self.status_msg = Some((format!("Self-update failed: {}", e), true, Instant::now()));
-                    }
+                }
+                Err(e) => {
+                    self.status_msg = Some((format!("Self-update failed: {}", e), true, Instant::now()));
                 }
             }
         }
@@ -4164,6 +4181,47 @@ impl MainWindow {
                         }
                     });
                 });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.config.auto_scroll_on_engine_boost,
+                        "Auto-Scroll to Live Code Editor (1-Click Engine Boosts Only)",
+                    )
+                    .on_hover_text(
+                        "When enabled (default), ONLY the Player-Favored 1-Click Roblox Engine Boosters scroll down to the Live Code Editor. Normal buttons, radio selections, and flags never force-scroll. Uncheck to disable auto-scrolling completely.",
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .checkbox(
+                            &mut self.config.highlight_updated_flags,
+                            "Keep Updated Flags Highlighted Until Editor Focused",
+                        )
+                        .on_hover_text(
+                            "Keeps newly clicked or modified FastFlags highlighted in the Live Code Editor without disappearing until you click/focus inside the editor or click Got It / Clear Highlight.",
+                        )
+                        .changed()
+                        && !self.config.highlight_updated_flags
+                    {
+                        self.clear_flags_highlight();
+                    }
+                    if self.config.highlight_updated_flags && !self.flags_highlighted_keys.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 240, 175),
+                            format!(
+                                "[{} Flag(s) Highlighted in Editor]",
+                                self.flags_highlighted_keys.len()
+                            ),
+                        );
+                        if ui
+                            .small_button("Got It / Clear Highlight")
+                            .on_hover_text("Dismiss the active flag highlights in the Live Code Editor")
+                            .clicked()
+                        {
+                            self.clear_flags_highlight();
+                        }
+                    }
+                });
             });
 
         ui.add_space(10.0);
@@ -4177,7 +4235,7 @@ impl MainWindow {
                         .color(egui::Color32::from_rgb(255, 205, 100)),
                 );
                 ui.add_space(4.0);
-                ui.label("One-click presets tailored for map building, scripting, and viewport rendering in Roblox Studio. Clicking any button below immediately adds the flag, smoothly scrolls the JSON editor, and highlights the modified line.");
+                ui.label("One-click presets tailored for map building, scripting, and viewport rendering in Roblox Studio. Clicking any button below immediately adds the flag and keeps the modified line highlighted in the JSON editor until you focus it.");
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Uncap Studio FPS (9999)").clicked() {
@@ -4467,16 +4525,20 @@ impl MainWindow {
                                 self.flags_editor_text = updated_json;
                                 self.flags_syntax_error = None;
                                 if profile != crate::fastflags::manager::NetworkBoostProfile::VanillaDefault {
-                                    self.trigger_flags_highlight(vec![
-                                        "DFIntS2PhysicsSenderRate".to_string(),
-                                        "DFIntPhysicsSenderMaxBandwidthBps".to_string(),
-                                        "DFIntDataSenderMaxBandwidthBps".to_string(),
-                                        "DFIntConnectionMTUSize".to_string(),
-                                        "DFIntWaitOnRecvFromLoopEndedMS".to_string(),
-                                        "DFIntMaxAcceptableUpdateDelay".to_string(),
-                                        "DFIntLargePacketQueueSizeCutoffMB".to_string(),
-                                        "FIntTaskSchedulerThreadMin".to_string(),
-                                    ]);
+                                    self.flags_highlighted_keys.clear();
+                                    self.trigger_flags_highlight(
+                                        vec![
+                                            "DFIntS2PhysicsSenderRate".to_string(),
+                                            "DFIntPhysicsSenderMaxBandwidthBps".to_string(),
+                                            "DFIntDataSenderMaxBandwidthBps".to_string(),
+                                            "DFIntConnectionMTUSize".to_string(),
+                                            "DFIntWaitOnRecvFromLoopEndedMS".to_string(),
+                                            "DFIntMaxAcceptableUpdateDelay".to_string(),
+                                            "DFIntLargePacketQueueSizeCutoffMB".to_string(),
+                                            "FIntTaskSchedulerThreadMin".to_string(),
+                                        ],
+                                        true,
+                                    );
                                 }
 
                                 // Always persist explicit 1-Click Booster selection immediately to ClientAppSettings.json,
@@ -4779,7 +4841,7 @@ impl MainWindow {
                     self.flags_syntax_error = None;
                     let sections = FastFlagManager::count_flags_by_section(&self.flags_editor_text);
                     let first_keys: Vec<String> = sections.iter().map(|(_, _, k)| k.clone()).collect();
-                    self.trigger_flags_highlight(first_keys);
+                    self.trigger_flags_highlight(first_keys, false);
                     self.status_msg = Some((
                         format!("Organized JSON into {} clean FastFlag section(s)!", sections.len()),
                         false,
@@ -5439,12 +5501,51 @@ impl MainWindow {
                         .cloned()
                         .collect();
                     if !matching_keys.is_empty() {
-                        self.trigger_flags_highlight(matching_keys);
+                        self.flags_highlighted_keys.clear();
+                        self.trigger_flags_highlight(matching_keys, true);
                     }
                 }
             }
             ui.add_space(4.0);
         }
+
+        // Persistent Highlight Status & Auto-Scroll Options Bar right above the Live Code Editor
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.config.auto_scroll_on_engine_boost,
+                "Auto-Scroll here on 1-Click Engine Boosts",
+            )
+            .on_hover_text(
+                "When enabled (default), ONLY the Player-Favored 1-Click Roblox Engine Boosters scroll down to this editor. Normal buttons, selections, and flags never force-scroll. Uncheck to disable all auto-scrolling.",
+            );
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut self.config.highlight_updated_flags,
+                    "Keep Updated Flags Highlighted Until Focused",
+                )
+                .on_hover_text(
+                    "Updated/added flags stay highlighted below without disappearing until you click/focus inside the editor or click Got It / Clear Highlight.",
+                )
+                .changed()
+                && !self.config.highlight_updated_flags
+            {
+                self.clear_flags_highlight();
+            }
+            if self.config.highlight_updated_flags && !self.flags_highlighted_keys.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(80, 240, 175),
+                    format!(
+                        "[{} Flag(s) Highlighted - Click Editor or Button to Dismiss]",
+                        self.flags_highlighted_keys.len()
+                    ),
+                );
+                if ui.small_button("Got It / Clear Highlight").clicked() {
+                    self.clear_flags_highlight();
+                }
+            }
+        });
+        ui.add_space(4.0);
 
         // One Dark Pro Styled Monospace Editor
         let active_range = match (self.flags_alt_sel_start, self.flags_alt_sel_end) {
@@ -5556,102 +5657,120 @@ impl MainWindow {
                 }
             }
 
-            // 2. Smooth Scroll & Animated Line Highlight when a Quick Preset / Flag button is clicked
-            if let Some(start_instant) = self.flags_highlight_start {
-                let elapsed = start_instant.elapsed().as_secs_f32();
-                let duration = 3.4_f32;
-                if elapsed < duration && !self.flags_highlighted_keys.is_empty() {
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+            // 2. Persistent Line Highlight (stays visible until the user focuses/clicks the editor)
+            //    & Optional Smooth Scroll (ONLY triggered for Player-Favored 1-Click Engine Boosts when enabled)
+            let user_focused_editor = editor_response.clicked()
+                || editor_response.gained_focus()
+                || (editor_response.hovered()
+                    && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary)));
 
-                    let fade = (1.0 - (elapsed / duration)).clamp(0.0, 1.0);
-                    let pulse = ((elapsed * 7.5).sin() * 0.5 + 0.5) * fade;
-                    let fill_alpha = ((42.0 + pulse * 58.0) * fade) as u8;
-                    let border_alpha = ((150.0 + pulse * 105.0) * fade) as u8;
+            if user_focused_editor
+                && self
+                    .flags_highlight_start
+                    .map_or(true, |t| t.elapsed() > Duration::from_millis(120))
+            {
+                self.clear_flags_highlight();
+            }
 
-                    let mut union_rect: Option<egui::Rect> = None;
-                    let mut first_line_rect: Option<egui::Rect> = None;
+            if self.config.highlight_updated_flags && !self.flags_highlighted_keys.is_empty() {
+                let elapsed = self
+                    .flags_highlight_start
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(10.0);
 
-                    for (line_start, _line_end, maybe_key, _) in &line_meta {
-                        let is_match = if let Some(ref k) = maybe_key {
-                            self.flags_highlighted_keys.iter().any(|hk| hk == k)
-                        } else {
-                            false
-                        };
-                        if is_match {
-                            let c = galley.from_ccursor(egui::text::CCursor::new((*line_start).min(total_chars)));
-                            let line_cursor_rect = galley.pos_from_cursor(&c).translate(galley_pos.to_vec2());
-                            let row_h = line_cursor_rect.height().max(16.5);
-                            let full_line_rect = egui::Rect::from_min_max(
-                                egui::pos2(editor_response.rect.left() + 3.0, line_cursor_rect.min.y - 1.0),
-                                egui::pos2(editor_response.rect.right() - 3.0, line_cursor_rect.min.y + row_h + 1.0),
-                            );
+                // Gentle pulse for the first 2 seconds, then steady high-contrast highlight with zero idle repaint overhead
+                let (fill_alpha, border_alpha) = if elapsed < 2.0 {
+                    ui.ctx().request_repaint_after(Duration::from_millis(20));
+                    let pulse = (elapsed * 6.5).sin() * 0.5 + 0.5;
+                    (
+                        (44.0 + pulse * 46.0) as u8,
+                        (165.0 + pulse * 85.0) as u8,
+                    )
+                } else {
+                    (56u8, 215u8)
+                };
 
-                            // Glowing row background
-                            overlay_painter.rect_filled(
-                                full_line_rect,
-                                egui::Rounding::same(3.0),
-                                egui::Color32::from_rgba_unmultiplied(0, 215, 255, fill_alpha),
-                            );
-                            // Left neon accent bar
-                            let left_bar = egui::Rect::from_min_max(
-                                full_line_rect.min,
-                                egui::pos2(full_line_rect.min.x + 4.0, full_line_rect.max.y),
-                            );
-                            overlay_painter.rect_filled(
-                                left_bar,
-                                egui::Rounding::same(2.0),
-                                egui::Color32::from_rgba_unmultiplied(60, 255, 180, border_alpha),
-                            );
+                let mut union_rect: Option<egui::Rect> = None;
+                let mut first_line_rect: Option<egui::Rect> = None;
+                let mut matched_count = 0usize;
 
-                            if first_line_rect.is_none() {
-                                first_line_rect = Some(full_line_rect);
-                            }
-                            union_rect = Some(match union_rect {
-                                Some(u) => u.union(full_line_rect),
-                                None => full_line_rect,
-                            });
-                        }
-                    }
-
-                    if let Some(first_r) = first_line_rect {
-                        let badge_text = if self.flags_highlighted_keys.len() == 1 {
-                            " [UPDATED FLAG] ".to_string()
-                        } else {
-                            format!(" [UPDATED {} FLAGS] ", self.flags_highlighted_keys.len())
-                        };
-                        let badge_galley = overlay_painter.layout_no_wrap(
-                            badge_text,
-                            egui::FontId:: proportional(10.5),
-                            egui::Color32::from_rgba_unmultiplied(15, 25, 35, border_alpha.max(180)),
+                for (line_start, _line_end, maybe_key, _) in &line_meta {
+                    let is_match = if let Some(ref k) = maybe_key {
+                        self.flags_highlighted_keys.iter().any(|hk| hk == k)
+                    } else {
+                        false
+                    };
+                    if is_match {
+                        matched_count += 1;
+                        let c = galley.from_ccursor(egui::text::CCursor::new((*line_start).min(total_chars)));
+                        let line_cursor_rect = galley.pos_from_cursor(&c).translate(galley_pos.to_vec2());
+                        let row_h = line_cursor_rect.height().max(16.5);
+                        let full_line_rect = egui::Rect::from_min_max(
+                            egui::pos2(editor_response.rect.left() + 3.0, line_cursor_rect.min.y - 1.0),
+                            egui::pos2(editor_response.rect.right() - 3.0, line_cursor_rect.min.y + row_h + 1.0),
                         );
-                        let badge_w = badge_galley.size().x + 8.0;
-                        let badge_rect = egui::Rect::from_min_max(
-                            egui::pos2(first_r.right() - badge_w - 8.0, first_r.min.y + 1.5),
-                            egui::pos2(first_r.right() - 8.0, first_r.max.y - 1.5),
+
+                        // Glowing row background
+                        overlay_painter.rect_filled(
+                            full_line_rect,
+                            egui::Rounding::same(3.0),
+                            egui::Color32::from_rgba_unmultiplied(0, 215, 255, fill_alpha),
+                        );
+                        // Left neon accent bar
+                        let left_bar = egui::Rect::from_min_max(
+                            full_line_rect.min,
+                            egui::pos2(full_line_rect.min.x + 4.0, full_line_rect.max.y),
                         );
                         overlay_painter.rect_filled(
-                            badge_rect,
-                            egui::Rounding::same(4.0),
-                            egui::Color32::from_rgba_unmultiplied(70, 240, 185, border_alpha),
+                            left_bar,
+                            egui::Rounding::same(2.0),
+                            egui::Color32::from_rgba_unmultiplied(60, 255, 180, border_alpha),
                         );
-                        overlay_painter.galley(
-                            egui::pos2(badge_rect.min.x + 4.0, badge_rect.center().y - badge_galley.size().y * 0.5),
-                            badge_galley,
-                            egui::Color32::BLACK,
-                        );
-                    }
 
-                    if self.flags_pending_scroll_to_editor {
-                        let target_rect = union_rect.unwrap_or(editor_response.rect);
-                        ui.scroll_to_rect(
-                            target_rect.expand2(egui::vec2(20.0, 95.0)),
-                            Some(egui::Align::Center),
-                        );
-                        self.flags_pending_scroll_to_editor = false;
+                        if first_line_rect.is_none() {
+                            first_line_rect = Some(full_line_rect);
+                        }
+                        union_rect = Some(match union_rect {
+                            Some(u) => u.union(full_line_rect),
+                            None => full_line_rect,
+                        });
                     }
-                } else {
-                    self.flags_highlight_start = None;
-                    self.flags_highlighted_keys.clear();
+                }
+
+                if let Some(first_r) = first_line_rect {
+                    let badge_text = if matched_count <= 1 {
+                        " [UPDATED FLAG - CLICK EDITOR TO DISMISS] ".to_string()
+                    } else {
+                        format!(" [UPDATED {} FLAGS - CLICK EDITOR TO DISMISS] ", matched_count)
+                    };
+                    let badge_galley = overlay_painter.layout_no_wrap(
+                        badge_text,
+                        egui::FontId::proportional(10.5),
+                        egui::Color32::from_rgba_unmultiplied(15, 25, 35, border_alpha.max(180)),
+                    );
+                    let badge_w = badge_galley.size().x + 8.0;
+                    let badge_rect = egui::Rect::from_min_max(
+                        egui::pos2(first_r.right() - badge_w - 8.0, first_r.min.y + 1.5),
+                        egui::pos2(first_r.right() - 8.0, first_r.max.y - 1.5),
+                    );
+                    overlay_painter.rect_filled(
+                        badge_rect,
+                        egui::Rounding::same(4.0),
+                        egui::Color32::from_rgba_unmultiplied(70, 240, 185, border_alpha),
+                    );
+                    overlay_painter.galley(
+                        egui::pos2(badge_rect.min.x + 4.0, badge_rect.center().y - badge_galley.size().y * 0.5),
+                        badge_galley,
+                        egui::Color32::BLACK,
+                    );
+                }
+
+                if self.flags_pending_scroll_to_editor {
+                    let target_rect = union_rect.unwrap_or(editor_response.rect);
+                    ui.scroll_to_rect(
+                        target_rect.expand2(egui::vec2(20.0, 95.0)),
+                        Some(egui::Align::Center),
+                    );
                     self.flags_pending_scroll_to_editor = false;
                 }
             } else if self.flags_pending_scroll_to_editor {

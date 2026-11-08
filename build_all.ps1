@@ -180,27 +180,29 @@ if ($cert) {
 # Deploy signed x64 binary to LocalAppData using NTFS rename fallback if a background --watch process is active
 $deployedExe = Join-Path $installDir "OxideStrap.exe"
 $deployedOld = Join-Path $installDir "OxideStrap.exe.old"
-try {
-    Copy-Item "dist\x64\OxideStrap.exe" $deployedExe -Force -ErrorAction Stop
-} catch {
-    Remove-Item $deployedOld -Force -ErrorAction SilentlyContinue
-    Move-Item -Path $deployedExe -Destination $deployedOld -Force -ErrorAction SilentlyContinue
-    Copy-Item "dist\x64\OxideStrap.exe" $deployedExe -Force -ErrorAction Stop
-    Remove-Item $deployedOld -Force -ErrorAction SilentlyContinue
-}
+if (-not $env:OXIDESTRAP_SKIP_LOCAL_DEPLOY) {
+    try {
+        Copy-Item "dist\x64\OxideStrap.exe" $deployedExe -Force -ErrorAction Stop
+    } catch {
+        Remove-Item $deployedOld -Force -ErrorAction SilentlyContinue
+        Move-Item -Path $deployedExe -Destination $deployedOld -Force -ErrorAction SilentlyContinue
+        Copy-Item "dist\x64\OxideStrap.exe" $deployedExe -Force -ErrorAction Stop
+        Remove-Item $deployedOld -Force -ErrorAction SilentlyContinue
+    }
 
-# Update desktop distribution shortcut
-$desktopDir = [System.Environment]::GetFolderPath('Desktop')
-if (Test-Path $desktopDir) {
-    $distX64Exe = (Resolve-Path "dist\x64\OxideStrap.exe").Path
-    $shortcutPath = Join-Path $desktopDir "OxideStrap.url"
-    $shortcutContent = @"
+    # Update desktop distribution shortcut
+    $desktopDir = [System.Environment]::GetFolderPath('Desktop')
+    if (Test-Path $desktopDir) {
+        $distX64Exe = (Resolve-Path "dist\x64\OxideStrap.exe").Path
+        $shortcutPath = Join-Path $desktopDir "OxideStrap.url"
+        $shortcutContent = @"
 [InternetShortcut]
 URL=file:///$($distX64Exe.Replace('\', '/'))
 IconIndex=0
 IconFile=$distX64Exe
 "@
-    Set-Content -Path $shortcutPath -Value $shortcutContent -Encoding ASCII
+        Set-Content -Path $shortcutPath -Value $shortcutContent -Encoding ASCII
+    }
 }
 
 Write-Host ""

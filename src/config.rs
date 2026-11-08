@@ -206,6 +206,10 @@ pub struct AppConfig {
     // Smart Hardware-Aware 1-Click FPS Maximizer Backup & Summary
     pub smart_fps_backup: Option<SmartFpsBackup>,
     pub smart_fps_summary: Option<String>,
+
+    // FastFlags Live Code Editor Scroll & Persistent Highlight Preferences
+    pub auto_scroll_on_engine_boost: bool,
+    pub highlight_updated_flags: bool,
 }
 
 impl Default for AppConfig {
@@ -264,6 +268,10 @@ impl Default for AppConfig {
             // Smart Hardware-Aware FPS Maximizer State
             smart_fps_backup: None,
             smart_fps_summary: None,
+
+            // FastFlags Live Code Editor Scroll & Persistent Highlight Preferences
+            auto_scroll_on_engine_boost: true,
+            highlight_updated_flags: true,
         }
     }
 }

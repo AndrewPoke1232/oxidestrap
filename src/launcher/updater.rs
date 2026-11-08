@@ -1358,25 +1358,7 @@ impl OxideStrapUpdater {
 
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Failed to locate running OxideStrap executable: {}", e))?;
-        let staging_path = current_exe.with_extension("exe.update_tmp");
-        let backup_path = current_exe.with_extension("exe.old");
-
-        fs::write(&staging_path, &bytes)
-            .map_err(|e| format!("Failed to stage downloaded executable: {}", e))?;
-
-        let _ = fs::remove_file(&backup_path);
-        if current_exe.exists() {
-            fs::rename(&current_exe, &backup_path).map_err(|e| {
-                let _ = fs::remove_file(&staging_path);
-                format!("Failed to rotate running executable for self-update: {}", e)
-            })?;
-        }
-
-        if let Err(e) = fs::rename(&staging_path, &current_exe) {
-            let _ = fs::rename(&backup_path, &current_exe);
-            let _ = fs::remove_file(&staging_path);
-            return Err(format!("Failed to finalize updated executable: {}", e));
-        }
+        Self::rotate_and_replace_executable(&current_exe, &bytes)?;
 
         // Also keep %LocalAppData%\OxideStrap\OxideStrap.exe synchronized if running from another folder
         let installed_exe = Paths::oxidestrap_dir().join("OxideStrap.exe");
@@ -1384,15 +1366,75 @@ impl OxideStrapUpdater {
             if let Some(parent) = installed_exe.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let installed_old = installed_exe.with_extension("exe.old");
-            if fs::write(&installed_exe, &bytes).is_err() {
-                let _ = fs::remove_file(&installed_old);
-                let _ = fs::rename(&installed_exe, &installed_old);
-                let _ = fs::write(&installed_exe, &bytes);
-            }
+            let _ = Self::rotate_and_replace_executable(&installed_exe, &bytes);
         }
 
         Ok(current_exe)
+    }
+
+    /// Atomically rotates an executable on Windows (`target_exe` -> `target_exe.old` or a free `.old.<n>` slot
+    /// if `.old` is locked by a running `--watch` background process) and places `new_bytes` at `target_exe`.
+    pub fn rotate_and_replace_executable(target_exe: &std::path::Path, new_bytes: &[u8]) -> Result<(), String> {
+        let parent_dir = target_exe
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+
+        // Opportunistically clean up any old unlocked `.exe.old*` files from earlier updates
+        if let Ok(entries) = fs::read_dir(parent_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.contains(".exe.old") || name.ends_with(".exe.update_tmp") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        let staging_path = target_exe.with_extension(format!("exe.update_tmp_{}", std::process::id()));
+        fs::write(&staging_path, new_bytes)
+            .map_err(|e| format!("Failed to stage downloaded executable: {}", e))?;
+
+        let mut chosen_backup = target_exe.with_extension("exe.old");
+        if chosen_backup.exists() && fs::remove_file(&chosen_backup).is_err() {
+            // `OxideStrap.exe.old` is currently locked by a running background `--watch` process!
+            // First try renaming the locked `.exe.old` out of the way; if not, pick a free `.exe.old.<n>` slot.
+            let mut moved_locked = false;
+            for i in 1..=32 {
+                let alt = target_exe.with_extension(format!("exe.old.{}", i));
+                if !alt.exists() || fs::remove_file(&alt).is_ok() {
+                    if fs::rename(&chosen_backup, &alt).is_ok() {
+                        moved_locked = true;
+                        break;
+                    } else {
+                        chosen_backup = alt;
+                        moved_locked = true;
+                        break;
+                    }
+                }
+            }
+            if !moved_locked {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                chosen_backup = target_exe.with_extension(format!("exe.old.{}", ts));
+            }
+        }
+
+        if target_exe.exists() {
+            fs::rename(target_exe, &chosen_backup).map_err(|e| {
+                let _ = fs::remove_file(&staging_path);
+                format!("Failed to rotate running executable for self-update: {}", e)
+            })?;
+        }
+
+        if let Err(e) = fs::rename(&staging_path, target_exe) {
+            let _ = fs::rename(&chosen_backup, target_exe);
+            let _ = fs::remove_file(&staging_path);
+            return Err(format!("Failed to finalize updated executable: {}", e));
+        }
+
+        let _ = fs::remove_file(&chosen_backup);
+        Ok(())
     }
 
     /// Verifies that downloaded bytes represent a genuine Windows PE executable (`MZ` header and realistic size)
