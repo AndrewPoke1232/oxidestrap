@@ -1,0 +1,824 @@
+//! OxideStrap Windows-Only Hardware & Architecture Diagnostic Installer GUI
+//!
+//! Opens a dedicated Windows installer window that inspects the current machine's
+//! Operating System architecture (`x32` vs `x64` vs `ARM64`) and CPU compatibility
+//! (`SSE2`, `SSE4.1`, `SSE4.2`, `AVX`, `AVX2`, `FMA`, `BMI1`, `BMI2`), clearly displays
+//! which OxideStrap executable (`x64` vs `x32`) is the right one for the current device,
+//! and installs or extracts the right binary in one click.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use eframe::egui;
+
+use crate::config::Paths;
+use crate::installer::hardware_probe::{
+    HardwareDiagnosticReport, NativeOsArch, RecommendedBinary,
+};
+use crate::installer::Installer;
+use crate::ui::style;
+
+pub struct InstallerPayloads {
+    pub x64_bytes: &'static [u8],
+    pub x32_bytes: &'static [u8],
+}
+
+pub struct InstallerWizardApp {
+    report: HardwareDiagnosticReport,
+    selected_binary: RecommendedBinary,
+    payloads: InstallerPayloads,
+    scan_start: Instant,
+    status_message: Option<(String, bool)>,
+    installed_path: Option<PathBuf>,
+    extracted_path: Option<PathBuf>,
+    icon_tex: Option<egui::TextureHandle>,
+}
+
+impl InstallerWizardApp {
+    pub fn run(payloads: InstallerPayloads) -> Result<(), eframe::Error> {
+        let report = HardwareDiagnosticReport::gather();
+        let selected_binary = report.recommended_binary;
+
+        let win_w = 780.0;
+        let win_h = 680.0;
+        let (screen_w, screen_h) = unsafe {
+            let w = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
+            );
+            let h = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
+            );
+            (w as f32, h as f32)
+        };
+        let pos_x = ((screen_w - win_w) / 2.0).max(0.0);
+        let pos_y = ((screen_h - win_h) / 2.0).max(0.0);
+
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([win_w, win_h])
+                .with_min_inner_size([700.0, 580.0])
+                .with_position([pos_x, pos_y])
+                .with_icon(crate::assets::icon_data::get_icon_data())
+                .with_title("OxideStrap Windows Installer (v0.1.0 Early Testing) - OS (x32/x64) & CPU Compatibility Checker")
+                .with_active(true),
+            vsync: true,
+            ..Default::default()
+        };
+
+        eframe::run_native(
+            "OxideStrap Windows Installer",
+            options,
+            Box::new(move |cc| {
+                style::StyleManager::setup_fonts(&cc.egui_ctx);
+                style::StyleManager::apply_theme(&cc.egui_ctx);
+                Ok(Box::new(Self {
+                    report,
+                    selected_binary,
+                    payloads,
+                    scan_start: Instant::now(),
+                    status_message: None,
+                    installed_path: None,
+                    extracted_path: None,
+                    icon_tex: None,
+                }))
+            }),
+        )
+    }
+
+    fn resolve_payload_for(&self, bin: RecommendedBinary) -> Option<Vec<u8>> {
+        let embedded = match bin {
+            RecommendedBinary::X64 => self.payloads.x64_bytes,
+            RecommendedBinary::X32 => self.payloads.x32_bytes,
+        };
+        if !embedded.is_empty() {
+            return Some(embedded.to_vec());
+        }
+
+        // Fallback if launched via `OxideStrap.exe --installer` from a workspace/dist directory
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if let Some(dir) = cur_exe.parent() {
+                let candidates = [
+                    dir.join(bin.relative_dist_path()),
+                    dir.parent()
+                        .unwrap_or(dir)
+                        .join(bin.relative_dist_path()),
+                    dir.parent()
+                        .and_then(|p| p.parent())
+                        .unwrap_or(dir)
+                        .join(bin.relative_dist_path()),
+                ];
+                for c in &candidates {
+                    if c.is_file() {
+                        if let Ok(bytes) = std::fs::read(c) {
+                            if !bytes.is_empty() {
+                                return Some(bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            // If current exe matches requested architecture, use current_exe bytes
+            let cur_is_64 = cfg!(target_pointer_width = "64");
+            if (bin == RecommendedBinary::X64 && cur_is_64)
+                || (bin == RecommendedBinary::X32 && !cur_is_64)
+            {
+                if let Ok(bytes) = std::fs::read(&cur_exe) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn perform_install(&mut self, launch_after: bool) {
+        if self.selected_binary == RecommendedBinary::X64 && !self.report.x64_binary_compatible {
+            self.status_message = Some((
+                "Cannot install the 64-Bit (x64) executable on a 32-Bit (x32) Windows OS. Please select the Recommended 32-Bit (x32) executable.".to_string(),
+                true,
+            ));
+            return;
+        }
+
+        let payload = match self.resolve_payload_for(self.selected_binary) {
+            Some(bytes) => bytes,
+            None => {
+                self.status_message = Some((
+                    format!(
+                        "Could not locate embedded or local binary payload for {}.",
+                        self.selected_binary.label()
+                    ),
+                    true,
+                ));
+                return;
+            }
+        };
+
+        match Installer::install_payload_bytes(&payload) {
+            Ok(target_exe) => {
+                self.installed_path = Some(target_exe.clone());
+                let arch_tag = match self.selected_binary {
+                    RecommendedBinary::X64 => "x64 (64-Bit Native)",
+                    RecommendedBinary::X32 => "x32 (32-Bit Native)",
+                };
+                if launch_after {
+                    let _ = std::process::Command::new(&target_exe).arg("--menu").spawn();
+                    self.status_message = Some((
+                        format!(
+                            "Installed & launched OxideStrap [{}] at: {}",
+                            arch_tag,
+                            target_exe.display()
+                        ),
+                        false,
+                    ));
+                } else {
+                    self.status_message = Some((
+                        format!(
+                            "Successfully installed OxideStrap [{}] to: {}",
+                            arch_tag,
+                            target_exe.display()
+                        ),
+                        false,
+                    ));
+                }
+            }
+            Err(e) => {
+                self.status_message = Some((format!("Installation failed: {}", e), true));
+            }
+        }
+    }
+
+    fn perform_extract_next_to_installer(&mut self, bin: RecommendedBinary) {
+        let payload = match self.resolve_payload_for(bin) {
+            Some(bytes) => bytes,
+            None => {
+                self.status_message = Some((
+                    format!("No binary payload available to extract for {}.", bin.label()),
+                    true,
+                ));
+                return;
+            }
+        };
+
+        let out_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| Paths::oxidestrap_dir());
+
+        let out_file = out_dir.join(bin.standalone_filename());
+        match std::fs::write(&out_file, &payload) {
+            Ok(_) => {
+                self.extracted_path = Some(out_file.clone());
+                self.status_message = Some((
+                    format!(
+                        "Extracted standalone executable ({:.2} MB) to: {}",
+                        payload.len() as f64 / (1024.0 * 1024.0),
+                        out_file.display()
+                    ),
+                    false,
+                ));
+            }
+            Err(e) => {
+                self.status_message = Some((
+                    format!("Failed to extract {} to disk: {}", bin.standalone_filename(), e),
+                    true,
+                ));
+            }
+        }
+    }
+}
+
+impl eframe::App for InstallerWizardApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.icon_tex.is_none() {
+            let icon = crate::assets::icon_data::get_icon_data();
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            self.icon_tex = Some(ctx.load_texture(
+                "installer_header_icon",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+
+        let elapsed = self.scan_start.elapsed().as_secs_f32();
+        let scan_duration = 0.65_f32;
+        let scan_progress = (elapsed / scan_duration).clamp(0.0, 1.0);
+        if scan_progress < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(13, 16, 23))
+                    .inner_margin(egui::Margin::symmetric(18.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                // Top Header Banner
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(19, 24, 35))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 58, 82)))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(ref tex) = self.icon_tex {
+                                ui.add(
+                                    egui::Image::new(tex)
+                                        .fit_to_exact_size(egui::vec2(38.0, 38.0))
+                                        .rounding(6.0),
+                                );
+                                ui.add_space(6.0);
+                            }
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("OXIDESTRAP WINDOWS INSTALLER")
+                                            .size(17.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(240, 246, 255)),
+                                    );
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(0, 210, 255),
+                                        egui::RichText::new("[EARLY TESTING v0.1.0 | WINDOWS x32 / x64 PROBE]")
+                                            .size(11.0)
+                                            .strong(),
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Automatically detects whether your Windows OS is x32 (32-bit) or x64 (64-bit), verifies CPU instruction set compatibility, and selects the right OxideStrap executable.",
+                                    )
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(165, 178, 200)),
+                                );
+                            });
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .button("Re-Scan PC")
+                                    .on_hover_text("Re-run hardware and OS architecture detection on this computer")
+                                    .clicked()
+                                {
+                                    self.report = HardwareDiagnosticReport::gather();
+                                    self.selected_binary = self.report.recommended_binary;
+                                    self.scan_start = Instant::now();
+                                }
+                            });
+                        });
+                    });
+
+                ui.add_space(8.0);
+
+                // Scan Progress Bar
+                let scan_status_text = if scan_progress < 0.35 {
+                    "Scanning Windows Kernel & Native OS Architecture (x32 vs x64)..."
+                } else if scan_progress < 0.75 {
+                    "Probing Processor Model, Logical Cores & SIMD Instruction Sets (SSE2 / AVX2)..."
+                } else if scan_progress < 1.0 {
+                    "Matching Hardware Profile Against OxideStrap x64 & x32 Executables..."
+                } else {
+                    "[DIAGNOSTIC COMPLETE] System Architecture & CPU Compatibility Verified"
+                };
+
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(17, 21, 30))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 48, 68)))
+                    .rounding(egui::Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let dot_color = if scan_progress < 1.0 {
+                                egui::Color32::from_rgb(0, 210, 255)
+                            } else {
+                                egui::Color32::from_rgb(75, 235, 140)
+                            };
+                            ui.colored_label(dot_color, egui::RichText::new(scan_status_text).size(11.5).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{:.0}%", scan_progress * 100.0))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(egui::Color32::from_rgb(150, 175, 210)),
+                                );
+                            });
+                        });
+                    });
+
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        // =========================================================================
+                        // SECTION 1: HARDWARE & OS ARCHITECTURE DETECTION REPORT
+                        // =========================================================================
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(18, 22, 32))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 54, 76)))
+                            .rounding(egui::Rounding::same(7.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("1. DETECTED SYSTEM & CPU COMPATIBILITY REPORT")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(0, 210, 255)),
+                                );
+                                ui.add_space(6.0);
+
+                                egui::Grid::new("installer_hw_report_grid")
+                                    .num_columns(2)
+                                    .spacing([18.0, 6.0])
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        // Row 1: Windows OS Edition
+                                        ui.label(
+                                            egui::RichText::new("Windows Operating System:")
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(165, 175, 195)),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(&self.report.os_product_name)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(egui::Color32::WHITE),
+                                            );
+                                            if self.report.os_info.is_roblox_supported() {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(80, 230, 135),
+                                                    egui::RichText::new("[Supported Windows 10/11]").size(11.0).strong(),
+                                                );
+                                            } else {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(255, 185, 60),
+                                                    egui::RichText::new("[Legacy Windows 7/8 Advisory]").size(11.0).strong(),
+                                                );
+                                            }
+                                        });
+                                        ui.end_row();
+
+                                        // Row 2: OS Architecture (x32 vs x64)
+                                        ui.label(
+                                            egui::RichText::new("Detected OS Architecture:")
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(165, 175, 195)),
+                                        );
+                                        let arch_color = match self.report.native_os_arch {
+                                            NativeOsArch::X64 => egui::Color32::from_rgb(0, 225, 255),
+                                            NativeOsArch::X32 => egui::Color32::from_rgb(255, 200, 75),
+                                            NativeOsArch::Arm64 => egui::Color32::from_rgb(190, 145, 255),
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.colored_label(
+                                                arch_color,
+                                                egui::RichText::new(self.report.native_os_arch.display_title())
+                                                    .size(12.5)
+                                                    .strong(),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "(Installer Process: {})",
+                                                    self.report.installer_process_arch
+                                                ))
+                                                .size(10.5)
+                                                .color(egui::Color32::from_rgb(135, 145, 165)),
+                                            );
+                                        });
+                                        ui.end_row();
+
+                                        // Row 3: Processor Model
+                                        ui.label(
+                                            egui::RichText::new("Processor (CPU) Model:")
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(165, 175, 195)),
+                                        );
+                                        let clock_suffix = self
+                                            .report
+                                            .cpu_base_mhz
+                                            .map(|mhz| format!(" @ {} MHz", mhz))
+                                            .unwrap_or_default();
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}{} ({} Logical Cores, {})",
+                                                self.report.cpu_brand,
+                                                clock_suffix,
+                                                self.report.cpu_logical_cores,
+                                                self.report.cpu_vendor
+                                            ))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(230, 238, 250)),
+                                        );
+                                        ui.end_row();
+
+                                        // Row 4: Instruction Sets
+                                        ui.label(
+                                            egui::RichText::new("CPU Instruction Sets:")
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(165, 175, 195)),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            let flags = [
+                                                ("SSE2", self.report.cpu_features.sse2),
+                                                ("SSE4.1", self.report.cpu_features.sse41),
+                                                ("SSE4.2", self.report.cpu_features.sse42),
+                                                ("AVX", self.report.cpu_features.avx),
+                                                ("AVX2", self.report.cpu_features.avx2),
+                                                ("FMA", self.report.cpu_features.fma),
+                                                ("BMI1", self.report.cpu_features.bmi1),
+                                                ("BMI2", self.report.cpu_features.bmi2),
+                                            ];
+                                            for (name, supported) in flags {
+                                                let (fg, bg) = if supported {
+                                                    (
+                                                        egui::Color32::from_rgb(95, 245, 155),
+                                                        egui::Color32::from_rgb(20, 52, 36),
+                                                    )
+                                                } else {
+                                                    (
+                                                        egui::Color32::from_rgb(120, 130, 148),
+                                                        egui::Color32::from_rgb(25, 29, 38),
+                                                    )
+                                                };
+                                                egui::Frame::none()
+                                                    .fill(bg)
+                                                    .rounding(egui::Rounding::same(3.0))
+                                                    .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{}: {}",
+                                                                name,
+                                                                if supported { "YES" } else { "NO" }
+                                                            ))
+                                                            .size(10.0)
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(fg),
+                                                        );
+                                                    });
+                                            }
+                                        });
+                                        ui.end_row();
+
+                                        // Row 5: CPU Compatibility Status
+                                        ui.label(
+                                            egui::RichText::new("CPU Compatibility Status:")
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(165, 175, 195)),
+                                        );
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(85, 240, 145),
+                                            egui::RichText::new(self.report.cpu_compat_tier.badge_text())
+                                                .size(11.5)
+                                                .strong(),
+                                        );
+                                        ui.end_row();
+                                    });
+                            });
+
+                        ui.add_space(10.0);
+
+                        // =========================================================================
+                        // SECTION 2: THE RIGHT EXECUTABLE FOR THIS DEVICE (VERDICT BANNER)
+                        // =========================================================================
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(15, 38, 32))
+                            .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(65, 225, 145)))
+                            .rounding(egui::Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 11.0))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("RIGHT EXECUTABLE FOR THIS DEVICE:")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(165, 245, 200)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(self.report.recommended_binary.label())
+                                            .size(14.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(95, 255, 165)),
+                                    );
+                                });
+                                ui.add_space(3.0);
+                                ui.label(
+                                    egui::RichText::new(&self.report.recommendation_reason)
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(215, 232, 225)),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Distribution Path: {}   |   Standalone File: {}",
+                                            self.report.recommended_binary.relative_dist_path(),
+                                            self.report.recommended_binary.standalone_filename()
+                                        ))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(egui::Color32::from_rgb(130, 225, 255)),
+                                    );
+                                });
+                            });
+
+                        ui.add_space(10.0);
+
+                        // =========================================================================
+                        // SECTION 3: EXECUTABLE COMPARISON & SELECTION (x64 vs x32)
+                        // =========================================================================
+                        ui.label(
+                            egui::RichText::new("2. SELECT OR EXTRACT EXECUTABLE BUILD (x64 vs x32)")
+                                .size(12.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(0, 210, 255)),
+                        );
+                        ui.add_space(5.0);
+
+                        for candidate in [RecommendedBinary::X64, RecommendedBinary::X32] {
+                            let is_recommended = self.report.recommended_binary == candidate;
+                            let is_selected = self.selected_binary == candidate;
+                            let is_compatible = match candidate {
+                                RecommendedBinary::X64 => self.report.x64_binary_compatible,
+                                RecommendedBinary::X32 => self.report.x32_binary_compatible,
+                            };
+                            let payload_len = match candidate {
+                                RecommendedBinary::X64 => self.payloads.x64_bytes.len(),
+                                RecommendedBinary::X32 => self.payloads.x32_bytes.len(),
+                            };
+
+                            let card_bg = if is_selected {
+                                egui::Color32::from_rgb(20, 32, 48)
+                            } else {
+                                egui::Color32::from_rgb(17, 20, 29)
+                            };
+                            let card_border = if is_selected {
+                                egui::Color32::from_rgb(0, 205, 255)
+                            } else if is_recommended {
+                                egui::Color32::from_rgb(60, 175, 115)
+                            } else {
+                                egui::Color32::from_rgb(42, 50, 68)
+                            };
+
+                            egui::Frame::none()
+                                .fill(card_bg)
+                                .stroke(egui::Stroke::new(
+                                    if is_selected { 1.5_f32 } else { 1.0_f32 },
+                                    card_border,
+                                ))
+                                .rounding(egui::Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let mut radio_sel = is_selected;
+                                        if ui
+                                            .add_enabled(
+                                                is_compatible,
+                                                egui::Checkbox::new(&mut radio_sel, ""),
+                                            )
+                                            .clicked()
+                                            && is_compatible
+                                        {
+                                            self.selected_binary = candidate;
+                                        }
+
+                                        ui.label(
+                                            egui::RichText::new(candidate.label())
+                                                .size(12.5)
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        );
+
+                                        if is_recommended {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(80, 245, 145),
+                                                egui::RichText::new("[RECOMMENDED FOR THIS PC]")
+                                                    .size(11.0)
+                                                    .strong(),
+                                            );
+                                        } else if is_compatible {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(0, 205, 255),
+                                                egui::RichText::new("[COMPATIBLE VIA WOW64 SUBSYSTEM]")
+                                                    .size(11.0)
+                                                    .strong(),
+                                            );
+                                        } else {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(255, 95, 95),
+                                                egui::RichText::new("[INCOMPATIBLE WITH 32-BIT OS]")
+                                                    .size(11.0)
+                                                    .strong(),
+                                            );
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(format!(
+                                                        "Extract {} Here",
+                                                        candidate.standalone_filename()
+                                                    ))
+                                                    .on_hover_text(
+                                                        "Save this standalone executable right next to OxideStrap-Installer.exe",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.perform_extract_next_to_installer(candidate);
+                                                }
+
+                                                if is_compatible && !is_selected {
+                                                    if ui.small_button("Select Build").clicked() {
+                                                        self.selected_binary = candidate;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(2.0);
+                                    let size_text = if payload_len > 0 {
+                                        format!(
+                                            "Embedded in Installer ({:.2} MB)  |  Repo Path: {}",
+                                            payload_len as f64 / (1024.0 * 1024.0),
+                                            candidate.relative_dist_path()
+                                        )
+                                    } else {
+                                        format!("Repo Path: {}", candidate.relative_dist_path())
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(size_text)
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(egui::Color32::from_rgb(155, 170, 195)),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
+
+                        ui.add_space(6.0);
+
+                        // =========================================================================
+                        // SECTION 4: INSTALL & LAUNCH ACTIONS
+                        // =========================================================================
+                        let target_install_path = Installer::get_target_exe_path();
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(19, 24, 35))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 60, 86)))
+                            .rounding(egui::Rounding::same(7.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Target Install Destination: {}",
+                                        target_install_path.display()
+                                    ))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(175, 190, 215)),
+                                );
+                                ui.add_space(8.0);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    let sel_tag = match self.selected_binary {
+                                        RecommendedBinary::X64 => "x64 - 64-Bit Native",
+                                        RecommendedBinary::X32 => "x32 - 32-Bit Native",
+                                    };
+                                    let primary_btn = egui::Button::new(
+                                        egui::RichText::new(format!(
+                                            "[>] Install & Launch OxideStrap ({})",
+                                            sel_tag
+                                        ))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(egui::Color32::BLACK),
+                                    )
+                                    .fill(egui::Color32::from_rgb(75, 235, 145))
+                                    .min_size(egui::vec2(290.0, 34.0));
+
+                                    if ui
+                                        .add(primary_btn)
+                                        .on_hover_text(
+                                            "Install the selected OxideStrap executable to %LocalAppData%\\OxideStrap, register Roblox protocols, create shortcuts, and open OxideStrap",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.perform_install(true);
+                                    }
+
+                                    let install_only_btn = egui::Button::new(
+                                        egui::RichText::new(format!("Install Only ({})", sel_tag))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(225, 235, 250)),
+                                    )
+                                    .fill(egui::Color32::from_rgb(35, 50, 76))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgb(75, 130, 210),
+                                    ))
+                                    .min_size(egui::vec2(170.0, 34.0));
+
+                                    if ui
+                                        .add(install_only_btn)
+                                        .on_hover_text(
+                                            "Install the selected executable and register protocols without launching the main window yet",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.perform_install(false);
+                                    }
+
+                                    if ui
+                                        .add_sized(
+                                            [145.0, 34.0],
+                                            egui::Button::new("Open Install Folder"),
+                                        )
+                                        .on_hover_text("Open %LocalAppData%\\OxideStrap in Windows File Explorer")
+                                        .clicked()
+                                    {
+                                        let dir = Paths::oxidestrap_dir();
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        let _ = open::that(dir);
+                                    }
+                                });
+
+                                if let Some((ref msg, is_err)) = self.status_message {
+                                    ui.add_space(8.0);
+                                    let (bg, border, fg) = if is_err {
+                                        (
+                                            egui::Color32::from_rgb(48, 20, 24),
+                                            egui::Color32::from_rgb(235, 80, 80),
+                                            egui::Color32::from_rgb(255, 165, 165),
+                                        )
+                                    } else {
+                                        (
+                                            egui::Color32::from_rgb(16, 42, 30),
+                                            egui::Color32::from_rgb(70, 225, 135),
+                                            egui::Color32::from_rgb(140, 255, 185),
+                                        )
+                                    };
+                                    egui::Frame::none()
+                                        .fill(bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, border))
+                                        .rounding(egui::Rounding::same(5.0))
+                                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.colored_label(
+                                                fg,
+                                                egui::RichText::new(msg).size(11.5).strong(),
+                                            );
+                                        });
+                                }
+                            });
+                    });
+            });
+    }
+}

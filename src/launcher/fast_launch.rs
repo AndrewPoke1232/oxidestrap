@@ -1,0 +1,490 @@
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::{AppConfig, AppState};
+use crate::fastflags::manager::FastFlagManager;
+use crate::launcher::protocol::LaunchParams;
+use crate::launcher::updater::RobloxUpdater;
+use crate::mods::asset_manager::AssetModManager;
+
+pub struct FastLaunchEngine;
+
+#[allow(dead_code)]
+pub struct LaunchResult {
+    pub success: bool,
+    pub version_hash: String,
+    pub message: String,
+    pub child_pid: Option<u32>,
+}
+
+impl FastLaunchEngine {
+    /// Ultra-fast sub-5ms optimistic launch.
+    /// Directly executes Roblox without opening splash window or running filesystem scans.
+    #[allow(dead_code)]
+    pub fn try_optimistic_launch(
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> Result<LaunchResult, String> {
+        // 1. Instant cached or pinned Player path resolution
+        let (version_name, version_path) = RobloxUpdater::resolve_player_version_for_launch(config)
+            .ok_or_else(|| "No cached or pinned local Roblox Player version found".to_string())?;
+
+        let player_exe = version_path.join("RobloxPlayerBeta.exe");
+        if !player_exe.is_file() {
+            return Err(format!("Roblox executable not found at {:?}", player_exe));
+        }
+
+        // 2. Pre-inject FastFlags, guarantee AppSettings.xml is present, configure crash handler, and set Multi-Instance lock
+        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        let _ = crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler);
+        let _ = FastFlagManager::apply_to_version(&version_path, config);
+        let _ = RobloxUpdater::ensure_app_settings_xml(&version_path);
+
+        // Apply asset mods (sound and font themes, or restore defaults) BEFORE spawning Roblox so they take effect on launch
+        let _ = AssetModManager::apply_mods(&version_path, config);
+
+        // Synchronize native XML FramerateCap & per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
+        // so swapchain initialization and engine startup observe the exact target FPS without any race condition
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+        if let Some(profile) = config
+            .active_network_boost
+            .as_deref()
+            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+        {
+            let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile));
+        } else {
+            let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
+        }
+
+        // 3. Spawn process cleanly with standard priority to avoid anti-cheat flag triggers
+        let exec_args = params.to_exec_args();
+        let mut cmd = Command::new(&player_exe);
+        cmd.args(&exec_args);
+        cmd.current_dir(&version_path);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn Roblox process: {}", e))?;
+
+        crate::launcher::process::invalidate_process_cache();
+
+        let pid = child.id();
+        if config.high_priority_process {
+            crate::launcher::process::set_process_above_normal_priority(pid);
+        }
+        if config.high_res_timer_enabled {
+            crate::launcher::process::enable_high_resolution_timer();
+        }
+        let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
+
+        // 4. Detached background worker for non-latency-critical background synchronization
+        let config_clone = config.clone();
+        let version_path_clone = version_path.clone();
+        let version_name_clone = version_name.clone();
+        let place_id_opt = params.place_id;
+        let job_id_opt = params.job_id.clone();
+
+        thread::spawn(move || {
+            // Update app state
+            let mut state = AppState::load();
+            if let Some(pid) = place_id_opt {
+                state.last_place_id = Some(pid);
+            }
+            if let Some(ref jid) = job_id_opt {
+                state.last_job_id = Some(jid.clone());
+            }
+            state.cached_version_dir = Some(version_path_clone);
+            state.cached_version_guid = Some(version_name_clone.clone());
+            state.last_server_ip = None;
+            state.last_server_location = None;
+            state.last_server_ping = None;
+            state.server_status = crate::config::ServerStatus::Connecting;
+            crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
+            let _ = state.save();
+
+            // Background update verifier
+            if config_clone.fast_launch_cache_enabled {
+                Self::background_version_verifier(version_name_clone, &config_clone);
+            }
+        });
+
+        Ok(LaunchResult {
+            success: true,
+            version_hash: version_name,
+            message: "Roblox launched successfully with pre-cached configurations.".to_string(),
+            child_pid: Some(pid),
+        })
+    }
+
+    /// Launches Roblox with progress reporting for splash screen or fallback pipeline.
+    pub fn launch(
+        params: &LaunchParams,
+        config: &AppConfig,
+        mut progress_cb: impl FnMut(f32, &str),
+    ) -> Result<LaunchResult, String> {
+        let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
+        if active_sessions.is_empty() {
+            crate::launcher::server_tracker::ActiveServerState::set_connecting(None);
+            let mut state = AppState::load();
+            state.last_server_ip = None;
+            state.last_server_location = None;
+            state.last_server_ping = None;
+            state.server_status = crate::config::ServerStatus::Connecting;
+            let _ = state.save();
+        }
+
+        // 1. Locate local installation (respecting pinned older Player version if configured)
+        let local_version = RobloxUpdater::resolve_player_version_for_launch(config);
+
+        let (version_name, version_path) = match local_version {
+            Some((name, path)) => (name, path),
+            None => {
+                if let Some(ref pinned_guid) = config.pinned_player_version {
+                    let pinned_trimmed = pinned_guid.trim().to_string();
+                    if !pinned_trimmed.is_empty() {
+                        progress_cb(
+                            0.1,
+                            &format!("Downloading pinned Roblox Player build ({})...", pinned_trimmed),
+                        );
+                        let target_dir = RobloxUpdater::download_and_install(&pinned_trimmed, |p, msg| {
+                            progress_cb(p, msg);
+                        })?;
+                        (pinned_trimmed, target_dir)
+                    } else {
+                        progress_cb(0.1, "No local Roblox found. Fetching latest build...");
+                        let remote = RobloxUpdater::fetch_latest_version()
+                            .map_err(|e| format!("Failed to fetch Roblox version: {}", e))?;
+                        let target_dir = RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
+                            progress_cb(p, msg);
+                        })?;
+                        (remote.client_version_upload, target_dir)
+                    }
+                } else {
+                    // No local installation detected. Perform synchronous download
+                    progress_cb(0.1, "No local Roblox found. Fetching latest build...");
+                    let remote = RobloxUpdater::fetch_latest_version()
+                        .map_err(|e| format!("Failed to fetch Roblox version: {}", e))?;
+
+                    let target_dir = RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
+                        progress_cb(p, msg);
+                    })?;
+
+                    let mut state = AppState::load();
+                    state.cached_version_guid = Some(remote.client_version_upload.clone());
+                    state.cached_version_dir = Some(target_dir.clone());
+                    state.last_version_check = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let _ = state.save();
+
+                    (remote.client_version_upload, target_dir)
+                }
+            }
+        };
+
+        let player_exe = version_path.join("RobloxPlayerBeta.exe");
+        if !player_exe.is_file() {
+            return Err(format!("Roblox executable not found at {:?}", player_exe));
+        }
+
+        progress_cb(0.85, "Pre-injecting FastFlags & Settings...");
+
+        // 2. Pre-inject FastFlags (ClientAppSettings.json), guarantee AppSettings.xml, configure crash handler, and set Multi-Instance lock
+        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        let _ = crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler);
+        if let Err(e) = FastFlagManager::apply_to_version(&version_path, config) {
+            eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
+        }
+        let _ = RobloxUpdater::ensure_app_settings_xml(&version_path);
+
+        // 3. Mirror asset mods and apply sound/font themes unconditionally
+        if let Err(e) = AssetModManager::apply_mods(&version_path, config) {
+            eprintln!("[OxideStrap] Warning: Failed to apply mods: {}", e);
+        }
+
+        // Synchronize native XML FramerateCap & per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+        if let Some(profile) = config
+            .active_network_boost
+            .as_deref()
+            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+        {
+            let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile));
+        } else {
+            let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
+        }
+
+        progress_cb(0.95, "Spawning Roblox process...");
+
+        // 4. Instant Process Spawn with standard process flags to prevent anti-cheat triggers
+        let exec_args = params.to_exec_args();
+        let mut cmd = Command::new(&player_exe);
+        cmd.args(&exec_args);
+        cmd.current_dir(&version_path);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn Roblox process: {}", e))?;
+
+        crate::launcher::process::invalidate_process_cache();
+        let pid = child.id();
+        if config.high_priority_process {
+            crate::launcher::process::set_process_above_normal_priority(pid);
+        }
+        if config.high_res_timer_enabled {
+            crate::launcher::process::enable_high_resolution_timer();
+        }
+        let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
+        crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
+        progress_cb(1.0, "Roblox launched successfully!");
+
+        // 5. Update state and spawn background verifier asynchronously
+        let config_clone = config.clone();
+        let version_path_clone = version_path.clone();
+        let version_name_clone = version_name.clone();
+        let place_id_opt = params.place_id;
+        let job_id_opt = params.job_id.clone();
+
+        thread::spawn(move || {
+            let mut s = AppState::load();
+            if let Some(pid) = place_id_opt {
+                s.last_place_id = Some(pid);
+            }
+            if let Some(ref jid) = job_id_opt {
+                s.last_job_id = Some(jid.clone());
+            }
+            s.cached_version_dir = Some(version_path_clone);
+            s.cached_version_guid = Some(version_name_clone.clone());
+            let _ = s.save();
+
+            if config_clone.fast_launch_cache_enabled {
+                Self::background_version_verifier(version_name_clone, &config_clone);
+            }
+        });
+
+        Ok(LaunchResult {
+            success: true,
+            version_hash: version_name,
+            message: "Roblox started instantly.".to_string(),
+            child_pid: Some(pid),
+        })
+    }
+
+    /// Background thread to verify version without delaying the player's launch
+    pub fn background_version_verifier(current_version: String, config: &AppConfig) {
+        // Do not overwrite cached_version_guid if the user has explicitly pinned an older Roblox Player version
+        if config
+            .pinned_player_version
+            .as_ref()
+            .map_or(false, |v| !v.trim().is_empty())
+        {
+            return;
+        }
+        if let Ok(remote) = RobloxUpdater::fetch_latest_version() {
+            if remote.client_version_upload != current_version {
+                println!(
+                    "[OxideStrap Background] Newer version available: {} (currently running: {})",
+                    remote.client_version_upload, current_version
+                );
+                let mut state = AppState::load();
+                state.cached_version_guid = Some(remote.client_version_upload.clone());
+                state.last_version_check = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+
+                if config.auto_alert_roblox_update
+                    && state.last_notified_roblox_version.as_deref() != Some(&remote.client_version_upload)
+                {
+                    state.last_notified_roblox_version = Some(remote.client_version_upload.clone());
+                    let title = "Roblox Update Available";
+                    let msg = format!(
+                        "A new Roblox client update ({}) has been released! Open OxideStrap to update.",
+                        remote.client_version_upload
+                    );
+                    crate::launcher::notification::OsNotifier::send_notification(title, &msg);
+                }
+
+                let _ = state.save();
+            }
+        }
+    }
+
+    /// Builds the execution argument list for launching Roblox Studio
+    #[allow(dead_code)]
+    pub fn build_studio_args(place_path: Option<&Path>) -> Vec<std::ffi::OsString> {
+        let mut args = Vec::new();
+        if let Some(place) = place_path {
+            args.push(std::ffi::OsString::from("-task"));
+            args.push(std::ffi::OsString::from("EditFile"));
+            args.push(std::ffi::OsString::from("-localPlaceFile"));
+            args.push(place.as_os_str().to_os_string());
+        }
+        args
+    }
+
+    /// Launches Roblox Studio with pre-injected FastFlags and optional local place file (.rbxl / .rbxlx)
+    #[allow(dead_code)]
+    pub fn launch_studio(
+        place_path: Option<&Path>,
+        config: &AppConfig,
+    ) -> Result<LaunchResult, String> {
+        let studio = RobloxUpdater::find_local_studio()
+            .ok_or_else(|| "Roblox Studio installation not found on this system".to_string())?;
+
+        if !studio.exe_path.is_file() {
+            return Err(format!("Roblox Studio executable not found at {:?}", studio.exe_path));
+        }
+
+        // 1. Pre-inject FastFlags to Studio's ClientAppSettings.json
+        if let Err(e) = FastFlagManager::apply_to_studio_version(&studio.version_dir, config) {
+            eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
+        }
+
+        // 2. Guarantee AppSettings.xml, native XML FramerateCap, and GPU VSync overrides are synchronized BEFORE spawn
+        let _ = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+        let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
+
+        // 3. Build Studio launch command
+        let args = Self::build_studio_args(place_path);
+        let mut cmd = Command::new(&studio.exe_path);
+        cmd.args(&args);
+        cmd.current_dir(&studio.version_dir);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn Roblox Studio: {}", e))?;
+
+        crate::launcher::process::invalidate_process_cache();
+        let pid = child.id();
+
+        if config.high_priority_process {
+            crate::launcher::process::set_process_above_normal_priority(pid);
+        }
+        if config.high_res_timer_enabled {
+            crate::launcher::process::enable_high_resolution_timer();
+        }
+
+        // 4. Update cached state asynchronously
+        let version_dir_clone = studio.version_dir.clone();
+        let exe_path_clone = studio.exe_path.clone();
+        let version_name_clone = studio.version_name.clone();
+        thread::spawn(move || {
+            let mut state = AppState::load();
+            state.cached_studio_dir = Some(version_dir_clone);
+            state.cached_studio_exe = Some(exe_path_clone);
+            state.cached_studio_version = Some(version_name_clone);
+            let _ = state.save();
+        });
+
+        Ok(LaunchResult {
+            success: true,
+            version_hash: studio.version_name,
+            message: "Roblox Studio launched successfully with pre-configured FastFlags.".to_string(),
+            child_pid: Some(pid),
+        })
+    }
+}
+
+#[allow(dead_code)]
+pub struct StudioLaunchEngine;
+
+impl StudioLaunchEngine {
+    #[allow(dead_code)]
+    pub fn launch(
+        place_path: Option<&Path>,
+        config: &AppConfig,
+    ) -> Result<LaunchResult, String> {
+        FastLaunchEngine::launch_studio(place_path, config)
+    }
+
+    #[allow(dead_code)]
+    pub fn build_args(place_path: Option<&Path>) -> Vec<std::ffi::OsString> {
+        FastLaunchEngine::build_studio_args(place_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_build_studio_args_empty_and_with_place() {
+        // Without place file -> empty args (opens start page)
+        let empty_args = FastLaunchEngine::build_studio_args(None);
+        assert!(empty_args.is_empty());
+
+        // With place file -> -task EditFile -localPlaceFile <path>
+        let place = Path::new(r"C:\Projects\Roblox\Game.rbxl");
+        let args = FastLaunchEngine::build_studio_args(Some(place));
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0], "-task");
+        assert_eq!(args[1], "EditFile");
+        assert_eq!(args[2], "-localPlaceFile");
+        assert_eq!(args[3], place.as_os_str());
+
+        // Via StudioLaunchEngine
+        let alias_args = StudioLaunchEngine::build_args(Some(place));
+        assert_eq!(alias_args, args);
+    }
+
+    #[test]
+    fn test_studio_launch_mock_execution() {
+        let temp_dir = std::env::temp_dir().join(format!("test_studio_launch_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+
+        // Copy a harmless Windows system binary that exits immediately to act as RobloxStudioBeta.exe
+        let studio_fake_exe = temp_dir.join("RobloxStudioBeta.exe");
+        let sys_exe = Path::new(r"C:\Windows\System32\where.exe");
+        if sys_exe.is_file() {
+            fs::copy(sys_exe, &studio_fake_exe).expect("Must copy test binary");
+        } else {
+            let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+            fs::copy(cmd_exe, &studio_fake_exe).expect("Must copy test binary");
+        }
+
+        crate::config::Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
+
+        let mut config = AppConfig::default();
+        config.target_fps = 165;
+        config.custom_flags.insert("FFlagStudioIntegrationTest".to_string(), serde_json::json!("Active"));
+
+        let result = FastLaunchEngine::launch_studio(None, &config)
+            .expect("Studio launch must succeed with valid binary");
+
+        assert!(result.success);
+        assert!(result.child_pid.is_some());
+        assert!(result.child_pid.unwrap() > 0);
+
+        // FastFlags must be injected into Studio's ClientAppSettings.json
+        let settings_file = temp_dir.join("ClientSettings").join("ClientAppSettings.json");
+        assert!(settings_file.is_file(), "ClientAppSettings.json must be injected");
+        let content = fs::read_to_string(&settings_file).unwrap();
+        assert!(content.contains("\"DFIntTaskSchedulerTargetFps\": 165"));
+
+        // AppSettings.xml must be generated
+        assert!(temp_dir.join("AppSettings.xml").is_file(), "AppSettings.xml must exist");
+
+        // Verify StudioLaunchEngine alias works
+        let alias_res = StudioLaunchEngine::launch(None, &config)
+            .expect("StudioLaunchEngine alias must succeed");
+        assert!(alias_res.success);
+
+        crate::config::Paths::set_test_roblox_studio_dir(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}

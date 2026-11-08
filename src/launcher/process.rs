@@ -1,0 +1,917 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    RECT,
+};
+use windows_sys::Win32::Security::{
+    InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+    TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, OpenProcess, ReleaseMutex,
+    TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn K32EnumProcesses(lpidProcess: *mut u32, cb: u32, lpcbNeeded: *mut u32) -> i32;
+    fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: u32,
+        lpExeName: *mut u16,
+        lpdwSize: *mut u32,
+    ) -> i32;
+}
+
+/// Fallback process enumeration via `K32EnumProcesses` and `QueryFullProcessImageNameW`.
+/// Used when `CreateToolhelp32Snapshot` fails with `INVALID_HANDLE_VALUE` or `ERROR_ACCESS_DENIED`
+/// due to restricted OS tokens, sandboxes, or stripped Windows services.
+fn find_pids_by_exe_k32_fallback(target_exe: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    unsafe {
+        let mut pid_buffer = [0u32; 2048];
+        let mut bytes_returned = 0u32;
+        let cb = (pid_buffer.len() * std::mem::size_of::<u32>()) as u32;
+
+        if K32EnumProcesses(pid_buffer.as_mut_ptr(), cb, &mut bytes_returned) != 0 {
+            let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+            for &pid in &pid_buffer[..count] {
+                // Skip idle process and System process
+                if pid == 0 || pid == 4 {
+                    continue;
+                }
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    let mut name_buf = [0u16; 512];
+                    let mut size = name_buf.len() as u32;
+                    if QueryFullProcessImageNameW(handle, 0, name_buf.as_mut_ptr(), &mut size) != 0
+                        && size > 0
+                    {
+                        let path = String::from_utf16_lossy(&name_buf[..size as usize]);
+                        let exe_name = path.rsplit('\\').next().unwrap_or(&path);
+                        if exe_name.eq_ignore_ascii_case(target_exe) {
+                            pids.push(pid);
+                        }
+                    }
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+    pids
+}
+
+/// Queries running processes for all instances matching the given executable filename (case-insensitive).
+/// Dual-pipeline resilient: attempts `CreateToolhelp32Snapshot` first, then seamlessly falls back
+/// to `K32EnumProcesses` if restricted tokens or security policies deny snapshot creation.
+pub fn find_pids_by_exe(target_exe: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if name.eq_ignore_ascii_case(target_exe) {
+                        pids.push(entry.th32ProcessID);
+                    }
+
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+
+            CloseHandle(snapshot);
+            return pids;
+        }
+    }
+
+    // Fallback if ToolHelp32 snapshot failed due to restricted token or stripped service
+    find_pids_by_exe_k32_fallback(target_exe)
+}
+
+/// Fallback process enumeration via K32EnumProcesses for RobloxPlayerBeta.exe.
+#[allow(dead_code)]
+pub fn find_roblox_pids_k32_fallback() -> Vec<u32> {
+    find_pids_by_exe_k32_fallback("robloxplayerbeta.exe")
+}
+
+static TEST_SAFETY_GUARD: AtomicBool = AtomicBool::new(false);
+static MOCK_ROBLOX_PIDS: RwLock<Option<Vec<u32>>> = RwLock::new(None);
+
+/// Enables or disables the test safety guard.
+/// When active, termination routines are blocked from invoking Win32 TerminateProcess on live external Roblox processes.
+#[allow(dead_code)]
+pub fn set_test_safety_guard(active: bool) {
+    TEST_SAFETY_GUARD.store(active, Ordering::SeqCst);
+}
+
+/// Sets mock Roblox PIDs for safe unit and integration testing.
+#[allow(dead_code)]
+pub fn set_mock_roblox_pids(pids: Option<Vec<u32>>) {
+    if let Ok(mut guard) = MOCK_ROBLOX_PIDS.write() {
+        *guard = pids;
+    }
+}
+
+static TEST_GUARD_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Acquires a process test lock to serialize tests that manipulate global test safety flags.
+#[allow(dead_code)]
+pub fn acquire_process_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_GUARD_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Queries running processes for all instances of `RobloxPlayerBeta.exe` (case-insensitive).
+pub fn find_roblox_pids() -> Vec<u32> {
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        if let Ok(guard) = MOCK_ROBLOX_PIDS.read() {
+            if let Some(ref pids) = *guard {
+                return pids.clone();
+            }
+        }
+        return Vec::new();
+    }
+    find_pids_by_exe("robloxplayerbeta.exe")
+}
+
+/// Queries running processes for all instances of `RobloxCrashHandler.exe` (case-insensitive).
+pub fn find_roblox_crash_handler_pids() -> Vec<u32> {
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        if let Ok(guard) = MOCK_ROBLOX_PIDS.read() {
+            if let Some(ref pids) = *guard {
+                return pids.clone();
+            }
+        }
+        return Vec::new();
+    }
+    find_pids_by_exe("robloxcrashhandler.exe")
+}
+
+/// Queries running processes for all instances of `RobloxStudioBeta.exe` (case-insensitive).
+pub fn find_roblox_studio_pids() -> Vec<u32> {
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return Vec::new();
+    }
+    find_pids_by_exe("robloxstudiobeta.exe")
+}
+
+/// Returns whether RobloxPlayerBeta.exe is running immediately without cache.
+#[allow(dead_code)]
+pub fn is_roblox_running_uncached() -> bool {
+    !find_roblox_pids().is_empty()
+}
+
+pub struct SafeHandle(pub HANDLE);
+unsafe impl Send for SafeHandle {}
+unsafe impl Sync for SafeHandle {}
+
+impl Drop for SafeHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+
+static PROCESS_CACHE: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
+static STUDIO_PROCESS_CACHE: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
+static MULTI_INSTANCE_HANDLES: Mutex<Vec<SafeHandle>> = Mutex::new(Vec::new());
+
+/// Returns cached running Roblox PIDs, refreshing at most once per 1500-2000ms.
+/// Fast-path uses OpenProcess/GetExitCodeProcess on cached PIDs to eliminate expensive ToolHelp32 kernel snapshots when processes are alive.
+pub fn get_cached_roblox_pids() -> Vec<u32> {
+    if let Ok(mut guard) = PROCESS_CACHE.lock() {
+        if let Some((last_check, ref pids)) = *guard {
+            let ttl = if pids.is_empty() {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_millis(2000)
+            };
+            if last_check.elapsed() < ttl {
+                // If we have cached PIDs, verify whether they are still alive via lightweight OpenProcess
+                let all_still_alive = !pids.is_empty()
+                    && pids
+                        .iter()
+                        .all(|&pid| crate::rpc::discord::DiscordRpc::is_process_running(pid));
+                if all_still_alive {
+                    return pids.clone();
+                }
+            }
+        }
+        let fresh = find_roblox_pids();
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
+    } else {
+        find_roblox_pids()
+    }
+}
+
+/// Returns cached running Roblox Studio PIDs, refreshing at most once per 1500-2000ms.
+pub fn get_cached_roblox_studio_pids() -> Vec<u32> {
+    if let Ok(mut guard) = STUDIO_PROCESS_CACHE.lock() {
+        if let Some((last_check, ref pids)) = *guard {
+            let ttl = if pids.is_empty() {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_millis(2000)
+            };
+            if last_check.elapsed() < ttl {
+                let all_still_alive = !pids.is_empty()
+                    && pids
+                        .iter()
+                        .all(|&pid| crate::rpc::discord::DiscordRpc::is_process_running(pid));
+                if all_still_alive {
+                    return pids.clone();
+                }
+            }
+        }
+        let fresh = find_roblox_studio_pids();
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
+    } else {
+        find_roblox_studio_pids()
+    }
+}
+
+/// Returns whether RobloxPlayerBeta.exe is running, cached to prevent excessive toolhelp snapshots.
+pub fn is_roblox_running() -> bool {
+    !get_cached_roblox_pids().is_empty()
+}
+
+/// Returns whether RobloxStudioBeta.exe is running, cached to prevent excessive toolhelp snapshots.
+pub fn is_roblox_studio_running() -> bool {
+    !get_cached_roblox_studio_pids().is_empty()
+}
+
+/// Invalidate process cache when we know process state might have changed.
+pub fn invalidate_process_cache() {
+    if let Ok(mut guard) = PROCESS_CACHE.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = STUDIO_PROCESS_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+/// Helper that configures a permissive SECURITY_ATTRIBUTES struct with a NULL DACL.
+/// Explicitly grants full access across all integrity levels, low-privilege tokens, and AppContainers.
+fn create_permissive_security_attributes() -> (SECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES) {
+    unsafe {
+        let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+        InitializeSecurityDescriptor(&mut sd as *mut _ as _, 1);
+        SetSecurityDescriptorDacl(&mut sd as *mut _ as _, 1, std::ptr::null_mut(), 0);
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: &mut sd as *mut _ as _,
+            bInheritHandle: 0,
+        };
+        (sd, sa)
+    }
+}
+
+/// Manages multi-instance synchronization objects (`ROBLOX_singletonMutex` and `ROBLOX_singletonEvent`).
+/// When enabled, holding these handles prevents newly spawned RobloxPlayerBeta instances
+/// from detecting an existing instance, enabling concurrent multi-account execution without closing.
+/// Defensively applies permissive NULL DACL security attributes to handle restricted OS tokens or privilege restrictions.
+pub fn set_multi_instance_enabled(enabled: bool) {
+    if let Ok(mut guard) = MULTI_INSTANCE_HANDLES.lock() {
+        if enabled {
+            if guard.is_empty() {
+                let mutex_name: Vec<u16> = "ROBLOX_singletonMutex\0".encode_utf16().collect();
+                let event_name: Vec<u16> = "ROBLOX_singletonEvent\0".encode_utf16().collect();
+
+                let (_sd, sa) = create_permissive_security_attributes();
+
+                unsafe {
+                    // 1. Create/acquire ROBLOX_singletonMutex
+                    let mut m_handle = CreateMutexW(&sa, 1, mutex_name.as_ptr());
+                    if m_handle.is_null() {
+                        // Fallback to default security or OpenMutexW
+                        m_handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
+                        if m_handle.is_null() {
+                            const SYNCHRONIZE: u32 = 0x00100000;
+                            m_handle = OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr());
+                        }
+                    }
+                    if !m_handle.is_null() && m_handle != INVALID_HANDLE_VALUE {
+                        guard.push(SafeHandle(m_handle));
+                    }
+
+                    // 2. Create/acquire ROBLOX_singletonEvent
+                    let mut e_handle = CreateEventW(&sa, 1, 1, event_name.as_ptr());
+                    if e_handle.is_null() {
+                        e_handle = CreateEventW(std::ptr::null(), 1, 1, event_name.as_ptr());
+                        if e_handle.is_null() {
+                            const SYNCHRONIZE: u32 = 0x00100000;
+                            e_handle = OpenEventW(SYNCHRONIZE, 0, event_name.as_ptr());
+                        }
+                    }
+                    if !e_handle.is_null() && e_handle != INVALID_HANDLE_VALUE {
+                        guard.push(SafeHandle(e_handle));
+                    }
+                }
+            }
+        } else {
+            // Release held mutexes if applicable before drop closes handles
+            for handle in guard.iter() {
+                unsafe {
+                    let _ = ReleaseMutex(handle.0);
+                }
+            }
+            guard.clear();
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn is_multi_instance_active() -> bool {
+    if let Ok(guard) = MULTI_INSTANCE_HANDLES.lock() {
+        !guard.is_empty()
+    } else {
+        false
+    }
+}
+
+/// Attempts to acquire a single-instance watcher lock for the specified Roblox PID.
+/// Returns Some(handle) if this process acquired the lock, or None if another watcher is already active.
+/// Applies permissive NULL DACL security attributes to handle restricted OS tokens safely.
+pub fn acquire_watcher_lock(pid: u32) -> Option<HANDLE> {
+    let name: Vec<u16> = format!("Local\\OxideStrap_Watcher_{}\0", pid)
+        .encode_utf16()
+        .collect();
+    let (_sd, sa) = create_permissive_security_attributes();
+    unsafe {
+        let mut handle = CreateMutexW(&sa, 1, name.as_ptr());
+        if handle.is_null() {
+            handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        }
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            return None;
+        }
+        Some(handle)
+    }
+}
+
+/// Checks whether an OxideStrap watcher is already running for the specified Roblox PID.
+pub fn is_watcher_running(pid: u32) -> bool {
+    const SYNCHRONIZE: u32 = 0x00100000;
+    let name: Vec<u16> = format!("Local\\OxideStrap_Watcher_{}\0", pid)
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let handle = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            CloseHandle(handle);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+static HIGH_RES_TIMER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Enables 1.0ms Windows timer precision (`timeBeginPeriod(1)`) while Roblox client is running.
+/// Ensures consistent frame pacing and eliminates micro-stutters.
+pub fn enable_high_resolution_timer() {
+    #[cfg(windows)]
+    {
+        let prev = HIGH_RES_TIMER_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if prev == 0 {
+            unsafe {
+                timeBeginPeriod(1);
+            }
+        }
+    }
+}
+
+/// Disables high resolution timer precision (`timeEndPeriod(1)`) when all Roblox instances terminate.
+pub fn disable_high_resolution_timer() {
+    #[cfg(windows)]
+    {
+        let _ = HIGH_RES_TIMER_COUNT.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |val| {
+                if val > 0 {
+                    Some(val - 1)
+                } else {
+                    Some(0)
+                }
+            },
+        ).map(|prev| {
+            if prev == 1 {
+                unsafe {
+                    timeEndPeriod(1);
+                }
+            }
+        });
+    }
+}
+
+/// Sets Roblox process CPU scheduling priority class to ABOVE_NORMAL_PRIORITY_CLASS (0x00008000),
+/// enables foreground input quantum boosts (`SetProcessPriorityBoost`), and disables Windows 10/11
+/// EcoQoS / timer-resolution power throttling (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`)
+/// so Intel/AMD Thread Director schedules Roblox RakNet, physics, and render threads on P-cores with 1.0ms timer precision.
+pub fn set_process_above_normal_priority(pid: u32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, SetPriorityClass, SetProcessPriorityBoost, ABOVE_NORMAL_PRIORITY_CLASS,
+            PROCESS_SET_INFORMATION,
+        };
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        type SetProcessInformationFn = unsafe extern "system" fn(
+            h_process: HANDLE,
+            process_information_class: i32,
+            process_information: *const core::ffi::c_void,
+            process_information_size: u32,
+        ) -> i32;
+
+        let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let ok = SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS);
+            let _ = SetProcessPriorityBoost(handle, 0);
+
+            // ProcessPowerThrottling = 4 (Windows 8+ / Windows 10 / Windows 11)
+            // ControlMask: 0x1 (EXECUTION_SPEED -> HighQoS P-core lock) | 0x4 (IGNORE_TIMER_RESOLUTION -> honor 1ms timer)
+            // StateMask: 0 (both throttling modes explicitly disabled)
+            let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+            if !k32.is_null() {
+                if let Some(proc_addr) = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr()) {
+                    let set_proc_info: SetProcessInformationFn = std::mem::transmute(proc_addr);
+                    let high_qos = ProcessPowerThrottlingState {
+                        version: 1,
+                        control_mask: 0x1 | 0x4,
+                        state_mask: 0,
+                    };
+                    let _ = set_proc_info(
+                        handle,
+                        4,
+                        &high_qos as *const _ as *const core::ffi::c_void,
+                        std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                    );
+                }
+            }
+
+            CloseHandle(handle);
+            return ok != 0;
+        }
+    }
+    false
+}
+
+/// Safely terminates the process with specified PID.
+pub fn terminate_process_by_pid(pid: u32, exit_code: u32) -> bool {
+    if pid == 0 || pid == 4 {
+        return false;
+    }
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        if let Ok(mut guard) = MOCK_ROBLOX_PIDS.write() {
+            if let Some(ref mut pids) = *guard {
+                if let Some(pos) = pids.iter().position(|&p| p == pid) {
+                    pids.remove(pos);
+                    return true;
+                }
+            }
+        }
+        eprintln!(
+            "[OxideStrap Test Safety] Guard intercepted attempt to terminate PID {} without mock authorization; aborting call to Win32 TerminateProcess.",
+            pid
+        );
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let res = TerminateProcess(handle, exit_code);
+            CloseHandle(handle);
+            res != 0
+        } else {
+            false
+        }
+    }
+}
+
+struct WindowEnumContext {
+    target_pid: u32,
+    has_visible: bool,
+}
+
+unsafe extern "system" fn enum_windows_proc(
+    hwnd: HWND,
+    lparam: LPARAM,
+) -> windows_sys::Win32::Foundation::BOOL {
+    let ctx = &mut *(lparam as *mut WindowEnumContext);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+
+    if pid == ctx.target_pid {
+        if IsWindowVisible(hwnd) != 0 {
+            // If the window is iconic (minimized to the taskbar), it is an active top-level user window
+            if IsIconic(hwnd) != 0 {
+                ctx.has_visible = true;
+                return 0; // Found active minimized window, abort early
+            }
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut rect);
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width > 30 && height > 30 {
+                ctx.has_visible = true;
+                return 0; // Found a visible window, abort early
+            }
+        }
+    }
+
+    1 // Continue enumeration
+}
+
+/// Checks whether the target process ID currently owns at least one visible top-level GUI window.
+pub fn process_has_visible_window(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut ctx = WindowEnumContext {
+        target_pid: pid,
+        has_visible: false,
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_windows_proc),
+            &mut ctx as *mut _ as LPARAM,
+        );
+    }
+    ctx.has_visible
+}
+
+/// Immediately terminates all active and hanging `RobloxPlayerBeta.exe` and `RobloxCrashHandler.exe` processes.
+/// Employs standard Win32 TerminateProcess calls with process scheduler yield, purges transient server state, and resets multi-instance locks.
+pub fn kill_roblox_processes() -> usize {
+    let mut killed = 0;
+    let mut target_pids = find_roblox_pids();
+    target_pids.extend(find_roblox_crash_handler_pids());
+    target_pids.sort();
+    target_pids.dedup();
+
+    for &pid in &target_pids {
+        if terminate_process_by_pid(pid, 0) {
+            killed += 1;
+        }
+    }
+
+    // Give the kernel scheduler time to finish tearing down terminated processes.
+    // Retry termination using standard Win32 API if any remain active, without spawning external command utilities.
+    for _ in 0..3 {
+        let remaining_roblox = find_roblox_pids();
+        let remaining_crash = find_roblox_crash_handler_pids();
+        if remaining_roblox.is_empty() && remaining_crash.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        for &pid in remaining_roblox.iter().chain(remaining_crash.iter()) {
+            let _ = terminate_process_by_pid(pid, 0);
+        }
+    }
+
+    let final_remaining = find_roblox_pids().len() + find_roblox_crash_handler_pids().len();
+    if target_pids.len() > final_remaining {
+        killed = target_pids.len() - final_remaining;
+    }
+
+    // Reset multi-instance handles cleanly so state is not locked
+    set_multi_instance_enabled(false);
+    let config = crate::config::AppConfig::load();
+    if config.multi_instance_enabled {
+        set_multi_instance_enabled(true);
+    }
+
+    // Clear active runtime server sessions and invalidate process cache
+    crate::launcher::server_tracker::ActiveServerState::clear();
+    invalidate_process_cache();
+
+    killed
+}
+
+/// Scans running Roblox processes for headless orphans (processes that have been running for >= 20 seconds with NO visible window).
+/// Scans running Roblox processes for headless orphans (processes that have NO visible window,
+/// NO active game session, and have been abandoned for >= 120 seconds).
+/// Also cleans up orphan `RobloxCrashHandler.exe` processes only when NO RobloxPlayerBeta is running.
+pub fn clean_orphan_roblox_zombies() -> usize {
+    let pids = find_roblox_pids();
+    let mut cleaned = 0;
+
+    let active_pids: Vec<u32> = crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
+        .into_iter()
+        .map(|s| s.pid)
+        .collect();
+
+    for pid in &pids {
+        // Never kill a process that is actively tracked in a game session or has a watcher running
+        if active_pids.contains(pid) || is_watcher_running(*pid) {
+            continue;
+        }
+
+        if let Some(creation_time) = crate::rpc::discord::DiscordRpc::get_process_creation_time(*pid) {
+            if let Ok(elapsed) = std::time::SystemTime::now().duration_since(creation_time) {
+                // Must be running for at least 120 seconds with NO visible window and NO active session
+                if elapsed >= Duration::from_secs(120) && !process_has_visible_window(*pid) {
+                    eprintln!(
+                        "[OxideStrap] Cleaned abandoned headless Roblox zombie process (PID {}, running for {:?})",
+                        pid, elapsed
+                    );
+                    if terminate_process_by_pid(*pid, 0) {
+                        cleaned += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Only clean up RobloxCrashHandler.exe if NO RobloxPlayerBeta is running.
+    // RobloxCrashHandler is Google Crashpad and is legitimately required by RobloxPlayerBeta while running.
+    let remaining_roblox = find_roblox_pids();
+    if remaining_roblox.is_empty() {
+        let crash_pids = find_roblox_crash_handler_pids();
+        for pid in crash_pids {
+            if terminate_process_by_pid(pid, 0) {
+                cleaned += 1;
+            }
+        }
+    }
+
+    if cleaned > 0 {
+        invalidate_process_cache();
+        if !is_roblox_running() {
+            set_multi_instance_enabled(false);
+            let config = crate::config::AppConfig::load();
+            if config.multi_instance_enabled {
+                set_multi_instance_enabled(true);
+            }
+        }
+    }
+    cleaned
+}
+
+/// Terminates all currently active `RobloxCrashHandler.exe` processes.
+pub fn kill_crash_handler_processes() -> usize {
+    let mut terminated = 0;
+    for pid in find_roblox_crash_handler_pids() {
+        if terminate_process_by_pid(pid, 0) {
+            terminated += 1;
+        }
+    }
+    terminated
+}
+
+/// Configures `RobloxCrashHandler.exe` in the specified Roblox version directory.
+/// IMPORTANT: `RobloxPlayerBeta.exe` performs a mandatory startup check (`[FLog::CrashReportLog]`)
+/// at ~0.23s into boot and throws `std::runtime_error("Failed to initialize crash reporter")`
+/// (`CrashReportError: INVAID_HANDLER_PATH`) if `RobloxCrashHandler.exe` is missing or renamed on disk.
+/// Therefore, this function ALWAYS ensures `RobloxCrashHandler.exe` is intact on disk (restoring any
+/// `.disabled` backup), and when `disable` is true, terminates active `RobloxCrashHandler.exe`
+/// child processes after startup.
+pub fn configure_crash_handler(version_dir: &Path, disable: bool) -> std::io::Result<()> {
+    let target = version_dir.join("RobloxCrashHandler.exe");
+    let disabled = version_dir.join("RobloxCrashHandler.exe.disabled");
+
+    let remove_readonly = |path: &Path| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+    };
+
+    // Always restore any previously renamed `.disabled` binary so RobloxPlayerBeta.exe
+    // never fails its startup `CrashReportLog` check (`INVAID_HANDLER_PATH`).
+    if disabled.is_file() {
+        remove_readonly(&disabled);
+        for _ in 0..5 {
+            if !target.exists() {
+                if std::fs::rename(&disabled, &target).is_ok() {
+                    break;
+                }
+            } else {
+                if std::fs::remove_file(&disabled).is_ok() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    if disable && !is_roblox_running() {
+        // Only terminate stale crash handler processes if Roblox is not currently running
+        let _ = kill_crash_handler_processes();
+    }
+
+    Ok(())
+}
+
+/// Applies crash handler configuration immediately across all installed Roblox client versions.
+pub fn configure_crash_handler_for_installed(disable: bool) -> std::io::Result<()> {
+    let dirs = crate::launcher::updater::RobloxUpdater::get_all_installed_version_dirs();
+    if dirs.is_empty() {
+        if let Some((_, version_dir)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
+            configure_crash_handler(&version_dir, disable)?;
+        }
+    } else {
+        for version_dir in dirs {
+            let _ = configure_crash_handler(&version_dir, disable);
+        }
+    }
+    if disable && !is_roblox_running() {
+        let _ = kill_crash_handler_processes();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_roblox_pids_does_not_panic() {
+        let _lock = acquire_process_test_lock();
+        let pids = find_roblox_pids();
+        let running_uncached = is_roblox_running_uncached();
+        assert_eq!(!pids.is_empty(), running_uncached);
+        let _ = is_roblox_running();
+    }
+
+    #[test]
+    fn test_k32_fallback_does_not_panic() {
+        let pids = find_roblox_pids_k32_fallback();
+        println!("K32 fallback returned {} pids", pids.len());
+    }
+
+    #[test]
+    fn test_process_cache_invalidation() {
+        let _ = is_roblox_running();
+        invalidate_process_cache();
+        if let Ok(guard) = PROCESS_CACHE.lock() {
+            assert!(guard.is_none());
+        }
+    }
+
+    #[test]
+    fn test_watcher_lock_mutex_lifecycle() {
+        let test_pid = 987654321;
+        assert!(!is_watcher_running(test_pid));
+
+        let lock1 = acquire_watcher_lock(test_pid);
+        assert!(lock1.is_some(), "First acquire should succeed");
+        assert!(is_watcher_running(test_pid));
+
+        let lock2 = acquire_watcher_lock(test_pid);
+        assert!(lock2.is_none(), "Second acquire must return None while locked");
+
+        if let Some(h) = lock1 {
+            unsafe {
+                CloseHandle(h);
+            }
+        }
+
+        assert!(!is_watcher_running(test_pid));
+    }
+
+    #[test]
+    fn test_multi_instance_mutex_lifecycle() {
+        set_multi_instance_enabled(false);
+        assert!(!is_multi_instance_active());
+
+        set_multi_instance_enabled(true);
+        assert!(is_multi_instance_active());
+
+        set_multi_instance_enabled(false);
+        assert!(!is_multi_instance_active());
+    }
+
+
+    #[test]
+    fn test_process_has_visible_window_does_not_panic() {
+        let current_pid = std::process::id();
+        let _ = process_has_visible_window(current_pid);
+        let _ = process_has_visible_window(0);
+        let _ = process_has_visible_window(999999999);
+    }
+
+    #[test]
+    fn test_terminate_process_invalid_pid_safe() {
+        assert!(!terminate_process_by_pid(0, 0));
+        assert!(!terminate_process_by_pid(4, 0));
+        assert!(!terminate_process_by_pid(999999999, 0));
+    }
+
+    #[test]
+    fn test_clean_orphan_roblox_zombies_does_not_panic() {
+        let _lock = acquire_process_test_lock();
+        set_test_safety_guard(true);
+        set_mock_roblox_pids(None);
+        let cleaned = clean_orphan_roblox_zombies();
+        println!("Cleaned orphan zombies: {}", cleaned);
+        set_test_safety_guard(false);
+    }
+
+    #[test]
+    fn test_test_safety_guard_prevents_unauthorized_termination() {
+        let _lock = acquire_process_test_lock();
+        set_test_safety_guard(true);
+        set_mock_roblox_pids(Some(vec![88881, 88882]));
+
+        // Mock authorized PIDs can be simulated as terminated
+        assert!(terminate_process_by_pid(88881, 0));
+        // Already terminated, so second call returns false
+        assert!(!terminate_process_by_pid(88881, 0));
+
+        // Unauthorized PIDs are strictly protected and never invoke Win32 TerminateProcess
+        assert!(!terminate_process_by_pid(12345, 0));
+
+        // find_roblox_pids returns remaining mock PIDs
+        let pids = find_roblox_pids();
+        assert_eq!(pids, vec![88882]);
+
+        // Cleanup
+        set_test_safety_guard(false);
+        set_mock_roblox_pids(None);
+    }
+
+    #[test]
+    fn test_configure_crash_handler_filesystem_lifecycle() {
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_crash_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let crash_exe = temp_dir.join("RobloxCrashHandler.exe");
+        let disabled_exe = temp_dir.join("RobloxCrashHandler.exe.disabled");
+
+        // 1. If a legacy .disabled file exists, configure_crash_handler(true) must restore it to RobloxCrashHandler.exe
+        // so RobloxPlayerBeta.exe passes its startup CrashReportLog check (preventing INVAID_HANDLER_PATH).
+        std::fs::write(&disabled_exe, b"MZ_dummy_crash_handler_binary").unwrap();
+        assert!(!crash_exe.exists());
+        assert!(disabled_exe.is_file());
+
+        configure_crash_handler(&temp_dir, true).unwrap();
+        assert!(crash_exe.is_file(), "RobloxCrashHandler.exe must be restored on disk to prevent INVAID_HANDLER_PATH startup crash");
+        assert!(!disabled_exe.exists(), "RobloxCrashHandler.exe.disabled must be cleaned up after restoration");
+        assert_eq!(std::fs::read(&crash_exe).unwrap(), b"MZ_dummy_crash_handler_binary");
+
+        // 2. Calling disable when RobloxCrashHandler.exe is present preserves the binary on disk
+        configure_crash_handler(&temp_dir, true).unwrap();
+        assert!(crash_exe.is_file());
+        assert!(!disabled_exe.exists());
+
+        // 3. Calling with disable = false also preserves the binary on disk
+        configure_crash_handler(&temp_dir, false).unwrap();
+        assert!(crash_exe.is_file());
+        assert!(!disabled_exe.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}

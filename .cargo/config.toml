@@ -1,0 +1,16 @@
+# OxideStrap Cargo Target Configuration
+#
+# Universal baseline CPU architecture settings:
+# We deliberately avoid developer-host native CPU targeting or restrictive target-feature flags
+# to prevent STATUS_ILLEGAL_INSTRUCTION (0xC000001D) crashes on user machines
+# with older or non-AVX CPUs (Pentium, Celeron, older Core i3/i5, AMD, VMs).
+#
+# Rust baselines:
+# - x86_64 targets the universal x86-64 baseline (SSE2, compatible with all 64-bit x86 CPUs).
+# - i686 targets the pentium4 baseline (SSE2, compatible with all 32-bit CPUs and WoW64).
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=pentium4"]

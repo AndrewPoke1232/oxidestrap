@@ -1,0 +1,1381 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use serde_json::json;
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+use crate::config::{AppConfig, Paths};
+
+static DISCORD_PIPE_CACHED: AtomicBool = AtomicBool::new(false);
+static DISCORD_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_DISCORD_PROBE: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub struct DiscordRpc;
+
+impl DiscordRpc {
+    pub const DEFAULT_CLIENT_ID: &'static str = "1005469189907173486";
+
+    /// Spawns a background worker process to monitor Roblox,
+    /// manage Discord RPC, and continuously lock FPS without keeping any GUI window alive.
+    pub fn spawn_background_watcher(child_pid: u32) -> std::io::Result<()> {
+        let current_exe = std::env::current_exe()?;
+        let start_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        std::process::Command::new(current_exe)
+            .arg("--watch")
+            .arg(child_pid.to_string())
+            .arg(start_time.to_string())
+            .spawn()?;
+        Ok(())
+    }
+
+    /// Queries Windows kernel for the exact process creation time of the target process
+    pub fn get_process_creation_time(pid: u32) -> Option<SystemTime> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+
+            let mut creation_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut exit_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut kernel_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut user_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+
+            let ok = GetProcessTimes(
+                handle,
+                &mut creation_time,
+                &mut exit_time,
+                &mut kernel_time,
+                &mut user_time,
+            );
+            CloseHandle(handle);
+
+            if ok != 0 {
+                let intervals = ((creation_time.dwHighDateTime as u64) << 32)
+                    | (creation_time.dwLowDateTime as u64);
+                // 116,444,736,000,000,000 100-nanosecond intervals between Jan 1, 1601 and Jan 1, 1970
+                let unix_100ns = intervals.saturating_sub(116_444_736_000_000_000);
+                let unix_secs = unix_100ns / 10_000_000;
+                Some(SystemTime::UNIX_EPOCH + Duration::from_secs(unix_secs))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Checks if a process with the specified PID is currently running using Win32 API.
+    pub fn is_process_running(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, GetExitCodeProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            use windows_sys::Win32::Foundation::CloseHandle;
+
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let success = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            // STILL_ACTIVE = 259
+            success != 0 && exit_code == 259
+        }
+    }
+
+    /// Collects all thread IDs belonging to the target process ID via a single ToolHelp32 snapshot
+    pub fn get_process_threads(pid: u32) -> std::collections::HashSet<u32> {
+        let mut threads = std::collections::HashSet::new();
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+            };
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+
+            if pid == 0 {
+                return threads;
+            }
+
+            unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snapshot == INVALID_HANDLE_VALUE {
+                    return threads;
+                }
+
+                let mut entry: THREADENTRY32 = std::mem::zeroed();
+                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+
+                if Thread32First(snapshot, &mut entry) != 0 {
+                    loop {
+                        if entry.th32OwnerProcessID == pid {
+                            threads.insert(entry.th32ThreadID);
+                        }
+                        if Thread32Next(snapshot, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snapshot);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+        }
+        threads
+    }
+
+    /// Checks whether a specific thread ID belongs to the target process ID
+    #[allow(dead_code)]
+    pub fn process_has_thread(pid: u32, tid: u32) -> bool {
+        Self::get_process_threads(pid).contains(&tid)
+    }
+
+    /// Spawns an in-process background thread to monitor Roblox (used when GUI stays open).
+    #[allow(dead_code)]
+    pub fn start_monitor(running: Arc<AtomicBool>, child_pid: Option<u32>, config: AppConfig) {
+        thread::spawn(move || {
+            let start_time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            // Initialize session in transient runtime for this process
+            if let Some(pid) = child_pid {
+                crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(pid));
+            } else {
+                crate::launcher::server_tracker::ActiveServerState::clear();
+            }
+            let mut state = crate::config::AppState::load_raw();
+            state.last_server_ip = None;
+            state.last_server_location = None;
+            state.last_server_ping = None;
+            state.server_status = crate::config::ServerStatus::NotRunning;
+            let _ = state.save();
+
+            let session_start = if let Some(pid) = child_pid {
+                Self::get_process_creation_time(pid).unwrap_or_else(SystemTime::now)
+            } else {
+                SystemTime::now()
+            };
+            let min_log_time = session_start
+                .checked_sub(Duration::from_secs(30))
+                .unwrap_or(session_start);
+
+            let client_id = if config.discord_client_id.trim().is_empty() {
+                Self::DEFAULT_CLIENT_ID
+            } else {
+                config.discord_client_id.trim()
+            };
+
+            if let Some(pid) = child_pid {
+                if config.high_priority_process {
+                    crate::launcher::process::set_process_above_normal_priority(pid);
+                }
+            }
+            if config.high_res_timer_enabled {
+                crate::launcher::process::enable_high_resolution_timer();
+            }
+
+            let mut pipe = if config.enable_discord_rpc {
+                Self::connect_and_handshake(client_id)
+            } else {
+                None
+            };
+
+            if let Some(ref mut p) = pipe {
+                Self::send_initial_activity(p, child_pid.unwrap_or(0), start_time);
+            }
+
+            let mut last_detected_place_id: Option<u64> = None;
+            let mut last_join_job_id: Option<String> = None;
+            let mut last_notified_server_ip: Option<String> = None;
+            let mut last_ping_poll = Instant::now();
+            let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, child_pid);
+            let mut last_fps_guard = Instant::now();
+            let mut detected_username: Option<String> = None;
+
+            while running.load(Ordering::Relaxed) {
+                if let Some(pid) = child_pid {
+                    if !Self::is_process_running(pid) {
+                        // Roblox process has actually closed/exited.
+                        // Clean up any headless TrayMode zombie left behind by Roblox 0.743
+                        for r_pid in crate::launcher::process::find_roblox_pids() {
+                            if !crate::launcher::process::process_has_visible_window(r_pid) {
+                                let _ = crate::launcher::process::terminate_process_by_pid(r_pid, 0);
+                            }
+                        }
+                        if config.disable_crash_handler {
+                            let _ = crate::launcher::process::kill_crash_handler_processes();
+                        }
+                        break;
+                    }
+                }
+
+                // Guard target FPS gently without continuous disk thrashing
+                if last_fps_guard.elapsed() >= Duration::from_secs(15) {
+                    last_fps_guard = Instant::now();
+                    let current_fps = crate::config::AppConfig::load().target_fps;
+                    let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+                }
+
+                // Check logs for place ID, server IP, ping, and menu transitions
+                if let Some(lines) = log_reader.read_new_lines() {
+                    let mut latest_ping_in_batch = None;
+                    let mut current_batch_ip = None;
+                    let mut has_join_in_batch = false;
+                    let mut has_leave_in_batch = false;
+                    let mut has_failed_join_in_batch = false;
+
+                    for line in &lines {
+                        if detected_username.is_none() {
+                            if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
+                                detected_username = Some(user.clone());
+                                if let Some(pid) = child_pid {
+                                    crate::launcher::server_tracker::ActiveServerState::update_session_username(pid, &user);
+                                }
+                            }
+                        }
+                        if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
+                            last_join_job_id = Some(jid.clone());
+                            if let Some(pid) = child_pid {
+                                crate::launcher::server_tracker::ActiveServerState::update_session_game_info(pid, Some(&jid), None);
+                            }
+                        }
+                        if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line) {
+                            last_detected_place_id = Some(plid);
+                            if let Some(pid) = child_pid {
+                                crate::launcher::server_tracker::ActiveServerState::update_session_game_info(pid, None, Some(plid));
+                            }
+                        }
+                        if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
+                            latest_ping_in_batch = Some(ping);
+                        }
+                        if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
+                            current_batch_ip = Some(server_ip);
+                        }
+                        if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                            has_join_in_batch = true;
+                        }
+                        if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
+                            has_leave_in_batch = true;
+                        }
+                        if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
+                            has_failed_join_in_batch = true;
+                        }
+                    }
+
+                    if has_failed_join_in_batch && current_batch_ip.is_none() && last_notified_server_ip.is_none() {
+                        let _ = crate::launcher::server_tracker::ServerTracker::prune_ended_server_on_join_failure(
+                            last_detected_place_id,
+                            last_join_job_id.as_deref(),
+                        );
+                    }
+
+                    let current_batch_status = if current_batch_ip.is_some() {
+                        Some(crate::config::ServerStatus::InGame)
+                    } else if has_join_in_batch {
+                        Some(crate::config::ServerStatus::Connecting)
+                    } else if has_leave_in_batch {
+                        Some(crate::config::ServerStatus::InMenu)
+                    } else {
+                        None
+                    };
+
+                    match current_batch_status {
+                        Some(crate::config::ServerStatus::InGame) => {
+                            if let Some(server_ip) = current_batch_ip {
+                                if Some(&server_ip) != last_notified_server_ip.as_ref() {
+                                    last_notified_server_ip = Some(server_ip.clone());
+                                    last_ping_poll = Instant::now();
+                                    let live_cfg = crate::config::AppConfig::load();
+                                    let enable_notif = live_cfg.enable_server_notification
+                                        && (live_cfg.server_notify_windows_toast
+                                            || live_cfg.server_notify_top_right_overlay);
+                                    let ping = latest_ping_in_batch;
+                                    let pid = child_pid;
+                                    thread::spawn(move || {
+                                        crate::launcher::server_tracker::ServerTracker::on_server_detected(&server_ip, enable_notif, ping, pid);
+                                    });
+                                } else if let Some(ping) = latest_ping_in_batch {
+                                    last_ping_poll = Instant::now();
+                                    crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(child_pid, ping);
+                                }
+                            }
+                        }
+                        Some(crate::config::ServerStatus::Connecting) => {
+                            last_notified_server_ip = None;
+                            crate::launcher::server_tracker::ActiveServerState::set_connecting(child_pid);
+                        }
+                        Some(crate::config::ServerStatus::InMenu) => {
+                            last_notified_server_ip = None;
+                            last_detected_place_id = None;
+                            crate::launcher::server_tracker::ActiveServerState::set_in_menu(child_pid);
+                            if let Some(ref mut p) = pipe {
+                                Self::send_initial_activity(p, child_pid.unwrap_or(0), start_time);
+                            }
+                        }
+                        _ => {
+                            if let Some(ping) = latest_ping_in_batch {
+                                last_ping_poll = Instant::now();
+                                crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(child_pid, ping);
+                            }
+                        }
+                    }
+
+                    for line in lines {
+                        // 2. Detect place ID
+                        if let Some(place_id) = Self::extract_place_id(&line) {
+                            if Some(place_id) != last_detected_place_id {
+                                last_detected_place_id = Some(place_id);
+                                if let Some(ref mut p) = pipe {
+                                    if Self::send_activity(p, child_pid.unwrap_or(0), place_id, start_time).is_err() {
+                                        pipe = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Periodic live ping probe: Re-probe latency every 3.5s while connected in-game
+                if let Some(ref server_ip) = last_notified_server_ip {
+                    if last_ping_poll.elapsed() >= Duration::from_millis(3500) {
+                        last_ping_poll = Instant::now();
+                        let target_ip = server_ip.clone();
+                        thread::spawn(move || {
+                            if let Some(rtt) = crate::launcher::server_tracker::ServerTracker::measure_ping(&target_ip) {
+                                crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(child_pid, rtt);
+                            }
+                        });
+                    }
+                }
+
+                if config.enable_discord_rpc && pipe.is_none() {
+                    pipe = Self::connect_and_handshake(client_id);
+                    if let Some(ref mut p) = pipe {
+                        if let Some(pid) = last_detected_place_id {
+                            let _ = Self::send_activity(p, child_pid.unwrap_or(0), pid, start_time);
+                        } else {
+                            let _ = Self::send_initial_activity(p, child_pid.unwrap_or(0), start_time);
+                        }
+                    }
+                }
+
+                for _ in 0..6 {
+                    if let Some(pid) = child_pid {
+                        if !Self::is_process_running(pid) {
+                            break;
+                        }
+                    } else if !crate::launcher::process::is_roblox_running() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+
+            // Real-time Lifecycle Updates: Remove this session from ActiveServerState
+            if let Some(pid) = child_pid {
+                crate::launcher::server_tracker::ActiveServerState::remove_session(pid);
+            } else {
+                crate::launcher::server_tracker::ActiveServerState::clear();
+            }
+            if config.high_res_timer_enabled {
+                crate::launcher::process::disable_high_resolution_timer();
+            }
+            let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
+            let mut state = crate::config::AppState::load_raw();
+            if let Some(next_active) = active_sessions.first() {
+                state.last_server_ip = next_active.server_ip.clone();
+                state.last_server_location = next_active.server_location.clone();
+                state.last_server_ping = next_active.ping_ms;
+                state.server_status = next_active.status;
+            } else {
+                state.last_server_ip = None;
+                state.last_server_location = None;
+                state.last_server_ping = None;
+                state.server_status = crate::config::ServerStatus::NotRunning;
+            }
+            let _ = state.save();
+            crate::launcher::process::invalidate_process_cache();
+
+            let current_fps = crate::config::AppConfig::load().target_fps;
+            let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+            if !crate::launcher::process::is_roblox_running() {
+                crate::launcher::process::set_multi_instance_enabled(false);
+                let cfg = crate::config::AppConfig::load();
+                if cfg.multi_instance_enabled {
+                    crate::launcher::process::set_multi_instance_enabled(true);
+                }
+            }
+            if let Some(ref mut p) = pipe {
+                Self::clear_activity(p, child_pid.unwrap_or(0));
+            }
+        });
+    }
+
+    /// Synchronously monitors the Roblox process in the detached background worker until Roblox exits.
+    pub fn run_process_monitor(child_pid: u32, start_time_secs: Option<u64>, config: &AppConfig) {
+        let lock_handle = crate::launcher::process::acquire_watcher_lock(child_pid);
+        if lock_handle.is_none() {
+            return;
+        }
+
+        let start_time = start_time_secs.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
+
+        let proc_time_opt = Self::get_process_creation_time(child_pid);
+        let session_start = if let Some(proc_time) = proc_time_opt {
+            proc_time
+        } else if let Some(secs) = start_time_secs {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+        } else {
+            SystemTime::now()
+        };
+
+        let min_log_time = session_start
+            .checked_sub(Duration::from_secs(30))
+            .unwrap_or(session_start);
+
+        let client_id = if config.discord_client_id.trim().is_empty() {
+            Self::DEFAULT_CLIENT_ID
+        } else {
+            config.discord_client_id.trim()
+        };
+
+        if config.high_priority_process {
+            crate::launcher::process::set_process_above_normal_priority(child_pid);
+        }
+        if config.high_res_timer_enabled {
+            crate::launcher::process::enable_high_resolution_timer();
+        }
+
+        let mut pipe = if config.enable_discord_rpc {
+            Self::connect_and_handshake(client_id)
+        } else {
+            None
+        };
+
+        if let Some(ref mut p) = pipe {
+            Self::send_initial_activity(p, child_pid, start_time);
+        }
+
+        let mut last_detected_place_id: Option<u64> = None;
+        let mut last_join_job_id: Option<String> = None;
+        let mut last_notified_server_ip: Option<String> = None;
+        let mut last_ping_poll = Instant::now();
+        let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, Some(child_pid));
+        let mut detected_username: Option<String> = None;
+
+        // Initial scan: Check if this process already has a server or is in menu
+        if let Some(lines) = log_reader.read_new_lines() {
+            let mut latest_ip = None;
+            let mut latest_ping = None;
+            let mut has_join_attempt = false;
+            let mut has_leave_event = false;
+            let mut has_failed_join = false;
+
+            for line in &lines {
+                if detected_username.is_none() {
+                    if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
+                        detected_username = Some(user.clone());
+                        crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &user);
+                    }
+                }
+                if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
+                    last_join_job_id = Some(jid.clone());
+                    crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, Some(&jid), None);
+                }
+                if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line) {
+                    last_detected_place_id = Some(plid);
+                    crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, None, Some(plid));
+                }
+                if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
+                    latest_ping = Some(ping);
+                }
+                if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
+                    latest_ip = Some(server_ip);
+                }
+                if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                    has_join_attempt = true;
+                }
+                if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
+                    has_leave_event = true;
+                }
+                if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
+                    has_failed_join = true;
+                }
+                if let Some(place_id) = Self::extract_place_id(line) {
+                    last_detected_place_id = Some(place_id);
+                }
+            }
+
+            if has_failed_join && latest_ip.is_none() {
+                let _ = crate::launcher::server_tracker::ServerTracker::prune_ended_server_on_join_failure(
+                    last_detected_place_id,
+                    last_join_job_id.as_deref(),
+                );
+            }
+
+            let final_status = if latest_ip.is_some() {
+                crate::config::ServerStatus::InGame
+            } else if has_join_attempt {
+                crate::config::ServerStatus::Connecting
+            } else if has_leave_event {
+                crate::config::ServerStatus::InMenu
+            } else {
+                crate::config::ServerStatus::InMenu
+            };
+
+            match final_status {
+                crate::config::ServerStatus::InGame => {
+                    if let Some(server_ip) = latest_ip {
+                        last_notified_server_ip = Some(server_ip.clone());
+                        last_ping_poll = Instant::now();
+                        crate::launcher::server_tracker::ServerTracker::on_server_detected(&server_ip, false, latest_ping, Some(child_pid));
+                        if let (Some(ref mut p), Some(pid)) = (pipe.as_mut(), last_detected_place_id) {
+                            let _ = Self::send_activity(p, child_pid, pid, start_time);
+                        }
+                    }
+                }
+                crate::config::ServerStatus::Connecting => {
+                    crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(child_pid));
+                }
+                crate::config::ServerStatus::InMenu => {
+                    crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(child_pid));
+                }
+                crate::config::ServerStatus::NotRunning => {}
+            }
+        } else {
+            // Fresh launch or no log yet: clean any stale server data from prior sessions
+            crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(child_pid));
+        }
+
+        let mut last_fps_guard = Instant::now();
+        let mut last_roblox_version_check = Instant::now();
+        if config.auto_alert_roblox_update {
+            if let Some((current_ver, _)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
+                crate::launcher::fast_launch::FastLaunchEngine::background_version_verifier(current_ver, config);
+            }
+        }
+
+        loop {
+            if !Self::is_process_running(child_pid) {
+                // Roblox process has actually closed/exited.
+                // Clean up any headless TrayMode zombie left behind by Roblox 0.743
+                for r_pid in crate::launcher::process::find_roblox_pids() {
+                    if !crate::launcher::process::process_has_visible_window(r_pid) {
+                        let _ = crate::launcher::process::terminate_process_by_pid(r_pid, 0);
+                    }
+                }
+                if config.disable_crash_handler {
+                    let _ = crate::launcher::process::kill_crash_handler_processes();
+                }
+                break;
+            }
+
+            // Periodically check for Roblox updates (every 30 minutes) while the watcher is running
+            if config.auto_alert_roblox_update && last_roblox_version_check.elapsed() >= Duration::from_secs(1800) {
+                last_roblox_version_check = Instant::now();
+                if let Some((current_ver, _)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
+                    crate::launcher::fast_launch::FastLaunchEngine::background_version_verifier(current_ver, config);
+                }
+            }
+
+            // Guard target FPS gently without continuous disk thrashing
+            if last_fps_guard.elapsed() >= Duration::from_secs(15) {
+                last_fps_guard = Instant::now();
+                let current_fps = crate::config::AppConfig::load().target_fps;
+                let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+            }
+
+            // Check logs for place ID, server IP changes, and leave-to-menu events
+            if let Some(lines) = log_reader.read_new_lines() {
+                let mut latest_ping_in_batch = None;
+                let mut current_batch_ip = None;
+                let mut has_join_in_batch = false;
+                let mut has_leave_in_batch = false;
+                let mut has_failed_join_in_batch = false;
+
+                for line in &lines {
+                    if detected_username.is_none() {
+                        if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
+                            detected_username = Some(user.clone());
+                            crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &user);
+                        }
+                    }
+                    if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
+                        last_join_job_id = Some(jid.clone());
+                        crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, Some(&jid), None);
+                    }
+                    if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line) {
+                        last_detected_place_id = Some(plid);
+                        crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, None, Some(plid));
+                    }
+                    if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
+                        latest_ping_in_batch = Some(ping);
+                    }
+                    if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
+                        current_batch_ip = Some(server_ip);
+                    }
+                    if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                        has_join_in_batch = true;
+                    }
+                    if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
+                        has_leave_in_batch = true;
+                    }
+                    if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
+                        has_failed_join_in_batch = true;
+                    }
+                }
+
+                if has_failed_join_in_batch && current_batch_ip.is_none() && last_notified_server_ip.is_none() {
+                    let _ = crate::launcher::server_tracker::ServerTracker::prune_ended_server_on_join_failure(
+                        last_detected_place_id,
+                        last_join_job_id.as_deref(),
+                    );
+                }
+
+                let current_batch_status = if current_batch_ip.is_some() {
+                    Some(crate::config::ServerStatus::InGame)
+                } else if has_join_in_batch {
+                    Some(crate::config::ServerStatus::Connecting)
+                } else if has_leave_in_batch {
+                    Some(crate::config::ServerStatus::InMenu)
+                } else {
+                    None
+                };
+
+                match current_batch_status {
+                    Some(crate::config::ServerStatus::InGame) => {
+                        if let Some(server_ip) = current_batch_ip {
+                            if Some(&server_ip) != last_notified_server_ip.as_ref() {
+                                last_notified_server_ip = Some(server_ip.clone());
+                                last_ping_poll = Instant::now();
+                                let live_cfg = crate::config::AppConfig::load();
+                                let enable_notif = live_cfg.enable_server_notification
+                                    && (live_cfg.server_notify_windows_toast
+                                        || live_cfg.server_notify_top_right_overlay);
+                                let ping = latest_ping_in_batch;
+                                thread::spawn(move || {
+                                    crate::launcher::server_tracker::ServerTracker::on_server_detected(&server_ip, enable_notif, ping, Some(child_pid));
+                                });
+                            } else if let Some(ping) = latest_ping_in_batch {
+                                last_ping_poll = Instant::now();
+                                crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(Some(child_pid), ping);
+                            }
+                        }
+                    }
+                    Some(crate::config::ServerStatus::Connecting) => {
+                        last_notified_server_ip = None;
+                        crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(child_pid));
+                    }
+                    Some(crate::config::ServerStatus::InMenu) => {
+                        // Player left game back to Roblox menu
+                        last_notified_server_ip = None;
+                        last_detected_place_id = None;
+                        crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(child_pid));
+                        if let Some(ref mut p) = pipe {
+                            Self::send_initial_activity(p, child_pid, start_time);
+                        }
+                    }
+                    _ => {
+                        if let Some(ping) = latest_ping_in_batch {
+                            last_ping_poll = Instant::now();
+                            crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(Some(child_pid), ping);
+                        }
+                    }
+                }
+
+                for line in lines {
+                    // Detect place ID
+                    if let Some(place_id) = Self::extract_place_id(&line) {
+                        if Some(place_id) != last_detected_place_id {
+                            last_detected_place_id = Some(place_id);
+                            if let Some(ref mut p) = pipe {
+                                if Self::send_activity(p, child_pid, place_id, start_time).is_err() {
+                                    pipe = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Periodic live ping probe: Re-probe latency every 3.5s while connected in-game
+            if let Some(ref server_ip) = last_notified_server_ip {
+                if last_ping_poll.elapsed() >= Duration::from_millis(3500) {
+                    last_ping_poll = Instant::now();
+                    let target_ip = server_ip.clone();
+                    thread::spawn(move || {
+                        if let Some(rtt) = crate::launcher::server_tracker::ServerTracker::measure_ping(&target_ip) {
+                            crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(Some(child_pid), rtt);
+                        }
+                    });
+                }
+            }
+
+            if config.enable_discord_rpc && pipe.is_none() {
+                pipe = Self::connect_and_handshake(client_id);
+                if let Some(ref mut p) = pipe {
+                    if let Some(pid) = last_detected_place_id {
+                        let _ = Self::send_activity(p, child_pid, pid, start_time);
+                    } else {
+                        let _ = Self::send_initial_activity(p, child_pid, start_time);
+                    }
+                }
+            }
+
+            if !Self::is_process_running(child_pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1000));
+        }
+
+        // Real-time Lifecycle Updates: Remove this session from ActiveServerState
+        crate::launcher::server_tracker::ActiveServerState::remove_session(child_pid);
+        if config.high_res_timer_enabled {
+            crate::launcher::process::disable_high_resolution_timer();
+        }
+        let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
+        let mut state = crate::config::AppState::load_raw();
+        if let Some(next_active) = active_sessions.first() {
+            state.last_server_ip = next_active.server_ip.clone();
+            state.last_server_location = next_active.server_location.clone();
+            state.last_server_ping = next_active.ping_ms;
+            state.server_status = next_active.status;
+        } else {
+            state.last_server_ip = None;
+            state.last_server_location = None;
+            state.last_server_ping = None;
+            state.server_status = crate::config::ServerStatus::NotRunning;
+        }
+        let _ = state.save();
+        crate::launcher::process::invalidate_process_cache();
+
+        let current_fps = crate::config::AppConfig::load().target_fps;
+        let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+        if !crate::launcher::process::is_roblox_running() {
+            crate::launcher::process::set_multi_instance_enabled(false);
+            if config.multi_instance_enabled {
+                crate::launcher::process::set_multi_instance_enabled(true);
+            }
+        }
+        if let Some(ref mut p) = pipe {
+            Self::clear_activity(p, child_pid);
+        }
+
+        if let Some(h) = lock_handle {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
+        }
+    }
+
+    /// Non-blocking async check for Discord IPC pipe availability.
+    /// Returns the cached status immediately with zero syscall overhead on the calling thread,
+    /// eliminating UI stutter and frame drops during egui rendering loops.
+    /// Automatically triggers an asynchronous background probe when the cache is stale (>3000ms).
+    pub fn is_discord_pipe_available() -> bool {
+        let should_probe = if let Ok(guard) = LAST_DISCORD_PROBE.lock() {
+            match *guard {
+                Some(last) => last.elapsed() >= Duration::from_millis(3000),
+                None => true,
+            }
+        } else {
+            false
+        };
+
+        if should_probe {
+            if DISCORD_PROBE_IN_FLIGHT
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                if let Ok(mut guard) = LAST_DISCORD_PROBE.lock() {
+                    *guard = Some(Instant::now());
+                }
+                thread::spawn(|| {
+                    let available = Self::probe_discord_pipe_sync();
+                    DISCORD_PIPE_CACHED.store(available, Ordering::Release);
+                    DISCORD_PROBE_IN_FLIGHT.store(false, Ordering::Release);
+                });
+            }
+        }
+
+        DISCORD_PIPE_CACHED.load(Ordering::Acquire)
+    }
+
+    /// Synchronous probe for Discord IPC pipe availability.
+    /// Safe against custom firewall rules, locked-down named pipes (`\\.\pipe\discord-ipc-*`),
+    /// and restricted OS security tokens.
+    pub fn probe_discord_pipe_sync() -> bool {
+        #[cfg(windows)]
+        {
+            if Self::is_discord_process_running() {
+                return true;
+            }
+
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::GetLastError;
+            use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+            for i in 0..10 {
+                let pipe_name = format!(r"\\.\pipe\discord-ipc-{}", i);
+                let wide: Vec<u16> = std::ffi::OsStr::new(&pipe_name)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    if WaitNamedPipeW(wide.as_ptr(), 0) != 0 {
+                        return true;
+                    }
+                    let err = GetLastError();
+                    // 231 = ERROR_PIPE_BUSY
+                    // 121 = ERROR_SEM_TIMEOUT
+                    // 5   = ERROR_ACCESS_DENIED (indicates locked-down named pipe / custom firewall / restricted token)
+                    // 32  = ERROR_SHARING_VIOLATION
+                    // 0   = ERROR_SUCCESS
+                    if err == 231 || err == 121 || err == 5 || err == 32 || err == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Checks whether Discord is actively running, handling restricted tokens without panics.
+    pub fn is_discord_process_running() -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32,
+                TH32CS_SNAPPROCESS,
+            };
+
+            unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snapshot == INVALID_HANDLE_VALUE {
+                    return false;
+                }
+                let mut pe: PROCESSENTRY32 = std::mem::zeroed();
+                pe.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
+
+                if Process32First(snapshot, &mut pe) != 0 {
+                    loop {
+                        let name_len = pe
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(pe.szExeFile.len());
+                        let name_bytes: Vec<u8> =
+                            pe.szExeFile[..name_len].iter().map(|&c| c as u8).collect();
+                        if let Ok(name) = std::str::from_utf8(&name_bytes) {
+                            if name.eq_ignore_ascii_case("Discord.exe")
+                                || name.eq_ignore_ascii_case("DiscordCanary.exe")
+                                || name.eq_ignore_ascii_case("DiscordPTB.exe")
+                            {
+                                CloseHandle(snapshot);
+                                return true;
+                            }
+                        }
+                        if Process32Next(snapshot, &mut pe) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snapshot);
+            }
+        }
+        false
+    }
+
+    /// Connects to Discord IPC named pipes across candidate pipe indices 0..10.
+    /// Resilient against permission errors or locked-down pipes without panicking.
+    fn connect_named_pipe() -> Option<File> {
+        for i in 0..10 {
+            let pipe_name = format!(r"\\.\pipe\discord-ipc-{}", i);
+            match OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                Ok(file) => return Some(file),
+                Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Pipe exists but access is restricted by policy; continue probing other instances
+                    continue;
+                }
+                Err(_) => continue,
+            }
+        }
+        None
+    }
+
+    fn connect_and_handshake(client_id: &str) -> Option<File> {
+        let mut pipe = Self::connect_named_pipe()?;
+        if Self::send_handshake(&mut pipe, client_id) {
+            Some(pipe)
+        } else {
+            None
+        }
+    }
+
+    fn peek_bytes_available(pipe: &File) -> u32 {
+        let handle = pipe.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut bytes_avail: u32 = 0;
+        unsafe {
+            if PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut bytes_avail,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                bytes_avail
+            } else {
+                0
+            }
+        }
+    }
+
+    fn read_frame_timeout(pipe: &mut File, timeout: Duration) -> std::io::Result<(u32, String)> {
+        let start = Instant::now();
+        while Self::peek_bytes_available(pipe) < 8 {
+            if start.elapsed() > timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Pipe read timed out waiting for header",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut header = [0u8; 8];
+        pipe.read_exact(&mut header)?;
+        let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+
+        let payload_start = Instant::now();
+        while (Self::peek_bytes_available(pipe) as usize) < len {
+            if payload_start.elapsed() > timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Pipe read timed out waiting for payload",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut buffer = vec![0u8; len];
+        pipe.read_exact(&mut buffer)?;
+        let text = String::from_utf8_lossy(&buffer).to_string();
+        Ok((opcode, text))
+    }
+
+    fn send_handshake(pipe: &mut File, client_id: &str) -> bool {
+        let payload = json!({
+            "v": 1,
+            "client_id": client_id
+        });
+        if Self::write_frame(pipe, 0, &payload.to_string()).is_err() {
+            return false;
+        }
+
+        // Wait up to 500ms for READY frame - never hangs
+        if let Ok((_opcode, body)) = Self::read_frame_timeout(pipe, Duration::from_millis(500)) {
+            !body.contains("\"code\"")
+        } else {
+            false
+        }
+    }
+
+    fn send_initial_activity(pipe: &mut File, pid: u32, start_time: u64) {
+        let payload = json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {
+                "pid": pid,
+                "activity": {
+                    "details": "Playing Roblox",
+                    "state": "Launched via OxideStrap",
+                    "timestamps": {
+                        "start": start_time
+                    },
+                    "assets": {
+                        "large_image": "https://raw.githubusercontent.com/oxidestrap/oxidestrap/main/assets/icon.png",
+                        "large_text": "OxideStrap - Next-Gen Roblox Bootstrapper",
+                        "small_image": "roblox_logo",
+                        "small_text": "Roblox Client"
+                    }
+                }
+            },
+            "nonce": "1"
+        });
+        let _ = Self::write_frame(pipe, 1, &payload.to_string());
+    }
+
+    fn send_activity(pipe: &mut File, pid: u32, place_id: u64, start_time: u64) -> std::io::Result<()> {
+        let payload = json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {
+                "pid": pid,
+                "activity": {
+                    "details": format!("Playing Roblox (Place {})", place_id),
+                    "state": "In Experience",
+                    "timestamps": {
+                        "start": start_time
+                    },
+                    "assets": {
+                        "large_image": "https://raw.githubusercontent.com/oxidestrap/oxidestrap/main/assets/icon.png",
+                        "large_text": "OxideStrap - Next-Gen Roblox Bootstrapper",
+                        "small_image": "roblox_logo",
+                        "small_text": "Roblox Client"
+                    },
+                    "buttons": [
+                        {
+                            "label": "View Place",
+                            "url": format!("https://www.roblox.com/games/{}", place_id)
+                        }
+                    ]
+                }
+            },
+            "nonce": "2"
+        });
+        Self::write_frame(pipe, 1, &payload.to_string())
+    }
+
+    fn clear_activity(pipe: &mut File, pid: u32) {
+        let payload = json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {
+                "pid": pid,
+                "activity": null
+            },
+            "nonce": "3"
+        });
+        let _ = Self::write_frame(pipe, 1, &payload.to_string());
+    }
+
+    fn write_frame(pipe: &mut File, opcode: u32, json_str: &str) -> std::io::Result<()> {
+        let len = json_str.len() as u32;
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&opcode.to_le_bytes());
+        header[4..8].copy_from_slice(&len.to_le_bytes());
+
+        pipe.write_all(&header)?;
+        pipe.write_all(json_str.as_bytes())?;
+        pipe.flush()?;
+        Ok(())
+    }
+
+    fn extract_place_id(line: &str) -> Option<u64> {
+        let lower = line.to_lowercase();
+        let patterns = ["placeid:", "placeid=", "placeid\":", "\"place_id\":", "place id:", "place id "];
+        for pat in patterns {
+            if let Some(idx) = lower.find(pat) {
+                let slice = &line[idx + pat.len()..];
+                let digits: String = slice
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == '\"' || c == ':')
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(id) = digits.parse::<u64>() {
+                    if id > 0 {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+struct LogTailer {
+    current_file_path: Option<PathBuf>,
+    file_offset: u64,
+    min_log_time: SystemTime,
+    target_pid: Option<u32>,
+    session_start: SystemTime,
+    verified_for_pid: bool,
+    read_buffer: Vec<u8>,
+}
+
+impl LogTailer {
+    #[allow(dead_code)]
+    fn new(min_log_time: SystemTime) -> Self {
+        Self {
+            current_file_path: None,
+            file_offset: 0,
+            min_log_time,
+            target_pid: None,
+            session_start: min_log_time,
+            verified_for_pid: false,
+            read_buffer: Vec::with_capacity(4096),
+        }
+    }
+
+    fn new_for_session(min_log_time: SystemTime, session_start: SystemTime, target_pid: Option<u32>) -> Self {
+        Self {
+            current_file_path: None,
+            file_offset: 0,
+            min_log_time,
+            target_pid,
+            session_start,
+            verified_for_pid: false,
+            read_buffer: Vec::with_capacity(4096),
+        }
+    }
+
+    /// Parses UTC creation time from standard Roblox log filename:
+    /// e.g. "0.741.0.7411058_20261006T034100Z_Player_86AA1_last.log"
+    fn parse_roblox_log_filename_time(path: &Path) -> Option<SystemTime> {
+        let name = path.file_name()?.to_str()?;
+        let idx = name.find('_')?;
+        let rem = &name[idx + 1..];
+        let end_idx = rem.find('_')?;
+        let ts_str = &rem[..end_idx];
+        if ts_str.len() == 16 && ts_str.ends_with('Z') {
+            let year: i32 = ts_str[0..4].parse().ok()?;
+            let month: u32 = ts_str[4..6].parse().ok()?;
+            let day: u32 = ts_str[6..8].parse().ok()?;
+            let hour: u32 = ts_str[9..11].parse().ok()?;
+            let min: u32 = ts_str[11..13].parse().ok()?;
+            let sec: u32 = ts_str[13..15].parse().ok()?;
+
+            chrono::NaiveDate::from_ymd_opt(year, month, day)?
+                .and_hms_opt(hour, min, sec)?
+                .and_utc()
+                .try_into()
+                .ok()
+        } else {
+            None
+        }
+    }
+
+    /// Helper to extract hexadecimal thread ID from early Roblox log header lines (e.g. line 2: <ts>,<uptime>,<hex_tid>,...)
+    fn extract_log_thread_id(path: &Path) -> Option<u32> {
+        let file = File::open(path).ok()?;
+        let mut buf = [0u8; 512];
+        let mut file = file;
+        let n = file.read(&mut buf).ok()?;
+        let text = std::str::from_utf8(&buf[..n]).ok()?;
+        for line in text.lines().take(4) {
+            let parts: Vec<&str> = line.split(',').collect();
+            if parts.len() >= 4 {
+                let hex_tid = parts[2].trim();
+                if let Ok(tid) = u32::from_str_radix(hex_tid, 16) {
+                    if tid > 0 {
+                        return Some(tid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn find_latest_log(&mut self) -> Option<PathBuf> {
+        // Fast path: If a log file is already identified and exists, keep tailing it.
+        // A running Roblox process never switches its log file mid-session.
+        if let Some(ref path) = self.current_file_path {
+            if path.exists() {
+                return Some(path.clone());
+            }
+        }
+
+        let logs_dir = Paths::roblox_logs_dir();
+        if !logs_dir.exists() {
+            return None;
+        }
+
+        let mut exact_match = None;
+        let mut best_candidate = None;
+        let mut min_diff = Duration::MAX;
+        let mut latest = None;
+        let mut latest_time = SystemTime::UNIX_EPOCH;
+
+        // Query target PID threads ONCE rather than querying for every file!
+        let target_threads = if let Some(target_pid) = self.target_pid {
+            DiscordRpc::get_process_threads(target_pid)
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        if let Ok(entries) = fs::read_dir(logs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+                // 1. Must be a player log file, ignoring crash handlers
+                if !file_name.ends_with(".log")
+                    || file_name.contains("CrashHandler")
+                    || !file_name.contains("Player")
+                {
+                    continue;
+                }
+
+                // Quick metadata/filename check first: skip files older than session window!
+                let created = entry.metadata().and_then(|m| m.created()).unwrap_or(SystemTime::UNIX_EPOCH);
+                let parsed_time = Self::parse_roblox_log_filename_time(&path);
+                let log_origin_time = parsed_time.unwrap_or(created);
+
+                if log_origin_time < self.min_log_time {
+                    continue;
+                }
+
+                // Exclude any log file already claimed by another active PID
+                if let Some(target_pid) = self.target_pid {
+                    if crate::launcher::server_tracker::ActiveServerState::is_log_file_claimed(file_name, target_pid) {
+                        continue;
+                    }
+                }
+
+                // Check exact thread ID match against target PID using pre-collected threads
+                if !target_threads.is_empty() {
+                    if let Some(tid) = Self::extract_log_thread_id(&path) {
+                        if target_threads.contains(&tid) {
+                            exact_match = Some((path.clone(), file_name.to_string()));
+                            break;
+                        }
+                    }
+                }
+
+                if self.target_pid.is_some() {
+                    let diff = if log_origin_time >= self.session_start {
+                        log_origin_time.duration_since(self.session_start).unwrap_or_default()
+                    } else {
+                        self.session_start.duration_since(log_origin_time).unwrap_or_default()
+                    };
+                    if diff < min_diff {
+                        min_diff = diff;
+                        best_candidate = Some((path.clone(), file_name.to_string()));
+                    }
+                }
+
+                if log_origin_time > latest_time {
+                    latest_time = log_origin_time;
+                    latest = Some((path.clone(), file_name.to_string()));
+                }
+            }
+        }
+
+        if let Some((exact_path, exact_name)) = exact_match {
+            self.verified_for_pid = true;
+            self.current_file_path = Some(exact_path.clone());
+            if let Some(target_pid) = self.target_pid {
+                crate::launcher::server_tracker::ActiveServerState::claim_log_file(target_pid, &exact_name);
+            }
+            return Some(exact_path);
+        }
+
+        let selected = if self.target_pid.is_some() && best_candidate.is_some() {
+            best_candidate
+        } else {
+            latest
+        };
+
+        if let Some((ref sel_path, ref sel_name)) = selected {
+            self.verified_for_pid = true;
+            self.current_file_path = Some(sel_path.clone());
+            if let Some(target_pid) = self.target_pid {
+                crate::launcher::server_tracker::ActiveServerState::claim_log_file(target_pid, sel_name);
+            }
+            Some(sel_path.clone())
+        } else if let Some(ref path) = self.current_file_path {
+            if path.exists() {
+                Some(path.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn read_new_lines(&mut self) -> Option<Vec<String>> {
+        let latest = self.find_latest_log()?;
+
+        if self.current_file_path.as_ref() != Some(&latest) {
+            self.current_file_path = Some(latest.clone());
+            self.file_offset = 0;
+        }
+
+        let mut file = File::open(&latest).ok()?;
+        if let Ok(meta) = file.metadata() {
+            if meta.len() <= self.file_offset {
+                return None;
+            }
+        }
+        file.seek(SeekFrom::Start(self.file_offset)).ok()?;
+
+        self.read_buffer.clear();
+        file.read_to_end(&mut self.read_buffer).ok()?;
+
+        if self.read_buffer.is_empty() {
+            return None;
+        }
+
+        // Only advance file_offset up to the last newline to prevent splitting incomplete lines
+        let valid_len = if let Some(last_nl) = self.read_buffer.iter().rposition(|&b| b == b'\n') {
+            last_nl + 1
+        } else {
+            return None;
+        };
+
+        self.file_offset += valid_len as u64;
+
+        let content = String::from_utf8_lossy(&self.read_buffer[..valid_len]);
+        let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_non_blocking_discord_pipe_check() {
+        let start = Instant::now();
+        let _ = DiscordRpc::is_discord_pipe_available();
+        let elapsed = start.elapsed();
+        // Zero UI stutter: must complete in under 50ms on calling thread
+        assert!(elapsed < Duration::from_millis(50), "Async pipe check should not block");
+    }
+
+    #[test]
+    fn test_probe_discord_pipe_sync_does_not_panic() {
+        let _ = DiscordRpc::probe_discord_pipe_sync();
+    }
+
+    #[test]
+    fn test_is_discord_process_running_does_not_panic() {
+        let _ = DiscordRpc::is_discord_process_running();
+    }
+}

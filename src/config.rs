@@ -1,0 +1,1200 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+
+pub const UNLIMITED_FPS: u32 = 9999;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RenderingApi {
+    Automatic,
+    Direct3D11,
+    Direct3D10,
+    Vulkan,
+}
+
+impl Default for RenderingApi {
+    fn default() -> Self {
+        RenderingApi::Automatic
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LightingTech {
+    Default,
+    FutureIsBright,
+    ShadowMap,
+    Voxel,
+}
+
+impl Default for LightingTech {
+    fn default() -> Self {
+        LightingTech::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TextureQuality {
+    Default,
+    Low,
+    Medium,
+    High,
+}
+
+impl Default for TextureQuality {
+    fn default() -> Self {
+        TextureQuality::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MsaaLevel {
+    Default,
+    Off,
+    X2,
+    X4,
+}
+
+impl Default for MsaaLevel {
+    fn default() -> Self {
+        MsaaLevel::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MenuStyle {
+    Default,
+    Classic2020,
+}
+
+impl Default for MenuStyle {
+    fn default() -> Self {
+        MenuStyle::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PhysicsSendRate {
+    Default,
+    Hz30,
+    Hz60,
+}
+
+impl Default for PhysicsSendRate {
+    fn default() -> Self {
+        PhysicsSendRate::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NetworkPredictionMode {
+    Default,
+    LowLatency,
+    HighSmoothing,
+}
+
+impl Default for NetworkPredictionMode {
+    fn default() -> Self {
+        NetworkPredictionMode::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FontTheme {
+    Default,
+    ComicSans,
+    SegoeUI,
+    Consolas,
+    Arial,
+    Impact,
+    TrebuchetMS,
+    Tahoma,
+    Verdana,
+    Minecraft,
+    Custom,
+}
+
+impl Default for FontTheme {
+    fn default() -> Self {
+        FontTheme::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SoundTheme {
+    Default,
+    ClassicOof,
+    Minecraft,
+    Custom,
+}
+
+impl Default for SoundTheme {
+    fn default() -> Self {
+        SoundTheme::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppConfig {
+    pub target_fps: u32,
+    pub rendering_api: RenderingApi,
+    pub lighting_technology: LightingTech,
+    pub enable_discord_rpc: bool,
+    pub discord_client_id: String,
+    pub multi_instance_enabled: bool,
+    pub fast_launch_cache_enabled: bool,
+    pub autosave_enabled: bool,
+    pub enable_server_notification: bool,
+    pub server_notify_windows_toast: bool,
+    pub server_notify_top_right_overlay: bool,
+    pub custom_flags: HashMap<String, serde_json::Value>,
+    pub donation_url: String,
+    pub github_repo: String,
+
+    // Performance Engine Parameters
+    pub texture_quality: TextureQuality,
+    pub msaa_antialiasing: MsaaLevel,
+    pub disable_post_fx: bool,
+    pub disable_terrain_grass: bool,
+    pub high_priority_process: bool,
+    pub high_res_timer_enabled: bool,
+
+    // Nostalgia & Interface Customization
+    pub menu_style: MenuStyle,
+    pub classic_bubble_chat: bool,
+    pub disable_facial_animation: bool,
+
+    // Replication & Network Parameters
+    pub physics_send_rate: PhysicsSendRate,
+    pub network_prediction_mode: NetworkPredictionMode,
+    pub high_throughput_packets: bool,
+    pub active_network_boost: Option<String>,
+
+    // Asset & Mod Customization
+    pub font_theme: FontTheme,
+    pub custom_font_path: Option<String>,
+    pub sound_theme: SoundTheme,
+    pub custom_sound_path: Option<String>,
+
+    // Process & Crash Handling
+    pub disable_crash_handler: bool,
+
+    // Notification & Update Automation
+    pub auto_alert_roblox_update: bool,
+
+    // Independent Roblox Studio FastFlags Profile
+    pub studio_custom_flags: HashMap<String, serde_json::Value>,
+
+    // Optional Pinned Roblox Player Version (Strictly Player Only; Never Studio)
+    pub pinned_player_version: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            target_fps: 240,
+            rendering_api: RenderingApi::Direct3D11,
+            lighting_technology: LightingTech::Default,
+            enable_discord_rpc: true,
+            discord_client_id: "1005469189907173486".to_string(),
+            multi_instance_enabled: false,
+            fast_launch_cache_enabled: true,
+            autosave_enabled: true,
+            enable_server_notification: true,
+            server_notify_windows_toast: true,
+            server_notify_top_right_overlay: true,
+            custom_flags: HashMap::new(),
+            donation_url: "https://ko-fi.com/oxidestrap".to_string(),
+            github_repo: "AndrewPoke1232/oxidestrap".to_string(),
+
+            // Performance
+            texture_quality: TextureQuality::Default,
+            msaa_antialiasing: MsaaLevel::Default,
+            disable_post_fx: false,
+            disable_terrain_grass: false,
+            high_priority_process: true,
+            high_res_timer_enabled: true,
+
+            // Nostalgia
+            menu_style: MenuStyle::Default,
+            classic_bubble_chat: false,
+            disable_facial_animation: false,
+
+            // Replication & Network
+            physics_send_rate: PhysicsSendRate::Default,
+            network_prediction_mode: NetworkPredictionMode::Default,
+            high_throughput_packets: false,
+            active_network_boost: None,
+
+            // Asset & Mod Customization
+            font_theme: FontTheme::Default,
+            custom_font_path: None,
+            sound_theme: SoundTheme::Default,
+            custom_sound_path: None,
+
+            // Process & Crash Handling
+            disable_crash_handler: false,
+
+            // Notification & Update Automation
+            auto_alert_roblox_update: true,
+
+            // Independent Studio Flags & Player Version Pinning
+            studio_custom_flags: HashMap::new(),
+            pinned_player_version: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ServerStatus {
+    NotRunning,
+    InMenu,
+    Connecting,
+    InGame,
+}
+
+impl Default for ServerStatus {
+    fn default() -> Self {
+        ServerStatus::NotRunning
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerHistoryEntry {
+    pub place_id: Option<u64>,
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub game_name: Option<String>,
+    pub server_ip: String,
+    pub location: String,
+    pub ping_ms: Option<u32>,
+    pub timestamp: u64,
+}
+
+impl ServerHistoryEntry {
+    pub fn entry_key(&self) -> String {
+        format!(
+            "{}|{}",
+            self.server_ip,
+            self.job_id.as_deref().unwrap_or("")
+        )
+    }
+
+    pub fn display_game_name(&self) -> String {
+        if let Some(ref name) = self.game_name {
+            if !name.trim().is_empty() {
+                return name.trim().to_string();
+            }
+        }
+        if let Some(pid) = self.place_id {
+            if let Some(cached) = crate::launcher::server_tracker::ServerTracker::get_cached_game_name(Some(pid)) {
+                return cached;
+            }
+            return format!("Roblox Experience (Place #{})", pid);
+        }
+        "Roblox Experience".to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct AppState {
+    pub cached_version_guid: Option<String>,
+    pub cached_version_dir: Option<PathBuf>,
+    pub last_version_check: u64,
+    pub is_installed: bool,
+    pub last_place_id: Option<u64>,
+    pub last_job_id: Option<String>,
+    pub last_notified_roblox_version: Option<String>,
+    pub cached_studio_dir: Option<PathBuf>,
+    pub cached_studio_exe: Option<PathBuf>,
+    pub cached_studio_version: Option<String>,
+    #[serde(default)]
+    pub server_history: Vec<ServerHistoryEntry>,
+    #[serde(default)]
+    pub last_auto_removed_server_notice: Option<(String, u64)>,
+    #[serde(skip)]
+    pub last_server_ip: Option<String>,
+    #[serde(skip)]
+    pub last_server_location: Option<String>,
+    #[serde(skip)]
+    pub last_server_ping: Option<u32>,
+    #[serde(skip)]
+    pub server_status: ServerStatus,
+}
+
+pub struct Paths;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SERVER_STATE_PATH: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+    static TEST_CONFIG_PATH: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+    static TEST_CONFIG_BACKUP_PATH: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+    static TEST_OXIDESTRAP_DIR: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+    static TEST_ROBLOX_STUDIO_DIR: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+}
+
+static INTRA_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Named Win32 mutex and intra-process lock for coordinating concurrent config access
+/// across OxideStrap GUI, splash screen, and watcher processes without sharing violations.
+pub struct ConfigFileLock {
+    _intra_guard: std::sync::MutexGuard<'static, ()>,
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    acquired: bool,
+}
+
+impl ConfigFileLock {
+    pub fn acquire() -> Self {
+        let guard = INTRA_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+            let name: Vec<u16> = "Local\\OxideStrap_ConfigFile_Lock\0".encode_utf16().collect();
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+                let mut acquired = false;
+                if !handle.is_null() {
+                    let res = WaitForSingleObject(handle, 2000);
+                    // 0 = WAIT_OBJECT_0, 0x80 = WAIT_ABANDONED
+                    if res == 0 || res == 0x80 {
+                        acquired = true;
+                    }
+                }
+                ConfigFileLock {
+                    _intra_guard: guard,
+                    handle,
+                    acquired,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            ConfigFileLock { _intra_guard: guard }
+        }
+    }
+}
+
+impl Drop for ConfigFileLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            use windows_sys::Win32::Foundation::CloseHandle;
+            unsafe {
+                if !self.handle.is_null() {
+                    if self.acquired {
+                        ReleaseMutex(self.handle);
+                    }
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+}
+
+/// Atomically writes content to a target file using a unique process-isolated temp file and atomic rename.
+pub fn atomic_write_file(target_path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = target_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = target_path.with_extension(format!("tmp.{}.{}", std::process::id(), count));
+
+    // Write content and flush to physical disk
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        let _ = file.sync_all();
+    }
+
+    // Atomically replace target path with retry loop for Windows file locks
+    let mut replaced = false;
+    for _ in 0..10 {
+        if fs::rename(&tmp_path, target_path).is_ok() {
+            replaced = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    if !replaced {
+        let _ = fs::write(target_path, content);
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
+impl Paths {
+    pub fn local_app_data() -> PathBuf {
+        std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Default\\AppData\\Local"))
+    }
+
+    #[cfg(test)]
+    pub fn set_test_oxidestrap_dir(path: Option<PathBuf>) {
+        TEST_OXIDESTRAP_DIR.with(|p| *p.borrow_mut() = path);
+    }
+
+    pub fn oxidestrap_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir;
+            }
+        }
+        Self::local_app_data().join("OxideStrap")
+    }
+
+    #[cfg(test)]
+    pub fn set_test_config_path(path: Option<PathBuf>) {
+        let backup = path.as_ref().map(|p| p.with_extension("json.bak"));
+        TEST_CONFIG_PATH.with(|p| *p.borrow_mut() = path);
+        TEST_CONFIG_BACKUP_PATH.with(|p| *p.borrow_mut() = backup);
+    }
+
+    pub fn config_file() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(path) = TEST_CONFIG_PATH.with(|p| p.borrow().clone()) {
+                return path;
+            }
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("config.json");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return std::env::temp_dir()
+                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
+                .join("config.json");
+        }
+        Self::oxidestrap_dir().join("config.json")
+    }
+
+    pub fn config_backup_file() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(path) = TEST_CONFIG_BACKUP_PATH.with(|p| p.borrow().clone()) {
+                return path;
+            }
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("config.json.bak");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return std::env::temp_dir()
+                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
+                .join("config.json.bak");
+        }
+        Self::oxidestrap_dir().join("config.json.bak")
+    }
+
+    pub fn state_file() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("state.json");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return std::env::temp_dir()
+                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
+                .join("state.json");
+        }
+        Self::oxidestrap_dir().join("state.json")
+    }
+
+    #[cfg(test)]
+    pub fn set_test_server_state_path(path: Option<PathBuf>) {
+        TEST_SERVER_STATE_PATH.with(|p| *p.borrow_mut() = path);
+    }
+
+    pub fn server_state_file() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(path) = TEST_SERVER_STATE_PATH.with(|p| p.borrow().clone()) {
+                return path;
+            }
+        }
+        Self::oxidestrap_dir().join("active_server.json")
+    }
+
+    pub fn mods_dir() -> PathBuf {
+        Self::oxidestrap_dir().join("mods")
+    }
+
+    pub fn roblox_dir() -> PathBuf {
+        Self::local_app_data().join("Roblox")
+    }
+
+    pub fn roblox_versions_dir() -> PathBuf {
+        Self::roblox_dir().join("Versions")
+    }
+
+    pub fn bloxstrap_versions_dir() -> PathBuf {
+        Self::local_app_data().join("Bloxstrap").join("Versions")
+    }
+
+    pub fn roblox_logs_dir() -> PathBuf {
+        let standard_logs = Self::roblox_dir().join("logs");
+        if standard_logs.exists() {
+            return standard_logs;
+        }
+        let bloxstrap_logs = Self::local_app_data().join("Bloxstrap").join("Logs");
+        if bloxstrap_logs.exists() {
+            return bloxstrap_logs;
+        }
+        standard_logs
+    }
+
+    pub fn roblox_client_settings_file() -> PathBuf {
+        Self::roblox_dir().join("ClientSettings").join("ClientAppSettings.json")
+    }
+
+    #[cfg(test)]
+    pub fn set_test_roblox_studio_dir(path: Option<PathBuf>) {
+        TEST_ROBLOX_STUDIO_DIR.with(|p| *p.borrow_mut() = path);
+    }
+
+    #[allow(dead_code)]
+    pub fn roblox_studio_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_ROBLOX_STUDIO_DIR.with(|d| d.borrow().clone()) {
+                return dir;
+            }
+        }
+        Self::local_app_data().join("Roblox Studio")
+    }
+
+    #[allow(dead_code)]
+    pub fn roblox_studio_exe() -> PathBuf {
+        Self::roblox_studio_dir().join("RobloxStudioBeta.exe")
+    }
+
+    #[allow(dead_code)]
+    pub fn roblox_studio_client_settings_file() -> PathBuf {
+        Self::roblox_studio_dir().join("ClientSettings").join("ClientAppSettings.json")
+    }
+
+    pub fn studio_flags_file() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("studio_flags.json");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return std::env::temp_dir()
+                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
+                .join("studio_flags.json");
+        }
+        Self::oxidestrap_dir().join("studio_flags.json")
+    }
+
+    #[allow(dead_code)]
+    pub fn version_client_settings_file(version_dir: &std::path::Path) -> PathBuf {
+        version_dir.join("ClientSettings").join("ClientAppSettings.json")
+    }
+
+    pub fn bloxstrap_dir() -> PathBuf {
+        Self::local_app_data().join("Bloxstrap")
+    }
+
+    pub fn bloxstrap_modifications_client_settings_file() -> PathBuf {
+        Self::bloxstrap_dir().join("Modifications").join("ClientSettings").join("ClientAppSettings.json")
+    }
+
+    pub fn oxidestrap_mods_client_settings_file() -> PathBuf {
+        Self::mods_dir().join("ClientSettings").join("ClientAppSettings.json")
+    }
+
+    pub fn icon_png_file() -> PathBuf {
+        Self::oxidestrap_dir().join("icon.png")
+    }
+
+    pub fn icon_ico_file() -> PathBuf {
+        Self::oxidestrap_dir().join("icon.ico")
+    }
+
+    pub fn ensure_directories() -> std::io::Result<()> {
+        fs::create_dir_all(Self::oxidestrap_dir())?;
+        fs::create_dir_all(Self::mods_dir())?;
+        fs::create_dir_all(Self::mods_dir().join("content").join("sounds"))?;
+        fs::create_dir_all(Self::mods_dir().join("content").join("textures"))?;
+        fs::create_dir_all(Self::mods_dir().join("content").join("fonts"))?;
+        fs::create_dir_all(Self::mods_dir().join("ClientSettings"))?;
+
+        // Ensure persistent icon assets exist in the application directory
+        let png_path = Self::icon_png_file();
+        if !png_path.is_file() || png_path.metadata().map_or(true, |m| m.len() == 0) {
+            let _ = fs::write(&png_path, crate::assets::ICON_PNG);
+        }
+        let ico_path = Self::icon_ico_file();
+        if !ico_path.is_file() || ico_path.metadata().map_or(true, |m| m.len() == 0) {
+            let _ = fs::write(&ico_path, crate::assets::ICON_ICO);
+        }
+
+        // Clean up any stale temporary update artifacts (.old_*)
+        if let Ok(entries) = fs::read_dir(Self::oxidestrap_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("OxideStrap.old_") || name.ends_with(".old") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        let _lock = ConfigFileLock::acquire();
+        let path = Paths::config_file();
+        let backup_path = Paths::config_backup_file();
+
+        let try_read = |p: &std::path::Path| -> Option<String> {
+            if !p.is_file() {
+                return None;
+            }
+            for attempt in 0..5 {
+                match fs::read_to_string(p) {
+                    Ok(content) if !content.trim().is_empty() => return Some(content),
+                    Ok(_) => {} // Empty file
+                    Err(e) if e.raw_os_error() == Some(32) => {
+                        // ERROR_SHARING_VIOLATION = 32
+                        std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+                    }
+                    Err(_) => break,
+                }
+            }
+            None
+        };
+
+        // 1. Try reading primary config.json
+        if let Some(content) = try_read(&path) {
+            if let Ok(mut config) = serde_json::from_str::<AppConfig>(&content) {
+                if config.github_repo.trim().is_empty()
+                    || config.github_repo.trim().eq_ignore_ascii_case("oxidestrap/oxidestrap")
+                {
+                    config.github_repo = "AndrewPoke1232/oxidestrap".to_string();
+                }
+                if !backup_path.is_file() {
+                    let _ = atomic_write_file(&backup_path, &content);
+                }
+                return config;
+            } else {
+                eprintln!("[OxideStrap] Warning: Corrupted config.json encountered. Attempting recovery from backup...");
+            }
+        }
+
+        // 2. Try recovering from verified backup config.json.bak
+        if let Some(backup_content) = try_read(&backup_path) {
+            if let Ok(config) = serde_json::from_str::<AppConfig>(&backup_content) {
+                eprintln!("[OxideStrap] Successfully restored configuration from verified backup!");
+                let _ = atomic_write_file(&path, &backup_content);
+                return config;
+            }
+        }
+
+        // 3. Clean first launch: neither primary nor backup exists
+        if !path.exists() && !backup_path.exists() {
+            let config = AppConfig::default();
+            if let Ok(json) = serde_json::to_string_pretty(&config) {
+                let _ = Paths::ensure_directories();
+                let _ = atomic_write_file(&path, &json);
+                let _ = atomic_write_file(&backup_path, &json);
+            }
+            return config;
+        }
+
+        // 4. File existed but failed parsing and backup also unavailable:
+        // Quarantine to prevent data destruction; NEVER overwrite with defaults!
+        if path.exists() {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let quarantine = path.with_extension(format!("corrupted.{}", now_secs));
+            let _ = fs::copy(&path, &quarantine);
+            eprintln!("[OxideStrap] Quarantined corrupted configuration file to {:?}", quarantine);
+        }
+
+        AppConfig::default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let _lock = ConfigFileLock::acquire();
+        let _ = Paths::ensure_directories();
+        let json = serde_json::to_string_pretty(self)?;
+        let path = Paths::config_file();
+        atomic_write_file(&path, &json)?;
+
+        let backup_path = Paths::config_backup_file();
+        let _ = atomic_write_file(&backup_path, &json);
+        Ok(())
+    }
+}
+
+impl AppState {
+    pub fn load() -> Self {
+        let mut state = Self::load_raw();
+        let is_running = crate::launcher::process::is_roblox_running();
+        if is_running {
+            if let Some(active) = crate::launcher::server_tracker::ActiveServerState::load() {
+                state.last_server_ip = active.ip;
+                state.last_server_location = active.location;
+                state.last_server_ping = active.ping_ms;
+                state.server_status = active.status;
+            } else {
+                state.last_server_ip = None;
+                state.last_server_location = None;
+                state.last_server_ping = None;
+                state.server_status = ServerStatus::InMenu;
+            }
+        } else {
+            // Cold start or Roblox closed: unconditionally purge transient server data
+            state.last_server_ip = None;
+            state.last_server_location = None;
+            state.last_server_ping = None;
+            state.server_status = ServerStatus::NotRunning;
+            crate::launcher::server_tracker::ActiveServerState::clear();
+        }
+        state
+    }
+
+    /// Clears transient game server fields if Roblox is not running.
+    /// Returns true if state was modified (i.e. stale values were sanitized).
+    #[allow(dead_code)]
+    pub fn sanitize_server_if_inactive(&mut self, is_running: bool) -> bool {
+        if !is_running
+            && (self.last_server_ip.is_some()
+                || self.last_server_location.is_some()
+                || self.last_server_ping.is_some()
+                || self.server_status != ServerStatus::NotRunning)
+        {
+            self.last_server_ip = None;
+            self.last_server_location = None;
+            self.last_server_ping = None;
+            self.server_status = ServerStatus::NotRunning;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn load_raw() -> Self {
+        let path = Paths::state_file();
+        if path.is_file() {
+            for attempt in 0..5 {
+                match fs::read_to_string(&path) {
+                    Ok(content) if !content.trim().is_empty() => {
+                        let had_stale_disk_keys = content.contains("last_server_ip")
+                            || content.contains("last_server_location")
+                            || content.contains("last_server_ping")
+                            || content.contains("server_status");
+
+                        if let Ok(mut state) = serde_json::from_str::<AppState>(&content) {
+                            state.last_server_ip = None;
+                            state.last_server_location = None;
+                            state.last_server_ping = None;
+                            state.server_status = ServerStatus::NotRunning;
+                            if had_stale_disk_keys {
+                                let _ = state.save();
+                            }
+                            return state;
+                        }
+                    }
+                    Err(e) if e.raw_os_error() == Some(32) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        AppState::default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let _ = Paths::ensure_directories();
+        // Live server details and ping are strictly transient runtime states.
+        // They must NEVER be persisted to state.json on disk.
+        let mut disk_state = self.clone();
+        disk_state.last_server_ip = None;
+        disk_state.last_server_location = None;
+        disk_state.last_server_ping = None;
+        disk_state.server_status = ServerStatus::NotRunning;
+        let json = serde_json::to_string_pretty(&disk_state)?;
+        atomic_write_file(&Paths::state_file(), &json)
+    }
+
+    pub const MAX_SERVER_HISTORY: usize = 25;
+
+    /// Records or updates a detected game server in persistent history (most recent first)
+    pub fn record_server_history(
+        server_ip: &str,
+        location: &str,
+        ping_ms: Option<u32>,
+        place_id: Option<u64>,
+        job_id: Option<String>,
+    ) {
+        let mut state = Self::load_raw();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let resolved_place = place_id.or(state.last_place_id);
+        let resolved_job = job_id.or_else(|| state.last_job_id.clone());
+
+        // Check if an entry with the same IP and job_id (or same IP within recent session) already exists
+        let mut merged_place = resolved_place;
+        let mut merged_job = resolved_job.clone();
+        let mut merged_ping = ping_ms;
+        let mut merged_game_name: Option<String> = None;
+
+        if let Some(existing_idx) = state.server_history.iter().position(|e| {
+            e.server_ip == server_ip
+                && (e.job_id == resolved_job || resolved_job.is_none() || e.job_id.is_none())
+        }) {
+            let prev = state.server_history.remove(existing_idx);
+            if merged_place.is_none() {
+                merged_place = prev.place_id;
+            }
+            if merged_job.is_none() {
+                merged_job = prev.job_id;
+            }
+            if merged_ping.is_none() {
+                merged_ping = prev.ping_ms;
+            }
+            merged_game_name = prev.game_name;
+        }
+
+        if merged_game_name.is_none() {
+            merged_game_name = crate::launcher::server_tracker::ServerTracker::get_cached_game_name(merged_place);
+        }
+
+        state.server_history.insert(
+            0,
+            ServerHistoryEntry {
+                place_id: merged_place,
+                job_id: merged_job,
+                game_name: merged_game_name.clone(),
+                server_ip: server_ip.to_string(),
+                location: location.to_string(),
+                ping_ms: merged_ping,
+                timestamp: now,
+            },
+        );
+
+        if state.server_history.len() > Self::MAX_SERVER_HISTORY {
+            state.server_history.truncate(Self::MAX_SERVER_HISTORY);
+        }
+
+        let _ = state.save();
+
+        // Asynchronously resolve experience name from Place ID if not yet cached
+        if let Some(pid) = merged_place {
+            if merged_game_name.is_none() && !crate::launcher::gpu_driver::is_test_harness_active() {
+                std::thread::spawn(move || {
+                    if let Some(resolved_name) = crate::launcher::server_tracker::ServerTracker::resolve_game_name(pid) {
+                        Self::update_server_history_game_name(pid, &resolved_name);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Updates the game_name for all server history entries matching `place_id`
+    pub fn update_server_history_game_name(place_id: u64, game_name: &str) {
+        let mut state = Self::load_raw();
+        let mut changed = false;
+        for entry in &mut state.server_history {
+            if entry.place_id == Some(place_id) && entry.game_name.as_deref() != Some(game_name) {
+                entry.game_name = Some(game_name.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = state.save();
+        }
+    }
+
+    /// Removes a single server history entry matching `entry_key()`
+    pub fn remove_server_history_by_key(&mut self, key: &str) -> Option<ServerHistoryEntry> {
+        if let Some(pos) = self.server_history.iter().position(|e| e.entry_key() == key) {
+            let removed = self.server_history.remove(pos);
+            let _ = self.save();
+            return Some(removed);
+        }
+        None
+    }
+
+    /// Removes all server history entries whose `entry_key()` is in `selected_keys`
+    pub fn remove_selected_server_history(&mut self, selected_keys: &std::collections::HashSet<String>) -> usize {
+        let before = self.server_history.len();
+        self.server_history.retain(|e| !selected_keys.contains(&e.entry_key()));
+        let removed_count = before.saturating_sub(self.server_history.len());
+        if removed_count > 0 {
+            let _ = self.save();
+        }
+        removed_count
+    }
+
+    /// Applies background ping & closed-server probe results to disk and returns descriptions of any closed servers removed
+    pub fn apply_server_history_probe_results(
+        results: &[(String, Option<u32>, Option<String>, bool)],
+    ) -> Vec<String> {
+        let mut state = Self::load_raw();
+        let mut changed = false;
+        let mut removed_notices = Vec::new();
+
+        for (key, new_ping, new_game_name, is_closed) in results {
+            if *is_closed {
+                if let Some(pos) = state.server_history.iter().position(|e| &e.entry_key() == key) {
+                    let entry = state.server_history.remove(pos);
+                    let title = entry.display_game_name();
+                    let desc = format!(
+                        "{} ({} - {})",
+                        title, entry.server_ip, entry.location
+                    );
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    state.last_auto_removed_server_notice = Some((desc.clone(), now_secs));
+                    removed_notices.push(desc);
+                    changed = true;
+                }
+            } else if let Some(entry) = state.server_history.iter_mut().find(|e| &e.entry_key() == key) {
+                if let Some(p) = new_ping {
+                    if entry.ping_ms != Some(*p) {
+                        entry.ping_ms = Some(*p);
+                        changed = true;
+                    }
+                }
+                if let Some(ref gname) = new_game_name {
+                    if entry.game_name.as_deref() != Some(gname.as_str()) {
+                        entry.game_name = Some(gname.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if changed {
+            let _ = state.save();
+        }
+        removed_notices
+    }
+
+    /// Clears all saved game server history entries
+    pub fn clear_server_history(&mut self) {
+        self.server_history.clear();
+        let _ = self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_server_when_not_running() {
+        let mut state = AppState {
+            last_server_ip: Some("128.116.1.33".to_string()),
+            last_server_location: Some("United States, Los Angeles, California (Roblox)".to_string()),
+            last_server_ping: Some(42),
+            server_status: ServerStatus::InGame,
+            ..Default::default()
+        };
+
+        // When Roblox is not running, stale values must be purged
+        let modified = state.sanitize_server_if_inactive(false);
+        assert!(modified);
+        assert_eq!(state.last_server_ip, None);
+        assert_eq!(state.last_server_location, None);
+        assert_eq!(state.last_server_ping, None);
+        assert_eq!(state.server_status, ServerStatus::NotRunning);
+
+        // Calling again on already clean state should return false
+        assert!(!state.sanitize_server_if_inactive(false));
+    }
+
+    #[test]
+    fn test_preserve_server_when_running() {
+        let mut state = AppState {
+            last_server_ip: Some("128.116.1.33".to_string()),
+            last_server_location: Some("United States, Los Angeles, California (Roblox)".to_string()),
+            last_server_ping: Some(35),
+            server_status: ServerStatus::InGame,
+            ..Default::default()
+        };
+
+        // When Roblox IS running, active server values must be preserved
+        let modified = state.sanitize_server_if_inactive(true);
+        assert!(!modified);
+        assert_eq!(state.last_server_ip.as_deref(), Some("128.116.1.33"));
+        assert_eq!(
+            state.last_server_location.as_deref(),
+            Some("United States, Los Angeles, California (Roblox)")
+        );
+        assert_eq!(state.last_server_ping, Some(35));
+        assert_eq!(state.server_status, ServerStatus::InGame);
+    }
+
+    #[test]
+    fn test_config_atomic_save_and_backup_creation() {
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_cfg_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+        let cfg_path = temp_dir.join("config.json");
+        let bak_path = temp_dir.join("config.json.bak");
+
+        Paths::set_test_config_path(Some(cfg_path.clone()));
+
+        let mut config = AppConfig::default();
+        config.target_fps = 165;
+        config.rendering_api = RenderingApi::Direct3D11;
+        config.custom_flags.insert("FFlagMySpecialTest".to_string(), serde_json::json!("Active"));
+
+        config.save().expect("Save must succeed");
+
+        assert!(cfg_path.is_file(), "config.json must exist after save");
+        assert!(bak_path.is_file(), "config.json.bak must exist after save");
+
+        let loaded = AppConfig::load();
+        assert_eq!(loaded.target_fps, 165);
+        assert_eq!(loaded.rendering_api, RenderingApi::Direct3D11);
+        assert_eq!(loaded.custom_flags.get("FFlagMySpecialTest"), Some(&serde_json::json!("Active")));
+
+        Paths::set_test_config_path(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_config_load_recovers_from_corrupted_primary_using_backup() {
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_cfg_recover_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+        let cfg_path = temp_dir.join("config.json");
+        let bak_path = temp_dir.join("config.json.bak");
+
+        Paths::set_test_config_path(Some(cfg_path.clone()));
+
+        let mut config = AppConfig::default();
+        config.target_fps = 144;
+        config.rendering_api = RenderingApi::Vulkan;
+        config.save().expect("Initial save must succeed");
+        assert!(bak_path.is_file(), "Backup file must exist after initial save");
+
+        // Simulate file corruption in primary config.json (e.g. truncated / bad json)
+        fs::write(&cfg_path, "{ broken invalid json...").unwrap();
+
+        // Load must detect corruption and restore from verified backup!
+        let recovered = AppConfig::load();
+        assert_eq!(recovered.target_fps, 144);
+        assert_eq!(recovered.rendering_api, RenderingApi::Vulkan);
+
+        // Verify primary file was healed from backup
+        let healed_content = fs::read_to_string(&cfg_path).unwrap();
+        assert!(healed_content.contains("\"target_fps\": 144"));
+
+        Paths::set_test_config_path(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_config_load_does_not_overwrite_corrupted_disk_if_no_backup() {
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_cfg_no_wipe_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+        let cfg_path = temp_dir.join("config.json");
+        let bak_path = temp_dir.join("config.json.bak");
+
+        Paths::set_test_config_path(Some(cfg_path.clone()));
+
+        // Corrupted file with no backup available
+        let bad_content = "{\"target_fps\": 999, broken syntax";
+        fs::write(&cfg_path, bad_content).unwrap();
+        if bak_path.exists() {
+            let _ = fs::remove_file(&bak_path);
+        }
+
+        // Loading should NOT wipe config.json with defaults!
+        let loaded = AppConfig::load();
+        assert_eq!(loaded.target_fps, 240); // In-memory default
+        assert!(!bak_path.exists(), "Backup should not be created for corrupted file");
+
+        // On-disk file must NOT have been overwritten with default!
+        let disk_content = fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(disk_content, bad_content, "Corrupted file must never be destructively overwritten!");
+
+        Paths::set_test_config_path(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_config_concurrent_save_and_load() {
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_cfg_conc_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+        let cfg_path = temp_dir.join("config.json");
+
+        Paths::set_test_config_path(Some(cfg_path.clone()));
+
+        let initial = AppConfig::default();
+        initial.save().unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let p = cfg_path.clone();
+            handles.push(std::thread::spawn(move || {
+                Paths::set_test_config_path(Some(p));
+                for j in 0..10 {
+                    let mut cfg = AppConfig::load();
+                    cfg.target_fps = 60 + ((i * 10 + j) % 300) as u32;
+                    let _ = cfg.save();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // After all concurrent writes, final load must be valid and readable
+        let final_cfg = AppConfig::load();
+        assert!(final_cfg.target_fps >= 60);
+
+        Paths::set_test_config_path(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_roblox_studio_paths() {
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_studio_paths_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+
+        Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
+
+        assert_eq!(Paths::roblox_studio_dir(), temp_dir);
+        assert_eq!(Paths::roblox_studio_exe(), temp_dir.join("RobloxStudioBeta.exe"));
+        assert_eq!(
+            Paths::roblox_studio_client_settings_file(),
+            temp_dir.join("ClientSettings").join("ClientAppSettings.json")
+        );
+
+        Paths::set_test_roblox_studio_dir(None);
+        assert_eq!(
+            Paths::roblox_studio_dir(),
+            Paths::local_app_data().join("Roblox Studio")
+        );
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}
