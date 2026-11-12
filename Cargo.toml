@@ -1,6 +1,6 @@
 [package]
 name = "oxidestrap"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["OxideStrap Contributors"]
 description = "High-performance, lightweight Roblox bootstrapper and launcher written in Rust"
@@ -39,6 +39,7 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 open = "5.3"
 chrono = "0.4"
 rayon = "1.10"
+sha2 = "0.10"
 
 
 [profile.release]

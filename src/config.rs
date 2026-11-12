@@ -210,6 +210,10 @@ pub struct AppConfig {
     // FastFlags Live Code Editor Scroll & Persistent Highlight Preferences
     pub auto_scroll_on_engine_boost: bool,
     pub highlight_updated_flags: bool,
+
+    // OxideStrap Self-Update Preferences (always asks the user before installing)
+    pub auto_check_launcher_updates: bool,
+    pub skipped_launcher_version: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -272,6 +276,10 @@ impl Default for AppConfig {
             // FastFlags Live Code Editor Scroll & Persistent Highlight Preferences
             auto_scroll_on_engine_boost: true,
             highlight_updated_flags: true,
+
+            // OxideStrap Self-Update Preferences
+            auto_check_launcher_updates: true,
+            skipped_launcher_version: None,
         }
     }
 }

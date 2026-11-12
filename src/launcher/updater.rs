@@ -793,7 +793,7 @@ impl RobloxStudioUpdater {
                 .get(url)
                 .set(
                     "User-Agent",
-                    "OxideStrap/0.2.0 (Windows NT 10.0; Win64; x64; RobloxStudioBootstrapper)",
+                    concat!("OxideStrap/", env!("CARGO_PKG_VERSION"), " (Windows NT 10.0; Win64; x64; RobloxStudioBootstrapper)"),
                 )
                 .timeout(std::time::Duration::from_secs(8))
                 .call()
@@ -1115,10 +1115,58 @@ pub struct OxideStrapReleaseInfo {
     pub is_newer: bool,
     pub asset_name: Option<String>,
     pub download_url: Option<String>,
+    /// Exact byte size GitHub reports for the selected asset (used to reject partial / mid-upload downloads).
+    pub asset_size: Option<u64>,
+    /// Lowercase hex SHA-256 digest GitHub reports for the selected asset (used to reject swapped / stale binaries).
+    pub asset_sha256: Option<String>,
+    /// Set when a newer release exists but is still being published (assets missing / uploading).
+    pub pending_publish_tag: Option<String>,
+}
+
+/// Minimal GitHub release asset metadata (`GET /repos/{owner}/{repo}/releases`).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GhAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default = "GhAsset::default_state")]
+    pub state: String,
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+impl GhAsset {
+    fn default_state() -> String {
+        "uploaded".to_string()
+    }
+
+    fn sha256_hex(&self) -> Option<String> {
+        self.digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+    }
+}
+
+/// Minimal GitHub release metadata (`GET /repos/{owner}/{repo}/releases`).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GhRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub assets: Vec<GhAsset>,
 }
 
 impl OxideStrapUpdater {
-    pub const CURRENT_VERSION: &'static str = "v0.2.0";
+    pub const CURRENT_VERSION: &'static str = concat!("v", env!("CARGO_PKG_VERSION"));
+    /// Every official release must contain all of these assets before any client is offered the update.
+    pub const REQUIRED_RELEASE_ASSETS: [&'static str; 3] =
+        ["OxideStrap-Installer.exe", "OxideStrap-x64.exe", "OxideStrap-x32.exe"];
     pub const GITHUB_REPO: &'static str = "AndrewPoke1232/oxidestrap";
     #[allow(dead_code)]
     pub const GITHUB_RELEASES_URL: &'static str = "https://github.com/AndrewPoke1232/oxidestrap/releases";
@@ -1164,6 +1212,7 @@ impl OxideStrapUpdater {
         format!("https://github.com/{}/releases", slug)
     }
 
+    #[allow(dead_code)]
     pub fn api_latest_url_for_repo(repo_input: &str) -> String {
         let slug = Self::normalize_repo_slug(repo_input);
         format!("https://api.github.com/repos/{}/releases/latest", slug)
@@ -1236,89 +1285,173 @@ impl OxideStrapUpdater {
         Self::check_for_updates_for_repo(Self::GITHUB_REPO)
     }
 
-    /// Queries GitHub Releases API (`https://api.github.com/repos/{owner}/{repo}/releases/latest`),
-    /// with automatic fallback to `/releases?per_page=5` so Early Access / Pre-release builds work seamlessly.
+    /// Lowercase hex SHA-256 of `bytes` (used to verify downloaded updates against GitHub's published asset digest).
+    pub fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
+    }
+
+    /// A release is "complete" only when EVERY asset has finished uploading (`state == "uploaded"`), the launcher
+    /// executable matching this machine exists with a realistic size, and (for the official repository) the full
+    /// set of required assets (`Installer`, `x64`, `x32`) is present. Half-published releases are never offered.
+    pub(crate) fn release_assets_complete(assets: &[GhAsset], require_full_set: bool) -> bool {
+        const MIN_EXE_BYTES: u64 = 128 * 1024;
+        if assets.is_empty() {
+            return false;
+        }
+        if assets.iter().any(|a| !a.state.eq_ignore_ascii_case("uploaded")) {
+            return false;
+        }
+        let pairs: Vec<(String, String)> = assets
+            .iter()
+            .map(|a| (a.name.clone(), a.browser_download_url.clone()))
+            .collect();
+        let Some((best_name, _)) = Self::select_best_exe_asset(&pairs) else {
+            return false;
+        };
+        let best_ok = assets
+            .iter()
+            .find(|a| a.name == best_name)
+            .map_or(false, |a| a.size >= MIN_EXE_BYTES);
+        if !best_ok {
+            return false;
+        }
+        if require_full_set {
+            return Self::REQUIRED_RELEASE_ASSETS.iter().all(|req| {
+                assets
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(req) && a.size >= MIN_EXE_BYTES)
+            });
+        }
+        true
+    }
+
+    /// Pure (network-free) release selection: returns the newest release that is both newer than `current` AND
+    /// fully published. A newer release that is still uploading is reported through `pending_publish_tag`
+    /// instead of being offered, so a user can never install a half-published or mid-replacement update.
+    pub(crate) fn select_update_candidate(
+        releases: Vec<GhRelease>,
+        current: &str,
+        require_full_set: bool,
+        fallback_url: &str,
+    ) -> OxideStrapReleaseInfo {
+        let mut published: Vec<GhRelease> = releases.into_iter().filter(|r| !r.draft).collect();
+        published.sort_by(|a, b| {
+            Self::parse_version_tuple(&b.tag_name).cmp(&Self::parse_version_tuple(&a.tag_name))
+        });
+
+        let mut pending: Option<String> = None;
+        let mut best_not_newer: Option<OxideStrapReleaseInfo> = None;
+
+        for release in published {
+            let is_newer = Self::is_newer_version(&release.tag_name, current);
+            let ready = Self::release_assets_complete(&release.assets, require_full_set);
+            if is_newer && !ready {
+                if pending.is_none() {
+                    pending = Some(release.tag_name.clone());
+                }
+                continue;
+            }
+            if !ready {
+                continue;
+            }
+
+            let pairs: Vec<(String, String)> = release
+                .assets
+                .iter()
+                .map(|a| (a.name.clone(), a.browser_download_url.clone()))
+                .collect();
+            let best = Self::select_best_exe_asset(&pairs);
+            let meta = best
+                .as_ref()
+                .and_then(|(n, _)| release.assets.iter().find(|a| &a.name == n));
+            let info = OxideStrapReleaseInfo {
+                tag_name: release.tag_name.clone(),
+                html_url: release
+                    .html_url
+                    .clone()
+                    .unwrap_or_else(|| fallback_url.to_string()),
+                is_newer,
+                asset_name: best.as_ref().map(|(n, _)| n.clone()),
+                download_url: best.as_ref().map(|(_, u)| u.clone()),
+                asset_size: meta.map(|m| m.size).filter(|s| *s > 0),
+                asset_sha256: meta.and_then(|m| m.sha256_hex()),
+                pending_publish_tag: None,
+            };
+
+            if is_newer {
+                let mut out = info;
+                out.pending_publish_tag = pending;
+                return out;
+            }
+            if best_not_newer.is_none() {
+                best_not_newer = Some(info);
+            }
+        }
+
+        let mut out = best_not_newer.unwrap_or_else(|| OxideStrapReleaseInfo {
+            tag_name: current.to_string(),
+            html_url: fallback_url.to_string(),
+            is_newer: false,
+            asset_name: None,
+            download_url: None,
+            asset_size: None,
+            asset_sha256: None,
+            pending_publish_tag: None,
+        });
+        out.pending_publish_tag = pending;
+        out
+    }
+
+    /// Queries the GitHub Releases list (`/releases?per_page=15`, which includes Early Access pre-releases) and
+    /// selects the newest FULLY PUBLISHED release newer than the running build (see `select_update_candidate`).
     pub fn check_for_updates_for_repo(repo_input: &str) -> Result<OxideStrapReleaseInfo, String> {
         let slug = Self::normalize_repo_slug(repo_input);
-        let api_url = Self::api_latest_url_for_repo(&slug);
         let fallback_releases_url = Self::releases_url_for_repo(&slug);
-
-        #[derive(Deserialize)]
-        struct GitHubAsset {
-            name: String,
-            browser_download_url: String,
-        }
-        #[derive(Deserialize)]
-        struct GitHubRelease {
-            tag_name: String,
-            html_url: Option<String>,
-            #[serde(default)]
-            draft: bool,
-            #[serde(default)]
-            assets: Vec<GitHubAsset>,
-        }
-
-        let build_info = |release: GitHubRelease, fallback_url: String| -> OxideStrapReleaseInfo {
-            let is_newer = Self::is_newer_version(&release.tag_name, Self::CURRENT_VERSION);
-            let html_url = release.html_url.unwrap_or(fallback_url);
-            let asset_pairs: Vec<(String, String)> = release
-                .assets
-                .into_iter()
-                .map(|a| (a.name, a.browser_download_url))
-                .collect();
-            let best_asset = Self::select_best_exe_asset(&asset_pairs);
-
-            OxideStrapReleaseInfo {
-                tag_name: release.tag_name,
-                html_url,
-                is_newer,
-                asset_name: best_asset.as_ref().map(|(n, _)| n.clone()),
-                download_url: best_asset.map(|(_, u)| u),
-            }
-        };
+        let list_url = format!("https://api.github.com/repos/{}/releases?per_page=15", slug);
+        let require_full_set = slug.eq_ignore_ascii_case(Self::GITHUB_REPO);
 
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
         let resp = agent
-            .get(&api_url)
-            .set("User-Agent", "OxideStrap-Launcher/0.2.0 (Windows NT 10.0; Win64; x64; EarlyTesting; OxideStrapUpdater)")
+            .get(&list_url)
+            .set(
+                "User-Agent",
+                concat!(
+                    "OxideStrap-Launcher/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (Windows NT 10.0; Win64; x64; EarlyTesting; OxideStrapUpdater)"
+                ),
+            )
             .set("Accept", "application/vnd.github.v3+json")
-            .timeout(std::time::Duration::from_secs(6))
+            .set("Cache-Control", "no-cache")
+            .timeout(std::time::Duration::from_secs(8))
             .call();
 
         match resp {
             Ok(response) => {
-                let release: GitHubRelease = response
+                let releases: Vec<GhRelease> = response
                     .into_json()
                     .map_err(|e| format!("Failed to parse GitHub release JSON: {}", e))?;
-                Ok(build_info(release, fallback_releases_url))
+                Ok(Self::select_update_candidate(
+                    releases,
+                    Self::CURRENT_VERSION,
+                    require_full_set,
+                    &fallback_releases_url,
+                ))
             }
-            Err(ureq::Error::Status(404, _)) => {
-                // GitHub's `/releases/latest` returns 404 when all releases are Early Access Pre-releases.
-                // Fall back to `/releases?per_page=5` and select the newest non-draft release.
-                let list_url = format!("https://api.github.com/repos/{}/releases?per_page=5", slug);
-                if let Ok(list_resp) = agent
-                    .get(&list_url)
-                    .set("User-Agent", "OxideStrap-Launcher/0.2.0 (Windows NT 10.0; Win64; x64; EarlyTesting; OxideStrapUpdater)")
-                    .set("Accept", "application/vnd.github.v3+json")
-                    .timeout(std::time::Duration::from_secs(6))
-                    .call()
-                {
-                    if let Ok(releases) = list_resp.into_json::<Vec<GitHubRelease>>() {
-                        if let Some(newest) = releases.into_iter().find(|r| !r.draft) {
-                            return Ok(build_info(newest, fallback_releases_url));
-                        }
-                    }
-                }
-
-                Ok(OxideStrapReleaseInfo {
-                    tag_name: Self::CURRENT_VERSION.to_string(),
-                    html_url: fallback_releases_url,
-                    is_newer: false,
-                    asset_name: None,
-                    download_url: None,
-                })
-            }
+            Err(ureq::Error::Status(404, _)) => Ok(Self::select_update_candidate(
+                Vec::new(),
+                Self::CURRENT_VERSION,
+                require_full_set,
+                &fallback_releases_url,
+            )),
             Err(ureq::Error::Status(403, _)) => {
                 Err("GitHub API rate limit reached. Please check releases directly.".to_string())
             }
@@ -1329,9 +1462,35 @@ impl OxideStrapUpdater {
         }
     }
 
-    /// Downloads a new OxideStrap release `.exe` from GitHub Releases, validates its Windows PE `MZ` header,
-    /// and atomically replaces the running executable in-place using NTFS rename (`OxideStrap.exe` -> `OxideStrap.exe.old`).
-    pub fn download_and_apply_self_update(download_url: &str) -> Result<PathBuf, String> {
+    /// Install path used by the UI: re-queries GitHub RIGHT BEFORE downloading (never trusts metadata from an
+    /// earlier check, which may predate a re-upload), then downloads and verifies size + SHA-256 before installing.
+    pub fn download_and_apply_verified_update(repo_input: &str) -> Result<PathBuf, String> {
+        let fresh = Self::check_for_updates_for_repo(repo_input)?;
+        if !fresh.is_newer {
+            return Err(match fresh.pending_publish_tag {
+                Some(tag) => format!(
+                    "{} is still being published (assets uploading). Nothing was installed - please try again in a minute.",
+                    tag
+                ),
+                None => "No newer fully-published release is available right now.".to_string(),
+            });
+        }
+        let url = fresh
+            .download_url
+            .clone()
+            .ok_or_else(|| "The newest release has no matching Windows executable yet.".to_string())?;
+        Self::download_and_apply_self_update(&url, fresh.asset_size, fresh.asset_sha256.as_deref())
+    }
+
+    /// Downloads a new OxideStrap release `.exe` from GitHub Releases, verifies its exact byte size and SHA-256
+    /// digest against the published asset metadata (when available), validates its Windows PE `MZ` header, and only
+    /// then atomically replaces the running executable in-place using NTFS rename (`OxideStrap.exe` -> `.old`).
+    /// Nothing is touched on disk unless every integrity check passes.
+    pub fn download_and_apply_self_update(
+        download_url: &str,
+        expected_size: Option<u64>,
+        expected_sha256: Option<&str>,
+    ) -> Result<PathBuf, String> {
         if !download_url.starts_with("https://github.com/")
             && !download_url.starts_with("https://objects.githubusercontent.com/")
             && !download_url.starts_with("https://release-assets.githubusercontent.com/")
@@ -1343,7 +1502,15 @@ impl OxideStrapUpdater {
             .unwrap_or_else(|_| ureq::agent());
         let resp = agent
             .get(download_url)
-            .set("User-Agent", "OxideStrap-Launcher/0.2.0 (Windows; EarlyTesting; SelfUpdater)")
+            .set(
+                "User-Agent",
+                concat!(
+                    "OxideStrap-Launcher/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (Windows; EarlyTesting; SelfUpdater)"
+                ),
+            )
+            .set("Cache-Control", "no-cache")
             .timeout(std::time::Duration::from_secs(45))
             .call()
             .map_err(|e| format!("Failed to download release binary: {}", e))?;
@@ -1353,6 +1520,25 @@ impl OxideStrapUpdater {
             .take(64 * 1024 * 1024)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("Interrupted while downloading update: {}", e))?;
+
+        if let Some(expected) = expected_size {
+            if bytes.len() as u64 != expected {
+                return Err(format!(
+                    "Update download is incomplete or the release is still being published ({} of {} bytes). Nothing was installed - please try again in a minute.",
+                    bytes.len(),
+                    expected
+                ));
+            }
+        }
+        if let Some(expected_hash) = expected_sha256 {
+            let actual = Self::sha256_hex(&bytes);
+            if !actual.eq_ignore_ascii_case(expected_hash.trim()) {
+                return Err(
+                    "Update integrity check failed (SHA-256 mismatch): the release file changed while downloading. Nothing was installed - please check for updates again."
+                        .to_string(),
+                );
+            }
+        }
 
         Self::validate_pe_executable_bytes(&bytes)?;
 
@@ -1505,6 +1691,153 @@ mod tests {
         assert!(!OxideStrapUpdater::is_newer_version("v0.9.9", "v1.0.0"));
         assert!(!OxideStrapUpdater::is_newer_version("v0.9.0-rc1", "v1.0.0"));
         assert!(!OxideStrapUpdater::is_newer_version("invalid", "v1.0.0"));
+    }
+
+    fn gh_asset(name: &str, size: u64, state: &str, digest: Option<&str>) -> GhAsset {
+        GhAsset {
+            name: name.to_string(),
+            browser_download_url: format!(
+                "https://github.com/AndrewPoke1232/oxidestrap/releases/download/vX/{}",
+                name
+            ),
+            size,
+            state: state.to_string(),
+            digest: digest.map(|d| d.to_string()),
+        }
+    }
+
+    fn gh_release(tag: &str, draft: bool, assets: Vec<GhAsset>) -> GhRelease {
+        GhRelease {
+            tag_name: tag.to_string(),
+            html_url: Some(format!("https://github.com/AndrewPoke1232/oxidestrap/releases/tag/{}", tag)),
+            draft,
+            assets,
+        }
+    }
+
+    fn full_asset_set() -> Vec<GhAsset> {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        vec![
+            gh_asset("OxideStrap-Installer.exe", 18_000_000, "uploaded", None),
+            gh_asset("OxideStrap-x64.exe", 7_000_000, "uploaded", Some(&digest)),
+            gh_asset("OxideStrap-x32.exe", 6_700_000, "uploaded", None),
+        ]
+    }
+
+    #[test]
+    fn test_release_without_assets_is_never_offered_and_reports_pending() {
+        let info = OxideStrapUpdater::select_update_candidate(
+            vec![gh_release("v0.3.0", false, vec![])],
+            "v0.2.0",
+            true,
+            "https://example.invalid/releases",
+        );
+        assert!(!info.is_newer);
+        assert!(info.download_url.is_none());
+        assert_eq!(info.pending_publish_tag.as_deref(), Some("v0.3.0"));
+    }
+
+    #[test]
+    fn test_partial_asset_set_or_unfinished_upload_is_never_offered() {
+        // Only the x64 binary was uploaded so far (official repo requires the full set)
+        let partial = vec![gh_asset("OxideStrap-x64.exe", 7_000_000, "uploaded", None)];
+        let info = OxideStrapUpdater::select_update_candidate(
+            vec![gh_release("v0.3.0", false, partial)],
+            "v0.2.0",
+            true,
+            "https://example.invalid/releases",
+        );
+        assert!(!info.is_newer);
+        assert_eq!(info.pending_publish_tag.as_deref(), Some("v0.3.0"));
+
+        // Every asset present but one is still uploading
+        let mut in_flight = full_asset_set();
+        in_flight[2].state = "starter".to_string();
+        let info = OxideStrapUpdater::select_update_candidate(
+            vec![gh_release("v0.3.0", false, in_flight)],
+            "v0.2.0",
+            true,
+            "https://example.invalid/releases",
+        );
+        assert!(!info.is_newer);
+        assert_eq!(info.pending_publish_tag.as_deref(), Some("v0.3.0"));
+
+        // Truncated / zero-byte launcher asset
+        let mut truncated = full_asset_set();
+        truncated[1].size = 0;
+        let info = OxideStrapUpdater::select_update_candidate(
+            vec![gh_release("v0.3.0", false, truncated)],
+            "v0.2.0",
+            true,
+            "https://example.invalid/releases",
+        );
+        assert!(!info.is_newer);
+    }
+
+    #[test]
+    fn test_complete_release_is_offered_with_size_and_sha256() {
+        let info = OxideStrapUpdater::select_update_candidate(
+            vec![gh_release("v0.3.0", false, full_asset_set())],
+            "v0.2.0",
+            true,
+            "https://example.invalid/releases",
+        );
+        assert!(info.is_newer);
+        assert_eq!(info.tag_name, "v0.3.0");
+        assert!(info.download_url.is_some());
+        assert_eq!(info.asset_size, Some(7_000_000));
+        assert_eq!(info.asset_sha256.as_deref(), Some("ab".repeat(32).as_str()));
+        assert!(info.pending_publish_tag.is_none());
+    }
+
+    #[test]
+    fn test_draft_ignored_and_older_complete_release_offered_while_newest_pending() {
+        let info = OxideStrapUpdater::select_update_candidate(
+            vec![
+                gh_release("v0.4.0", true, full_asset_set()),
+                gh_release("v0.3.0", false, vec![]),
+                gh_release("v0.2.5", false, full_asset_set()),
+            ],
+            "v0.2.0",
+            true,
+            "https://example.invalid/releases",
+        );
+        assert!(info.is_newer);
+        assert_eq!(info.tag_name, "v0.2.5");
+        assert_eq!(info.pending_publish_tag.as_deref(), Some("v0.3.0"));
+    }
+
+    #[test]
+    fn test_fork_repo_with_single_launcher_asset_is_accepted() {
+        let assets = vec![gh_asset("OxideStrap-x64.exe", 5_000_000, "uploaded", None)];
+        let info = OxideStrapUpdater::select_update_candidate(
+            vec![gh_release("v0.3.0", false, assets)],
+            "v0.2.0",
+            false,
+            "https://example.invalid/releases",
+        );
+        assert!(info.is_newer);
+        assert!(info.download_url.is_some());
+    }
+
+    #[test]
+    fn test_sha256_hex_known_vector_and_digest_parsing() {
+        assert_eq!(
+            OxideStrapUpdater::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let upper = gh_asset("a.exe", 1, "uploaded", Some(&format!("sha256:{}", "AB".repeat(32))));
+        assert_eq!(upper.sha256_hex().as_deref(), Some("ab".repeat(32).as_str()));
+        let bad = gh_asset("a.exe", 1, "uploaded", Some("sha256:nothex"));
+        assert!(bad.sha256_hex().is_none());
+        let none = gh_asset("a.exe", 1, "uploaded", None);
+        assert!(none.sha256_hex().is_none());
+    }
+
+    #[test]
+    fn test_download_rejects_non_github_urls_before_any_network_or_disk_access() {
+        let res = OxideStrapUpdater::download_and_apply_self_update("https://evil.example/OxideStrap.exe", None, None);
+        assert!(res.is_err());
     }
 
     #[test]

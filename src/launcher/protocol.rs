@@ -169,6 +169,34 @@ impl LaunchParams {
         result
     }
 
+    /// Concise human-readable description of the active launch handshake for the splash HUD.
+    pub fn handshake_summary(&self) -> String {
+        let lower = self.raw.to_ascii_lowercase();
+        if lower.starts_with("roblox-player:") {
+            match (self.place_id, self.ticket.as_ref()) {
+                (Some(pid), Some(_)) => {
+                    format!("URI Handshake: roblox-player (Place #{} | Auth Ticket OK)", pid)
+                }
+                (Some(pid), None) => format!("URI Handshake: roblox-player (Place #{})", pid),
+                (None, Some(_)) => {
+                    let mode = self.launch_mode.as_deref().unwrap_or("play");
+                    format!("URI Handshake: roblox-player ({} | Auth Ticket OK)", mode)
+                }
+                (None, None) => "URI Handshake: roblox-player Protocol".to_string(),
+            }
+        } else if lower.starts_with("roblox:") || self.place_id.is_some() {
+            match (self.place_id, self.job_id.as_ref()) {
+                (Some(pid), Some(_)) => {
+                    format!("URI Handshake: roblox:// Place #{} (Direct Server)", pid)
+                }
+                (Some(pid), None) => format!("URI Handshake: roblox:// Place #{}", pid),
+                (None, _) => "URI Handshake: roblox:// Deep Link".to_string(),
+            }
+        } else {
+            "Direct Client Launch (--app) | No Browser URI".to_string()
+        }
+    }
+
     /// Generates arguments to pass to RobloxPlayerBeta.exe
     pub fn to_exec_args(&self) -> Vec<String> {
         let clean = self.raw.trim_matches('"').trim_matches('\'').trim();
@@ -187,6 +215,23 @@ impl LaunchParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_handshake_summary_variants() {
+        let uri_full = "roblox-player:1+launchmode:play+gameinfo:TICKET123+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3FplaceId%3D987654";
+        let summary_full = LaunchParams::parse(uri_full).handshake_summary();
+        assert!(summary_full.contains("roblox-player"));
+        assert!(summary_full.contains("987654"));
+        assert!(summary_full.contains("Auth Ticket OK"));
+
+        let deep_link = LaunchParams::parse("roblox://experiences/start?placeId=123456&gameInstanceId=abc-123");
+        let summary_deep = deep_link.handshake_summary();
+        assert!(summary_deep.contains("123456"));
+        assert!(summary_deep.contains("Direct Server"));
+
+        let direct = LaunchParams::default().handshake_summary();
+        assert!(direct.contains("Direct Client Launch"));
+    }
 
     #[test]
     fn test_parse_roblox_player_uri() {

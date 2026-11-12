@@ -138,6 +138,9 @@ impl FastLaunchEngine {
             let _ = state.save();
         }
 
+        let handshake_label = params.handshake_summary();
+        progress_cb(0.12, &format!("{} | Resolving client build...", handshake_label));
+
         // 1. Locate local installation (respecting pinned older Player version if configured)
         let local_version = RobloxUpdater::resolve_player_version_for_launch(config);
 
@@ -148,30 +151,30 @@ impl FastLaunchEngine {
                     let pinned_trimmed = pinned_guid.trim().to_string();
                     if !pinned_trimmed.is_empty() {
                         progress_cb(
-                            0.1,
+                            0.15,
                             &format!("Downloading pinned Roblox Player build ({})...", pinned_trimmed),
                         );
                         let target_dir = RobloxUpdater::download_and_install(&pinned_trimmed, |p, msg| {
-                            progress_cb(p, msg);
+                            progress_cb(0.15 + p * 0.15, msg);
                         })?;
                         (pinned_trimmed, target_dir)
                     } else {
-                        progress_cb(0.1, "No local Roblox found. Fetching latest build...");
+                        progress_cb(0.15, "No local Roblox found. Fetching latest build...");
                         let remote = RobloxUpdater::fetch_latest_version()
                             .map_err(|e| format!("Failed to fetch Roblox version: {}", e))?;
                         let target_dir = RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
-                            progress_cb(p, msg);
+                            progress_cb(0.15 + p * 0.15, msg);
                         })?;
                         (remote.client_version_upload, target_dir)
                     }
                 } else {
                     // No local installation detected. Perform synchronous download
-                    progress_cb(0.1, "No local Roblox found. Fetching latest build...");
+                    progress_cb(0.15, "No local Roblox found. Fetching latest build...");
                     let remote = RobloxUpdater::fetch_latest_version()
                         .map_err(|e| format!("Failed to fetch Roblox version: {}", e))?;
 
                     let target_dir = RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
-                        progress_cb(p, msg);
+                        progress_cb(0.15 + p * 0.15, msg);
                     })?;
 
                     let mut state = AppState::load();
@@ -193,9 +196,10 @@ impl FastLaunchEngine {
             return Err(format!("Roblox executable not found at {:?}", player_exe));
         }
 
-        progress_cb(0.85, "Pre-injecting FastFlags & Settings...");
+        progress_cb(0.30, &format!("Handshake ready -> build {}", version_name));
 
-        // 2. Pre-inject FastFlags (ClientAppSettings.json), guarantee AppSettings.xml, configure crash handler, and set Multi-Instance lock
+        // 2. Pre-inject FastFlags (ClientAppSettings.json), AppSettings.xml, crash handler & GPU flip-model
+        progress_cb(0.38, "Injecting FastFlags, AppSettings & crash policy...");
         crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
         let _ = crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler);
         if let Err(e) = FastFlagManager::apply_to_version(&version_path, config) {
@@ -203,11 +207,7 @@ impl FastLaunchEngine {
         }
         let _ = RobloxUpdater::ensure_app_settings_xml(&version_path);
 
-        // 3. Mirror asset mods and apply sound/font themes unconditionally
-        if let Err(e) = AssetModManager::apply_mods(&version_path, config) {
-            eprintln!("[OxideStrap] Warning: Failed to apply mods: {}", e);
-        }
-
+        progress_cb(0.55, "Synchronizing XML FramerateCap & GPU driver flip-model...");
         // Synchronize native XML FramerateCap & per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
         let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
         if let Some(profile) = config
@@ -219,8 +219,16 @@ impl FastLaunchEngine {
         } else {
             let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
         }
+        progress_cb(0.65, "FastFlags & GPU presentation synchronized.");
 
-        progress_cb(0.95, "Spawning Roblox process...");
+        // 3. Mirror asset mods and apply sound/font themes unconditionally
+        progress_cb(0.72, "Applying sound, font & asset mods...");
+        if let Err(e) = AssetModManager::apply_mods(&version_path, config) {
+            eprintln!("[OxideStrap] Warning: Failed to apply mods: {}", e);
+        }
+        progress_cb(0.90, "Asset mods & themes ready.");
+
+        progress_cb(0.94, &format!("Spawning RobloxPlayerBeta.exe ({})...", version_name));
 
         // 4. Instant Process Spawn with standard process flags to prevent anti-cheat triggers
         let exec_args = params.to_exec_args();
@@ -245,7 +253,7 @@ impl FastLaunchEngine {
         }
         let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
         crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
-        progress_cb(1.0, "Roblox launched successfully!");
+        progress_cb(1.0, &format!("Roblox client active (PID {})!", pid));
 
         // 5. Update state and spawn background verifier asynchronously
         let config_clone = config.clone();

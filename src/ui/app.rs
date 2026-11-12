@@ -285,6 +285,10 @@ pub struct MainWindow {
     launcher_update_status_time: Option<Instant>,
     self_update_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     self_update_result: std::sync::Arc<std::sync::Mutex<Option<Result<std::path::PathBuf, String>>>>,
+    launcher_check_manual: bool,
+    update_prompt: Option<OxideStrapReleaseInfo>,
+    update_prompt_seen_tag: Option<String>,
+    last_auto_launcher_check: Instant,
     cached_roblox_running: bool,
     cached_studio_running: bool,
     cached_discord_pipe_available: bool,
@@ -465,6 +469,10 @@ impl MainWindow {
             launcher_update_status_time: None,
             self_update_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             self_update_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            launcher_check_manual: false,
+            update_prompt: None,
+            update_prompt_seen_tag: None,
+            last_auto_launcher_check: Instant::now(),
             cached_roblox_running,
             cached_studio_running,
             cached_discord_pipe_available,
@@ -520,6 +528,12 @@ impl MainWindow {
                 win.start_update_check();
                 win.start_studio_update_check();
             }
+            if win.config.auto_check_launcher_updates {
+                // Silent background check; the user is only interrupted (with a choice) if a fully published update exists
+                win.launcher_check_manual = false;
+                win.last_auto_launcher_check = Instant::now();
+                win.start_launcher_update_check();
+            }
         }
         win.refresh_flags_disk_timestamp();
         win
@@ -549,7 +563,7 @@ impl MainWindow {
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_icon(crate::assets::icon_data::get_icon_data())
-                .with_title("OxideStrap - Early Testing & Early Access (v0.2.0)")
+                .with_title(format!("OxideStrap - Early Testing & Early Access (v{})", env!("CARGO_PKG_VERSION")))
                 .with_active(true),
             vsync: true,
             ..Default::default()
@@ -2062,15 +2076,17 @@ impl MainWindow {
         });
     }
 
-    fn start_self_update_task(&mut self, download_url: String) {
+    fn start_self_update_task(&mut self) {
         if self.self_update_active.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         self.self_update_active.store(true, std::sync::atomic::Ordering::SeqCst);
         let active_flag = self.self_update_active.clone();
         let res_arc = self.self_update_result.clone();
+        let repo = self.config.github_repo.clone();
         std::thread::spawn(move || {
-            let res = OxideStrapUpdater::download_and_apply_self_update(&download_url);
+            // Re-queries GitHub right before downloading and verifies size + SHA-256 before installing anything
+            let res = OxideStrapUpdater::download_and_apply_verified_update(&repo);
             if let Ok(mut guard) = res_arc.lock() {
                 *guard = Some(res);
             }
@@ -2444,43 +2460,81 @@ impl MainWindow {
             }
         }
 
-        if let Ok(mut res_guard) = self.launcher_update_result.lock() {
-            if let Some(res) = res_guard.take() {
-                match &res {
-                    Ok(info) => {
-                        if info.is_newer {
-                            let suffix = if let Some(ref asset) = info.asset_name {
-                                format!(" (Ready for 1-Click Self-Update: {})", asset)
-                            } else {
-                                String::new()
-                            };
-                            self.status_msg = Some((
-                                format!("New OxideStrap version available: {}{}", info.tag_name, suffix),
-                                false,
-                                Instant::now(),
-                            ));
-                            if info.download_url.is_none() {
-                                let _ = open::that(&info.html_url);
-                            }
+        let launcher_res = self.launcher_update_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = launcher_res {
+            let was_manual = self.launcher_check_manual;
+            self.launcher_check_manual = false;
+            match &res {
+                Ok(info) => {
+                    if info.is_newer {
+                        let suffix = if let Some(ref asset) = info.asset_name {
+                            format!(" (Ready for 1-Click Self-Update: {})", asset)
                         } else {
+                            String::new()
+                        };
+                        self.status_msg = Some((
+                            format!("New OxideStrap version available: {}{}", info.tag_name, suffix),
+                            false,
+                            Instant::now(),
+                        ));
+                        if info.download_url.is_none() && was_manual {
+                            let _ = open::that(&info.html_url);
+                        }
+
+                        // Automatic background check: ASK the user (never installs silently).
+                        // Skipped versions and versions already prompted this session stay quiet.
+                        let skipped = self.config.skipped_launcher_version.as_deref()
+                            == Some(info.tag_name.as_str());
+                        let already_prompted = self.update_prompt_seen_tag.as_deref()
+                            == Some(info.tag_name.as_str());
+                        if !was_manual
+                            && self.config.auto_check_launcher_updates
+                            && info.download_url.is_some()
+                            && !skipped
+                            && !already_prompted
+                        {
+                            self.update_prompt_seen_tag = Some(info.tag_name.clone());
+                            self.update_prompt = Some(info.clone());
+                            crate::launcher::notification::OsNotifier::send_notification(
+                                "OxideStrap Update Available",
+                                &format!(
+                                    "OxideStrap {} is ready. Open OxideStrap to choose Update Now, Later, or Skip.",
+                                    info.tag_name
+                                ),
+                            );
+                        }
+                    } else if let Some(ref pending_tag) = info.pending_publish_tag {
+                        if was_manual {
                             self.status_msg = Some((
-                                format!("OxideStrap {} is the latest release", OxideStrapUpdater::CURRENT_VERSION),
+                                format!(
+                                    "OxideStrap {} is still being published - try again in a minute.",
+                                    pending_tag
+                                ),
                                 false,
                                 Instant::now(),
                             ));
                         }
+                    } else if was_manual {
+                        self.status_msg = Some((
+                            format!("OxideStrap {} is the latest release", OxideStrapUpdater::CURRENT_VERSION),
+                            false,
+                            Instant::now(),
+                        ));
                     }
-                    Err(e) => {
+                }
+                Err(e) => {
+                    if was_manual {
                         self.status_msg = Some((format!("Update check notice: {}", e), true, Instant::now()));
                     }
                 }
-                self.launcher_update_status = Some(res);
-                self.launcher_update_status_time = Some(Instant::now());
             }
+            self.launcher_update_status = Some(res);
+            self.launcher_update_status_time = Some(Instant::now());
         }
 
         let self_upd_res = self.self_update_result.lock().ok().and_then(|mut g| g.take());
         if let Some(res) = self_upd_res {
+            self.update_prompt = None;
             match res {
                 Ok(updated_path) => {
                     self.flush_pending_autosave_on_exit();
@@ -2503,9 +2557,10 @@ impl MainWindow {
             }
         }
 
-        // Auto-dismiss bottom status bar message and update notices after 4 seconds
-        if let Some((_, _, t)) = self.status_msg {
-            if t.elapsed() >= Duration::from_secs(4) {
+        // Auto-dismiss bottom status bar message and update notices (errors stay longer so they can be read)
+        if let Some((_, is_err_msg, t)) = self.status_msg {
+            let ttl = if is_err_msg { Duration::from_secs(10) } else { Duration::from_secs(4) };
+            if t.elapsed() >= ttl {
                 self.status_msg = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(500));
@@ -2564,6 +2619,128 @@ impl MainWindow {
         if self.last_monitor_scan.elapsed() >= Duration::from_secs(5) {
             self.cached_monitors = DisplayManager::get_connected_monitors();
             self.last_monitor_scan = Instant::now();
+        }
+
+        // Automatic OxideStrap update check every 30 minutes while the app stays open (never installs by itself)
+        if self.config.auto_check_launcher_updates
+            && !crate::launcher::gpu_driver::is_test_harness_active()
+            && self.update_prompt.is_none()
+            && self.last_auto_launcher_check.elapsed() >= Duration::from_secs(30 * 60)
+            && !self.launcher_update_active.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.self_update_active.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.last_auto_launcher_check = Instant::now();
+            self.launcher_check_manual = false;
+            self.start_launcher_update_check();
+        }
+
+        // "Update available" consent dialog: the user decides -- Update Now, Remind Me Later, or Skip This Version
+        if let Some(info) = self.update_prompt.clone() {
+            let is_self_updating = self.self_update_active.load(std::sync::atomic::Ordering::SeqCst);
+            let mut do_update = false;
+            let mut do_later = false;
+            let mut do_skip = false;
+            let mut do_notes = false;
+            let mut auto_check_pref = self.config.auto_check_launcher_updates;
+
+            egui::Window::new("OxideStrap Update Available")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(470.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0, 210, 255),
+                        egui::RichText::new(format!("OxideStrap {} is ready to install!", info.tag_name))
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "You are running {}. This release is fully published and OxideStrap verifies its file size and SHA-256 before installing anything. OxideStrap restarts itself when the update finishes. Your settings are kept.",
+                        OxideStrapUpdater::CURRENT_VERSION
+                    ));
+                    if let Some(ref name) = info.asset_name {
+                        let size_txt = info
+                            .asset_size
+                            .map(|s| format!(" ({:.1} MB)", s as f64 / 1_048_576.0))
+                            .unwrap_or_default();
+                        ui.add_space(3.0);
+                        ui.weak(format!("Download: {}{}", name, size_txt));
+                    }
+                    ui.add_space(10.0);
+
+                    if is_self_updating {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.colored_label(
+                                egui::Color32::from_rgb(0, 215, 255),
+                                "Downloading, verifying & installing update...",
+                            );
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Update Now")
+                                            .strong()
+                                            .color(egui::Color32::BLACK),
+                                    )
+                                    .fill(egui::Color32::from_rgb(75, 238, 155))
+                                    .min_size(egui::vec2(120.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                do_update = true;
+                            }
+                            if ui
+                                .add_sized([130.0, 28.0], egui::Button::new("Remind Me Later"))
+                                .clicked()
+                            {
+                                do_later = true;
+                            }
+                            if ui
+                                .add_sized([130.0, 28.0], egui::Button::new("Skip This Version"))
+                                .clicked()
+                            {
+                                do_skip = true;
+                            }
+                            if ui.small_button("Release Notes").clicked() {
+                                do_notes = true;
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut auto_check_pref,
+                        "Check for updates automatically (always asks before installing)",
+                    );
+                });
+
+            if auto_check_pref != self.config.auto_check_launcher_updates {
+                self.config.auto_check_launcher_updates = auto_check_pref;
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+            }
+            if do_notes {
+                let _ = open::that(&info.html_url);
+            }
+            if do_update {
+                self.start_self_update_task();
+            } else if do_later {
+                self.update_prompt = None;
+            } else if do_skip {
+                self.config.skipped_launcher_version = Some(info.tag_name.clone());
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+                self.update_prompt = None;
+                self.status_msg = Some((
+                    format!("Skipped OxideStrap {}. You can still update anytime from Support & Donate / About.", info.tag_name),
+                    false,
+                    Instant::now(),
+                ));
+            }
         }
 
         // Render "Shortcut Already Exists" confirmation dialog if triggered from the menu
@@ -2913,24 +3090,54 @@ impl MainWindow {
             .show(ctx, |ui| {
                 ui.separator();
                 ui.add_space(3.0);
+
+                // Reserve the exact width of the right-hand system info first, then give the status message only
+                // the space that is left. Long messages/errors truncate with "..." (full text on hover) instead of
+                // ever overlapping the "Native Rust (...)" info on the right.
+                let auto_status = if self.config.autosave_enabled { "Auto-Save: ON" } else { "Auto-Save: OFF" };
+                let arch_tag = match std::env::consts::ARCH {
+                    "x86_64" => "x64",
+                    "x86" => "x32",
+                    "aarch64" => "ARM64",
+                    other => other,
+                };
+                let right_text = format!("Native Rust ({}) | Win7-Win11 (x32/x64/ARM) | {}", arch_tag, auto_status);
+                let right_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        right_text.clone(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        egui::Color32::WHITE,
+                    )
+                    .size()
+                    .x;
+                let left_w = (ui.available_width() - right_w - 18.0).max(60.0);
+
+                let (left_text, left_color) = if let Some((ref msg, is_err, _)) = self.status_msg {
+                    (
+                        msg.clone(),
+                        if is_err { egui::Color32::RED } else { egui::Color32::GREEN },
+                    )
+                } else {
+                    let reg_text = if self.is_registered { "Registered as Default Launcher" } else { "Not Registered" };
+                    (format!("Status: {}", reg_text), ui.visuals().text_color())
+                };
+
                 ui.horizontal(|ui| {
-                    if let Some((ref msg, is_err, _)) = self.status_msg {
-                        let color = if is_err { egui::Color32::RED } else { egui::Color32::GREEN };
-                        ui.colored_label(color, msg);
-                    } else {
-                        let reg_text = if self.is_registered { "Registered as Default Launcher" } else { "Not Registered" };
-                        ui.label(format!("Status: {}", reg_text));
-                    }
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_width(left_w);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&left_text).color(left_color)).truncate(),
+                            )
+                            .on_hover_text(&left_text);
+                        },
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let auto_status = if self.config.autosave_enabled { "Auto-Save: ON" } else { "Auto-Save: OFF" };
-                        let arch_tag = match std::env::consts::ARCH {
-                            "x86_64" => "x64",
-                            "x86" => "x32",
-                            "aarch64" => "ARM64",
-                            other => other,
-                        };
-                        ui.weak(format!("Native Rust ({}) | Win7-Win11 (x32/x64/ARM) | {}", arch_tag, auto_status));
+                        ui.weak(right_text);
                     });
                 });
             });
@@ -3009,7 +3216,7 @@ impl MainWindow {
                 };
                 badge_frame.show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("EARLY TESTING v0.2.0 | {}", arch_label))
+                        egui::RichText::new(format!("EARLY TESTING v{} | {}", env!("CARGO_PKG_VERSION"), arch_label))
                             .size(10.5)
                             .color(egui::Color32::from_rgb(120, 185, 255))
                             .strong(),
@@ -3989,25 +4196,29 @@ impl MainWindow {
         ui.separator();
         ui.add_space(12.0);
 
+        // Every action button shares one identical size (width, height and font) so the rows line up cleanly
+        let action_btn_size = egui::vec2(236.0, 36.0);
+        let action_font = 14.5_f32;
         ui.horizontal_wrapped(|ui| {
-            if ui.button(egui::RichText::new("Launch Roblox Client").size(16.0)).clicked() {
+            let launch_btn = egui::Button::new(egui::RichText::new("Launch Roblox Client").size(action_font));
+            if ui.add_sized(action_btn_size, launch_btn).clicked() {
                 self.launch_roblox();
             }
 
-            let studio_btn = egui::Button::new(egui::RichText::new("Launch Roblox Studio").size(16.0));
-            if ui.add(studio_btn).on_hover_text("Launch Roblox Studio with pre-injected FastFlags").clicked() {
+            let studio_btn = egui::Button::new(egui::RichText::new("Launch Roblox Studio").size(action_font));
+            if ui.add_sized(action_btn_size, studio_btn).on_hover_text("Launch Roblox Studio with pre-injected FastFlags").clicked() {
                 self.launch_roblox_studio(None);
             }
 
-            let open_place_btn = egui::Button::new(egui::RichText::new("Open Place in Studio...").size(14.0));
-            if ui.add(open_place_btn).on_hover_text("Select a local Roblox place file (.rbxl / .rbxlx) to edit in Roblox Studio with FastFlags").clicked() {
+            let open_place_btn = egui::Button::new(egui::RichText::new("Open Place in Studio...").size(action_font));
+            if ui.add_sized(action_btn_size, open_place_btn).on_hover_text("Select a local Roblox place file (.rbxl / .rbxlx) to edit in Roblox Studio with FastFlags").clicked() {
                 if let Some(place_file) = pick_place_file() {
                     self.launch_roblox_studio(Some(&place_file));
                 }
             }
 
-            let clean_btn = egui::Button::new(egui::RichText::new("Clean Roblox Cache & Logs").size(14.0));
-            if ui.add(clean_btn).on_hover_text("Safely purge stale logs (>24h), texture/HTTP cache, and crash dumps without affecting settings or credentials").clicked() {
+            let clean_btn = egui::Button::new(egui::RichText::new("Clean Roblox Cache & Logs").size(action_font));
+            if ui.add_sized(action_btn_size, clean_btn).on_hover_text("Safely purge stale logs (>24h), texture/HTTP cache, and crash dumps without affecting settings or credentials").clicked() {
                 let res = crate::launcher::cleaner::RobloxCleaner::clean(None);
                 self.status_msg = Some((
                     format!("Cleaned {} across {} temporary cache and log files.", crate::launcher::cleaner::RobloxCleaner::format_bytes(res.bytes_freed), res.files_deleted),
@@ -4017,12 +4228,12 @@ impl MainWindow {
             }
 
             let kill_text = if self.cached_roblox_running {
-                egui::RichText::new("Force Close Roblox").color(egui::Color32::from_rgb(255, 90, 90)).size(14.0)
+                egui::RichText::new("Force Close Roblox").color(egui::Color32::from_rgb(255, 90, 90)).size(action_font)
             } else {
-                egui::RichText::new("Kill Orphan Roblox Processes").size(14.0)
+                egui::RichText::new("Kill Orphan Roblox Processes").size(action_font)
             };
             let kill_btn = egui::Button::new(kill_text);
-            if ui.add(kill_btn).on_hover_text("Safely terminate all lingering, stuck, or orphan RobloxPlayerBeta and RobloxCrashHandler processes").clicked() {
+            if ui.add_sized(action_btn_size, kill_btn).on_hover_text("Safely terminate all lingering, stuck, or orphan RobloxPlayerBeta and RobloxCrashHandler processes").clicked() {
                 let killed = crate::launcher::process::kill_roblox_processes();
                 if killed > 0 {
                     self.status_msg = Some((
@@ -7297,7 +7508,7 @@ impl MainWindow {
     fn render_about_donate(&mut self, ui: &mut egui::Ui) {
         ui.heading("Support & Donate / About");
         ui.add_space(8.0);
-        ui.label("OxideStrap (v0.2.0 - Early Testing & Early Access) is an open-source bootstrapper, FastFlag tuner, and Studio companion for Roblox, built natively in Rust. Currently in early testing and early access.");
+        ui.label(format!("OxideStrap (v{} - Early Testing & Early Access) is an open-source bootstrapper, FastFlag tuner, and Studio companion for Roblox, built natively in Rust. Currently in early testing and early access.", env!("CARGO_PKG_VERSION")));
         ui.add_space(16.0);
 
         ui.group(|ui| {
@@ -7341,12 +7552,30 @@ impl MainWindow {
                 if ui.add_enabled(!is_checking_launcher && !is_self_updating, check_btn).clicked() {
                     self.config.github_repo = OxideStrapUpdater::normalize_repo_slug(&self.config.github_repo);
                     let _ = self.config.save();
+                    self.launcher_check_manual = true;
                     self.start_launcher_update_check();
                 }
 
                 if ui.button("Open GitHub Releases").clicked() {
                     let url = OxideStrapUpdater::releases_url_for_repo(&self.config.github_repo);
                     let _ = open::that(&url);
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(
+                    &mut self.config.auto_check_launcher_updates,
+                    "Check for OxideStrap updates automatically (always asks before installing)",
+                )
+                .on_hover_text("OxideStrap checks GitHub at startup and every 30 minutes. If a fully published update exists, it asks you whether to Update Now, Remind Me Later, or Skip This Version. It never installs anything without your approval.");
+                if let Some(ref skipped) = self.config.skipped_launcher_version.clone() {
+                    ui.weak(format!("Skipped: {}", skipped));
+                    if ui.small_button("Un-skip").clicked() {
+                        self.config.skipped_launcher_version = None;
+                        let _ = self.config.save();
+                        self.last_saved_config = self.config.clone();
+                    }
                 }
             });
 
@@ -7364,12 +7593,12 @@ impl MainWindow {
                     ui.spinner();
                     ui.colored_label(
                         egui::Color32::from_rgb(0, 215, 255),
-                        "Downloading & applying verified GitHub Release executable...",
+                        "Downloading, verifying (size + SHA-256) & applying GitHub Release executable...",
                     );
                 });
             }
 
-            let mut pending_self_update_url: Option<String> = None;
+            let mut start_update_now = false;
             if let Some(ref status) = self.launcher_update_status {
                 ui.add_space(6.0);
                 match status {
@@ -7380,7 +7609,7 @@ impl MainWindow {
                                     egui::Color32::from_rgb(0, 210, 255),
                                     format!("New OxideStrap release available: {}!", info.tag_name),
                                 );
-                                if let Some(ref dl_url) = info.download_url {
+                                if info.download_url.is_some() {
                                     let asset_label = info.asset_name.as_deref().unwrap_or("OxideStrap.exe");
                                     let upd_btn = egui::Button::new(
                                         egui::RichText::new(format!("[Update] Download & Self-Update ({})", asset_label))
@@ -7388,13 +7617,21 @@ impl MainWindow {
                                             .color(egui::Color32::from_rgb(90, 245, 160)),
                                     );
                                     if ui.add_enabled(!is_self_updating, upd_btn).clicked() {
-                                        pending_self_update_url = Some(dl_url.clone());
+                                        start_update_now = true;
                                     }
                                 }
                                 if ui.button(egui::RichText::new("View Release Notes").size(12.0)).clicked() {
                                     let _ = open::that(&info.html_url);
                                 }
                             });
+                        } else if let Some(ref pending_tag) = info.pending_publish_tag {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 200, 80),
+                                format!(
+                                    "OxideStrap {} is still being published (files uploading). It will be offered automatically once every file is verified.",
+                                    pending_tag
+                                ),
+                            );
                         } else {
                             ui.colored_label(
                                 egui::Color32::from_rgb(80, 220, 120),
@@ -7412,8 +7649,8 @@ impl MainWindow {
                     }
                 }
             }
-            if let Some(dl_url) = pending_self_update_url {
-                self.start_self_update_task(dl_url);
+            if start_update_now {
+                self.start_self_update_task();
             }
         });
 

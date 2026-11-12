@@ -65,7 +65,7 @@ impl InstallerWizardApp {
                 .with_min_inner_size([700.0, 600.0])
                 .with_position([pos_x, pos_y])
                 .with_icon(crate::assets::icon_data::get_icon_data())
-                .with_title("OxideStrap Windows Installer (v0.2.0 Early Testing) - OS (x32/x64) & CPU Compatibility Checker")
+                .with_title(format!("OxideStrap Windows Installer (v{} Early Testing) - OS (x32/x64) & CPU Compatibility Checker", env!("CARGO_PKG_VERSION")))
                 .with_active(true),
             vsync: true,
             ..Default::default()
@@ -318,7 +318,7 @@ impl eframe::App for InstallerWizardApp {
                                     );
                                     ui.colored_label(
                                         egui::Color32::from_rgb(0, 210, 255),
-                                        egui::RichText::new("[EARLY TESTING v0.2.0 | WINDOWS x32 / x64 PROBE]")
+                                        egui::RichText::new(format!("[EARLY TESTING v{} | WINDOWS x32 / x64 PROBE]", env!("CARGO_PKG_VERSION")))
                                             .size(11.0)
                                             .strong(),
                                     );

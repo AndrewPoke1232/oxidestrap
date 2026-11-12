@@ -9,6 +9,8 @@ use crate::launcher::protocol::LaunchParams;
 pub struct SplashState {
     pub progress: f32,
     pub status: String,
+    pub handshake_info: String,
+    pub elapsed_ms: Option<u64>,
     pub finished: bool,
     pub error: Option<String>,
     pub child_pid: Option<u32>,
@@ -39,35 +41,56 @@ impl SplashApp {
             }
         }
 
+        let handshake_summary = params.handshake_summary();
         let state = Arc::new(Mutex::new(SplashState {
-            progress: 0.15,
-            status: "Initializing Roblox launch...".to_string(),
+            progress: 0.08,
+            status: format!("{}...", handshake_summary),
+            handshake_info: handshake_summary,
+            elapsed_ms: None,
             finished: false,
             error: None,
             child_pid: None,
         }));
 
+        let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+        let egui_ctx_worker = Arc::clone(&egui_ctx_slot);
         let state_clone = Arc::clone(&state);
         let params_clone = params.clone();
         let config_clone = config.clone();
+        let start_time = std::time::Instant::now();
 
-        // Spawn launch thread
+        // Spawn launch thread (wakes UI immediately on every stage callback)
         thread::spawn(move || {
+            let wake_ui = |slot: &Arc<Mutex<Option<egui::Context>>>| {
+                if let Ok(guard) = slot.lock() {
+                    if let Some(ref c) = *guard {
+                        c.request_repaint();
+                    }
+                }
+            };
+
             let res = FastLaunchEngine::launch(&params_clone, &config_clone, |pct, msg| {
                 if let Ok(mut s) = state_clone.lock() {
                     s.progress = pct;
                     s.status = msg.to_string();
                 }
+                wake_ui(&egui_ctx_worker);
             });
 
+            let elapsed = start_time.elapsed().as_millis() as u64;
             match res {
                 Ok(result) => {
                     if let Ok(mut s) = state_clone.lock() {
                         s.progress = 1.0;
-                        s.status = "Roblox launched successfully!".to_string();
+                        s.elapsed_ms = Some(elapsed);
+                        s.status = match result.child_pid {
+                            Some(pid) => format!("Roblox client spawned (PID {}) in {}ms", pid, elapsed),
+                            None => format!("Roblox launched in {}ms!", elapsed),
+                        };
                         s.finished = true;
                         s.child_pid = result.child_pid;
                     }
+                    wake_ui(&egui_ctx_worker);
 
                     // Spawn detached background watcher for Discord RPC, server location tracking & FPS guard
                     if let Some(pid) = result.child_pid {
@@ -78,16 +101,18 @@ impl SplashApp {
                 }
                 Err(err) => {
                     if let Ok(mut s) = state_clone.lock() {
+                        s.elapsed_ms = Some(elapsed);
                         s.error = Some(err);
                         s.finished = true;
                     }
+                    wake_ui(&egui_ctx_worker);
                 }
             }
         });
 
         // Compute screen center coordinates using Win32 API
-        let win_w = 500.0;
-        let win_h = 265.0;
+        let win_w = 510.0;
+        let win_h = 278.0;
         let (screen_w, screen_h) = unsafe {
             let w = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
                 windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
@@ -117,13 +142,15 @@ impl SplashApp {
         };
 
         let state_for_app = Arc::clone(&state);
-        let start_time = std::time::Instant::now();
         eframe::run_native(
             "OxideStrap",
             options,
             Box::new(move |cc| {
                 crate::ui::style::StyleManager::setup_fonts(&cc.egui_ctx);
                 crate::ui::style::StyleManager::apply_theme(&cc.egui_ctx);
+                if let Ok(mut guard) = egui_ctx_slot.lock() {
+                    *guard = Some(cc.egui_ctx.clone());
+                }
                 Ok(Box::new(SplashApp {
                     state: state_for_app,
                     config,
@@ -184,43 +211,37 @@ impl eframe::App for SplashApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        let min_display_time = 1.35_f32;
+        let min_display_time = 0.28_f32;
 
-        let (progress, status, finished, error) = {
+        let (progress, status, handshake_info, elapsed_ms, finished, error) = {
             let s = self.state.lock().unwrap();
-            (s.progress, s.status.clone(), s.finished, s.error.clone())
+            (
+                s.progress,
+                s.status.clone(),
+                s.handshake_info.clone(),
+                s.elapsed_ms,
+                s.finished,
+                s.error.clone(),
+            )
         };
 
-        // Smooth visual progress calculation
+        // Direct genuine pipeline progress (no synthetic timer pacing)
         let visual_progress = if finished {
             1.0_f32
         } else {
-            let time_ratio = (elapsed / min_display_time).clamp(0.0, 1.0);
-            (time_ratio * 0.90).max(progress).min(0.95)
+            progress.clamp(0.0, 0.99)
         };
 
-        let display_status = if let Some(ref _err) = error {
-            status.clone()
-        } else if finished {
-            "Roblox launched successfully!".to_string()
-        } else if elapsed < 0.35 {
-            "Connecting to Roblox...".to_string()
-        } else if elapsed < 0.75 {
-            "Configuring FastFlags & profile settings...".to_string()
-        } else if elapsed < 1.10 {
-            "Starting Roblox Client...".to_string()
-        } else {
-            status.clone()
-        };
+        let display_status = status.clone();
 
-        // Auto-close after smooth loader animation completes
+        // Auto-close promptly once real execution completes
         if finished && error.is_none() && elapsed >= min_display_time {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        // Dynamically request repaint during active animation only; sleep when dismissed or showing error
+        // Fast 8ms refresh cadence during active launch so every stage transition renders immediately
         if !finished || elapsed < min_display_time {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
         }
 
         // --- Custom Framed Window Rendering (Exact match with MainWindow) ---
@@ -311,7 +332,7 @@ impl eframe::App for SplashApp {
             });
 
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
-            // --- Custom Title Bar (Draggable + Vector Controls — Exact match with MainWindow) ---
+            // --- Custom Title Bar (Draggable + Vector Controls - Exact match with MainWindow) ---
             let titlebar_id = ui.id().with("custom_titlebar");
             let titlebar_rect = ui.available_rect_before_wrap();
             let titlebar_height = 28.0;
@@ -359,7 +380,7 @@ impl eframe::App for SplashApp {
                 };
                 badge_frame.show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("EARLY TESTING v0.2.0 | {}", arch_label))
+                        egui::RichText::new(format!("EARLY TESTING v{} | {}", env!("CARGO_PKG_VERSION"), arch_label))
                             .size(10.5)
                             .color(egui::Color32::from_rgb(120, 185, 255))
                             .strong(),
@@ -409,7 +430,14 @@ impl eframe::App for SplashApp {
                                     } else {
                                         egui::Color32::from_rgb(0, 210, 255)
                                     };
-                                    let badge_text = if finished { "Ready" } else { "Active" };
+                                    let badge_text = if finished {
+                                        match elapsed_ms {
+                                            Some(ms) => format!("Ready ({}ms)", ms),
+                                            None => "Ready".to_string(),
+                                        }
+                                    } else {
+                                        "Active".to_string()
+                                    };
                                     ui.colored_label(
                                         status_color,
                                         egui::RichText::new(badge_text).size(11.5).strong(),
@@ -423,6 +451,12 @@ impl eframe::App for SplashApp {
                                 egui::RichText::new(&display_status)
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(170, 185, 210)),
+                            );
+                            ui.add_space(1.0);
+                            ui.label(
+                                egui::RichText::new(&handshake_info)
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(115, 195, 240)),
                             );
                         });
                     });
