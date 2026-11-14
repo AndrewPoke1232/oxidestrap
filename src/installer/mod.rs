@@ -347,8 +347,373 @@ impl Installer {
         }
     }
 
-    /// Returns `true` if `OxideStrap.lnk` already exists in the user's Windows Taskbar pinned shortcuts directory.
+    /// Inspects raw Windows Taskband `Favorites` registry binary bytes to check whether
+    /// an entry mentioning `shortcut_name` (e.g. `OxideStrap.lnk`) is actually pinned in Explorer.
+    pub fn favorites_bytes_contain_shortcut(raw: &[u8], shortcut_name: &str) -> bool {
+        if raw.is_empty() || shortcut_name.is_empty() {
+            return false;
+        }
+        let target_lower = shortcut_name.to_ascii_lowercase();
+        let ascii_text: String = raw
+            .iter()
+            .map(|&b| if b.is_ascii_graphic() || b == b' ' { (b as char).to_ascii_lowercase() } else { ' ' })
+            .collect();
+        if ascii_text.contains(&target_lower) {
+            return true;
+        }
+        for start in 0..=1 {
+            if raw.len().saturating_sub(start) >= 2 {
+                let slice = &raw[start..];
+                let mut units = Vec::with_capacity(slice.len() / 2);
+                for chunk in slice.chunks_exact(2) {
+                    units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                }
+                let u16_text = String::from_utf16_lossy(&units).to_ascii_lowercase();
+                if u16_text.contains(&target_lower) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    fn is_taskbar_test_sandbox() -> bool {
+        #[cfg(test)]
+        {
+            TEST_TASKBAR_DIR.with(|t| t.borrow().is_some())
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn query_taskband_favorites_contains_oxidestrap() -> Option<bool> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        };
+
+        let subkey: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let val_name: Vec<u16> = OsStr::new("Favorites")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+                return None;
+            }
+            let mut size: u32 = 0;
+            let status = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            );
+            if status != ERROR_SUCCESS || size == 0 || size > 4 * 1024 * 1024 {
+                RegCloseKey(hkey);
+                return Some(false);
+            }
+            let mut buf = vec![0u8; size as usize];
+            let status2 = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                &mut size,
+            );
+            RegCloseKey(hkey);
+            if status2 != ERROR_SUCCESS {
+                return None;
+            }
+            buf.truncate(size as usize);
+            Some(Self::favorites_bytes_contain_shortcut(&buf, "OxideStrap.lnk"))
+        }
+    }
+
+    #[cfg(windows)]
+    fn run_on_sta_com<F, R>(f: F) -> R
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        const RPC_E_CHANGED_MODE: i32 = -2147417850_i32;
+
+        let hr_init = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        if hr_init == RPC_E_CHANGED_MODE {
+            match std::thread::spawn(move || {
+                let hr_bg = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+                let out = f();
+                if hr_bg >= 0 {
+                    unsafe { CoUninitialize() };
+                }
+                out
+            })
+            .join()
+            {
+                Ok(res) => return res,
+                Err(panic_payload) => std::panic::resume_unwind(panic_payload),
+            }
+        }
+        let out = f();
+        if hr_init >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    fn com_is_oxidestrap_taskbar_pinned() -> Option<bool> {
+        use std::ffi::{c_void, OsStr};
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::core::{GUID, HRESULT};
+        use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ILCreateFromPathW(pszPath: *const u16) -> *mut c_void;
+            fn ILFree(pidl: *mut c_void);
+            fn SHGetPathFromIDListW(pidl: *const c_void, pszPath: *mut u16) -> i32;
+        }
+
+        #[repr(C)]
+        struct IEnumFullIDListVtbl {
+            query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            next: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct IPinnedList3Vtbl {
+            query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            enum_objects: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            get_pinnable_info: usize,
+            is_pinnable: usize,
+            resolve: usize,
+            legacy_modify: usize,
+            get_change_count: usize,
+            is_pinned: unsafe extern "system" fn(*mut c_void, *const c_void) -> HRESULT,
+            get_pinned_item: usize,
+            get_appid_for_pinned_item: usize,
+            item_change_notify: usize,
+            update_for_removed: usize,
+            pin_shell_link: usize,
+            get_pinned_item_for_appid: usize,
+            modify: unsafe extern "system" fn(*mut c_void, *const c_void, *const c_void, i32) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ComObj {
+            vtbl: *const IPinnedList3Vtbl,
+        }
+
+        #[repr(C)]
+        struct EnumObj {
+            vtbl: *const IEnumFullIDListVtbl,
+        }
+
+        const CLSID_TASKBAND_PIN: GUID = GUID {
+            data1: 0x90AA3A4E,
+            data2: 0x1CBA,
+            data3: 0x4233,
+            data4: [0xB8, 0xBB, 0x53, 0x57, 0x73, 0xD4, 0x84, 0x49],
+        };
+        const IID_IPINNED_LIST3: GUID = GUID {
+            data1: 0x0DD79AE2,
+            data2: 0xD156,
+            data3: 0x45D4,
+            data4: [0x9E, 0xEB, 0x3B, 0x54, 0x97, 0x69, 0xE9, 0x40],
+        };
+
+        let tb_lnk = Self::get_taskbar_pinned_dir().map(|d| d.join("OxideStrap.lnk"));
+        let sm_lnk = Self::get_start_menu_programs_dir().map(|d| d.join("OxideStrap.lnk"));
+        let target_exe = Self::resolve_shortcut_target_exe();
+
+        Self::run_on_sta_com(move || unsafe {
+            let mut list_ptr: *mut c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_TASKBAND_PIN,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IPINNED_LIST3,
+                &mut list_ptr,
+            );
+            if hr < 0 || list_ptr.is_null() {
+                return None;
+            }
+
+            let obj = list_ptr as *mut ComObj;
+            let vtbl = &*(*obj).vtbl;
+            let mut pinned = false;
+
+            let candidates: Vec<PathBuf> = [tb_lnk, sm_lnk, Some(target_exe)]
+                .into_iter()
+                .flatten()
+                .collect();
+
+            for cand in &candidates {
+                if !cand.exists() {
+                    continue;
+                }
+                let wide: Vec<u16> = OsStr::new(cand).encode_wide().chain(std::iter::once(0)).collect();
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                if !pidl.is_null() {
+                    let hr_pin = (vtbl.is_pinned)(list_ptr, pidl as *const c_void);
+                    ILFree(pidl);
+                    if hr_pin == 0 {
+                        pinned = true;
+                        break;
+                    }
+                }
+            }
+
+            if !pinned {
+                let mut enum_ptr: *mut c_void = std::ptr::null_mut();
+                if (vtbl.enum_objects)(list_ptr, &mut enum_ptr) >= 0 && !enum_ptr.is_null() {
+                    let en = enum_ptr as *mut EnumObj;
+                    let en_vtbl = &*(*en).vtbl;
+                    loop {
+                        let mut item_pidl: *mut c_void = std::ptr::null_mut();
+                        let mut fetched: u32 = 0;
+                        let hr_next = (en_vtbl.next)(enum_ptr, 1, &mut item_pidl, &mut fetched);
+                        if hr_next != 0 || fetched == 0 || item_pidl.is_null() {
+                            break;
+                        }
+                        let mut path_buf = vec![0u16; 512];
+                        let ok = SHGetPathFromIDListW(item_pidl as *const _, path_buf.as_mut_ptr());
+                        ILFree(item_pidl);
+                        if ok != 0 {
+                            let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                            let s = String::from_utf16_lossy(&path_buf[..len]).to_ascii_lowercase();
+                            if s.ends_with("oxidestrap.lnk") || s.ends_with("oxidestrap.exe") {
+                                pinned = true;
+                                break;
+                            }
+                        }
+                    }
+                    (en_vtbl.release)(enum_ptr);
+                }
+            }
+
+            (vtbl.release)(list_ptr);
+            Some(pinned)
+        })
+    }
+
+    #[cfg(windows)]
+    fn com_try_pin_path_to_taskbar(lnk_path: &Path) -> bool {
+        use std::ffi::{c_void, OsStr};
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::core::{GUID, HRESULT};
+        use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ILCreateFromPathW(pszPath: *const u16) -> *mut c_void;
+            fn ILFree(pidl: *mut c_void);
+        }
+
+        #[repr(C)]
+        struct IPinnedList3Vtbl {
+            query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            enum_objects: usize,
+            get_pinnable_info: usize,
+            is_pinnable: usize,
+            resolve: usize,
+            legacy_modify: usize,
+            get_change_count: usize,
+            is_pinned: unsafe extern "system" fn(*mut c_void, *const c_void) -> HRESULT,
+            get_pinned_item: usize,
+            get_appid_for_pinned_item: usize,
+            item_change_notify: usize,
+            update_for_removed: usize,
+            pin_shell_link: usize,
+            get_pinned_item_for_appid: usize,
+            modify: unsafe extern "system" fn(*mut c_void, *const c_void, *const c_void, i32) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ComObj {
+            vtbl: *const IPinnedList3Vtbl,
+        }
+
+        const CLSID_TASKBAND_PIN: GUID = GUID {
+            data1: 0x90AA3A4E,
+            data2: 0x1CBA,
+            data3: 0x4233,
+            data4: [0xB8, 0xBB, 0x53, 0x57, 0x73, 0xD4, 0x84, 0x49],
+        };
+        const IID_IPINNED_LIST3: GUID = GUID {
+            data1: 0x0DD79AE2,
+            data2: 0xD156,
+            data3: 0x45D4,
+            data4: [0x9E, 0xEB, 0x3B, 0x54, 0x97, 0x69, 0xE9, 0x40],
+        };
+        const PLMC_EXPLORER: i32 = 4;
+
+        let path_owned = lnk_path.to_path_buf();
+        Self::run_on_sta_com(move || unsafe {
+            let mut list_ptr: *mut c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_TASKBAND_PIN,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IPINNED_LIST3,
+                &mut list_ptr,
+            );
+            if hr < 0 || list_ptr.is_null() {
+                return false;
+            }
+            let wide: Vec<u16> = OsStr::new(&path_owned).encode_wide().chain(std::iter::once(0)).collect();
+            let pidl = ILCreateFromPathW(wide.as_ptr());
+            let mut ok = false;
+            if !pidl.is_null() {
+                let obj = list_ptr as *mut ComObj;
+                let vtbl = &*(*obj).vtbl;
+                let hr_mod = (vtbl.modify)(list_ptr, std::ptr::null(), pidl as *const c_void, PLMC_EXPLORER);
+                ILFree(pidl);
+                ok = hr_mod >= 0;
+            }
+            let obj = list_ptr as *mut ComObj;
+            let vtbl = &*(*obj).vtbl;
+            (vtbl.release)(list_ptr);
+            ok
+        })
+    }
+
+    /// Returns `true` if OxideStrap is genuinely pinned to the live Windows Taskbar.
+    /// On Windows, verifies via COM `IPinnedList3` (and `HKCU\...\Explorer\Taskband` `Favorites`)
+    /// rather than trusting an orphaned `.lnk` file on disk inside `User Pinned\TaskBar`.
     pub fn has_taskbar_shortcut() -> bool {
+        #[cfg(windows)]
+        {
+            if !Self::is_taskbar_test_sandbox() {
+                if let Some(com_pinned) = Self::com_is_oxidestrap_taskbar_pinned() {
+                    return com_pinned;
+                }
+                if let Some(reg_pinned) = Self::query_taskband_favorites_contains_oxidestrap() {
+                    if !reg_pinned {
+                        return false;
+                    }
+                }
+            }
+        }
         if let Some(taskbar) = Self::get_taskbar_pinned_dir() {
             taskbar.join("OxideStrap.lnk").exists()
         } else {
@@ -477,39 +842,74 @@ impl Installer {
         Ok(url_path)
     }
 
-    /// Pins or refreshes the OxideStrap shortcut in the Windows Taskbar (`User Pinned\TaskBar\OxideStrap.lnk` + Shell pin verb).
+    /// Pins or refreshes the OxideStrap shortcut in the Windows Taskbar using COM `IPinnedList3`
+    /// and Shell pin verb fallback, then verifies actual Windows Taskbar registration.
     pub fn pin_shortcut_to_taskbar(target_exe: &Path) -> Result<PathBuf, String> {
-        let _ = Self::create_start_menu_shortcut(target_exe);
         let taskbar_dir = Self::get_taskbar_pinned_dir()
             .ok_or_else(|| "Could not locate Windows Taskbar pinned directory.".to_string())?;
-        fs::create_dir_all(&taskbar_dir)
-            .map_err(|e| format!("Failed to access Taskbar pinned directory: {}", e))?;
-
         let taskbar_lnk = taskbar_dir.join("OxideStrap.lnk");
-        if !Self::write_windows_lnk_file(&taskbar_lnk, target_exe, true) {
-            return Err("Failed to create Taskbar shortcut (.lnk).".to_string());
+
+        #[cfg(test)]
+        if Self::is_taskbar_test_sandbox() {
+            fs::create_dir_all(&taskbar_dir)
+                .map_err(|e| format!("Failed to access Taskbar pinned directory: {}", e))?;
+            if !Self::write_windows_lnk_file(&taskbar_lnk, target_exe, false) {
+                return Err("Failed to create Taskbar shortcut (.lnk).".to_string());
+            }
+            return Ok(taskbar_lnk);
         }
 
-        // Also invoke taskbar pin verb on the Start Menu shortcut if present so Windows Explorer refreshes live
-        if let Some(programs_dir) = Self::get_start_menu_programs_dir() {
-            let start_lnk = programs_dir.join("OxideStrap.lnk");
-            if start_lnk.is_file() {
+        let _ = Self::create_start_menu_shortcut(target_exe);
+
+        if Self::has_taskbar_shortcut() {
+            let _ = Self::write_windows_lnk_file(&taskbar_lnk, target_exe, false);
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::UI::Shell::SHChangeNotify(0x08000000, 0, std::ptr::null(), std::ptr::null());
+            }
+            return Ok(taskbar_lnk);
+        }
+
+        // Remove any stale unpinned orphan .lnk sitting in User Pinned\TaskBar before trying COM pin
+        let _ = Self::remove_taskbar_shortcut();
+
+        // Attempt 1: Native Windows COM IPinnedList3::Modify(PLMC_EXPLORER=4) on Start Menu shortcut
+        #[cfg(windows)]
+        {
+            if let Some(programs_dir) = Self::get_start_menu_programs_dir() {
+                let start_lnk = programs_dir.join("OxideStrap.lnk");
+                if start_lnk.is_file() {
+                    let _ = Self::com_try_pin_path_to_taskbar(&start_lnk);
+                }
+            }
+            if !Self::has_taskbar_shortcut() {
+                let _ = Self::com_try_pin_path_to_taskbar(target_exe);
+            }
+        }
+
+        // Attempt 2: Shell.Application verb fallback on non-TaskBar Start Menu shortcut / staging shortcut
+        if !Self::has_taskbar_shortcut() {
+            if let Some(programs_dir) = Self::get_start_menu_programs_dir() {
+                let start_lnk = programs_dir.join("OxideStrap.lnk");
                 let _ = Self::write_windows_lnk_file(&start_lnk, target_exe, true);
             }
         }
 
-        #[cfg(windows)]
-        unsafe {
-            // SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0x0000
-            windows_sys::Win32::UI::Shell::SHChangeNotify(
-                0x08000000,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-            );
+        // Verify live registration rather than blindly reporting success
+        if Self::has_taskbar_shortcut() {
+            let _ = fs::create_dir_all(&taskbar_dir);
+            if !taskbar_lnk.exists() {
+                let _ = Self::write_windows_lnk_file(&taskbar_lnk, target_exe, false);
+            }
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::UI::Shell::SHChangeNotify(0x08000000, 0, std::ptr::null(), std::ptr::null());
+            }
+            return Ok(taskbar_lnk);
         }
 
-        Ok(taskbar_lnk)
+        let _ = Self::remove_taskbar_shortcut();
+        Err("Windows 11 (24H2+) blocks apps from silently pinning themselves to the Taskbar. Right-click OxideStrap on your taskbar (while open) or Start Menu -> 'Pin to taskbar'.".to_string())
     }
 
     fn remove_desktop_shortcut() -> std::io::Result<()> {
@@ -674,5 +1074,24 @@ mod tests {
 
         Installer::set_test_shortcut_dirs(None, None);
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn test_favorites_bytes_contain_shortcut_ascii_and_utf16() {
+        let empty: &[u8] = &[];
+        assert!(!Installer::favorites_bytes_contain_shortcut(empty, "OxideStrap.lnk"));
+
+        let ascii_blob = b"\x00\x01TaskBar\\Google Chrome.lnk\x00OxideStrap.lnk\x00";
+        assert!(Installer::favorites_bytes_contain_shortcut(ascii_blob, "OxideStrap.lnk"));
+        assert!(!Installer::favorites_bytes_contain_shortcut(ascii_blob, "Discord.lnk"));
+
+        let mut u16_blob: Vec<u8> = Vec::new();
+        u16_blob.push(0xFF); // unaligned prefix byte covered via ASCII or aligned
+        u16_blob.clear();
+        for u in "TaskBar\\OxideStrap.lnk\0".encode_utf16() {
+            u16_blob.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(Installer::favorites_bytes_contain_shortcut(&u16_blob, "oxidestrap.lnk"));
+        assert!(!Installer::favorites_bytes_contain_shortcut(&u16_blob, "notepad.lnk"));
     }
 }

@@ -166,10 +166,23 @@ impl OsNotifier {
         }
     }
 
+    /// Converts RGB bytes to a Win32 GDI `COLORREF` (`0x00BBGGRR`).
+    #[inline]
+    pub const fn rgb_to_colorref(r: u8, g: u8, b: u8) -> u32 {
+        ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+    }
+
+    // OxideStrap HUD Palette synced with StyleManager::apply_theme in src/ui/style.rs
+    pub const OXIDE_HUD_BG_COLORREF: u32 = Self::rgb_to_colorref(16, 18, 26);
+    pub const OXIDE_HUD_HEADER_COLORREF: u32 = Self::rgb_to_colorref(24, 28, 40);
+    pub const OXIDE_HUD_BORDER_COLORREF: u32 = Self::rgb_to_colorref(42, 48, 68);
+    pub const OXIDE_HUD_BLUE_COLORREF: u32 = Self::rgb_to_colorref(60, 130, 225);
+    pub const OXIDE_HUD_CYAN_COLORREF: u32 = Self::rgb_to_colorref(0, 210, 255);
+    pub const OXIDE_HUD_TEXT_COLORREF: u32 = Self::rgb_to_colorref(230, 235, 245);
+    pub const OXIDE_HUD_MUTED_COLORREF: u32 = Self::rgb_to_colorref(170, 185, 210);
+
     /// Renders a lightweight, non-focus-stealing, click-through topmost HUD notification banner
-    /// in the top-right corner of the primary display. Ensures server location & ping notifications
-    /// remain visible over Fullscreen / Borderless Fullscreen Roblox even when Windows Focus Assist
-    /// blocks standard desktop toasts.
+    /// in the top-right corner of the primary display styled identically to the OxideStrap menu.
     pub fn show_topmost_overlay_banner(title: &str, message: &str) {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return;
@@ -177,12 +190,16 @@ impl OsNotifier {
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+            use windows_sys::Win32::Graphics::Dwm::{
+                DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+            };
             use windows_sys::Win32::Graphics::Gdi::{
                 BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-                CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, InvalidateRect,
-                SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow, CLEARTYPE_QUALITY,
-                DEFAULT_CHARSET, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
-                PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+                CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
+                FillRect, GetStockObject, InvalidateRect, RoundRect, SelectObject, SetBkMode,
+                SetTextColor, SetWindowRgn, TextOutW, UpdateWindow, CLEARTYPE_QUALITY,
+                DEFAULT_CHARSET, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD, HBRUSH, HFONT, HPEN, NULL_BRUSH,
+                OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
             };
             use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -199,13 +216,18 @@ impl OsNotifier {
                 win_w: i32,
                 win_h: i32,
                 hicon: HICON,
-                brush_border: HBRUSH,
                 brush_bg: HBRUSH,
-                brush_accent: HBRUSH,
+                brush_header: HBRUSH,
+                brush_border: HBRUSH,
+                brush_blue: HBRUSH,
+                brush_cyan: HBRUSH,
+                pen_border: HPEN,
                 font_title: HFONT,
+                font_tag: HFONT,
                 font_line1: HFONT,
                 font_line2: HFONT,
                 title_w: Vec<u16>,
+                tag_w: Vec<u16>,
                 line1_w: Vec<u16>,
                 line2_w: Vec<u16>,
             }
@@ -235,37 +257,60 @@ impl OsNotifier {
                                         CreateCompatibleBitmap(hdc, st.win_w, st.win_h);
                                     let old_bmp = SelectObject(mem_dc, mem_bmp as _);
 
-                                    let outer = RECT {
+                                    let header_h = 26;
+                                    let full_rect = RECT {
                                         left: 0,
                                         top: 0,
                                         right: st.win_w,
                                         bottom: st.win_h,
                                     };
-                                    let inner = RECT {
-                                        left: 1,
-                                        top: 1,
-                                        right: st.win_w - 1,
-                                        bottom: st.win_h - 1,
-                                    };
-                                    let accent = RECT {
+                                    let header_rect = RECT {
                                         left: 0,
                                         top: 0,
-                                        right: 4,
-                                        bottom: st.win_h,
+                                        right: st.win_w,
+                                        bottom: header_h,
+                                    };
+                                    let top_glow = RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: st.win_w,
+                                        bottom: 2,
+                                    };
+                                    let header_divider = RECT {
+                                        left: 0,
+                                        top: header_h,
+                                        right: st.win_w,
+                                        bottom: header_h + 1,
+                                    };
+                                    let accent_bar = RECT {
+                                        left: 10,
+                                        top: header_h + 10,
+                                        right: 13,
+                                        bottom: st.win_h - 10,
                                     };
 
-                                    FillRect(mem_dc, &outer, st.brush_border);
-                                    FillRect(mem_dc, &inner, st.brush_bg);
-                                    FillRect(mem_dc, &accent, st.brush_accent);
+                                    FillRect(mem_dc, &full_rect, st.brush_bg);
+                                    FillRect(mem_dc, &header_rect, st.brush_header);
+                                    FillRect(mem_dc, &top_glow, st.brush_blue);
+                                    FillRect(mem_dc, &header_divider, st.brush_border);
+                                    FillRect(mem_dc, &accent_bar, st.brush_cyan);
+
+                                    // Crisp 1px rounded card border matching OxideStrap panels
+                                    let old_pen = SelectObject(mem_dc, st.pen_border as _);
+                                    let null_brush = GetStockObject(NULL_BRUSH as i32);
+                                    let old_brush = SelectObject(mem_dc, null_brush);
+                                    let _ = RoundRect(mem_dc, 0, 0, st.win_w - 1, st.win_h - 1, 14, 14);
+                                    SelectObject(mem_dc, old_brush);
+                                    SelectObject(mem_dc, old_pen);
 
                                     if !st.hicon.is_null() {
                                         DrawIconEx(
                                             mem_dc,
-                                            14,
-                                            16,
+                                            10,
+                                            6,
                                             st.hicon,
-                                            24,
-                                            24,
+                                            15,
+                                            15,
                                             0,
                                             std::ptr::null_mut(),
                                             DI_NORMAL,
@@ -275,22 +320,32 @@ impl OsNotifier {
                                     SetBkMode(mem_dc, TRANSPARENT as i32);
 
                                     let old_font = SelectObject(mem_dc, st.font_title as _);
-                                    SetTextColor(mem_dc, 0x00FFFFFF); // Pure White
+                                    SetTextColor(mem_dc, OsNotifier::OXIDE_HUD_TEXT_COLORREF);
                                     TextOutW(
                                         mem_dc,
-                                        46,
-                                        11,
+                                        31,
+                                        6,
                                         st.title_w.as_ptr(),
                                         st.title_w.len() as i32,
                                     );
 
+                                    SelectObject(mem_dc, st.font_tag as _);
+                                    SetTextColor(mem_dc, OsNotifier::rgb_to_colorref(120, 185, 255));
+                                    TextOutW(
+                                        mem_dc,
+                                        st.win_w - 76,
+                                        7,
+                                        st.tag_w.as_ptr(),
+                                        st.tag_w.len() as i32,
+                                    );
+
                                     if !st.line1_w.is_empty() {
                                         SelectObject(mem_dc, st.font_line1 as _);
-                                        SetTextColor(mem_dc, 0x00FFD200); // Oxide Cyan
+                                        SetTextColor(mem_dc, OsNotifier::OXIDE_HUD_CYAN_COLORREF);
                                         TextOutW(
                                             mem_dc,
-                                            46,
-                                            33,
+                                            22,
+                                            header_h + 9,
                                             st.line1_w.as_ptr(),
                                             st.line1_w.len() as i32,
                                         );
@@ -298,11 +353,11 @@ impl OsNotifier {
 
                                     if !st.line2_w.is_empty() {
                                         SelectObject(mem_dc, st.font_line2 as _);
-                                        SetTextColor(mem_dc, 0x00E0C8B8); // Soft Silver-Blue
+                                        SetTextColor(mem_dc, OsNotifier::OXIDE_HUD_MUTED_COLORREF);
                                         TextOutW(
                                             mem_dc,
-                                            46,
-                                            53,
+                                            22,
+                                            header_h + 33,
                                             st.line2_w.as_ptr(),
                                             st.line2_w.len() as i32,
                                         );
@@ -331,10 +386,10 @@ impl OsNotifier {
                 .name("oxidestrap-hud-overlay".to_string())
                 .spawn(move || unsafe {
                     let screen_w = GetSystemMetrics(SM_CXSCREEN);
-                    let win_w: i32 = 368;
-                    let win_h: i32 = 82;
-                    let pos_x: i32 = (screen_w - win_w - 22).max(12);
-                    let pos_y: i32 = 22;
+                    let win_w: i32 = 380;
+                    let win_h: i32 = 88;
+                    let pos_x: i32 = (screen_w - win_w - 20).max(12);
+                    let pos_y: i32 = 20;
 
                     let class_name: Vec<u16> =
                         "OxideStrapHudOverlayClass\0".encode_utf16().collect();
@@ -359,14 +414,16 @@ impl OsNotifier {
 
                     let (hicon, should_destroy_icon) = Self::load_app_hicon();
 
-                    // BGR COLORREFs: RGB(r, g, b) = (b << 16) | (g << 8) | r
-                    let brush_border = CreateSolidBrush(0x005E4230); // RGB(48, 66, 94)
-                    let brush_bg = CreateSolidBrush(0x001D1410);     // RGB(16, 20, 29)
-                    let brush_accent = CreateSolidBrush(0x00FFD200); // RGB(0, 210, 255) Oxide Cyan
+                    let brush_bg = CreateSolidBrush(Self::OXIDE_HUD_BG_COLORREF);
+                    let brush_header = CreateSolidBrush(Self::OXIDE_HUD_HEADER_COLORREF);
+                    let brush_border = CreateSolidBrush(Self::OXIDE_HUD_BORDER_COLORREF);
+                    let brush_blue = CreateSolidBrush(Self::OXIDE_HUD_BLUE_COLORREF);
+                    let brush_cyan = CreateSolidBrush(Self::OXIDE_HUD_CYAN_COLORREF);
+                    let pen_border = CreatePen(PS_SOLID as i32, 1, Self::OXIDE_HUD_BORDER_COLORREF);
 
                     let font_face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
                     let font_title = CreateFontW(
-                        -14,
+                        -13,
                         0,
                         0,
                         0,
@@ -381,8 +438,24 @@ impl OsNotifier {
                         0,
                         font_face.as_ptr(),
                     );
+                    let font_tag = CreateFontW(
+                        -11,
+                        0,
+                        0,
+                        0,
+                        FW_SEMIBOLD as i32,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET as u32,
+                        OUT_DEFAULT_PRECIS as u32,
+                        0,
+                        CLEARTYPE_QUALITY as u32,
+                        0,
+                        font_face.as_ptr(),
+                    );
                     let font_line1 = CreateFontW(
-                        -13,
+                        -14,
                         0,
                         0,
                         0,
@@ -419,6 +492,7 @@ impl OsNotifier {
                     let line2_str = lines.next().unwrap_or("").to_string();
 
                     let title_w: Vec<u16> = title_owned.encode_utf16().collect();
+                    let tag_w: Vec<u16> = "OXIDE HUD".encode_utf16().collect();
                     let line1_w: Vec<u16> = line1_str.encode_utf16().collect();
                     let line2_w: Vec<u16> = line2_str.encode_utf16().collect();
 
@@ -427,13 +501,18 @@ impl OsNotifier {
                             win_w,
                             win_h,
                             hicon,
-                            brush_border,
                             brush_bg,
-                            brush_accent,
+                            brush_header,
+                            brush_border,
+                            brush_blue,
+                            brush_cyan,
+                            pen_border,
                             font_title,
+                            font_tag,
                             font_line1,
                             font_line2,
                             title_w,
+                            tag_w,
                             line1_w,
                             line2_w,
                         });
@@ -461,7 +540,26 @@ impl OsNotifier {
                     );
 
                     if !hwnd.is_null() {
-                        SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA);
+                        let hrgn = CreateRoundRectRgn(0, 0, win_w + 1, win_h + 1, 14, 14);
+                        if !hrgn.is_null() {
+                            let _ = SetWindowRgn(hwnd, hrgn, 1);
+                        }
+                        let corner_pref: u32 = 2; // DWMWCP_ROUND
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                            &corner_pref as *const u32 as *const _,
+                            std::mem::size_of::<u32>() as u32,
+                        );
+                        let dwm_border: u32 = Self::OXIDE_HUD_BORDER_COLORREF;
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_BORDER_COLOR as u32,
+                            &dwm_border as *const u32 as *const _,
+                            std::mem::size_of::<u32>() as u32,
+                        );
+
+                        SetLayeredWindowAttributes(hwnd, 0, 238, LWA_ALPHA);
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         SetWindowPos(
                             hwnd,
@@ -519,11 +617,20 @@ impl OsNotifier {
                     if !font_title.is_null() {
                         DeleteObject(font_title as _);
                     }
+                    if !font_tag.is_null() {
+                        DeleteObject(font_tag as _);
+                    }
                     if !font_line1.is_null() {
                         DeleteObject(font_line1 as _);
                     }
                     if !font_line2.is_null() {
                         DeleteObject(font_line2 as _);
+                    }
+                    if !pen_border.is_null() {
+                        DeleteObject(pen_border as _);
+                    }
+                    if !brush_header.is_null() {
+                        DeleteObject(brush_header as _);
                     }
                     if !brush_border.is_null() {
                         DeleteObject(brush_border as _);
@@ -531,8 +638,11 @@ impl OsNotifier {
                     if !brush_bg.is_null() {
                         DeleteObject(brush_bg as _);
                     }
-                    if !brush_accent.is_null() {
-                        DeleteObject(brush_accent as _);
+                    if !brush_blue.is_null() {
+                        DeleteObject(brush_blue as _);
+                    }
+                    if !brush_cyan.is_null() {
+                        DeleteObject(brush_cyan as _);
                     }
                     if should_destroy_icon && !hicon.is_null() {
                         DestroyIcon(hicon);
@@ -869,5 +979,14 @@ mod tests {
     fn test_send_winrt_toast_windowless_execution() {
         // Confirms that toast dispatch operates windowlessly without panicking
         let _ = OsNotifier::send_winrt_toast("Windowless Test", "Verifying no console popup");
+    }
+
+    #[test]
+    fn test_hud_palette_matches_oxide_menu_colors() {
+        assert_eq!(OsNotifier::rgb_to_colorref(16, 18, 26), OsNotifier::OXIDE_HUD_BG_COLORREF);
+        assert_eq!(OsNotifier::rgb_to_colorref(24, 28, 40), OsNotifier::OXIDE_HUD_HEADER_COLORREF);
+        assert_eq!(OsNotifier::rgb_to_colorref(42, 48, 68), OsNotifier::OXIDE_HUD_BORDER_COLORREF);
+        assert_eq!(OsNotifier::rgb_to_colorref(60, 130, 225), OsNotifier::OXIDE_HUD_BLUE_COLORREF);
+        assert_eq!(OsNotifier::rgb_to_colorref(0, 210, 255), OsNotifier::OXIDE_HUD_CYAN_COLORREF);
     }
 }

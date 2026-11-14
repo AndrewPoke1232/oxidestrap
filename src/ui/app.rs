@@ -254,6 +254,8 @@ pub struct MainWindow {
     flags_cursor_last_target: Option<egui::Pos2>,
     autocomplete_selected_index: usize,
     autocomplete_dismissed_token: Option<String>,
+    autocomplete_click_suppressed: bool,
+    fps_slider_dragging: bool,
     last_watcher_check: Instant,
     last_state_refresh: Instant,
     last_ui_ping_poll: Instant,
@@ -278,6 +280,7 @@ pub struct MainWindow {
     // Desktop & Taskbar shortcut state + "Already Exists" prompt
     cached_desktop_shortcut_exists: bool,
     cached_taskbar_shortcut_exists: bool,
+    last_shortcut_poll: Instant,
     pending_shortcut_prompt: Option<PendingShortcutPrompt>,
     // Detected PC components for 1-Click Smart Maximize FPS
     cached_hw_specs: HardwareFpsSpecs,
@@ -472,6 +475,8 @@ impl MainWindow {
             flags_cursor_last_target: None,
             autocomplete_selected_index: 0,
             autocomplete_dismissed_token: None,
+            autocomplete_click_suppressed: false,
+            fps_slider_dragging: false,
             last_watcher_check: Instant::now() - Duration::from_secs(5),
             last_state_refresh: Instant::now(),
             last_ui_ping_poll: Instant::now() - Duration::from_secs(5),
@@ -493,6 +498,7 @@ impl MainWindow {
             studio_update_checked_time: None,
             cached_desktop_shortcut_exists,
             cached_taskbar_shortcut_exists,
+            last_shortcut_poll: Instant::now(),
             pending_shortcut_prompt: None,
             cached_hw_specs,
             launcher_update_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -780,7 +786,7 @@ impl MainWindow {
     }
 
     fn check_autosave(&mut self) {
-        if self.config.autosave_enabled && self.config != self.last_saved_config {
+        if self.config.autosave_enabled && !self.fps_slider_dragging && self.config != self.last_saved_config {
             let prev_saved = self.last_saved_config.clone();
             crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
             if self.config.disable_crash_handler != prev_saved.disable_crash_handler {
@@ -1453,6 +1459,123 @@ impl MainWindow {
         }
     }
 
+    pub const FPS_SLIDER_MIN: u32 = 30;
+    pub const FPS_SLIDER_MAX_FINITE: u32 = 500;
+    pub const FPS_SLIDER_UNCAPPED_POS: f64 = 501.0;
+
+    pub fn fps_to_slider_pos(target_fps: u32) -> f64 {
+        if target_fps > Self::FPS_SLIDER_MAX_FINITE {
+            Self::FPS_SLIDER_UNCAPPED_POS
+        } else if target_fps < Self::FPS_SLIDER_MIN {
+            Self::FPS_SLIDER_MIN as f64
+        } else {
+            target_fps as f64
+        }
+    }
+
+    pub fn slider_pos_to_fps(pos: f64) -> u32 {
+        if pos >= (Self::FPS_SLIDER_MAX_FINITE as f64) + 0.5 {
+            crate::config::UNLIMITED_FPS
+        } else {
+            (pos.round() as i64).clamp(Self::FPS_SLIDER_MIN as i64, Self::FPS_SLIDER_MAX_FINITE as i64) as u32
+        }
+    }
+
+    pub fn parse_fps_slider_text(text: &str) -> Option<f64> {
+        let lower = text.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if lower.contains("uncap") || lower.contains("unlim") || lower == "max" {
+            return Some(Self::FPS_SLIDER_UNCAPPED_POS);
+        }
+        let cleaned = lower
+            .trim_end_matches("fps")
+            .trim_end_matches("hz")
+            .trim();
+        let parsed = cleaned.parse::<f64>().ok()?;
+        if !parsed.is_finite() {
+            return None;
+        }
+        if parsed >= crate::config::UNLIMITED_FPS as f64 {
+            Some(Self::FPS_SLIDER_UNCAPPED_POS)
+        } else if parsed >= Self::FPS_SLIDER_MAX_FINITE as f64 {
+            Some(Self::FPS_SLIDER_MAX_FINITE as f64)
+        } else if parsed <= Self::FPS_SLIDER_MIN as f64 {
+            Some(Self::FPS_SLIDER_MIN as f64)
+        } else {
+            Some(parsed.round())
+        }
+    }
+
+    pub fn compute_autocomplete_popup_layout(
+        caret_screen_pos: egui::Pos2,
+        caret_height: f32,
+        editor_rect: egui::Rect,
+        screen_rect: egui::Rect,
+        match_count: usize,
+    ) -> (egui::Pos2, egui::Pos2, f32, f32, f32) {
+        let list_width = 288.0_f32;
+        let doc_width = 244.0_f32;
+        let item_height = 23.0_f32;
+        let header_height = 28.0_f32;
+        let visible_items = match_count.clamp(1, 6);
+        let list_height = (visible_items as f32) * item_height;
+        let total_list_height = header_height + list_height + 10.0;
+        let caret_clearance = 6.0_f32;
+        let edge_pad = 10.0_f32;
+
+        let below_y = caret_screen_pos.y + caret_height + caret_clearance;
+        let space_below = (screen_rect.max.y - edge_pad) - below_y;
+        let space_above = (caret_screen_pos.y - caret_clearance) - (screen_rect.min.y + edge_pad);
+
+        let list_y = if space_below >= total_list_height || space_below >= space_above {
+            below_y
+                .min(screen_rect.max.y - total_list_height - edge_pad)
+                .max(below_y)
+        } else {
+            (caret_screen_pos.y - total_list_height - caret_clearance)
+                .max(screen_rect.min.y + edge_pad)
+        };
+
+        let min_x = editor_rect.min.x.max(screen_rect.min.x + edge_pad);
+        let max_x = (screen_rect.max.x - list_width - edge_pad).max(min_x);
+        // Anchor just right of the caret so existing flag keys on the left stay visible
+        let list_x = (caret_screen_pos.x + 10.0).clamp(min_x, max_x);
+
+        let gap = 8.0_f32;
+        let right_doc_x = list_x + list_width + gap;
+        let left_doc_x = list_x - doc_width - gap;
+        let doc_height_est = 132.0_f32;
+
+        let (doc_x, doc_y) = if right_doc_x + doc_width <= screen_rect.max.x - edge_pad {
+            let max_doc_y = (screen_rect.max.y - doc_height_est - edge_pad).max(screen_rect.min.y + edge_pad);
+            (right_doc_x, list_y.min(max_doc_y))
+        } else if left_doc_x >= screen_rect.min.x + edge_pad {
+            let max_doc_y = (screen_rect.max.y - doc_height_est - edge_pad).max(screen_rect.min.y + edge_pad);
+            (left_doc_x, list_y.min(max_doc_y))
+        } else {
+            // Compact stacked fallback only on very narrow viewports, still avoiding the caret line
+            let stacked_below_y = list_y + total_list_height + 6.0;
+            if stacked_below_y + doc_height_est <= screen_rect.max.y - edge_pad
+                && list_y > caret_screen_pos.y
+            {
+                (list_x, stacked_below_y)
+            } else {
+                let stacked_above_y = (list_y - doc_height_est - 6.0).max(screen_rect.min.y + edge_pad);
+                (list_x, stacked_above_y)
+            }
+        };
+
+        (
+            egui::pos2(list_x, list_y),
+            egui::pos2(doc_x, doc_y),
+            list_width,
+            list_height,
+            doc_width,
+        )
+    }
+
     fn render_roblox_studio_autocomplete_popup(
         &mut self,
         ui: &mut egui::Ui,
@@ -1466,62 +1589,97 @@ impl MainWindow {
             return;
         }
 
-        let popup_width = 340.0_f32;
-        let item_height = 24.0_f32;
-        let visible_items = matches.len().min(8);
-        let list_height = (visible_items as f32) * item_height;
-        let footer_height = 68.0_f32;
-        let header_height = 22.0_f32;
-        let total_popup_height = header_height + list_height + footer_height + 12.0;
-
         let screen_rect = ui.ctx().screen_rect();
-        let mut popup_y = caret_screen_pos.y + caret_height + 4.0;
-        if popup_y + total_popup_height > screen_rect.max.y - 10.0 {
-            // Flip above caret if near bottom of viewport
-            popup_y = (caret_screen_pos.y - total_popup_height - 4.0).max(screen_rect.min.y + 10.0);
-        }
+        let (list_pos, doc_pos, list_width, list_height, doc_width) =
+            Self::compute_autocomplete_popup_layout(
+                caret_screen_pos,
+                caret_height,
+                editor_rect,
+                screen_rect,
+                matches.len(),
+            );
 
-        let min_x = editor_rect.min.x.max(screen_rect.min.x + 8.0);
-        let max_x = (editor_rect.max.x - popup_width).max(min_x).min(screen_rect.max.x - popup_width - 8.0);
-        let popup_x = (caret_screen_pos.x - popup_width).clamp(min_x, max_x);
+        // OxideStrap menu palette from StyleManager::apply_theme
+        let menu_bg = egui::Color32::from_rgba_unmultiplied(16, 18, 26, 246);
+        let container_bg = egui::Color32::from_rgb(24, 28, 40);
+        let border_subtle = egui::Color32::from_rgb(42, 48, 68);
+        let accent_blue = egui::Color32::from_rgb(60, 130, 225);
+        let accent_cyan = egui::Color32::from_rgb(0, 210, 255);
+        let hover_fill = egui::Color32::from_rgb(42, 52, 76);
+        let select_fill = egui::Color32::from_rgb(30, 85, 165);
+        let select_stroke = egui::Color32::from_rgb(80, 150, 240);
+        let text_primary = egui::Color32::from_rgb(230, 235, 245);
+        let text_muted = egui::Color32::from_rgb(155, 165, 185);
 
+        let item_height = 23.0_f32;
         let selected_idx = self.autocomplete_selected_index.min(matches.len().saturating_sub(1));
         let mut clicked_flag = None;
+        let mut close_clicked = false;
 
         egui::Area::new(egui::Id::new("autocomplete_floating_area"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(popup_x, popup_y))
+            .fixed_pos(list_pos)
             .interactable(true)
             .show(ui.ctx(), |ui| {
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(26, 29, 36))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 60, 74)))
-                    .rounding(egui::Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(0.0, 4.0))
+                    .fill(menu_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, border_subtle))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(0.0))
                     .show(ui, |ui| {
-                        ui.set_width(popup_width);
+                        ui.set_width(list_width);
 
-                        // Header Dock
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new("Autocomplete")
-                                    .size(10.0)
-                                    .color(egui::Color32::from_rgb(140, 150, 165))
-                                    .strong(),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new(format!("{}/{}", selected_idx + 1, matches.len()))
-                                        .size(9.5)
-                                        .color(egui::Color32::from_rgb(120, 132, 150)),
-                                );
+                        // Header Dock matching OxideStrap menu card header
+                        egui::Frame::none()
+                            .fill(container_bg)
+                            .rounding(egui::Rounding {
+                                nw: 8.0,
+                                ne: 8.0,
+                                sw: 0.0,
+                                se: 0.0,
+                            })
+                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        accent_cyan,
+                                        egui::RichText::new("OXIDE AUTOCOMPLETE")
+                                            .size(10.0)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("x")
+                                                        .size(10.5)
+                                                        .color(text_muted),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("Dismiss (Esc)")
+                                            .clicked()
+                                        {
+                                            close_clicked = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("{}/{}", selected_idx + 1, matches.len()))
+                                                .size(9.5)
+                                                .color(text_muted),
+                                        );
+                                    });
+                                });
                             });
-                        });
-                        ui.add(egui::Separator::default().spacing(3.0));
 
-                        // Suggestion List Dock
+                        let divider_rect = ui.available_rect_before_wrap();
+                        let top_line = egui::Rect::from_min_size(
+                            divider_rect.min,
+                            egui::vec2(list_width, 1.0),
+                        );
+                        ui.painter().rect_filled(top_line, 0.0, border_subtle);
+                        ui.add_space(3.0);
+
+                        // Candidate List Dock
                         egui::ScrollArea::vertical()
                             .max_height(list_height)
                             .show(ui, |ui| {
@@ -1530,27 +1688,32 @@ impl MainWindow {
                                     let (badge_text, badge_fg, badge_bg) = if flag.name.starts_with("DFInt") || flag.name.starts_with("FInt") || flag.flag_type == "int" {
                                         ("[#]", egui::Color32::from_rgb(80, 230, 140), egui::Color32::from_rgb(14, 45, 28))
                                     } else if flag.name.starts_with("DFString") || flag.name.starts_with("FString") || flag.flag_type == "string" {
-                                        ("[S]", egui::Color32::from_rgb(255, 185, 70), egui::Color32::from_rgb(50, 36, 12))
+                                        ("[S]", egui::Color32::from_rgb(255, 195, 75), egui::Color32::from_rgb(48, 34, 14))
                                     } else if flag.name.starts_with("FFlag") || flag.name.starts_with("DFFlag") || flag.name.starts_with("SFFlag") || flag.flag_type == "bool" || flag.flag_type == "Bool" {
-                                        ("[B]", egui::Color32::from_rgb(0, 210, 255), egui::Color32::from_rgb(10, 40, 55))
+                                        ("[B]", accent_cyan, egui::Color32::from_rgb(12, 42, 62))
                                     } else {
-                                        ("[F]", egui::Color32::from_rgb(180, 135, 255), egui::Color32::from_rgb(40, 22, 65))
+                                        ("[F]", egui::Color32::from_rgb(145, 190, 255), egui::Color32::from_rgb(24, 38, 68))
                                     };
 
-                                    let row_bg = if is_cur_sel {
-                                        egui::Color32::from_rgb(38, 79, 120) // Studio Selection Blue
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    };
-
-                                    let (rect, response) = ui.allocate_exact_size(egui::vec2(popup_width, item_height), egui::Sense::click());
-                                    if response.hovered() && !is_cur_sel {
-                                        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(38, 43, 52));
-                                    } else if is_cur_sel {
-                                        ui.painter().rect_filled(rect, 0.0, row_bg);
-                                        // Left accent bar
-                                        let accent_rect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 3.0, rect.max.y));
-                                        ui.painter().rect_filled(accent_rect, 0.0, egui::Color32::from_rgb(0, 162, 255));
+                                    let (row_outer, response) = ui.allocate_exact_size(
+                                        egui::vec2(list_width, item_height),
+                                        egui::Sense::click(),
+                                    );
+                                    let rect = row_outer.shrink2(egui::vec2(4.0, 1.0));
+                                    if is_cur_sel {
+                                        ui.painter().rect(
+                                            rect,
+                                            egui::Rounding::same(5.0),
+                                            select_fill,
+                                            egui::Stroke::new(1.0_f32, select_stroke),
+                                        );
+                                        let accent_pill = egui::Rect::from_min_max(
+                                            egui::pos2(rect.min.x + 1.0, rect.min.y + 3.0),
+                                            egui::pos2(rect.min.x + 3.5, rect.max.y - 3.0),
+                                        );
+                                        ui.painter().rect_filled(accent_pill, 1.5, accent_cyan);
+                                    } else if response.hovered() {
+                                        ui.painter().rect_filled(rect, egui::Rounding::same(5.0), hover_fill);
                                     }
 
                                     if response.clicked() {
@@ -1559,80 +1722,127 @@ impl MainWindow {
 
                                     // Badge pill
                                     let badge_rect = egui::Rect::from_min_size(
-                                        egui::pos2(rect.min.x + 6.0, rect.min.y + 3.0),
-                                        egui::vec2(22.0, 18.0),
+                                        egui::pos2(rect.min.x + 7.0, rect.center().y - 8.0),
+                                        egui::vec2(21.0, 16.0),
                                     );
-                                    ui.painter().rect_filled(badge_rect, 3.0, badge_bg);
+                                    ui.painter().rect_filled(badge_rect, 4.0, badge_bg);
                                     ui.painter().text(
                                         badge_rect.center(),
                                         egui::Align2::CENTER_CENTER,
                                         badge_text,
-                                        egui::FontId::monospace(10.0),
+                                        egui::FontId::monospace(9.5),
                                         badge_fg,
                                     );
 
-                                    // Flag Name
-                                    let text_pos = egui::pos2(rect.min.x + 34.0, rect.center().y);
-                                    let name_color = if is_cur_sel { egui::Color32::WHITE } else { egui::Color32::from_rgb(220, 225, 235) };
+                                    // Concise display name with clean clipping so it never collides with default hint
+                                    let right_hint_space = 52.0_f32;
+                                    let text_x = rect.min.x + 33.0;
+                                    let max_name_chars = (((rect.max.x - right_hint_space - text_x) / 6.6).floor() as usize).max(12);
+                                    let display_name = if flag.name.chars().count() > max_name_chars {
+                                        let trunc: String = flag.name.chars().take(max_name_chars.saturating_sub(3)).collect();
+                                        format!("{}...", trunc)
+                                    } else {
+                                        flag.name.to_string()
+                                    };
+
+                                    let name_color = if is_cur_sel { egui::Color32::WHITE } else { text_primary };
                                     ui.painter().text(
-                                        text_pos,
+                                        egui::pos2(text_x, rect.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        flag.name,
-                                        egui::FontId::monospace(11.5),
+                                        display_name,
+                                        egui::FontId::monospace(11.0),
                                         name_color,
                                     );
 
-                                    // Right value / type hint
-                                    let right_pos = egui::pos2(rect.max.x - 8.0, rect.center().y);
+                                    let val_hint = if flag.default_val_str.len() > 8 {
+                                        format!("{}...", &flag.default_val_str[..5])
+                                    } else {
+                                        flag.default_val_str.to_string()
+                                    };
                                     ui.painter().text(
-                                        right_pos,
+                                        egui::pos2(rect.max.x - 6.0, rect.center().y),
                                         egui::Align2::RIGHT_CENTER,
-                                        flag.default_val_str,
-                                        egui::FontId::monospace(10.0),
-                                        egui::Color32::from_rgb(130, 140, 155),
+                                        val_hint,
+                                        egui::FontId::monospace(9.5),
+                                        if is_cur_sel { egui::Color32::from_rgb(205, 225, 255) } else { text_muted },
                                     );
                                 }
                             });
+                        ui.add_space(4.0);
+                    });
+            });
 
-                        // Documentation Inspector Dock
-                        ui.add(egui::Separator::default().spacing(3.0));
-                        let selected_flag = matches[selected_idx];
+        // Side-by-Side Documentation Card (never bloats vertical popup over code lines)
+        let selected_flag = matches[selected_idx];
+        egui::Area::new(egui::Id::new("autocomplete_doc_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(doc_pos)
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::none()
+                    .fill(menu_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, accent_blue))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(0.0))
+                    .show(ui, |ui| {
+                        ui.set_width(doc_width);
+
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(20, 22, 28))
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                            .fill(container_bg)
+                            .rounding(egui::Rounding {
+                                nw: 8.0,
+                                ne: 8.0,
+                                sw: 0.0,
+                                se: 0.0,
+                            })
+                            .inner_margin(egui::Margin::symmetric(9.0, 5.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new(selected_flag.category.as_str())
-                                            .size(10.5)
-                                            .color(egui::Color32::from_rgb(86, 182, 194))
+                                            .size(10.0)
+                                            .color(accent_cyan)
                                             .strong(),
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.label(
                                             egui::RichText::new(format!("Default: {}", selected_flag.default_val_str))
-                                                .size(10.0)
-                                                .color(egui::Color32::from_rgb(170, 175, 185)),
+                                                .size(9.5)
+                                                .color(egui::Color32::from_rgb(135, 200, 255)),
                                         );
                                     });
                                 });
-                                ui.add_space(2.0);
+                            });
+
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(9.0, 7.0))
+                            .show(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new(selected_flag.description)
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(200, 205, 215)),
+                                    egui::RichText::new(selected_flag.name)
+                                        .font(egui::FontId::monospace(10.5))
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
                                 );
                                 ui.add_space(3.0);
                                 ui.label(
-                                    egui::RichText::new("Tab to Insert  |  Up / Down to Navigate  |  Esc to Close")
-                                        .size(9.5)
-                                        .weak(),
+                                    egui::RichText::new(selected_flag.description)
+                                        .size(10.5)
+                                        .color(text_primary),
+                                );
+                                ui.add_space(5.0);
+                                ui.label(
+                                    egui::RichText::new("Tab/Enter Insert | Esc Close | Ctrl+Space")
+                                        .size(9.0)
+                                        .color(text_muted),
                                 );
                             });
                     });
             });
 
-        if let Some(flag) = clicked_flag {
+        if close_clicked {
+            self.autocomplete_dismissed_token = Some(context.token().to_string());
+            self.autocomplete_click_suppressed = true;
+        } else if let Some(flag) = clicked_flag {
             self.commit_autocomplete_suggestion(ui.ctx(), flag, context);
         }
     }
@@ -1849,8 +2059,19 @@ impl MainWindow {
 
         self.cached_desktop_shortcut_exists = Installer::has_desktop_shortcut();
         self.cached_taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
+        self.last_shortcut_poll = Instant::now();
 
-        if !errs.is_empty() {
+        if !done.is_empty() && !errs.is_empty() {
+            self.status_msg = Some((
+                format!(
+                    "OxideStrap shortcut added to {}! {}",
+                    done.join(" and "),
+                    errs.join(" | ")
+                ),
+                false,
+                Instant::now(),
+            ));
+        } else if !errs.is_empty() {
             self.status_msg = Some((errs.join(" | "), true, Instant::now()));
         } else if !done.is_empty() {
             self.status_msg = Some((
@@ -4645,6 +4866,7 @@ impl MainWindow {
             ui.add_space(10.0);
         }
 
+        let mut fps_slider_drag_stopped = false;
         if !self.flags_collapse_visual_presets {
         let sec1_resp = ui.group(|ui| {
             ui.label(
@@ -4691,7 +4913,43 @@ impl MainWindow {
             }
 
             ui.add_space(8.0);
-            ui.add(egui::Slider::new(&mut self.config.target_fps, 0..=10000).text("Target FPS (0 = 0 FPS clamp, 9999+ = Uncapped)"));
+            let mut fps_val = self.config.target_fps;
+            let slider_resp = ui.add(
+                egui::Slider::from_get_set(
+                    (Self::FPS_SLIDER_MIN as f64)..=Self::FPS_SLIDER_UNCAPPED_POS,
+                    move |new_pos| {
+                        if let Some(pos) = new_pos {
+                            fps_val = Self::slider_pos_to_fps(pos);
+                        }
+                        Self::fps_to_slider_pos(fps_val)
+                    },
+                )
+                .step_by(1.0)
+                .custom_formatter(|pos, _| {
+                    if pos >= (Self::FPS_SLIDER_MAX_FINITE as f64) + 0.5 {
+                        "Uncapped (9999)".to_string()
+                    } else {
+                        format!("{} FPS", Self::slider_pos_to_fps(pos))
+                    }
+                })
+                .custom_parser(Self::parse_fps_slider_text)
+                .text("Target FPS (30-500, rightmost = Uncapped)"),
+            );
+            let changed_during_drag = slider_resp.changed();
+            if changed_during_drag {
+                self.config.target_fps = fps_val;
+            }
+            let is_dragging = slider_resp.dragged();
+            if self.fps_slider_dragging && !is_dragging {
+                fps_slider_drag_stopped = true;
+            }
+            self.fps_slider_dragging = is_dragging;
+            if slider_resp.drag_stopped() {
+                fps_slider_drag_stopped = true;
+            }
+            if slider_resp.lost_focus() && changed_during_drag {
+                fps_slider_drag_stopped = true;
+            }
         });
         if self.flags_pending_section_scroll == Some(1) {
             ui.scroll_to_rect(sec1_resp.response.rect, Some(egui::Align::TOP));
@@ -5017,8 +5275,8 @@ impl MainWindow {
         } // end if !self.flags_collapse_visual_presets
 
         // Detect live preset modifications and update editor text in real time (for Roblox Player profile)
-        if !applied_one_click_boost && !self.editing_studio_flags && self.config != prev_config {
-            if self.config.target_fps != prev_config.target_fps {
+        if !applied_one_click_boost && !self.editing_studio_flags && (self.config != prev_config || fps_slider_drag_stopped) {
+            if !self.fps_slider_dragging && (self.config.target_fps != prev_config.target_fps || fps_slider_drag_stopped) {
                 self.apply_preset_update(crate::fastflags::manager::PresetUpdate::Fps(self.config.target_fps));
             }
             if self.config.rendering_api != prev_config.rendering_api {
@@ -5536,13 +5794,7 @@ impl MainWindow {
             |id| ui.ctx().memory(|m| m.has_focus(id)),
         );
 
-        let is_autocomplete_active = editor_has_focus
-            && !active_matches.is_empty()
-            && autocomplete_context.as_ref().map_or(false, |ctx| {
-                self.autocomplete_dismissed_token.as_deref() != Some(ctx.token())
-            });
-
-        // Multi-Cursor input interceptor: handles simultaneous typing across all cursors
+        // Multi-Cursor & Autocomplete input interceptor
         let mut text_inserts = Vec::new();
         let mut backspace_count = 0;
         let mut delete_count = 0;
@@ -5556,8 +5808,48 @@ impl MainWindow {
         let mut escape_hit = false;
         let mut autocomplete_commit = false;
         let mut enter_pressed = false;
+        let mut has_typing_input = false;
+        let mut is_autocomplete_active = false;
 
         ui.ctx().input_mut(|i| {
+            // Ctrl+Space explicitly summons autocomplete at the active caret; typing clears click suppression
+            if editor_has_focus {
+                let ctrl_space_hit = i.modifiers.ctrl
+                    && i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, .. })
+                    });
+                if ctrl_space_hit {
+                    self.autocomplete_click_suppressed = false;
+                    self.autocomplete_dismissed_token = None;
+                    i.events.retain(|e| {
+                        !matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, .. })
+                            && !matches!(e, egui::Event::Text(s) if s == " ")
+                    });
+                } else if !i.modifiers.ctrl && !i.modifiers.alt {
+                    let typed_or_deleted = i.events.iter().any(|e| match e {
+                        egui::Event::Text(s) => !s.is_empty(),
+                        egui::Event::Paste(s) => !s.is_empty(),
+                        egui::Event::Key {
+                            key: egui::Key::Backspace | egui::Key::Delete,
+                            pressed: true,
+                            ..
+                        } => true,
+                        _ => false,
+                    });
+                    if typed_or_deleted {
+                        self.autocomplete_click_suppressed = false;
+                        has_typing_input = true;
+                    }
+                }
+            }
+
+            is_autocomplete_active = editor_has_focus
+                && !self.autocomplete_click_suppressed
+                && !active_matches.is_empty()
+                && autocomplete_context.as_ref().map_or(false, |ctx| {
+                    self.autocomplete_dismissed_token.as_deref() != Some(ctx.token())
+                });
+
             // Keyboard shortcut for multi-cursor line duplication (Ctrl+Alt+Down / Shift+Alt+Down, Ctrl+Alt+Up / Shift+Alt+Up)
             if i.modifiers.alt && (i.modifiers.ctrl || i.modifiers.shift) {
                 let down_hit = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, .. }));
@@ -6196,7 +6488,10 @@ impl MainWindow {
                 }
             }
         } else if !is_alt_pressed && !is_ctrl_pressed && is_editor_clicked {
-            // Regular click: clear multi-cursors and multi-line selection
+            // Regular click: clear multi-cursors/selection and keep autocomplete suppressed while reading code
+            if !has_typing_input {
+                self.autocomplete_click_suppressed = true;
+            }
             if !self.multi_cursors.is_empty() {
                 self.multi_cursors.clear();
                 self.flags_cursor_current_pos = None;
@@ -6371,6 +6666,7 @@ impl MainWindow {
 
         // Real-time live validation & auto-save on modification
         if editor_response.changed() {
+            self.autocomplete_click_suppressed = false;
             let stripped = FastFlagManager::strip_json_comments(&self.flags_editor_text);
             match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&stripped) {
                 Ok(map) => {
@@ -7357,6 +7653,12 @@ impl MainWindow {
         ui.separator();
         ui.add_space(12.0);
 
+        if self.last_shortcut_poll.elapsed() >= Duration::from_secs(2) {
+            self.cached_desktop_shortcut_exists = Installer::has_desktop_shortcut();
+            self.cached_taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
+            self.last_shortcut_poll = Instant::now();
+        }
+
         ui.heading("Desktop & Taskbar Shortcuts");
         ui.add_space(4.0);
         ui.label(
@@ -7378,6 +7680,10 @@ impl MainWindow {
                     ui.colored_label(egui::Color32::from_rgb(150, 160, 175), "[Taskbar: Not Pinned]");
                 }
             });
+            if !self.cached_taskbar_shortcut_exists {
+                ui.add_space(2.0);
+                ui.weak("Windows 11 24H2+ blocks silent programmatic taskbar pinning; right-click the Desktop/Start shortcut and pick 'Pin to taskbar' if Windows blocks automatic pinning.");
+            }
             ui.add_space(6.0);
             self.render_shortcut_buttons_inline(ui);
         });
@@ -7388,10 +7694,11 @@ impl MainWindow {
 
         ui.heading("Vanilla Roblox Client Deployment");
         ui.add_space(4.0);
-        ui.label("Download and extract the latest official 64-bit Roblox player packages directly from setup.rbxcdn.com.");
+        ui.label("Download, install, and check for updates to the official 64-bit Roblox player directly from setup.rbxcdn.com.");
         ui.add_space(8.0);
 
         let is_installing = self.install_task_active.load(std::sync::atomic::Ordering::SeqCst);
+        let is_checking_roblox = self.update_check_active.load(std::sync::atomic::Ordering::SeqCst);
         if is_installing {
             ui.group(|ui| {
                 let pct = *self.install_progress_pct.lock().unwrap_or_else(|e| e.into_inner());
@@ -7408,28 +7715,72 @@ impl MainWindow {
             ui.add_space(8.0);
         }
 
-        if let Some(Ok(ref latest_hash)) = self.roblox_update_checked {
-            if self.installed_version.as_deref() != Some(latest_hash.as_str()) {
-                ui.group(|ui| {
-                    ui.horizontal_wrapped(|ui| {
+        if let Some(ref client_res) = self.roblox_update_checked {
+            match client_res {
+                Ok(latest_hash) => {
+                    if self.installed_version.as_deref() == Some(latest_hash.as_str()) {
                         ui.colored_label(
-                            egui::Color32::from_rgb(255, 200, 80),
-                            egui::RichText::new(format!("Notice: A new Roblox client build ({}) is available!", latest_hash)).strong(),
+                            egui::Color32::from_rgb(80, 225, 130),
+                            format!("Roblox Client is up to date ({})", latest_hash),
                         );
-                        let upd_btn = egui::Button::new(egui::RichText::new("Download & Update Now").strong());
-                        if ui.add_enabled(!is_installing, upd_btn).clicked() {
-                            self.start_install_task();
-                        }
-                    });
-                });
-                ui.add_space(8.0);
+                        ui.add_space(6.0);
+                    } else {
+                        ui.group(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let notice = if self.installed_version.is_some() {
+                                    format!("Notice: A new Roblox client build ({}) is available!", latest_hash)
+                                } else {
+                                    format!("Latest Roblox client build ({}) is ready to download!", latest_hash)
+                                };
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 200, 80),
+                                    egui::RichText::new(notice).strong(),
+                                );
+                                let btn_lbl = if self.installed_version.is_some() {
+                                    "Download & Update Now"
+                                } else {
+                                    "Download & Install Now"
+                                };
+                                let upd_btn = egui::Button::new(egui::RichText::new(btn_lbl).strong());
+                                if ui.add_enabled(!is_installing, upd_btn).clicked() {
+                                    self.start_install_task();
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                    }
+                }
+                Err(err) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 100, 100),
+                        format!("Roblox update check failed: {}", err),
+                    );
+                    ui.add_space(6.0);
+                }
             }
         }
 
-        let dl_btn = egui::Button::new(egui::RichText::new("Download & Install Roblox").size(15.0));
-        if ui.add_enabled(!is_installing, dl_btn).clicked() {
-            self.start_install_task();
-        }
+        ui.horizontal_wrapped(|ui| {
+            let dl_label = if self.installed_version.is_some() {
+                "Reinstall / Update Roblox"
+            } else {
+                "Download & Install Roblox"
+            };
+            let dl_btn = egui::Button::new(egui::RichText::new(dl_label).size(15.0));
+            if ui.add_enabled(!is_installing, dl_btn).clicked() {
+                self.start_install_task();
+            }
+
+            let chk_btn = egui::Button::new(egui::RichText::new("Check for Roblox Updates").size(14.0));
+            if ui.add_enabled(!is_checking_roblox && !is_installing, chk_btn).clicked() {
+                self.start_update_check();
+            }
+
+            if is_checking_roblox {
+                ui.spinner();
+                ui.weak("Checking Roblox CDN...");
+            }
+        });
 
         if let Some(ref ver) = self.installed_version {
             ui.add_space(6.0);
@@ -7861,5 +8212,66 @@ impl MainWindow {
             ui.add_space(2.0);
             ui.label(egui::RichText::new("OxideStrap is compiled against universal baselines to guarantee 100% stability without 0xC000001D illegal instruction crashes.").weak());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MainWindow;
+
+    #[test]
+    fn test_fps_slider_mapping_bounds_and_uncapped() {
+        assert_eq!(MainWindow::fps_to_slider_pos(0), 30.0);
+        assert_eq!(MainWindow::fps_to_slider_pos(30), 30.0);
+        assert_eq!(MainWindow::fps_to_slider_pos(240), 240.0);
+        assert_eq!(MainWindow::fps_to_slider_pos(500), 500.0);
+        assert_eq!(MainWindow::fps_to_slider_pos(700), 501.0);
+        assert_eq!(MainWindow::fps_to_slider_pos(crate::config::UNLIMITED_FPS), 501.0);
+
+        assert_eq!(MainWindow::slider_pos_to_fps(20.0), 30);
+        assert_eq!(MainWindow::slider_pos_to_fps(30.0), 30);
+        assert_eq!(MainWindow::slider_pos_to_fps(144.0), 144);
+        assert_eq!(MainWindow::slider_pos_to_fps(500.0), 500);
+        assert_eq!(MainWindow::slider_pos_to_fps(501.0), crate::config::UNLIMITED_FPS);
+    }
+
+    #[test]
+    fn test_fps_slider_text_parser() {
+        assert_eq!(MainWindow::parse_fps_slider_text("240"), Some(240.0));
+        assert_eq!(MainWindow::parse_fps_slider_text("144 FPS"), Some(144.0));
+        assert_eq!(MainWindow::parse_fps_slider_text("uncapped"), Some(501.0));
+        assert_eq!(MainWindow::parse_fps_slider_text("9999"), Some(501.0));
+        assert_eq!(MainWindow::parse_fps_slider_text("700"), Some(500.0));
+        assert_eq!(MainWindow::parse_fps_slider_text("10"), Some(30.0));
+    }
+
+    #[test]
+    fn test_autocomplete_layout_clears_caret_line_and_places_doc_beside() {
+        let caret = egui::pos2(220.0, 260.0);
+        let caret_h = 18.0;
+        let editor = egui::Rect::from_min_max(egui::pos2(40.0, 120.0), egui::pos2(860.0, 620.0));
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1280.0, 800.0));
+
+        let (list_pos, doc_pos, list_w, _list_h, doc_w) =
+            MainWindow::compute_autocomplete_popup_layout(caret, caret_h, editor, screen, 5);
+
+        assert!(list_pos.x >= caret.x + 10.0);
+        assert!(list_pos.y >= caret.y + caret_h + 6.0);
+        assert!(doc_pos.x >= list_pos.x + list_w);
+        assert!(doc_pos.x + doc_w <= screen.max.x);
+    }
+
+    #[test]
+    fn test_autocomplete_layout_flips_above_near_bottom_edge() {
+        let caret = egui::pos2(200.0, 740.0);
+        let caret_h = 18.0;
+        let editor = egui::Rect::from_min_max(egui::pos2(40.0, 100.0), egui::pos2(860.0, 780.0));
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1280.0, 800.0));
+
+        let (list_pos, _doc_pos, _lw, list_h, _dw) =
+            MainWindow::compute_autocomplete_popup_layout(caret, caret_h, editor, screen, 4);
+
+        let popup_bottom = list_pos.y + 28.0 + list_h + 10.0;
+        assert!(popup_bottom <= caret.y);
     }
 }

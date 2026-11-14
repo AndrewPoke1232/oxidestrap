@@ -186,6 +186,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     prepare_player_launch_env(config.multi_instance_enabled);
 
+    #[cfg(windows)]
+    unsafe {
+        let aumid: Vec<u16> = "OxideStrap\0".encode_utf16().collect();
+        let _ = windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(aumid.as_ptr());
+    }
+
     // Default action / --menu: Open Configuration Dashboard
     MainWindow::run()?;
     Ok(())
