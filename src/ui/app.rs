@@ -1459,15 +1459,13 @@ impl MainWindow {
         }
     }
 
-    pub const FPS_SLIDER_MIN: u32 = 30;
+    pub const FPS_SLIDER_MIN: u32 = 0;
     pub const FPS_SLIDER_MAX_FINITE: u32 = 500;
     pub const FPS_SLIDER_UNCAPPED_POS: f64 = 501.0;
 
     pub fn fps_to_slider_pos(target_fps: u32) -> f64 {
         if target_fps > Self::FPS_SLIDER_MAX_FINITE {
             Self::FPS_SLIDER_UNCAPPED_POS
-        } else if target_fps < Self::FPS_SLIDER_MIN {
-            Self::FPS_SLIDER_MIN as f64
         } else {
             target_fps as f64
         }
@@ -4933,8 +4931,14 @@ impl MainWindow {
                     }
                 })
                 .custom_parser(Self::parse_fps_slider_text)
-                .text("Target FPS (30-500, rightmost = Uncapped)"),
+                .text("Target FPS (0-500, rightmost = Uncapped)"),
             );
+            if fps_val == 0 {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 180, 60),
+                    "Warning: 0 FPS hangs Roblox startup solid white (LuaApp freeze). Native XML cap is clamped to 1 FPS on launch.",
+                );
+            }
             let changed_during_drag = slider_resp.changed();
             if changed_during_drag {
                 self.config.target_fps = fps_val;
@@ -4969,7 +4973,14 @@ impl MainWindow {
             ui.radio_value(&mut self.config.rendering_api, RenderingApi::Automatic, "Automatic (Roblox Default)");
             ui.radio_value(&mut self.config.rendering_api, RenderingApi::Direct3D11, "Direct3D 11 (Recommended for Stability)");
             ui.radio_value(&mut self.config.rendering_api, RenderingApi::Direct3D10, "Direct3D 10 (Legacy Compatibility)");
-            ui.radio_value(&mut self.config.rendering_api, RenderingApi::Vulkan, "Vulkan (High Throughput)");
+            ui.radio_value(&mut self.config.rendering_api, RenderingApi::Vulkan, "Vulkan (High Throughput)")
+                .on_hover_text("High peak throughput, but Roblox's Vulkan backend can stall white after long unfocus/minimize (OxideStrap watcher auto-recovers swapchains). Switch to Direct3D 11 for maximum stability.");
+            if self.config.rendering_api == RenderingApi::Vulkan {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 180, 60),
+                    "Note: Vulkan can turn solid white after minimize/long unfocus; OxideStrap auto-recovers active windows, or switch to Direct3D 11 for best stability.",
+                );
+            }
 
             ui.add_space(6.0);
             ui.separator();
@@ -8221,14 +8232,16 @@ mod tests {
 
     #[test]
     fn test_fps_slider_mapping_bounds_and_uncapped() {
-        assert_eq!(MainWindow::fps_to_slider_pos(0), 30.0);
+        assert_eq!(MainWindow::fps_to_slider_pos(0), 0.0);
+        assert_eq!(MainWindow::fps_to_slider_pos(10), 10.0);
         assert_eq!(MainWindow::fps_to_slider_pos(30), 30.0);
         assert_eq!(MainWindow::fps_to_slider_pos(240), 240.0);
         assert_eq!(MainWindow::fps_to_slider_pos(500), 500.0);
         assert_eq!(MainWindow::fps_to_slider_pos(700), 501.0);
         assert_eq!(MainWindow::fps_to_slider_pos(crate::config::UNLIMITED_FPS), 501.0);
 
-        assert_eq!(MainWindow::slider_pos_to_fps(20.0), 30);
+        assert_eq!(MainWindow::slider_pos_to_fps(0.0), 0);
+        assert_eq!(MainWindow::slider_pos_to_fps(20.0), 20);
         assert_eq!(MainWindow::slider_pos_to_fps(30.0), 30);
         assert_eq!(MainWindow::slider_pos_to_fps(144.0), 144);
         assert_eq!(MainWindow::slider_pos_to_fps(500.0), 500);
@@ -8237,12 +8250,13 @@ mod tests {
 
     #[test]
     fn test_fps_slider_text_parser() {
+        assert_eq!(MainWindow::parse_fps_slider_text("0"), Some(0.0));
         assert_eq!(MainWindow::parse_fps_slider_text("240"), Some(240.0));
         assert_eq!(MainWindow::parse_fps_slider_text("144 FPS"), Some(144.0));
         assert_eq!(MainWindow::parse_fps_slider_text("uncapped"), Some(501.0));
         assert_eq!(MainWindow::parse_fps_slider_text("9999"), Some(501.0));
         assert_eq!(MainWindow::parse_fps_slider_text("700"), Some(500.0));
-        assert_eq!(MainWindow::parse_fps_slider_text("10"), Some(30.0));
+        assert_eq!(MainWindow::parse_fps_slider_text("10"), Some(10.0));
     }
 
     #[test]

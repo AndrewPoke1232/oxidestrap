@@ -2735,10 +2735,11 @@ fn test_fps_differentiation_zero_vs_uncapped_and_xml() {
     let initial_xml = "<Settings><Properties><int name=\"FramerateCap\">60</int></Properties></Settings>";
     std::fs::write(&xml_file, initial_xml).unwrap();
 
-    // Target FPS 0 writes 0 to XML
+    // Target FPS 0 clamps native XML FramerateCap to 1 so Roblox's LuaApp startup scheduler does not freeze white
     FastFlagManager::update_global_basic_settings_at(0, &xml_file).unwrap();
     let xml_zero = std::fs::read_to_string(&xml_file).unwrap();
-    assert!(xml_zero.contains("<int name=\"FramerateCap\">0</int>"), "XML must receive 0 for 0 FPS target");
+    assert!(xml_zero.contains("<int name=\"FramerateCap\">1</int>"), "XML must clamp 0 FPS target to 1 to prevent startup hang");
+    assert!(!xml_zero.contains("<int name=\"FramerateCap\">0</int>"), "XML must never write FramerateCap=0");
 
     // Target FPS UNLIMITED_FPS writes 9999 to XML
     FastFlagManager::update_global_basic_settings_at(UNLIMITED_FPS, &xml_file).unwrap();

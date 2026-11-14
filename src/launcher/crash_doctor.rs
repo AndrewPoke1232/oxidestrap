@@ -169,6 +169,15 @@ impl CrashDoctor {
             };
 
             match num_opt {
+                Some(0) => {
+                    issues.push(DiagnosticIssue {
+                        severity: DiagnosticSeverity::Warning,
+                        title: "0 FPS Cap Freezes Startup Window".to_string(),
+                        description: "A 0 FPS cap stalls Roblox's LuaApp bootstrap on launch (solid white window). OxideStrap clamps GlobalBasicSettings_13.xml to >= 1 FPS when syncing.".to_string(),
+                        affected_keys: vec!["DFIntTaskSchedulerTargetFps".to_string()],
+                        recommended_action: "Raise Target FPS to 60+ or Uncapped (9999) for normal rendering.".to_string(),
+                    });
+                }
                 Some(num) if num < 0 || num >= 2147483647 => {
                     issues.push(DiagnosticIssue {
                         severity: DiagnosticSeverity::Warning,
@@ -232,6 +241,15 @@ impl CrashDoctor {
                 }
                 if lower.contains("error 280") || (lower.contains("disconnection notification") && lower.contains("reason: 280")) {
                     return Some("Roblox Version Mismatch (Error 280) - Outdated client files".to_string());
+                }
+                if lower.contains("vk_error_out_of_date_khr") || lower.contains("vk_error_surface_lost_khr") {
+                    return Some("Vulkan Swapchain Desync (VK_ERROR_OUT_OF_DATE_KHR) - Can leave window solid white after minimize or long unfocus; switch to Direct3D 11 for stability".to_string());
+                }
+                if lower.contains("dxgi_error_device_removed") || lower.contains("dxgi_error_device_reset") {
+                    return Some("Direct3D Device Reset (DXGI_ERROR_DEVICE_REMOVED) - GPU driver reset or display sleep stalled rendering".to_string());
+                }
+                if lower.contains("hanging past timeout") {
+                    return Some("Client Hang Past Timeout - Process froze at startup or unfocus (check 0 FPS cap or Vulkan swapchain desync)".to_string());
                 }
                 if lower.contains("roblox has crashed") || lower.contains("fatal error occurred") {
                     return Some("Roblox Fatal Engine Crash".to_string());
@@ -511,5 +529,37 @@ mod tests {
         assert!(!flags_json.contains("FFlagDebugGraphicsPreferOpenGL"));
         assert!(!flags_json.contains("\"FFlagDebugGraphicsPreferVulkan\": \"True\""));
         assert_eq!(config.target_fps, 165); // Preserved!
+    }
+
+    #[test]
+    fn test_diagnose_warns_zero_fps_luaapp_hang() {
+        let mut flags = HashMap::new();
+        flags.insert("DFIntTaskSchedulerTargetFps".to_string(), Value::Number(0.into()));
+        let json = serde_json::to_string(&flags).unwrap();
+        let mut config = AppConfig::default();
+        config.target_fps = 0;
+
+        let report = CrashDoctor::diagnose(&config, Some(&json));
+        assert!(report.issues.iter().any(|i| i.title.contains("0 FPS")));
+    }
+
+    #[test]
+    fn test_inspect_logs_detects_vulkan_out_of_date_and_hang() {
+        let dir = std::env::temp_dir().join(format!("oxidestrap_cd_logs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vk_log = dir.join("0.747_Player_last.log");
+        std::fs::write(&vk_log, "[FLog::Error] vkAcquireNextImageKHR returned -1000001004 (VK_ERROR_OUT_OF_DATE_KHR)\n").unwrap();
+        let vk_diag = CrashDoctor::inspect_recent_logs_for_crashes(Some(&dir)).unwrap();
+        assert!(vk_diag.contains("VK_ERROR_OUT_OF_DATE_KHR"));
+
+        let _ = std::fs::remove_file(&vk_log);
+        let hang_log = dir.join("0.747_Player_hang.log");
+        std::fs::write(&hang_log, "[FLog::Output] Terminated due it was hanging past timeout.\n").unwrap();
+        let hang_diag = CrashDoctor::inspect_recent_logs_for_crashes(Some(&dir)).unwrap();
+        assert!(hang_diag.contains("Hang Past Timeout"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

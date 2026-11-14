@@ -15,10 +15,100 @@ static DISCORD_PIPE_CACHED: AtomicBool = AtomicBool::new(false);
 static DISCORD_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static LAST_DISCORD_PROBE: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Tracks Vulkan swapchain health and minimize/restore transitions for a Roblox client PID so
+/// post-unfocus `VK_ERROR_OUT_OF_DATE_KHR` white-window stalls self-heal without stealing focus.
+#[derive(Debug, Default)]
+struct SwapchainRecoveryTracker {
+    vulkan_active: bool,
+    was_minimized: bool,
+    pending_immediate: bool,
+    restore_settle_at: Option<Instant>,
+    last_recover: Option<Instant>,
+}
+
+impl SwapchainRecoveryTracker {
+    fn observe_log_line(&mut self, line: &str) {
+        if line.contains("Vulkan: swapchain") {
+            self.vulkan_active = true;
+        }
+        if line.contains("VK_ERROR_OUT_OF_DATE_KHR") || line.contains("VK_ERROR_SURFACE_LOST_KHR") {
+            self.vulkan_active = true;
+            self.pending_immediate = true;
+            self.restore_settle_at = None;
+        }
+    }
+
+    fn evaluate_tick(&mut self, window_minimized: Option<bool>, configured_vulkan: bool, now: Instant) -> bool {
+        let is_vulkan = self.vulkan_active || configured_vulkan;
+        match window_minimized {
+            Some(true) => {
+                self.was_minimized = true;
+                self.restore_settle_at = None;
+                return false;
+            }
+            Some(false) => {
+                if self.was_minimized {
+                    self.was_minimized = false;
+                    if is_vulkan && !self.pending_immediate {
+                        self.restore_settle_at = Some(now + Duration::from_millis(300));
+                    }
+                }
+            }
+            None => {
+                self.was_minimized = false;
+                return false;
+            }
+        }
+
+        let cooled = self
+            .last_recover
+            .map(|t| now.duration_since(t) >= Duration::from_secs(2))
+            .unwrap_or(true);
+        if !cooled {
+            return false;
+        }
+
+        if self.pending_immediate {
+            self.pending_immediate = false;
+            self.restore_settle_at = None;
+            self.last_recover = Some(now);
+            return true;
+        }
+
+        if let Some(ready_at) = self.restore_settle_at {
+            if now >= ready_at {
+                self.restore_settle_at = None;
+                self.last_recover = Some(now);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn tick_for_pid(&mut self, pid: u32, configured_vulkan: bool) {
+        let win_min = crate::launcher::process::is_window_minimized_for_pid(pid);
+        if self.evaluate_tick(win_min, configured_vulkan, Instant::now()) {
+            let _ = crate::launcher::process::recover_window_swapchain_resize_nudge(pid);
+        }
+    }
+}
+
 pub struct DiscordRpc;
 
 impl DiscordRpc {
     pub const DEFAULT_CLIENT_ID: &'static str = "1005469189907173486";
+
+    fn guard_fps_and_power_qos(
+        fps_cfg_cache: &mut Option<(SystemTime, u64, AppConfig)>,
+        primary_pid: Option<u32>,
+        configured_vulkan: &mut bool,
+    ) {
+        let live_cfg = AppConfig::load_if_changed(fps_cfg_cache);
+        *configured_vulkan = live_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
+        let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(live_cfg.target_fps);
+        crate::launcher::process::maintain_power_qos_for_roblox(primary_pid);
+    }
 
     /// Spawns a background worker process to monitor Roblox,
     /// manage Discord RPC, and continuously lock FPS without keeping any GUI window alive.
@@ -190,9 +280,7 @@ impl DiscordRpc {
             };
 
             if let Some(pid) = child_pid {
-                if config.high_priority_process {
-                    crate::launcher::process::set_process_above_normal_priority(pid);
-                }
+                crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
             }
             if config.high_res_timer_enabled {
                 crate::launcher::process::enable_high_resolution_timer();
@@ -215,6 +303,8 @@ impl DiscordRpc {
             let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, child_pid);
             let mut last_fps_guard = Instant::now();
             let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
+            let mut configured_vulkan = config.rendering_api == crate::config::RenderingApi::Vulkan;
+            let mut swapchain_tracker = SwapchainRecoveryTracker::default();
             let mut detected_username: Option<String> = None;
 
             while running.load(Ordering::Relaxed) {
@@ -234,11 +324,10 @@ impl DiscordRpc {
                     }
                 }
 
-                // Guard target FPS gently without continuous disk thrashing
+                // Guard target FPS and keep HighQoS active so unfocused windows stay responsive
                 if last_fps_guard.elapsed() >= Duration::from_secs(15) {
                     last_fps_guard = Instant::now();
-                    let current_fps = AppConfig::load_if_changed(&mut fps_cfg_cache).target_fps;
-                    let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+                    Self::guard_fps_and_power_qos(&mut fps_cfg_cache, child_pid, &mut configured_vulkan);
                 }
 
                 // Check logs for place ID, server IP, ping, and menu transitions
@@ -282,6 +371,7 @@ impl DiscordRpc {
                         if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
                             has_leave_in_batch = true;
                         }
+                        swapchain_tracker.observe_log_line(line);
                         if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
                             has_failed_join_in_batch = true;
                         }
@@ -384,6 +474,10 @@ impl DiscordRpc {
                     }
                 }
 
+                if let Some(pid) = child_pid {
+                    swapchain_tracker.tick_for_pid(pid, configured_vulkan);
+                }
+
                 for _ in 0..6 {
                     if let Some(pid) = child_pid {
                         if !Self::is_process_running(pid) {
@@ -469,9 +563,7 @@ impl DiscordRpc {
             config.discord_client_id.trim()
         };
 
-        if config.high_priority_process {
-            crate::launcher::process::set_process_above_normal_priority(child_pid);
-        }
+        crate::launcher::process::apply_process_qos(child_pid, config.high_priority_process);
         if config.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer();
         }
@@ -482,6 +574,7 @@ impl DiscordRpc {
         let mut last_notified_server_ip: Option<String> = None;
         let mut last_ping_poll = Instant::now();
         let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, Some(child_pid));
+        let mut swapchain_tracker = SwapchainRecoveryTracker::default();
         let mut detected_username: Option<String> = None;
         let existing_pid_server_ip = crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
             .into_iter()
@@ -498,6 +591,7 @@ impl DiscordRpc {
             let mut has_failed_join = false;
 
             for line in &lines {
+                swapchain_tracker.observe_log_line(line);
                 if detected_username.is_none() {
                     if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
                         detected_username = Some(user.clone());
@@ -613,6 +707,7 @@ impl DiscordRpc {
 
         let mut last_fps_guard = Instant::now();
         let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
+        let mut configured_vulkan = config.rendering_api == crate::config::RenderingApi::Vulkan;
         let mut last_roblox_version_check = Instant::now();
         if config.auto_alert_roblox_update {
             let cfg_clone = config.clone();
@@ -698,11 +793,10 @@ impl DiscordRpc {
                 }
             }
 
-            // Guard target FPS gently without continuous disk thrashing
+            // Guard target FPS and keep HighQoS active so unfocused windows stay responsive
             if last_fps_guard.elapsed() >= Duration::from_secs(15) {
                 last_fps_guard = Instant::now();
-                let current_fps = AppConfig::load_if_changed(&mut fps_cfg_cache).target_fps;
-                let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+                Self::guard_fps_and_power_qos(&mut fps_cfg_cache, Some(child_pid), &mut configured_vulkan);
             }
 
             // Check logs for place ID, server IP changes, and leave-to-menu events
@@ -745,6 +839,7 @@ impl DiscordRpc {
                         has_join_in_batch = false;
                         has_leave_in_batch = true;
                     }
+                    swapchain_tracker.observe_log_line(line);
                     if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
                         has_failed_join_in_batch = true;
                     }
@@ -850,6 +945,8 @@ impl DiscordRpc {
                     }
                 }
             }
+
+            swapchain_tracker.tick_for_pid(child_pid, configured_vulkan);
 
             #[cfg(windows)]
             {
@@ -1541,5 +1638,27 @@ mod tests {
     #[test]
     fn test_is_discord_process_running_does_not_panic() {
         let _ = DiscordRpc::is_discord_process_running();
+    }
+
+    #[test]
+    fn test_swapchain_recovery_tracker_handles_out_of_date_and_restore() {
+        let t0 = Instant::now();
+        let mut tracker = SwapchainRecoveryTracker::default();
+
+        // 1. Vulkan swapchain detected + minimize -> restore transitions trigger settle then recovery
+        tracker.observe_log_line("[FLog::Graphics] Vulkan: swapchain images 2 present mode 0 size 800x599");
+        assert!(!tracker.evaluate_tick(Some(true), false, t0));
+        assert!(!tracker.evaluate_tick(Some(false), false, t0 + Duration::from_millis(50)));
+        assert!(tracker.evaluate_tick(Some(false), false, t0 + Duration::from_millis(400)));
+
+        // 2. Cooldown blocks immediate re-trigger on VK_ERROR_OUT_OF_DATE_KHR until 2s elapse
+        tracker.observe_log_line("[FLog::Error] vkAcquireNextImageKHR returned -1000001004 (VK_ERROR_OUT_OF_DATE_KHR)");
+        assert!(!tracker.evaluate_tick(Some(false), true, t0 + Duration::from_millis(1000)));
+        assert!(tracker.evaluate_tick(Some(false), true, t0 + Duration::from_millis(2500)));
+
+        // 3. Never recover while window remains minimized or absent
+        tracker.observe_log_line("[FLog::Error] VK_ERROR_SURFACE_LOST_KHR");
+        assert!(!tracker.evaluate_tick(Some(true), true, t0 + Duration::from_secs(6)));
+        assert!(!tracker.evaluate_tick(None, true, t0 + Duration::from_secs(6)));
     }
 }

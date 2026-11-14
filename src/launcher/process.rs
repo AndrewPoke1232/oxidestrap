@@ -455,62 +455,242 @@ pub fn disable_high_resolution_timer() {
 
 /// Sets Roblox process CPU scheduling priority class to ABOVE_NORMAL_PRIORITY_CLASS (0x00008000),
 /// enables foreground input quantum boosts (`SetProcessPriorityBoost`), and disables Windows 10/11
+#[cfg(windows)]
+unsafe fn disable_power_throttling_on_handle(handle: HANDLE) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    type SetProcessInformationFn = unsafe extern "system" fn(
+        h_process: HANDLE,
+        process_information_class: i32,
+        process_information: *const core::ffi::c_void,
+        process_information_size: u32,
+    ) -> i32;
+
+    // ProcessPowerThrottling = 4 (Windows 8+ / Windows 10 / Windows 11)
+    // ControlMask: 0x1 (EXECUTION_SPEED -> HighQoS P-core lock) | 0x4 (IGNORE_TIMER_RESOLUTION -> honor 1ms timer)
+    // StateMask: 0 (both throttling modes explicitly disabled)
+    let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+    if !k32.is_null() {
+        if let Some(proc_addr) = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr()) {
+            let set_proc_info: SetProcessInformationFn = std::mem::transmute(proc_addr);
+            let high_qos = ProcessPowerThrottlingState {
+                version: 1,
+                control_mask: 0x1 | 0x4,
+                state_mask: 0,
+            };
+            return set_proc_info(
+                handle,
+                4,
+                &high_qos as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            ) != 0;
+        }
+    }
+    false
+}
+
+/// Disables Windows 11 Efficiency Mode (EcoQoS) and timer coalescing for a target PID without altering CPU priority class.
+pub fn disable_process_power_throttling(pid: u32) -> bool {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_INFORMATION};
+
+        let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let ok = disable_power_throttling_on_handle(handle);
+            CloseHandle(handle);
+            return ok;
+        }
+    }
+    false
+}
+
+/// Applies launch QoS to a target PID: full Above-Normal priority + power-throttling opt-out when
+/// `elevate_priority` is true, or non-invasive Efficiency Mode / timer-coalescing opt-out otherwise.
+pub fn apply_process_qos(pid: u32, elevate_priority: bool) -> bool {
+    if elevate_priority {
+        set_process_above_normal_priority(pid)
+    } else {
+        disable_process_power_throttling(pid)
+    }
+}
+
+/// Re-asserts HighQoS power-throttling opt-out across active Roblox processes so Windows 11
+/// does not demote long-unfocused game windows into EcoQoS / background timer coalescing.
+pub fn maintain_power_qos_for_roblox(primary_pid: Option<u32>) {
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(pid) = primary_pid {
+        let _ = disable_process_power_throttling(pid);
+    }
+    for r_pid in find_roblox_pids() {
+        if Some(r_pid) != primary_pid {
+            let _ = disable_process_power_throttling(r_pid);
+        }
+    }
+}
+
 /// EcoQoS / timer-resolution power throttling (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`)
 /// so Intel/AMD Thread Director schedules Roblox RakNet, physics, and render threads on P-cores with 1.0ms timer precision.
 pub fn set_process_above_normal_priority(pid: u32) -> bool {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return false;
+    }
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, SetPriorityClass, SetProcessPriorityBoost, ABOVE_NORMAL_PRIORITY_CLASS,
             PROCESS_SET_INFORMATION,
         };
 
-        #[repr(C)]
-        struct ProcessPowerThrottlingState {
-            version: u32,
-            control_mask: u32,
-            state_mask: u32,
-        }
-
-        type SetProcessInformationFn = unsafe extern "system" fn(
-            h_process: HANDLE,
-            process_information_class: i32,
-            process_information: *const core::ffi::c_void,
-            process_information_size: u32,
-        ) -> i32;
-
         let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
             let ok = SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS);
             let _ = SetProcessPriorityBoost(handle, 0);
-
-            // ProcessPowerThrottling = 4 (Windows 8+ / Windows 10 / Windows 11)
-            // ControlMask: 0x1 (EXECUTION_SPEED -> HighQoS P-core lock) | 0x4 (IGNORE_TIMER_RESOLUTION -> honor 1ms timer)
-            // StateMask: 0 (both throttling modes explicitly disabled)
-            let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-            if !k32.is_null() {
-                if let Some(proc_addr) = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr()) {
-                    let set_proc_info: SetProcessInformationFn = std::mem::transmute(proc_addr);
-                    let high_qos = ProcessPowerThrottlingState {
-                        version: 1,
-                        control_mask: 0x1 | 0x4,
-                        state_mask: 0,
-                    };
-                    let _ = set_proc_info(
-                        handle,
-                        4,
-                        &high_qos as *const _ as *const core::ffi::c_void,
-                        std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
-                    );
-                }
-            }
+            let _ = disable_power_throttling_on_handle(handle);
 
             CloseHandle(handle);
             return ok != 0;
         }
     }
     false
+}
+
+#[cfg(windows)]
+fn find_client_windows_for_pid(pid: u32) -> Vec<(HWND, bool, bool)> {
+    use windows_sys::Win32::Foundation::BOOL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsZoomed};
+
+    struct EnumState {
+        target_pid: u32,
+        windows: Vec<(HWND, bool, bool)>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut EnumState);
+        if IsWindowVisible(hwnd) != 0 {
+            let mut w_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut w_pid);
+            if w_pid == state.target_pid {
+                let mut cls = [0u16; 128];
+                let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+                if len > 0 {
+                    let class_name = String::from_utf16_lossy(&cls[..len as usize]);
+                    if class_name.to_ascii_uppercase().contains("WINDOWSCLIENT") {
+                        let iconic = IsIconic(hwnd) != 0;
+                        let zoomed = IsZoomed(hwnd) != 0;
+                        state.windows.push((hwnd, iconic, zoomed));
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    let mut state = EnumState {
+        target_pid: pid,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), &mut state as *mut EnumState as LPARAM);
+    }
+    state.windows
+}
+
+/// Reports whether all visible Roblox `WINDOWSCLIENT` windows for `pid` are minimized (`Some(true)`),
+/// at least one is visible & unminimized (`Some(false)`), or none are visible (`None`).
+pub fn is_window_minimized_for_pid(pid: u32) -> Option<bool> {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let wins = find_client_windows_for_pid(pid);
+        if wins.is_empty() {
+            return None;
+        }
+        let any_unminimized = wins.iter().any(|&(_, iconic, _)| !iconic);
+        Some(!any_unminimized)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Breaks Roblox Vulkan `VK_ERROR_OUT_OF_DATE_KHR` swapchain deadlocks after minimize or long unfocus
+/// by applying a non-activating 1-pixel resize nudge (handling both windowed and maximized windows).
+pub fn recover_window_swapchain_resize_nudge(pid: u32) -> bool {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WS_MAXIMIZE,
+        };
+
+        let wins = find_client_windows_for_pid(pid);
+        let mut recovered_any = false;
+
+        for (hwnd, iconic, zoomed) in wins {
+            if iconic {
+                continue;
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                continue;
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w <= 2 || h <= 2 {
+                continue;
+            }
+
+            if zoomed {
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER;
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE as i32));
+                let _ = SetWindowPos(hwnd, std::ptr::null_mut(), rect.left, rect.top, w - 1, h, flags);
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, style | (WS_MAXIMIZE as i32));
+                let _ = SetWindowPos(hwnd, std::ptr::null_mut(), rect.left, rect.top, w, h, flags);
+            } else {
+                // Windowed Roblox enforces an 800px minimum width via WM_GETMINMAXINFO; grow +1px
+                // rather than shrinking -1px so default 800px windows actually emit a resize event.
+                let flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER;
+                let _ = SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, w + 1, h, flags);
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, w, h, flags);
+            }
+            recovered_any = true;
+        }
+
+        recovered_any
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 /// Safely terminates the process with specified PID.
@@ -858,6 +1038,7 @@ mod tests {
 
     #[test]
     fn test_process_cache_invalidation() {
+        let _lock = acquire_process_test_lock();
         let _ = is_roblox_running();
         invalidate_process_cache();
         if let Ok(guard) = PROCESS_CACHE.lock() {
@@ -978,5 +1159,22 @@ mod tests {
         assert!(!disabled_exe.exists());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_swapchain_nudge_and_power_throttling_invalid_pid_guards() {
+        let _lock = acquire_process_test_lock();
+        assert!(!disable_process_power_throttling(0));
+        assert!(!disable_process_power_throttling(4));
+        assert!(!recover_window_swapchain_resize_nudge(0));
+        assert!(!recover_window_swapchain_resize_nudge(4));
+        assert_eq!(is_window_minimized_for_pid(0), None);
+        assert_eq!(is_window_minimized_for_pid(4), None);
+
+        set_test_safety_guard(true);
+        assert!(!disable_process_power_throttling(std::process::id()));
+        assert!(!recover_window_swapchain_resize_nudge(std::process::id()));
+        assert_eq!(is_window_minimized_for_pid(std::process::id()), None);
+        set_test_safety_guard(false);
     }
 }

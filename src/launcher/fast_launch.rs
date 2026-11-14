@@ -83,9 +83,7 @@ impl FastLaunchEngine {
         crate::launcher::process::invalidate_process_cache();
 
         let pid = child.id();
-        if config.high_priority_process {
-            crate::launcher::process::set_process_above_normal_priority(pid);
-        }
+        crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
         if config.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer();
         }
@@ -366,9 +364,7 @@ impl FastLaunchEngine {
 
         crate::launcher::process::invalidate_process_cache();
         let pid = child.id();
-        if config.high_priority_process {
-            crate::launcher::process::set_process_above_normal_priority(pid);
-        }
+        crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
         if config.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer();
         }
@@ -635,9 +631,7 @@ impl FastLaunchEngine {
         crate::launcher::process::invalidate_process_cache();
         let pid = child.id();
 
-        if config.high_priority_process {
-            crate::launcher::process::set_process_above_normal_priority(pid);
-        }
+        crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
         if config.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer();
         }

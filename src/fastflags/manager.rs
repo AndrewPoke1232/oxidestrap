@@ -1580,16 +1580,22 @@ impl FastFlagManager {
 
     /// Synchronizes `GlobalBasicSettings_13.xml` with native C++ `UserGameSettings` optimizations for a 1-Click profile
     /// in a single read/compare/write pass.
+    /// Resolves the safe XML `FramerateCap` integer, clamping 0 to 1 because
+    /// `<int name="FramerateCap">0</int>` freezes Roblox's startup LuaApp scheduler solid white.
+    fn resolve_xml_framerate_cap(target_fps: u32) -> u32 {
+        if target_fps >= 2147483647 {
+            crate::config::UNLIMITED_FPS
+        } else {
+            target_fps.max(1)
+        }
+    }
+
     pub fn apply_engine_xml_boost_profile_at(
         target_fps: u32,
         profile: Option<NetworkBoostProfile>,
         settings_path: &Path,
     ) -> std::io::Result<()> {
-        let cap_val = if target_fps >= 2147483647 {
-            crate::config::UNLIMITED_FPS
-        } else {
-            target_fps
-        };
+        let cap_val = Self::resolve_xml_framerate_cap(target_fps);
 
         let is_boost = matches!(
             profile,
@@ -1636,11 +1642,7 @@ impl FastFlagManager {
 
     /// Synchronizes a specific GlobalBasicSettings_13.xml path atomically so tests or custom paths can be targeted
     pub fn update_global_basic_settings_at(target_fps: u32, settings_path: &Path) -> std::io::Result<()> {
-        let cap_val = if target_fps >= 2147483647 {
-            crate::config::UNLIMITED_FPS
-        } else {
-            target_fps
-        };
+        let cap_val = Self::resolve_xml_framerate_cap(target_fps);
 
         if !settings_path.exists() {
             if let Some(parent) = settings_path.parent() {
@@ -2715,6 +2717,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::metadata(&xml_path).unwrap().modified().unwrap(), mod_1);
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_xml_framerate_cap_clamps_zero_to_one() {
+        let base_dir = std::env::temp_dir().join(format!("oxidestrap_xml_zero_clamp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+
+        let xml_path = base_dir.join("GlobalBasicSettings_13.xml");
+        FastFlagManager::update_global_basic_settings_at(0, &xml_path).unwrap();
+        let basic_xml = fs::read_to_string(&xml_path).unwrap();
+        assert!(basic_xml.contains("<int name=\"FramerateCap\">1</int>"));
+        assert!(!basic_xml.contains("<int name=\"FramerateCap\">0</int>"));
+
+        let boost_xml_path = base_dir.join("GlobalBasicSettings_boost.xml");
+        FastFlagManager::apply_engine_xml_boost_profile_at(0, Some(NetworkBoostProfile::CompetitiveHitReg), &boost_xml_path)
+            .unwrap();
+        let boost_xml = fs::read_to_string(&boost_xml_path).unwrap();
+        assert!(boost_xml.contains("<int name=\"FramerateCap\">1</int>"));
+        assert!(!boost_xml.contains("<int name=\"FramerateCap\">0</int>"));
 
         let _ = fs::remove_dir_all(&base_dir);
     }
