@@ -3,13 +3,14 @@ use std::thread;
 use eframe::egui;
 
 use crate::config::AppConfig;
-use crate::launcher::fast_launch::FastLaunchEngine;
+use crate::launcher::fast_launch::{FastLaunchEngine, StageState};
 use crate::launcher::protocol::LaunchParams;
 
 pub struct SplashState {
     pub progress: f32,
     pub status: String,
     pub handshake_info: String,
+    pub stages: [StageState; 4],
     pub elapsed_ms: Option<u64>,
     pub finished: bool,
     pub error: Option<String>,
@@ -76,6 +77,12 @@ impl SplashApp {
             progress: 0.08,
             status: format!("{}...", handshake_summary),
             handshake_info: handshake_summary,
+            stages: [
+                StageState::Active,
+                StageState::Pending,
+                StageState::Pending,
+                StageState::Pending,
+            ],
             elapsed_ms: None,
             finished: false,
             error: None,
@@ -91,7 +98,7 @@ impl SplashApp {
             let params_clone = params.clone();
             let config_clone = config.clone();
 
-            // Spawn launch thread (wakes UI immediately on every stage callback)
+            // Spawn launch thread (wakes UI immediately on every stage telemetry transition)
             thread::spawn(move || {
                 let wake_ui = |slot: &Arc<Mutex<Option<egui::Context>>>| {
                     if let Ok(guard) = slot.lock() {
@@ -102,21 +109,31 @@ impl SplashApp {
                 };
 
                 let res = if is_studio {
-                    FastLaunchEngine::launch_studio_with_params(&params_clone, &config_clone, |pct, msg| {
-                        if let Ok(mut s) = state_clone.lock() {
-                            s.progress = pct;
-                            s.status = msg.to_string();
-                        }
-                        wake_ui(&egui_ctx_worker);
-                    })
+                    FastLaunchEngine::launch_studio_with_telemetry(
+                        &params_clone,
+                        &config_clone,
+                        |pct, msg, stage_states| {
+                            if let Ok(mut s) = state_clone.lock() {
+                                s.progress = pct;
+                                s.status = msg.to_string();
+                                s.stages = stage_states;
+                            }
+                            wake_ui(&egui_ctx_worker);
+                        },
+                    )
                 } else {
-                    FastLaunchEngine::launch(&params_clone, &config_clone, |pct, msg| {
-                        if let Ok(mut s) = state_clone.lock() {
-                            s.progress = pct;
-                            s.status = msg.to_string();
-                        }
-                        wake_ui(&egui_ctx_worker);
-                    })
+                    FastLaunchEngine::launch_with_telemetry(
+                        &params_clone,
+                        &config_clone,
+                        |pct, msg, stage_states| {
+                            if let Ok(mut s) = state_clone.lock() {
+                                s.progress = pct;
+                                s.status = msg.to_string();
+                                s.stages = stage_states;
+                            }
+                            wake_ui(&egui_ctx_worker);
+                        },
+                    )
                 };
 
                 let elapsed = start_time.elapsed().as_millis() as u64;
@@ -124,6 +141,12 @@ impl SplashApp {
                     Ok(result) => {
                         if let Ok(mut s) = state_clone.lock() {
                             s.progress = 1.0;
+                            // Preserve any Warned stages instead of overwriting non-fatal warnings as Done
+                            for st in &mut s.stages {
+                                if *st == StageState::Active || *st == StageState::Pending {
+                                    *st = StageState::Done;
+                                }
+                            }
                             s.elapsed_ms = Some(elapsed);
                             s.status = if is_studio {
                                 match result.child_pid {
@@ -152,6 +175,12 @@ impl SplashApp {
                     }
                     Err(err) => {
                         if let Ok(mut s) = state_clone.lock() {
+                            // Attribute any still-active stage cleanly as Failed
+                            for st in &mut s.stages {
+                                if *st == StageState::Active {
+                                    *st = StageState::Failed;
+                                }
+                            }
                             s.elapsed_ms = Some(elapsed);
                             s.error = Some(err);
                             s.finished = true;
@@ -290,45 +319,74 @@ impl eframe::App for SplashApp {
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let min_display_time = 0.28_f32;
 
-        let (progress, status, handshake_info, elapsed_ms, finished, error) = if self.preview_mode {
+        let (progress, status, handshake_info, stages, elapsed_ms, finished, error) = if self.preview_mode {
             let cycle = elapsed % 5.4;
             let base_handshake = self.state.lock().map(|s| s.handshake_info.clone()).unwrap_or_default();
-            let (p, msg, done) = if cycle < 3.4 {
-                let p = (0.10 + (cycle / 3.4) * 0.90).min(0.99);
-                let msg = if self.is_studio {
-                    if p < 0.32 {
-                        "Preview: Validating Studio Website Edit Handshake..."
-                    } else if p < 0.62 {
-                        "Preview: Injecting isolated Studio ClientAppSettings.json FastFlags..."
-                    } else if p < 0.88 {
-                        "Preview: Syncing Studio Engine XML FPS & GPU Flip-Model..."
-                    } else {
-                        "Preview: Launching RobloxStudioBeta.exe (Press Esc or Cancel to close)"
-                    }
-                } else if p < 0.35 {
-                    "Preview: Validating Roblox Player Handshake..."
-                } else if p < 0.70 {
-                    "Preview: Applying ClientAppSettings.json FastFlags..."
+            let (p, msg, stage_arr, done) = if cycle < 0.85 {
+                let m = if self.is_studio {
+                    "Preview: Locating Roblox Studio build & validating URI..."
                 } else {
-                    "Preview: Launching RobloxPlayerBeta.exe (Press Esc or Cancel to close)"
+                    "Preview: Validating Roblox Player Handshake & build..."
                 };
-                (p, msg.to_string(), false)
+                (
+                    0.12 + (cycle / 0.85) * 0.18,
+                    m,
+                    [StageState::Active, StageState::Pending, StageState::Pending, StageState::Pending],
+                    false,
+                )
+            } else if cycle < 1.80 {
+                let m = if self.is_studio {
+                    "Preview: Injecting isolated Studio ClientAppSettings.json FastFlags..."
+                } else {
+                    "Preview: Applying ClientAppSettings.json FastFlags & GPU flip-model..."
+                };
+                (
+                    0.34 + ((cycle - 0.85) / 0.95) * 0.28,
+                    m,
+                    [StageState::Done, StageState::Active, StageState::Pending, StageState::Pending],
+                    false,
+                )
+            } else if cycle < 2.65 {
+                let m = if self.is_studio {
+                    "Preview: Syncing Studio Engine XML FPS & GPU presentation..."
+                } else {
+                    "Preview: Syncing Engine XML, sound themes & asset mods..."
+                };
+                (
+                    0.66 + ((cycle - 1.80) / 0.85) * 0.22,
+                    m,
+                    [StageState::Done, StageState::Done, StageState::Active, StageState::Pending],
+                    false,
+                )
+            } else if cycle < 3.40 {
+                let m = if self.is_studio {
+                    "Preview: Spawning RobloxStudioBeta.exe (Press Esc or Cancel to close)"
+                } else {
+                    "Preview: Spawning RobloxPlayerBeta.exe (Press Esc or Cancel to close)"
+                };
+                (
+                    0.90 + ((cycle - 2.65) / 0.75) * 0.08,
+                    m,
+                    [StageState::Done, StageState::Done, StageState::Done, StageState::Active],
+                    false,
+                )
             } else {
-                let ready_msg = if self.is_studio {
+                let m = if self.is_studio {
                     "Preview Ready: Roblox Studio splash (Press Esc or Cancel to close)"
                 } else {
                     "Preview Ready: Player Beta splash (Press Esc or Cancel to close)"
                 };
-                (1.0, ready_msg.to_string(), true)
+                (1.0, m, [StageState::Done; 4], true)
             };
             let ms = if done { Some(148) } else { None };
-            (p, msg, base_handshake, ms, done, None)
+            (p, msg.to_string(), base_handshake, stage_arr, ms, done, None)
         } else {
             let s = self.state.lock().unwrap();
             (
                 s.progress,
                 s.status.clone(),
                 s.handshake_info.clone(),
+                s.stages,
                 s.elapsed_ms,
                 s.finished,
                 s.error.clone(),
@@ -360,6 +418,7 @@ impl eframe::App for SplashApp {
             visual_progress,
             &status,
             &handshake_info,
+            stages,
             elapsed_ms,
             finished,
             error,
@@ -469,6 +528,7 @@ impl SplashApp {
         visual_progress: f32,
         status: &str,
         handshake_info: &str,
+        stages: [StageState; 4],
         elapsed_ms: Option<u64>,
         finished: bool,
         error: Option<String>,
@@ -553,131 +613,131 @@ impl SplashApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
-                return;
-            }
-
-            let heading = if self.is_studio {
-                "Launching Roblox Studio..."
             } else {
-                "Launching Roblox Client..."
-            };
+                let heading = if self.is_studio {
+                    "Launching Roblox Studio..."
+                } else {
+                    "Launching Roblox Client..."
+                };
 
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.image((icon_tex.id(), egui::vec2(38.0, 38.0)));
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(heading)
-                                    .size(15.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(230, 235, 245)),
-                            );
-                            if self.is_studio {
-                                Self::render_menu_blue_pill(ui, "ROBLOX STUDIO");
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let status_color = if finished {
-                                    egui::Color32::from_rgb(80, 220, 120)
-                                } else {
-                                    egui::Color32::from_rgb(0, 210, 255)
-                                };
-                                let badge_text = if finished {
-                                    match elapsed_ms {
-                                        Some(ms) => format!("Ready ({}ms)", ms),
-                                        None => "Ready".to_string(),
-                                    }
-                                } else {
-                                    "Active".to_string()
-                                };
-                                ui.colored_label(
-                                    status_color,
-                                    egui::RichText::new(badge_text).size(11.5).strong(),
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.image((icon_tex.id(), egui::vec2(38.0, 38.0)));
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(heading)
+                                        .size(15.0)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(230, 235, 245)),
                                 );
-                                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot_rect.center(), 3.5, status_color);
+                                if self.is_studio {
+                                    Self::render_menu_blue_pill(ui, "ROBLOX STUDIO");
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let status_color = if finished {
+                                        egui::Color32::from_rgb(80, 220, 120)
+                                    } else {
+                                        egui::Color32::from_rgb(0, 210, 255)
+                                    };
+                                    let badge_text = if finished {
+                                        match elapsed_ms {
+                                            Some(ms) => format!("Ready ({}ms)", ms),
+                                            None => "Ready".to_string(),
+                                        }
+                                    } else {
+                                        "Active".to_string()
+                                    };
+                                    ui.colored_label(
+                                        status_color,
+                                        egui::RichText::new(badge_text).size(11.5).strong(),
+                                    );
+                                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(dot_rect.center(), 3.5, status_color);
+                                });
                             });
-                        });
-                        ui.add_space(2.0);
-                        ui.label(
-                            egui::RichText::new(status)
-                                .size(12.0)
-                                .color(egui::Color32::from_rgb(170, 185, 210)),
-                        );
-                        ui.add_space(1.0);
-                        ui.label(
-                            egui::RichText::new(handshake_info)
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(115, 195, 240)),
-                        );
-                        if self.is_studio {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(status)
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(170, 185, 210)),
+                            );
                             ui.add_space(1.0);
                             ui.label(
-                                egui::RichText::new("Environment: Roblox Studio | Isolated Studio FastFlags")
-                                    .size(10.5)
-                                    .color(egui::Color32::from_rgb(120, 185, 255)),
+                                egui::RichText::new(handshake_info)
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(115, 195, 240)),
                             );
-                        }
+                            if self.is_studio {
+                                ui.add_space(1.0);
+                                ui.label(
+                                    egui::RichText::new("Environment: Roblox Studio | Isolated Studio FastFlags")
+                                        .size(10.5)
+                                        .color(egui::Color32::from_rgb(120, 185, 255)),
+                                );
+                            }
+                        });
                     });
+
+                    ui.add_space(10.0);
+
+                    // Identical loading bar across Player Beta and Roblox Studio splash modes
+                    let progress_bar = egui::ProgressBar::new(visual_progress)
+                        .show_percentage()
+                        .animate(true);
+                    ui.add(progress_bar);
                 });
-
-                ui.add_space(10.0);
-
-                // Identical loading bar across Player Beta and Roblox Studio splash modes
-                let progress_bar = egui::ProgressBar::new(visual_progress)
-                    .show_percentage()
-                    .animate(true);
-                ui.add(progress_bar);
-            });
+            }
 
             ui.add_space(8.0);
 
             ui.group(|ui| {
-                let stages: [(&str, f32, f32); 4] = if self.is_studio {
-                    [
-                        ("Studio URI", 0.0_f32, 0.32_f32),
-                        ("Studio Flags", 0.32_f32, 0.62_f32),
-                        ("Engine XML", 0.62_f32, 0.88_f32),
-                        ("Studio Spawn", 0.88_f32, 1.01_f32),
-                    ]
+                let labels: [&str; 4] = if self.is_studio {
+                    ["Studio URI", "Studio Flags", "Engine XML", "Studio Spawn"]
                 } else {
-                    [
-                        ("URI Handshake", 0.0_f32, 0.30_f32),
-                        ("FastFlags & GPU", 0.30_f32, 0.65_f32),
-                        ("Asset Mods", 0.65_f32, 0.90_f32),
-                        ("Client Spawn", 0.90_f32, 1.01_f32),
-                    ]
+                    ["URI Handshake", "FastFlags & GPU", "Asset Mods", "Client Spawn"]
                 };
                 ui.horizontal_wrapped(|ui| {
-                    for (idx, (label, start_p, end_p)) in stages.iter().enumerate() {
+                    for idx in 0..4 {
                         if idx > 0 {
                             ui.weak("|");
                         }
-                        let is_done = visual_progress >= *end_p || finished;
-                        let is_active = !is_done && visual_progress >= *start_p;
-                        let (dot_color, text_color) = if is_done {
-                            (
+                        let state = stages[idx];
+                        let (dot_color, text_color, tip) = match state {
+                            StageState::Done => (
                                 egui::Color32::from_rgb(80, 220, 120),
                                 egui::Color32::from_rgb(80, 220, 120),
-                            )
-                        } else if is_active {
-                            (
+                                "Completed",
+                            ),
+                            StageState::Active => (
                                 egui::Color32::from_rgb(0, 210, 255),
                                 egui::Color32::from_rgb(230, 235, 245),
-                            )
-                        } else {
-                            (
+                                "Running...",
+                            ),
+                            StageState::Warned => (
+                                egui::Color32::from_rgb(255, 195, 70),
+                                egui::Color32::from_rgb(255, 195, 70),
+                                "Completed with non-fatal warning",
+                            ),
+                            StageState::Failed => (
+                                egui::Color32::from_rgb(255, 90, 90),
+                                egui::Color32::from_rgb(255, 90, 90),
+                                "Stage failed",
+                            ),
+                            StageState::Pending => (
                                 egui::Color32::from_rgb(100, 108, 125),
                                 egui::Color32::from_rgb(140, 145, 160),
-                            )
+                                "Pending",
+                            ),
                         };
                         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
                         ui.colored_label(
                             text_color,
-                            egui::RichText::new(*label).size(11.0).strong(),
-                        );
+                            egui::RichText::new(labels[idx]).size(11.0).strong(),
+                        )
+                        .on_hover_text(format!("{}: {}", labels[idx], tip));
                     }
                 });
             });

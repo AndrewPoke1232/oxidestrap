@@ -11,6 +11,15 @@ use crate::mods::asset_manager::AssetModManager;
 
 pub struct FastLaunchEngine;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageState {
+    Pending,
+    Active,
+    Done,
+    Warned,
+    Failed,
+}
+
 #[allow(dead_code)]
 pub struct LaunchResult {
     pub success: bool,
@@ -122,11 +131,30 @@ impl FastLaunchEngine {
     }
 
     /// Launches Roblox with progress reporting for splash screen or fallback pipeline.
+    #[allow(dead_code)]
     pub fn launch(
         params: &LaunchParams,
         config: &AppConfig,
         mut progress_cb: impl FnMut(f32, &str),
     ) -> Result<LaunchResult, String> {
+        Self::launch_with_telemetry(params, config, |pct, msg, _stages| {
+            progress_cb(pct, msg);
+        })
+    }
+
+    /// Launches Roblox Player Beta while reporting real per-stage completion and failure state.
+    pub fn launch_with_telemetry(
+        params: &LaunchParams,
+        config: &AppConfig,
+        mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        let mut stages = [
+            StageState::Active,
+            StageState::Pending,
+            StageState::Pending,
+            StageState::Pending,
+        ];
+
         let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
         if active_sessions.is_empty() {
             crate::launcher::server_tracker::ActiveServerState::set_connecting(None);
@@ -139,9 +167,13 @@ impl FastLaunchEngine {
         }
 
         let handshake_label = params.handshake_summary();
-        progress_cb(0.12, &format!("{} | Resolving client build...", handshake_label));
+        telemetry_cb(
+            0.12,
+            &format!("{} | Resolving client build...", handshake_label),
+            stages,
+        );
 
-        // 1. Locate local installation (respecting pinned older Player version if configured)
+        // Stage 0: Locate or download local Player installation and verify executable
         let local_version = RobloxUpdater::resolve_player_version_for_launch(config);
 
         let (version_name, version_path) = match local_version {
@@ -150,32 +182,67 @@ impl FastLaunchEngine {
                 if let Some(ref pinned_guid) = config.pinned_player_version {
                     let pinned_trimmed = pinned_guid.trim().to_string();
                     if !pinned_trimmed.is_empty() {
-                        progress_cb(
+                        telemetry_cb(
                             0.15,
                             &format!("Downloading pinned Roblox Player build ({})...", pinned_trimmed),
+                            stages,
                         );
-                        let target_dir = RobloxUpdater::download_and_install(&pinned_trimmed, |p, msg| {
-                            progress_cb(0.15 + p * 0.15, msg);
-                        })?;
-                        (pinned_trimmed, target_dir)
+                        match RobloxUpdater::download_and_install(&pinned_trimmed, |p, msg| {
+                            telemetry_cb(0.15 + p * 0.15, msg, stages);
+                        }) {
+                            Ok(dir) => (pinned_trimmed, dir),
+                            Err(e) => {
+                                stages[0] = StageState::Failed;
+                                telemetry_cb(0.15, &e, stages);
+                                return Err(e);
+                            }
+                        }
                     } else {
-                        progress_cb(0.15, "No local Roblox found. Fetching latest build...");
-                        let remote = RobloxUpdater::fetch_latest_version()
-                            .map_err(|e| format!("Failed to fetch Roblox version: {}", e))?;
-                        let target_dir = RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
-                            progress_cb(0.15 + p * 0.15, msg);
-                        })?;
-                        (remote.client_version_upload, target_dir)
+                        telemetry_cb(0.15, "No local Roblox found. Fetching latest build...", stages);
+                        let remote = match RobloxUpdater::fetch_latest_version() {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let msg = format!("Failed to fetch Roblox version: {}", e);
+                                stages[0] = StageState::Failed;
+                                telemetry_cb(0.15, &msg, stages);
+                                return Err(msg);
+                            }
+                        };
+                        let dir = match RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
+                            telemetry_cb(0.15 + p * 0.15, msg, stages);
+                        }) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                stages[0] = StageState::Failed;
+                                telemetry_cb(0.15, &e, stages);
+                                return Err(e);
+                            }
+                        };
+                        (remote.client_version_upload, dir)
                     }
                 } else {
                     // No local installation detected. Perform synchronous download
-                    progress_cb(0.15, "No local Roblox found. Fetching latest build...");
-                    let remote = RobloxUpdater::fetch_latest_version()
-                        .map_err(|e| format!("Failed to fetch Roblox version: {}", e))?;
+                    telemetry_cb(0.15, "No local Roblox found. Fetching latest build...", stages);
+                    let remote = match RobloxUpdater::fetch_latest_version() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("Failed to fetch Roblox version: {}", e);
+                            stages[0] = StageState::Failed;
+                            telemetry_cb(0.15, &msg, stages);
+                            return Err(msg);
+                        }
+                    };
 
-                    let target_dir = RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
-                        progress_cb(0.15 + p * 0.15, msg);
-                    })?;
+                    let target_dir = match RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
+                        telemetry_cb(0.15 + p * 0.15, msg, stages);
+                    }) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            stages[0] = StageState::Failed;
+                            telemetry_cb(0.15, &e, stages);
+                            return Err(e);
+                        }
+                    };
 
                     let mut state = AppState::load();
                     state.cached_version_guid = Some(remote.client_version_upload.clone());
@@ -193,44 +260,78 @@ impl FastLaunchEngine {
 
         let player_exe = version_path.join("RobloxPlayerBeta.exe");
         if !player_exe.is_file() {
-            return Err(format!("Roblox executable not found at {:?}", player_exe));
+            let msg = format!("Roblox executable not found at {:?}", player_exe);
+            stages[0] = StageState::Failed;
+            telemetry_cb(0.28, &msg, stages);
+            return Err(msg);
         }
 
-        progress_cb(0.30, &format!("Handshake ready -> build {}", version_name));
+        // Stage 0 verified -> transition cleanly to Stage 1
+        stages[0] = StageState::Done;
+        stages[1] = StageState::Active;
+        telemetry_cb(
+            0.32,
+            &format!("Handshake ready -> build {}; injecting FastFlags & GPU...", version_name),
+            stages,
+        );
 
-        // 2. Pre-inject FastFlags (ClientAppSettings.json), AppSettings.xml, crash handler & GPU flip-model
-        progress_cb(0.38, "Injecting FastFlags, AppSettings & crash policy...");
+        // Stage 1: FastFlags (ClientAppSettings.json), AppSettings.xml, crash handler & GPU flip-model
+        let mut stage1_warn = false;
         crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
-        let _ = crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler);
+        if crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler).is_err() {
+            stage1_warn = true;
+        }
         if let Err(e) = FastFlagManager::apply_to_version(&version_path, config) {
             eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
+            stage1_warn = true;
         }
-        let _ = RobloxUpdater::ensure_app_settings_xml(&version_path);
+        if RobloxUpdater::ensure_app_settings_xml(&version_path).is_err() {
+            stage1_warn = true;
+        }
 
-        progress_cb(0.55, "Synchronizing XML FramerateCap & GPU driver flip-model...");
-        // Synchronize native XML FramerateCap & per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
+        telemetry_cb(
+            0.55,
+            "Synchronizing XML FramerateCap & GPU driver flip-model...",
+            stages,
+        );
         let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
-        if let Some(profile) = config
+        let xml_res = if let Some(profile) = config
             .active_network_boost
             .as_deref()
             .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
         {
-            let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile));
+            FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile))
         } else {
-            let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
+            FastFlagManager::update_global_basic_settings(config.target_fps)
+        };
+        if xml_res.is_err() {
+            stage1_warn = true;
         }
-        progress_cb(0.65, "FastFlags & GPU presentation synchronized.");
 
-        // 3. Mirror asset mods and apply sound/font themes unconditionally
-        progress_cb(0.72, "Applying sound, font & asset mods...");
-        if let Err(e) = AssetModManager::apply_mods(&version_path, config) {
+        stages[1] = if stage1_warn {
+            StageState::Warned
+        } else {
+            StageState::Done
+        };
+        stages[2] = StageState::Active;
+        telemetry_cb(0.68, "Applying sound, font & asset mods...", stages);
+
+        // Stage 2: Asset mods (sound & font themes)
+        let mod_res = AssetModManager::apply_mods(&version_path, config);
+        stages[2] = if let Err(e) = mod_res {
             eprintln!("[OxideStrap] Warning: Failed to apply mods: {}", e);
-        }
-        progress_cb(0.90, "Asset mods & themes ready.");
+            StageState::Warned
+        } else {
+            StageState::Done
+        };
+        stages[3] = StageState::Active;
+        telemetry_cb(
+            0.90,
+            &format!("Spawning RobloxPlayerBeta.exe ({})...", version_name),
+            stages,
+        );
 
-        progress_cb(0.94, &format!("Spawning RobloxPlayerBeta.exe ({})...", version_name));
-
-        // 4. Instant Process Spawn with standard process flags to prevent anti-cheat triggers
+        // Stage 3: Instant Process Spawn with standard process flags
         let exec_args = params.to_exec_args();
         let mut cmd = Command::new(&player_exe);
         cmd.args(&exec_args);
@@ -239,9 +340,15 @@ impl FastLaunchEngine {
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn Roblox process: {}", e))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("Failed to spawn Roblox process: {}", e);
+                stages[3] = StageState::Failed;
+                telemetry_cb(0.90, &msg, stages);
+                return Err(msg);
+            }
+        };
 
         crate::launcher::process::invalidate_process_cache();
         let pid = child.id();
@@ -253,7 +360,9 @@ impl FastLaunchEngine {
         }
         let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
         crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
-        progress_cb(1.0, &format!("Roblox client active (PID {})!", pid));
+
+        stages[3] = StageState::Done;
+        telemetry_cb(1.0, &format!("Roblox client active (PID {})!", pid), stages);
 
         // 5. Update state and spawn background verifier asynchronously
         let config_clone = config.clone();
@@ -347,48 +456,118 @@ impl FastLaunchEngine {
         config: &AppConfig,
         mut progress_cb: impl FnMut(f32, &str),
     ) -> Result<LaunchResult, String> {
-        let handshake_label = params.handshake_summary();
-        progress_cb(0.10, &format!("{} | Locating Roblox Studio build...", handshake_label));
+        Self::launch_studio_with_telemetry(params, config, |pct, msg, _stages| {
+            progress_cb(pct, msg);
+        })
+    }
 
-        let studio = RobloxUpdater::find_local_studio()
-            .ok_or_else(|| "Roblox Studio installation not found on this system. Open OxideStrap -> Installation to download & install Studio.".to_string())?;
+    /// Launches Roblox Studio while reporting real per-stage completion and failure state.
+    pub fn launch_studio_with_telemetry(
+        params: &LaunchParams,
+        config: &AppConfig,
+        mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        let mut stages = [
+            StageState::Active,
+            StageState::Pending,
+            StageState::Pending,
+            StageState::Pending,
+        ];
+        let handshake_label = params.handshake_summary();
+        telemetry_cb(
+            0.12,
+            &format!("{} | Locating Roblox Studio build...", handshake_label),
+            stages,
+        );
+
+        // Stage 0: Verify local Studio build and executable
+        let studio = match RobloxUpdater::find_local_studio() {
+            Some(s) => s,
+            None => {
+                let msg = "Roblox Studio installation not found on this system. Open OxideStrap -> Installation to download & install Studio.".to_string();
+                stages[0] = StageState::Failed;
+                telemetry_cb(0.12, &msg, stages);
+                return Err(msg);
+            }
+        };
 
         if !studio.exe_path.is_file() {
-            return Err(format!("Roblox Studio executable not found at {:?}", studio.exe_path));
+            let msg = format!("Roblox Studio executable not found at {:?}", studio.exe_path);
+            stages[0] = StageState::Failed;
+            telemetry_cb(0.20, &msg, stages);
+            return Err(msg);
         }
 
-        // 1. Pre-inject Studio FastFlags to Studio's isolated ClientAppSettings.json
-        progress_cb(0.38, &format!("Injecting Studio FastFlags ({})...", studio.version_name));
-        if let Err(e) = FastFlagManager::apply_to_studio_version(&studio.version_dir, config) {
+        // Verify local `.rbxl` / `.rbxlx` place file when explicitly supplied
+        if let Some(ref place) = params.local_place_file {
+            if !Path::new(place).exists() {
+                let msg = format!("Studio place file not found at {}", place);
+                stages[0] = StageState::Failed;
+                telemetry_cb(0.24, &msg, stages);
+                return Err(msg);
+            }
+        }
+
+        // Stage 0 passed -> transition to Stage 1
+        stages[0] = StageState::Done;
+        stages[1] = StageState::Active;
+        telemetry_cb(
+            0.34,
+            &format!("Injecting Studio FastFlags ({})...", studio.version_name),
+            stages,
+        );
+
+        // Stage 1: Inject isolated Studio FastFlags and ensure roblox-studio:// binding
+        let flags_res = FastFlagManager::apply_to_studio_version(&studio.version_dir, config);
+        if let Err(ref e) = flags_res {
             eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
         }
 
-        // Ensure roblox-studio:// remains bound to OxideStrap if OxideStrap is installed
+        let mut stage1_warn = flags_res.is_err();
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
             if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
                 && !crate::installer::registry::RegistryManager::is_studio_registered(&oxidestrap_exe)
+                && crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe).is_err()
             {
-                let _ = crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe);
+                stage1_warn = true;
             }
         }
 
-        // 2. Guarantee AppSettings.xml, native XML FramerateCap, and GPU VSync overrides are synchronized BEFORE spawn
-        progress_cb(0.68, "Synchronizing Studio engine XML & GPU presentation...");
-        let _ = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
+        stages[1] = if stage1_warn {
+            StageState::Warned
+        } else {
+            StageState::Done
+        };
+        stages[2] = StageState::Active;
+        telemetry_cb(
+            0.66,
+            "Synchronizing Studio engine XML & GPU presentation...",
+            stages,
+        );
+
+        // Stage 2: Guarantee AppSettings.xml, native XML FramerateCap, and GPU VSync overrides BEFORE spawn
+        let app_xml_res = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
         let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
-        if let Some(profile) = config
+        let engine_xml_res = if let Some(profile) = config
             .active_network_boost
             .as_deref()
             .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
         {
-            let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile));
+            FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile))
         } else {
-            let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
-        }
+            FastFlagManager::update_global_basic_settings(config.target_fps)
+        };
 
-        // 3. Build Studio launch command (website Edit URI or `-task EditFile -localPlaceFile` or blank start)
-        progress_cb(0.90, "Spawning RobloxStudioBeta.exe...");
+        stages[2] = if app_xml_res.is_err() || engine_xml_res.is_err() {
+            StageState::Warned
+        } else {
+            StageState::Done
+        };
+        stages[3] = StageState::Active;
+        telemetry_cb(0.88, "Spawning RobloxStudioBeta.exe...", stages);
+
+        // Stage 3: Build Studio launch command (website Edit URI or `-task EditFile -localPlaceFile` or blank start)
         let args = params.to_studio_exec_args();
         let mut cmd = Command::new(&studio.exe_path);
         cmd.args(&args);
@@ -397,9 +576,15 @@ impl FastLaunchEngine {
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn Roblox Studio: {}", e))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("Failed to spawn Roblox Studio: {}", e);
+                stages[3] = StageState::Failed;
+                telemetry_cb(0.88, &msg, stages);
+                return Err(msg);
+            }
+        };
 
         crate::launcher::process::invalidate_process_cache();
         let pid = child.id();
@@ -411,7 +596,8 @@ impl FastLaunchEngine {
             crate::launcher::process::enable_high_resolution_timer();
         }
 
-        progress_cb(1.0, &format!("Roblox Studio active (PID {})!", pid));
+        stages[3] = StageState::Done;
+        telemetry_cb(1.0, &format!("Roblox Studio active (PID {})!", pid), stages);
 
         // 4. Update cached state and check for Studio updates asynchronously
         let version_dir_clone = studio.version_dir.clone();
@@ -564,6 +750,88 @@ mod tests {
         let alias_res = StudioLaunchEngine::launch(None, &config)
             .expect("StudioLaunchEngine alias must succeed");
         assert!(alias_res.success);
+
+        crate::config::Paths::set_test_roblox_studio_dir(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_studio_real_stage_telemetry_and_failure_attribution() {
+        let temp_dir = std::env::temp_dir().join(format!("test_studio_telemetry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let studio_fake_exe = temp_dir.join("RobloxStudioBeta.exe");
+        let sys_exe = Path::new(r"C:\Windows\System32\where.exe");
+        if sys_exe.is_file() {
+            fs::copy(sys_exe, &studio_fake_exe).unwrap();
+        } else {
+            fs::copy(r"C:\Windows\System32\cmd.exe", &studio_fake_exe).unwrap();
+        }
+
+        crate::config::Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
+
+        let config = AppConfig::default();
+        let params = LaunchParams::from_studio_place(None);
+        let mut transitions: Vec<[StageState; 4]> = Vec::new();
+        FastLaunchEngine::launch_studio_with_telemetry(&params, &config, |_pct, _msg, stages| {
+            if transitions.last() != Some(&stages) {
+                transitions.push(stages);
+            }
+        })
+        .expect("Studio launch telemetry test should succeed");
+
+        assert!(transitions.contains(&[
+            StageState::Active,
+            StageState::Pending,
+            StageState::Pending,
+            StageState::Pending,
+        ]));
+        assert!(transitions.contains(&[
+            StageState::Done,
+            StageState::Active,
+            StageState::Pending,
+            StageState::Pending,
+        ]));
+        assert!(transitions.contains(&[
+            StageState::Done,
+            StageState::Done,
+            StageState::Active,
+            StageState::Pending,
+        ]));
+        assert!(transitions.contains(&[
+            StageState::Done,
+            StageState::Done,
+            StageState::Done,
+            StageState::Active,
+        ]));
+        assert_eq!(
+            transitions.last().copied(),
+            Some([
+                StageState::Done,
+                StageState::Done,
+                StageState::Done,
+                StageState::Done,
+            ])
+        );
+
+        // Missing .rbxlx place file must fail stage 0 cleanly without lighting stage 1..3
+        let bad_place = temp_dir.join("missing_place.rbxl");
+        let bad_params = LaunchParams::from_studio_place(Some(&bad_place));
+        let mut bad_transitions: Vec<[StageState; 4]> = Vec::new();
+        let err = FastLaunchEngine::launch_studio_with_telemetry(&bad_params, &config, |_pct, _msg, stages| {
+            bad_transitions.push(stages);
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            bad_transitions.last().copied(),
+            Some([
+                StageState::Failed,
+                StageState::Pending,
+                StageState::Pending,
+                StageState::Pending,
+            ])
+        );
 
         crate::config::Paths::set_test_roblox_studio_dir(None);
         let _ = fs::remove_dir_all(&temp_dir);
