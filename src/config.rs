@@ -1483,11 +1483,20 @@ mod tests {
 
     #[test]
     fn test_server_history_rejoin_in_place_emoji_title_username_and_dismiss() {
+        struct DirGuard;
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                Paths::set_test_server_state_path(None);
+            }
+        }
+
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_state_hist_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
-        let state_path = temp_dir.join("state.json");
-        Paths::set_test_server_state_path(Some(state_path.clone()));
+        let _guard = DirGuard;
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        Paths::set_test_server_state_path(Some(temp_dir.join("active_server.json")));
 
         // Initial server join captures username + emoji title cleanly
         AppState::record_server_history_with_user(
@@ -1540,7 +1549,7 @@ mod tests {
         let reloaded = AppState::load_raw();
         assert!(reloaded.last_auto_removed_server_notice.is_none());
 
-        Paths::set_test_server_state_path(None);
+        drop(_guard);
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }
