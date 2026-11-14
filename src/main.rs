@@ -92,6 +92,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Check if invoked purely as a safe visual preview of the Studio or Player Splash HUD
+    if args.iter().any(|a| a == "--preview-splash-studio") {
+        SplashApp::run_preview(true, config)?;
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--preview-splash") {
+        SplashApp::run_preview(false, config)?;
+        return Ok(());
+    }
+
     // Check if invoked to show Studio splash loader from UI (--splash-studio [optional_place_file])
     if let Some(splash_idx) = args.iter().position(|a| a == "--splash-studio") {
         let place_path = args.get(splash_idx + 1).map(std::path::Path::new);
@@ -159,8 +169,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  --installer      Open the Windows OS (x32/x64) & CPU Compatibility Installer Wizard");
                 println!("  --install        Install OxideStrap and register protocol handlers");
                 println!("  --uninstall      Unregister protocol handlers and clean shortcuts");
-                println!("  --sync-settings  Headlessly synchronize FastFlags, XML FPS cap, and GPU VSync overrides");
-                println!("  --menu           Open the Configuration & Modding GUI");
+                println!("  --sync-settings           Headlessly synchronize FastFlags, XML FPS cap, and GPU VSync overrides");
+                println!("  --preview-splash-studio   Preview the Roblox Studio Splash HUD without launching Studio");
+                println!("  --preview-splash          Preview the Player Beta Splash HUD without launching Roblox");
+                println!("  --menu                    Open the Configuration & Modding GUI");
                 println!("  -h, --help       Print help information");
                 return Ok(());
             }

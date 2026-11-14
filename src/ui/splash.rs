@@ -20,6 +20,7 @@ pub struct SplashApp {
     state: Arc<Mutex<SplashState>>,
     config: AppConfig,
     is_studio: bool,
+    preview_mode: bool,
     start_time: std::time::Instant,
     icon_tex: Option<egui::TextureHandle>,
 }
@@ -44,13 +45,29 @@ impl SplashApp {
         cmd.spawn()
     }
 
+    /// Opens a safe visual preview of the Player or Studio Splash HUD without launching Roblox.
+    pub fn run_preview(is_studio: bool, config: AppConfig) -> Result<(), eframe::Error> {
+        let params = if is_studio {
+            LaunchParams::parse("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:1818")
+        } else {
+            LaunchParams::parse("roblox-player:1+launchmode:play+placeId:1818")
+        };
+        Self::run_internal(params, config, true)
+    }
+
     pub fn run(params: LaunchParams, config: AppConfig) -> Result<(), eframe::Error> {
+        Self::run_internal(params, config, false)
+    }
+
+    fn run_internal(params: LaunchParams, config: AppConfig, preview_mode: bool) -> Result<(), eframe::Error> {
         let is_studio = params.is_studio;
         // Windows OS Compatibility Advisory Check
-        let os_info = crate::launcher::os_compat::OsInfo::detect();
-        if !os_info.is_roblox_supported() {
-            if !crate::launcher::os_compat::OsInfo::show_native_advisory_dialog() {
-                return Ok(());
+        if !preview_mode {
+            let os_info = crate::launcher::os_compat::OsInfo::detect();
+            if !os_info.is_roblox_supported() {
+                if !crate::launcher::os_compat::OsInfo::show_native_advisory_dialog() {
+                    return Ok(());
+                }
             }
         }
 
@@ -66,81 +83,84 @@ impl SplashApp {
         }));
 
         let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
-        let egui_ctx_worker = Arc::clone(&egui_ctx_slot);
-        let state_clone = Arc::clone(&state);
-        let params_clone = params.clone();
-        let config_clone = config.clone();
         let start_time = std::time::Instant::now();
 
-        // Spawn launch thread (wakes UI immediately on every stage callback)
-        thread::spawn(move || {
-            let wake_ui = |slot: &Arc<Mutex<Option<egui::Context>>>| {
-                if let Ok(guard) = slot.lock() {
-                    if let Some(ref c) = *guard {
-                        c.request_repaint();
-                    }
-                }
-            };
+        if !preview_mode {
+            let egui_ctx_worker = Arc::clone(&egui_ctx_slot);
+            let state_clone = Arc::clone(&state);
+            let params_clone = params.clone();
+            let config_clone = config.clone();
 
-            let res = if is_studio {
-                FastLaunchEngine::launch_studio_with_params(&params_clone, &config_clone, |pct, msg| {
-                    if let Ok(mut s) = state_clone.lock() {
-                        s.progress = pct;
-                        s.status = msg.to_string();
+            // Spawn launch thread (wakes UI immediately on every stage callback)
+            thread::spawn(move || {
+                let wake_ui = |slot: &Arc<Mutex<Option<egui::Context>>>| {
+                    if let Ok(guard) = slot.lock() {
+                        if let Some(ref c) = *guard {
+                            c.request_repaint();
+                        }
                     }
-                    wake_ui(&egui_ctx_worker);
-                })
-            } else {
-                FastLaunchEngine::launch(&params_clone, &config_clone, |pct, msg| {
-                    if let Ok(mut s) = state_clone.lock() {
-                        s.progress = pct;
-                        s.status = msg.to_string();
-                    }
-                    wake_ui(&egui_ctx_worker);
-                })
-            };
+                };
 
-            let elapsed = start_time.elapsed().as_millis() as u64;
-            match res {
-                Ok(result) => {
-                    if let Ok(mut s) = state_clone.lock() {
-                        s.progress = 1.0;
-                        s.elapsed_ms = Some(elapsed);
-                        s.status = if is_studio {
-                            match result.child_pid {
-                                Some(pid) => format!("Roblox Studio spawned (PID {}) in {}ms", pid, elapsed),
-                                None => format!("Roblox Studio launched in {}ms!", elapsed),
-                            }
-                        } else {
-                            match result.child_pid {
-                                Some(pid) => format!("Roblox client spawned (PID {}) in {}ms", pid, elapsed),
-                                None => format!("Roblox launched in {}ms!", elapsed),
-                            }
-                        };
-                        s.finished = true;
-                        s.child_pid = result.child_pid;
-                    }
-                    wake_ui(&egui_ctx_worker);
+                let res = if is_studio {
+                    FastLaunchEngine::launch_studio_with_params(&params_clone, &config_clone, |pct, msg| {
+                        if let Ok(mut s) = state_clone.lock() {
+                            s.progress = pct;
+                            s.status = msg.to_string();
+                        }
+                        wake_ui(&egui_ctx_worker);
+                    })
+                } else {
+                    FastLaunchEngine::launch(&params_clone, &config_clone, |pct, msg| {
+                        if let Ok(mut s) = state_clone.lock() {
+                            s.progress = pct;
+                            s.status = msg.to_string();
+                        }
+                        wake_ui(&egui_ctx_worker);
+                    })
+                };
 
-                    // Spawn detached background watcher for Player Discord RPC & live server tracking
-                    if !is_studio {
-                        if let Some(pid) = result.child_pid {
-                            if !crate::launcher::process::is_watcher_running(pid) {
-                                let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
+                let elapsed = start_time.elapsed().as_millis() as u64;
+                match res {
+                    Ok(result) => {
+                        if let Ok(mut s) = state_clone.lock() {
+                            s.progress = 1.0;
+                            s.elapsed_ms = Some(elapsed);
+                            s.status = if is_studio {
+                                match result.child_pid {
+                                    Some(pid) => format!("Roblox Studio spawned (PID {}) in {}ms", pid, elapsed),
+                                    None => format!("Roblox Studio launched in {}ms!", elapsed),
+                                }
+                            } else {
+                                match result.child_pid {
+                                    Some(pid) => format!("Roblox client spawned (PID {}) in {}ms", pid, elapsed),
+                                    None => format!("Roblox launched in {}ms!", elapsed),
+                                }
+                            };
+                            s.finished = true;
+                            s.child_pid = result.child_pid;
+                        }
+                        wake_ui(&egui_ctx_worker);
+
+                        // Spawn detached background watcher for Player Discord RPC & live server tracking
+                        if !is_studio {
+                            if let Some(pid) = result.child_pid {
+                                if !crate::launcher::process::is_watcher_running(pid) {
+                                    let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
+                                }
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    if let Ok(mut s) = state_clone.lock() {
-                        s.elapsed_ms = Some(elapsed);
-                        s.error = Some(err);
-                        s.finished = true;
+                    Err(err) => {
+                        if let Ok(mut s) = state_clone.lock() {
+                            s.elapsed_ms = Some(elapsed);
+                            s.error = Some(err);
+                            s.finished = true;
+                        }
+                        wake_ui(&egui_ctx_worker);
                     }
-                    wake_ui(&egui_ctx_worker);
                 }
-            }
-        });
+            });
+        }
 
         // Distinct splash geometry for Studio Workbench vs Player Beta Client
         let (win_w, win_h) = if is_studio {
@@ -161,22 +181,32 @@ impl SplashApp {
         let pos_x = ((screen_w - win_w) / 2.0).max(0.0);
         let pos_y = ((screen_h - win_h) / 2.0).max(0.0);
         let title = if is_studio {
-            "OxideStrap Studio"
+            if preview_mode {
+                "OxideStrap Studio (Preview)"
+            } else {
+                "OxideStrap Studio"
+            }
+        } else if preview_mode {
+            "OxideStrap (Preview)"
         } else {
             "OxideStrap"
         };
 
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_inner_size([win_w, win_h])
+            .with_position([pos_x, pos_y])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_icon(crate::assets::icon_data::get_icon_data())
+            .with_title(title)
+            .with_active(true);
+        if !preview_mode {
+            viewport = viewport.with_always_on_top();
+        }
+
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([win_w, win_h])
-                .with_position([pos_x, pos_y])
-                .with_decorations(false)
-                .with_transparent(true)
-                .with_resizable(false)
-                .with_always_on_top()
-                .with_icon(crate::assets::icon_data::get_icon_data())
-                .with_title(title)
-                .with_active(true),
+            viewport,
             vsync: true,
             ..Default::default()
         };
@@ -195,6 +225,7 @@ impl SplashApp {
                     state: state_for_app,
                     config,
                     is_studio,
+                    preview_mode,
                     start_time,
                     icon_tex: None,
                 }))
@@ -251,10 +282,48 @@ impl eframe::App for SplashApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let min_display_time = 0.28_f32;
 
-        let (progress, status, handshake_info, elapsed_ms, finished, error) = {
+        let (progress, status, handshake_info, elapsed_ms, finished, error) = if self.preview_mode {
+            let cycle = elapsed % 5.4;
+            let base_handshake = self.state.lock().map(|s| s.handshake_info.clone()).unwrap_or_default();
+            let (p, msg, done) = if cycle < 3.4 {
+                let p = (0.10 + (cycle / 3.4) * 0.90).min(0.99);
+                let msg = if self.is_studio {
+                    if p < 0.32 {
+                        "Preview: Validating Studio Website Edit Handshake..."
+                    } else if p < 0.62 {
+                        "Preview: Injecting isolated Studio ClientAppSettings.json FastFlags..."
+                    } else if p < 0.88 {
+                        "Preview: Syncing Studio Engine XML FPS & GPU Flip-Model..."
+                    } else {
+                        "Preview: Launching RobloxStudioBeta.exe (Press Esc or Cancel to close)"
+                    }
+                } else if p < 0.35 {
+                    "Preview: Validating Roblox Player Handshake..."
+                } else if p < 0.70 {
+                    "Preview: Applying ClientAppSettings.json FastFlags..."
+                } else {
+                    "Preview: Launching RobloxPlayerBeta.exe (Press Esc or Cancel to close)"
+                };
+                (p, msg.to_string(), false)
+            } else {
+                let ready_msg = if self.is_studio {
+                    "Preview Ready: Roblox Studio splash (Press Esc or Cancel to close)"
+                } else {
+                    "Preview Ready: Player Beta splash (Press Esc or Cancel to close)"
+                };
+                (1.0, ready_msg.to_string(), true)
+            };
+            let ms = if done { Some(148) } else { None };
+            (p, msg, base_handshake, ms, done, None)
+        } else {
             let s = self.state.lock().unwrap();
             (
                 s.progress,
@@ -273,12 +342,14 @@ impl eframe::App for SplashApp {
         };
 
         // Auto-close promptly once real execution completes
-        if finished && error.is_none() && elapsed >= min_display_time {
+        if !self.preview_mode && finished && error.is_none() && elapsed >= min_display_time {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         // Worker wakes UI immediately via request_repaint(); 20ms fallback keeps progress bar smooth
-        if !finished || elapsed < min_display_time {
+        if self.preview_mode {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if !finished || elapsed < min_display_time {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
         }
 
