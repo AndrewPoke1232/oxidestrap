@@ -304,6 +304,8 @@ pub struct ServerHistoryEntry {
     pub job_id: Option<String>,
     #[serde(default)]
     pub game_name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
     pub server_ip: String,
     pub location: String,
     pub ping_ms: Option<u32>,
@@ -317,6 +319,34 @@ impl ServerHistoryEntry {
             self.server_ip,
             self.job_id.as_deref().unwrap_or("")
         )
+    }
+
+    /// Returns true when `self` represents the same game server instance as `(server_ip, place_id, job_id)`.
+    /// Matches identical non-empty `job_id` across Roblox relay IP rotations, or matching `server_ip` when `job_id`
+    /// is missing on either side and `place_id` does not conflict.
+    pub fn server_identity_matches(
+        &self,
+        server_ip: &str,
+        place_id: Option<u64>,
+        job_id: Option<&str>,
+    ) -> bool {
+        let self_jid = self.job_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let new_jid = job_id.map(str::trim).filter(|s| !s.is_empty());
+
+        if let (Some(a), Some(b)) = (self_jid, new_jid) {
+            return a.eq_ignore_ascii_case(b);
+        }
+
+        if self.server_ip == server_ip {
+            if let (Some(p1), Some(p2)) = (self.place_id, place_id) {
+                if p1 != p2 {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        false
     }
 
     pub fn display_game_name(&self) -> String {
@@ -965,7 +995,9 @@ impl AppState {
 
     pub const MAX_SERVER_HISTORY: usize = 25;
 
-    /// Records or updates a detected game server in persistent history (most recent first)
+    /// Records a newly joined game server in persistent history, or keeps an existing matching server
+    /// in place without duplicating or resetting its resolved state.
+    #[allow(dead_code)]
     pub fn record_server_history(
         server_ip: &str,
         location: &str,
@@ -973,66 +1005,135 @@ impl AppState {
         place_id: Option<u64>,
         job_id: Option<String>,
     ) {
-        let mut state = Self::load_raw();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        let resolved_place = place_id.or(state.last_place_id);
-        let resolved_job = job_id.or_else(|| state.last_job_id.clone());
-
-        // Check if an entry with the same IP and job_id (or same IP within recent session) already exists
-        let mut merged_place = resolved_place;
-        let mut merged_job = resolved_job.clone();
-        let mut merged_ping = ping_ms;
-        let mut merged_game_name: Option<String> = None;
-
-        if let Some(existing_idx) = state.server_history.iter().position(|e| {
-            e.server_ip == server_ip
-                && (e.job_id == resolved_job || resolved_job.is_none() || e.job_id.is_none())
-        }) {
-            let prev = state.server_history.remove(existing_idx);
-            if merged_place.is_none() {
-                merged_place = prev.place_id;
-            }
-            if merged_job.is_none() {
-                merged_job = prev.job_id;
-            }
-            if merged_ping.is_none() {
-                merged_ping = prev.ping_ms;
-            }
-            merged_game_name = prev.game_name;
-        }
-
-        if merged_game_name.is_none() {
-            merged_game_name = crate::launcher::server_tracker::ServerTracker::get_cached_game_name(merged_place);
-        }
-
-        state.server_history.insert(
-            0,
-            ServerHistoryEntry {
-                place_id: merged_place,
-                job_id: merged_job,
-                game_name: merged_game_name.clone(),
-                server_ip: server_ip.to_string(),
-                location: location.to_string(),
-                ping_ms: merged_ping,
-                timestamp: now,
-            },
+        Self::record_server_history_with_user(
+            server_ip,
+            location,
+            ping_ms,
+            place_id,
+            job_id,
+            None,
         );
+    }
 
-        if state.server_history.len() > Self::MAX_SERVER_HISTORY {
-            state.server_history.truncate(Self::MAX_SERVER_HISTORY);
+    /// Records or merges a detected game server in persistent history (with played Roblox account username).
+    pub fn record_server_history_with_user(
+        server_ip: &str,
+        location: &str,
+        ping_ms: Option<u32>,
+        place_id: Option<u64>,
+        job_id: Option<String>,
+        username: Option<String>,
+    ) {
+        let mut need_async_name_lookup: Option<u64> = None;
+        {
+            let _lock = ConfigFileLock::acquire();
+            let mut state = Self::load_raw();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            let resolved_place = place_id.or(state.last_place_id);
+            let resolved_job = job_id.or_else(|| state.last_job_id.clone());
+            let clean_user = username.and_then(|u| {
+                let t = u.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
+
+            if let Some(existing_idx) = state.server_history.iter().position(|e| {
+                e.server_identity_matches(server_ip, resolved_place, resolved_job.as_deref())
+            }) {
+                // Rejoining the same server: preserve its state and position in-place; only enrich missing fields.
+                {
+                    let existing = &mut state.server_history[existing_idx];
+                    if existing.place_id.is_none() {
+                        existing.place_id = resolved_place;
+                    }
+                    if existing.job_id.is_none() {
+                        existing.job_id = resolved_job.clone();
+                    }
+                    if existing.username.is_none() || clean_user.is_some() {
+                        if let Some(ref u) = clean_user {
+                            existing.username = Some(u.clone());
+                        }
+                    }
+                    if let Some(p) = ping_ms {
+                        existing.ping_ms = Some(p);
+                    }
+                    if !location.trim().is_empty()
+                        && location != "Unknown Location"
+                        && (existing.location.trim().is_empty()
+                            || existing.location == "Unknown Location")
+                    {
+                        existing.location = location.to_string();
+                    }
+                    if existing.game_name.is_none() {
+                        existing.game_name =
+                            crate::launcher::server_tracker::ServerTracker::get_cached_game_name(
+                                existing.place_id,
+                            );
+                        if existing.game_name.is_none() {
+                            need_async_name_lookup = existing.place_id;
+                        }
+                    }
+                }
+
+                // Remove any older redundant duplicates that match the same server identity
+                let kept_ip = state.server_history[existing_idx].server_ip.clone();
+                let kept_place = state.server_history[existing_idx].place_id;
+                let kept_job = state.server_history[existing_idx].job_id.clone();
+                let mut i = 0;
+                while i < state.server_history.len() {
+                    if i != existing_idx
+                        && state.server_history[i].server_identity_matches(
+                            &kept_ip,
+                            kept_place,
+                            kept_job.as_deref(),
+                        )
+                    {
+                        state.server_history.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                let initial_game_name =
+                    crate::launcher::server_tracker::ServerTracker::get_cached_game_name(
+                        resolved_place,
+                    );
+                if initial_game_name.is_none() {
+                    need_async_name_lookup = resolved_place;
+                }
+
+                state.server_history.insert(
+                    0,
+                    ServerHistoryEntry {
+                        place_id: resolved_place,
+                        job_id: resolved_job,
+                        game_name: initial_game_name,
+                        username: clean_user,
+                        server_ip: server_ip.to_string(),
+                        location: location.to_string(),
+                        ping_ms,
+                        timestamp: now,
+                    },
+                );
+
+                if state.server_history.len() > Self::MAX_SERVER_HISTORY {
+                    state.server_history.truncate(Self::MAX_SERVER_HISTORY);
+                }
+            }
+
+            let _ = state.save();
         }
-
-        let _ = state.save();
 
         // Asynchronously resolve experience name from Place ID if not yet cached
-        if let Some(pid) = merged_place {
-            if merged_game_name.is_none() && !crate::launcher::gpu_driver::is_test_harness_active() {
+        if let Some(pid) = need_async_name_lookup {
+            if !crate::launcher::gpu_driver::is_test_harness_active() {
                 std::thread::spawn(move || {
-                    if let Some(resolved_name) = crate::launcher::server_tracker::ServerTracker::resolve_game_name(pid) {
+                    if let Some(resolved_name) =
+                        crate::launcher::server_tracker::ServerTracker::resolve_game_name(pid)
+                    {
                         Self::update_server_history_game_name(pid, &resolved_name);
                     }
                 });
@@ -1040,8 +1141,57 @@ impl AppState {
         }
     }
 
+    /// Stamps `username` onto any recent server history entries matching the active server/session.
+    pub fn update_server_history_username(
+        place_id: Option<u64>,
+        job_id: Option<&str>,
+        server_ip: Option<&str>,
+        username: &str,
+    ) {
+        let clean = username.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let _lock = ConfigFileLock::acquire();
+        let mut state = Self::load_raw();
+        let mut changed = false;
+        for entry in &mut state.server_history {
+            let matches_job = job_id
+                .filter(|j| !j.is_empty())
+                .map_or(false, |j| entry.job_id.as_deref() == Some(j));
+            let matches_ip = server_ip
+                .filter(|ip| !ip.is_empty())
+                .map_or(false, |ip| entry.server_ip == ip);
+            let matches_place = place_id
+                .filter(|&p| p > 0)
+                .map_or(false, |p| entry.place_id == Some(p) && entry.username.is_none());
+
+            if (matches_job || matches_ip || matches_place)
+                && entry.username.as_deref() != Some(clean)
+            {
+                entry.username = Some(clean.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = state.save();
+        }
+    }
+
+    /// Clears `last_auto_removed_server_notice` atomically on disk so a dismissed alert never pops back up.
+    pub fn dismiss_auto_removed_server_notice(&mut self) {
+        self.last_auto_removed_server_notice = None;
+        let _lock = ConfigFileLock::acquire();
+        let mut disk = Self::load_raw();
+        if disk.last_auto_removed_server_notice.is_some() {
+            disk.last_auto_removed_server_notice = None;
+            let _ = disk.save();
+        }
+    }
+
     /// Updates the game_name for all server history entries matching `place_id`
     pub fn update_server_history_game_name(place_id: u64, game_name: &str) {
+        let _lock = ConfigFileLock::acquire();
         let mut state = Self::load_raw();
         let mut changed = false;
         for entry in &mut state.server_history {
@@ -1057,9 +1207,12 @@ impl AppState {
 
     /// Removes a single server history entry matching `entry_key()`
     pub fn remove_server_history_by_key(&mut self, key: &str) -> Option<ServerHistoryEntry> {
+        let _lock = ConfigFileLock::acquire();
         if let Some(pos) = self.server_history.iter().position(|e| e.entry_key() == key) {
             let removed = self.server_history.remove(pos);
-            let _ = self.save();
+            let mut disk = Self::load_raw();
+            disk.server_history.retain(|e| e.entry_key() != key);
+            let _ = disk.save();
             return Some(removed);
         }
         None
@@ -1067,11 +1220,14 @@ impl AppState {
 
     /// Removes all server history entries whose `entry_key()` is in `selected_keys`
     pub fn remove_selected_server_history(&mut self, selected_keys: &std::collections::HashSet<String>) -> usize {
+        let _lock = ConfigFileLock::acquire();
         let before = self.server_history.len();
         self.server_history.retain(|e| !selected_keys.contains(&e.entry_key()));
         let removed_count = before.saturating_sub(self.server_history.len());
         if removed_count > 0 {
-            let _ = self.save();
+            let mut disk = Self::load_raw();
+            disk.server_history.retain(|e| !selected_keys.contains(&e.entry_key()));
+            let _ = disk.save();
         }
         removed_count
     }
@@ -1080,6 +1236,7 @@ impl AppState {
     pub fn apply_server_history_probe_results(
         results: &[(String, Option<u32>, Option<String>, bool)],
     ) -> Vec<String> {
+        let _lock = ConfigFileLock::acquire();
         let mut state = Self::load_raw();
         let mut changed = false;
         let mut removed_notices = Vec::new();
@@ -1321,6 +1478,69 @@ mod tests {
             Paths::roblox_studio_dir(),
             Paths::local_app_data().join("Roblox Studio")
         );
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_server_history_rejoin_in_place_emoji_title_username_and_dismiss() {
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_state_hist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let state_path = temp_dir.join("state.json");
+        Paths::set_test_server_state_path(Some(state_path.clone()));
+
+        // Initial server join captures username + emoji title cleanly
+        AppState::record_server_history_with_user(
+            "128.116.102.35",
+            "Los Angeles, US",
+            Some(28),
+            Some(123456),
+            Some("job-same-server-uuid".to_string()),
+            Some("AndrewPoke1232lol".to_string()),
+        );
+        AppState::update_server_history_game_name(123456, "Anime Fighters \u{1F525}\u{2694}\u{FE0F}");
+
+        // Second different server pushed to index 0
+        AppState::record_server_history_with_user(
+            "128.116.88.10",
+            "Dallas, US",
+            Some(45),
+            Some(999999),
+            Some("job-other-server".to_string()),
+            Some("AndrewPoke1232lol".to_string()),
+        );
+
+        // Rejoining the first server (even via another relay IP with same job_id or Unknown location)
+        // must keep it in place (no duplicate, preserves emoji title & resolved location!)
+        AppState::record_server_history_with_user(
+            "128.116.102.99",
+            "Unknown",
+            None,
+            Some(123456),
+            Some("job-same-server-uuid".to_string()),
+            None,
+        );
+
+        let state = AppState::load_raw();
+        assert_eq!(state.server_history.len(), 2, "Rejoin must not create duplicate history entry");
+        // Verify original entry stays at index 1 and kept resolved title, location, ping, and username
+        let rejoined = &state.server_history[1];
+        assert_eq!(rejoined.job_id.as_deref(), Some("job-same-server-uuid"));
+        assert_eq!(rejoined.game_name.as_deref(), Some("Anime Fighters \u{1F525}\u{2694}\u{FE0F}"));
+        assert_eq!(rejoined.location, "Los Angeles, US");
+        assert_eq!(rejoined.ping_ms, Some(28));
+        assert_eq!(rejoined.username.as_deref(), Some("AndrewPoke1232lol"));
+
+        // Closed server dismiss persistence clears both memory and disk so reload won't resurrect it
+        let mut live_state = AppState::load_raw();
+        live_state.last_auto_removed_server_notice = Some(("Closed Server #1".to_string(), 9999999999));
+        let _ = live_state.save();
+        live_state.dismiss_auto_removed_server_notice();
+        assert!(live_state.last_auto_removed_server_notice.is_none());
+        let reloaded = AppState::load_raw();
+        assert!(reloaded.last_auto_removed_server_notice.is_none());
+
+        Paths::set_test_server_state_path(None);
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

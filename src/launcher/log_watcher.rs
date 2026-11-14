@@ -34,9 +34,16 @@ pub struct LogEntry {
     pub channel: String,
     pub message: String,
     pub raw: String,
+    #[serde(default)]
+    pub in_game: bool,
 }
 
 impl LogEntry {
+    pub fn is_luau_output(&self) -> bool {
+        self.channel.eq_ignore_ascii_case("[Output]")
+            || self.channel.eq_ignore_ascii_case("[FLog::Output]")
+    }
+
     pub fn format_display(&self) -> String {
         format!("{} [{}] [{}] {}", self.timestamp, self.channel, self.level.as_str(), self.message)
     }
@@ -56,7 +63,7 @@ pub fn parse_log_line(line: &str) -> LogEntry {
         let mut level = LogLevel::Info;
         let mut message_start = remainder;
 
-        // Check level digit prefix, e.g. "1 [Output] Hello", "2 [Warning] ...", "3 [Error] ..."
+        // Check level prefix: legacy "1 [Output]"/"2 [Warn]"/"3 [Err]" OR modern "6,Info [FLog::...]"/"6,Warning ..."/"6,Error ..."
         if let Some(first_char) = remainder.chars().next() {
             if first_char.is_ascii_digit() {
                 level = match first_char {
@@ -64,7 +71,21 @@ pub fn parse_log_line(line: &str) -> LogEntry {
                     '3' => LogLevel::Error,
                     _ => LogLevel::Info,
                 };
-                if remainder.len() > 1 && remainder.as_bytes()[1] == b' ' {
+                if remainder.len() > 1 && remainder.as_bytes()[1] == b',' {
+                    let after_comma = remainder[2..].trim_start();
+                    if let Some(rest) = after_comma.strip_prefix("Error") {
+                        level = LogLevel::Error;
+                        message_start = rest.trim_start();
+                    } else if let Some(rest) = after_comma.strip_prefix("Warning") {
+                        level = LogLevel::Warning;
+                        message_start = rest.trim_start();
+                    } else if let Some(rest) = after_comma.strip_prefix("Info") {
+                        level = LogLevel::Info;
+                        message_start = rest.trim_start();
+                    } else {
+                        message_start = after_comma;
+                    }
+                } else if remainder.len() > 1 && remainder.as_bytes()[1] == b' ' {
                     message_start = remainder[2..].trim_start();
                 }
             }
@@ -91,6 +112,7 @@ pub fn parse_log_line(line: &str) -> LogEntry {
             channel,
             message,
             raw: trimmed.to_string(),
+            in_game: false,
         }
     } else {
         // Fallback for stack traces or unformatted output lines
@@ -117,8 +139,59 @@ pub fn parse_log_line(line: &str) -> LogEntry {
             channel: "[Output]".to_string(),
             message: trimmed.to_string(),
             raw: trimmed.to_string(),
+            in_game: false,
         }
     }
+}
+
+/// Updates tracked in-game state for a live Player or Studio log stream.
+/// Returns `true` while inside an active Player UGC game or Studio Play/Server test.
+pub fn update_in_game_state(line: &str, in_game: &mut bool) {
+    if line.contains("StudioGameStateType_Edit")
+        || line.contains("StudioGameStateType_Null")
+        || line.contains("setStage: (stage:LuaApp)")
+        || line.contains("setStage: (stage:InitializedLuaApp)")
+        || line.contains("setStage: (stage:None)")
+        || line.contains("setStage: (stage:Native)")
+        || line.contains("leaveUGCGameInternal")
+        || line.contains("returnToLuaApp")
+        || line.contains("destroyLuaApp")
+        || line.contains("Disconnected from server")
+    {
+        *in_game = false;
+        return;
+    }
+
+    if line.contains("setStage: (stage:UGCGame)")
+        || line.contains("launchUGCGame")
+        || line.contains("! Joining game")
+        || line.contains("UDMUX Address =")
+        || line.contains("Connection accepted from")
+        || line.contains("StudioGameStateType_PlayClient")
+        || line.contains("StudioGameStateType_PlayServer")
+        || line.contains("StudioGameStateType_StandaloneLaunch")
+        || line.contains("PlaySoloInit")
+        || line.contains("PlaySoloLoadServer")
+    {
+        *in_game = true;
+    }
+}
+
+/// Parses a streamed log line with active game-session awareness.
+/// Out-of-game Luau `[Output]`/`[FLog::Output]` lines return `None` so idle menu or
+/// Studio-Edit chatter never enters Luau output capture, while engine Info/Warning/Error
+/// logs are always preserved.
+pub fn process_log_stream_line(line: &str, in_game_session: &mut bool) -> Option<LogEntry> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    update_in_game_state(line, in_game_session);
+    let mut entry = parse_log_line(line);
+    entry.in_game = *in_game_session;
+    if entry.is_luau_output() && !*in_game_session {
+        return None;
+    }
+    Some(entry)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -306,6 +379,7 @@ impl LogMirror {
             .spawn(move || {
                 let mut current_path: Option<PathBuf> = None;
                 let mut file_offset: u64 = 0;
+                let mut in_game_session = false;
                 let mut read_buffer: Vec<u8> = Vec::with_capacity(8192);
                 let mut last_scan = Instant::now() - Duration::from_secs(5);
 
@@ -336,6 +410,7 @@ impl LogMirror {
                             if current_path.as_ref() != Some(&newest) || forced {
                                 current_path = Some(newest.clone());
                                 file_offset = 0; // Read from beginning for full session history
+                                in_game_session = false;
                                 if let Ok(mut lock) = entries_ref.write() {
                                     lock.clear();
                                     generation_ref.fetch_add(1, Ordering::Release);
@@ -347,6 +422,7 @@ impl LogMirror {
                         } else if forced {
                             current_path = None;
                             file_offset = 0;
+                            in_game_session = false;
                             if let Ok(mut lock) = entries_ref.write() {
                                 lock.clear();
                                 generation_ref.fetch_add(1, Ordering::Release);
@@ -379,8 +455,7 @@ impl LogMirror {
                                                     let mut pushed_any = false;
                                                     if let Ok(mut lock) = entries_ref.write() {
                                                         for line in text.lines() {
-                                                            if !line.trim().is_empty() {
-                                                                let entry = parse_log_line(line);
+                                                            if let Some(entry) = process_log_stream_line(line, &mut in_game_session) {
                                                                 if lock.len() >= max_capacity {
                                                                     lock.pop_front();
                                                                 }
@@ -400,6 +475,7 @@ impl LogMirror {
                             } else if file_len < file_offset {
                                 // File truncated or rotated
                                 file_offset = 0;
+                                in_game_session = false;
                             }
                         }
                     }
@@ -491,6 +567,19 @@ impl LogMirror {
         level_filter: Option<LogLevel>,
         channel_filter: Option<&str>,
     ) -> Vec<LogEntry> {
+        self.filter_entries_with_options(search, level_filter, channel_filter, false, false)
+    }
+
+    /// Extended filter supporting software-only level isolation (`exclude_luau_output`)
+    /// and strict in-game Luau script capture (`luau_in_game_only`).
+    pub fn filter_entries_with_options(
+        &self,
+        search: &str,
+        level_filter: Option<LogLevel>,
+        channel_filter: Option<&str>,
+        exclude_luau_output: bool,
+        luau_in_game_only: bool,
+    ) -> Vec<LogEntry> {
         let search_trimmed = search.trim();
         let Ok(lock) = self.entries.read() else {
             return Vec::new();
@@ -502,10 +591,20 @@ impl LogMirror {
                     if entry.level != expected_level {
                         return false;
                     }
+                    if exclude_luau_output && entry.is_luau_output() {
+                        return false;
+                    }
                 }
 
                 if let Some(expected_chan) = channel_filter {
-                    if !entry.channel.eq_ignore_ascii_case(expected_chan) {
+                    if expected_chan.eq_ignore_ascii_case("[Output]") {
+                        if !entry.is_luau_output() {
+                            return false;
+                        }
+                        if luau_in_game_only && !entry.in_game {
+                            return false;
+                        }
+                    } else if !entry.channel.eq_ignore_ascii_case(expected_chan) {
                         return false;
                     }
                 }
@@ -604,6 +703,7 @@ mod tests {
                 channel: "[Output]".to_string(),
                 message: format!("Message {}", i),
                 raw: format!("Message {}", i),
+                in_game: true,
             });
         }
 
@@ -624,6 +724,7 @@ mod tests {
             channel: "[Output]".into(),
             message: "Alpha item".into(),
             raw: "Alpha item".into(),
+            in_game: true,
         });
         mirror.push_entry(LogEntry {
             timestamp: "2".into(),
@@ -633,6 +734,7 @@ mod tests {
             channel: "[FLog::Network]".into(),
             message: "Beta warning".into(),
             raw: "Beta warning".into(),
+            in_game: false,
         });
         mirror.push_entry(LogEntry {
             timestamp: "3".into(),
@@ -642,6 +744,17 @@ mod tests {
             channel: "[Output]".into(),
             message: "Gamma crash".into(),
             raw: "Gamma crash".into(),
+            in_game: true,
+        });
+        mirror.push_entry(LogEntry {
+            timestamp: "4".into(),
+            uptime_sec: None,
+            thread_id: None,
+            level: LogLevel::Error,
+            channel: "[FLog::Graphics]".into(),
+            message: "Vulkan surface lost".into(),
+            raw: "Vulkan surface lost".into(),
+            in_game: false,
         });
 
         let warnings = mirror.filter_entries("", Some(LogLevel::Warning), None);
@@ -654,6 +767,67 @@ mod tests {
 
         let channel_filter = mirror.filter_entries("", None, Some("[Output]"));
         assert_eq!(channel_filter.len(), 2);
+
+        // Info / Warnings / Errors mode excludes Luau [Output] when exclude_luau_output = true
+        let engine_errors = mirror.filter_entries_with_options("", Some(LogLevel::Error), None, true, true);
+        assert_eq!(engine_errors.len(), 1);
+        assert_eq!(engine_errors[0].channel, "[FLog::Graphics]");
+
+        // Luau [Output] mode only includes in-game Luau output entries
+        let luau_only = mirror.filter_entries_with_options("", None, Some("[Output]"), false, true);
+        assert_eq!(luau_only.len(), 2);
+    }
+
+    #[test]
+    fn test_out_of_game_skips_luau_output_but_captures_engine_logs() {
+        let mut in_game = false;
+
+        // Startup Studio/Client chatter on [FLog::Output] while not in game is NOT captured as Luau input
+        assert!(process_log_stream_line(
+            "2026-11-14T21:33:02.134Z,1.134,0830,6,Warning [FLog::Output] Hello world, CLI-208683!",
+            &mut in_game
+        )
+        .is_none());
+        assert!(!in_game);
+
+        // Out-of-game engine Info/Warning/Error logs ARE still captured
+        let eng_warn = process_log_stream_line(
+            "2026-11-14T21:33:05.000Z,4.000,0830,2 [FLog::Graphics] Shader cache warm warning",
+            &mut in_game,
+        )
+        .expect("Out-of-game engine warning must be captured");
+        assert!(!eng_warn.in_game);
+        assert_eq!(eng_warn.level, LogLevel::Warning);
+        assert_eq!(eng_warn.channel, "[FLog::Graphics]");
+
+        // Entering game / Studio Play Solo enables Luau capture
+        let stage = process_log_stream_line(
+            "2026-11-14T21:33:21.186Z,20.186,6ccc,6,Info [FLog::DMListenerBridge] currentGst=StudioGameStateType_PlayClient",
+            &mut in_game,
+        )
+        .unwrap();
+        assert!(in_game);
+        assert!(stage.in_game);
+
+        let luau_line = process_log_stream_line(
+            "2026-11-14T21:33:22.000Z,21.000,6ccc,6 [FLog::Output] Player spawned in arena!",
+            &mut in_game,
+        )
+        .expect("In-game Luau output must be captured");
+        assert!(luau_line.in_game);
+        assert!(luau_line.is_luau_output());
+
+        // Returning to Edit / LuaApp disables Luau capture again
+        let _ = process_log_stream_line(
+            "2026-11-14T21:34:00.000Z,59.000,6ccc,6,Info [FLog::AssetDataModelManager] Setting StudioGameStateType to StudioGameStateType_Edit",
+            &mut in_game,
+        );
+        assert!(!in_game);
+        assert!(process_log_stream_line(
+            "2026-11-14T21:34:01.000Z,60.000,6ccc,6 [FLog::Output] RobloxDocManager::removeDoc type 0",
+            &mut in_game,
+        )
+        .is_none());
     }
 
     #[test]

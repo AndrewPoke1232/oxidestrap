@@ -395,6 +395,63 @@ impl ServerTracker {
     /// Resolves an IP address to geographical location details (Country, City, Region, ISP).
     /// Uses an authoritative Roblox datacenter table first, then Bloxstrap's primary provider (ipinfo.io),
     /// followed by ipwho.is, and ip-api.com as fallback with anti-false-location validation.
+    fn query_ipinfo_location(agent: &ureq::Agent, ip: &str) -> Option<ServerLocation> {
+        let ipinfo_url = format!("https://ipinfo.io/{}/json", ip);
+        let resp = agent
+            .get(&ipinfo_url)
+            .set("User-Agent", "OxideStrap-Roblox-Launcher/0.1")
+            .timeout(Duration::from_millis(650))
+            .call()
+            .ok()?;
+        let parsed = resp.into_json::<IpInfoResp>().ok()?;
+        let country_raw = parsed.country.unwrap_or_default();
+        if country_raw.trim().is_empty() {
+            return None;
+        }
+        Some(ServerLocation {
+            ip: ip.to_string(),
+            country: canonicalize_country(&country_raw),
+            region: parsed.region.unwrap_or_default(),
+            city: parsed.city.unwrap_or_default(),
+            isp: parsed.org.map(|o| clean_isp_name(&o)),
+        })
+    }
+
+    fn query_ipwhois_location(agent: &ureq::Agent, ip: &str) -> Option<ServerLocation> {
+        let ipwhois_url = format!("https://ipwho.is/{}", ip);
+        let resp = agent
+            .get(&ipwhois_url)
+            .set("User-Agent", "OxideStrap-Roblox-Launcher/0.1")
+            .timeout(Duration::from_millis(650))
+            .call()
+            .ok()?;
+        let parsed = resp.into_json::<IpWhoIsResp>().ok()?;
+        if !parsed.success.unwrap_or(false) {
+            return None;
+        }
+        let country_raw = parsed.country.unwrap_or_default();
+        if country_raw.trim().is_empty() {
+            return None;
+        }
+        Some(ServerLocation {
+            ip: ip.to_string(),
+            country: canonicalize_country(&country_raw),
+            region: parsed.region.unwrap_or_default(),
+            city: parsed.city.unwrap_or_default(),
+            isp: parsed
+                .connection
+                .and_then(|c| c.isp.or(c.org))
+                .map(|i| clean_isp_name(&i)),
+        })
+    }
+
+    fn cache_resolved_location(ip: &str, loc: &ServerLocation) {
+        if let Ok(mut cache) = get_cache().lock() {
+            cache.insert(ip.to_string(), loc.clone());
+        }
+    }
+
+    /// Resolves geolocation metadata (Country, Region/State, City, ISP) for a Roblox game server IP
     pub fn resolve_location(ip: &str) -> Option<ServerLocation> {
         // 1. Check in-memory cache
         if let Ok(cache) = get_cache().lock() {
@@ -405,79 +462,31 @@ impl ServerTracker {
 
         // 2. Authoritative Roblox datacenter routing table (sub-millisecond & 100% accurate)
         if let Some(loc) = lookup_roblox_datacenter(ip) {
-            if let Ok(mut cache) = get_cache().lock() {
-                cache.insert(ip.to_string(), loc.clone());
-            }
+            Self::cache_resolved_location(ip, &loc);
             return Some(loc);
         }
 
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
 
-        // 3. Primary Geolocation Provider: ipinfo.io (standard Roblox bootstrapper provider)
-        let ipinfo_url = format!("https://ipinfo.io/{}/json", ip);
-        if let Ok(resp) = agent.get(&ipinfo_url)
-            .set("User-Agent", "OxideStrap-Roblox-Launcher/0.1")
-            .timeout(Duration::from_millis(1500))
-            .call()
-        {
-            if let Ok(parsed) = resp.into_json::<IpInfoResp>() {
-                let country_raw = parsed.country.unwrap_or_default();
-                if !country_raw.trim().is_empty() {
-                    let country = canonicalize_country(&country_raw);
-                    let region = parsed.region.unwrap_or_default();
-                    let city = parsed.city.unwrap_or_default();
-                    let isp = parsed.org.map(|o| clean_isp_name(&o));
+        // 3 & 4. Race Primary (ipinfo.io) + Secondary (ipwho.is) in parallel (max 650ms total)
+        let (ipinfo_res, ipwhois_res) = std::thread::scope(|s| {
+            let a1 = agent.clone();
+            let a2 = agent.clone();
+            let h1 = s.spawn(move || Self::query_ipinfo_location(&a1, ip));
+            let h2 = s.spawn(move || Self::query_ipwhois_location(&a2, ip));
+            (h1.join().ok().flatten(), h2.join().ok().flatten())
+        });
 
-                    let loc = ServerLocation {
-                        ip: ip.to_string(),
-                        country,
-                        region,
-                        city,
-                        isp,
-                    };
-                    if let Ok(mut cache) = get_cache().lock() {
-                        cache.insert(ip.to_string(), loc.clone());
-                    }
-                    return Some(loc);
-                }
-            }
-        }
-
-        // 4. Secondary Geolocation Provider: ipwho.is
-        let ipwhois_url = format!("https://ipwho.is/{}", ip);
-        if let Ok(resp) = agent.get(&ipwhois_url)
-            .set("User-Agent", "OxideStrap-Roblox-Launcher/0.1")
-            .timeout(Duration::from_millis(1500))
-            .call()
-        {
-            if let Ok(parsed) = resp.into_json::<IpWhoIsResp>() {
-                if parsed.success.unwrap_or(false) {
-                    let country_raw = parsed.country.unwrap_or_default();
-                    let country = canonicalize_country(&country_raw);
-                    let region = parsed.region.unwrap_or_default();
-                    let city = parsed.city.unwrap_or_default();
-                    let isp = parsed.connection.and_then(|c| c.isp.or(c.org)).map(|i| clean_isp_name(&i));
-
-                    let loc = ServerLocation {
-                        ip: ip.to_string(),
-                        country,
-                        region,
-                        city,
-                        isp,
-                    };
-                    if let Ok(mut cache) = get_cache().lock() {
-                        cache.insert(ip.to_string(), loc.clone());
-                    }
-                    return Some(loc);
-                }
-            }
+        if let Some(loc) = ipinfo_res.or(ipwhois_res) {
+            Self::cache_resolved_location(ip, &loc);
+            return Some(loc);
         }
 
         // 5. Fallback Provider: ip-api.com with ANTI-POISON / FALSE-LOCATION GUARD
         let ipapi_url = format!("http://ip-api.com/json/{}?fields=status,country,regionName,city,isp,org,as", ip);
         if let Ok(resp) = agent.get(&ipapi_url)
-            .timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_millis(650))
             .call()
         {
             if let Ok(parsed) = resp.into_json::<IpApiResp>() {
@@ -510,9 +519,7 @@ impl ServerTracker {
                             city,
                             isp,
                         };
-                        if let Ok(mut cache) = get_cache().lock() {
-                            cache.insert(ip.to_string(), loc.clone());
-                        }
+                        Self::cache_resolved_location(ip, &loc);
                         return Some(loc);
                     }
                 }
@@ -528,9 +535,7 @@ impl ServerTracker {
                 city: "San Mateo".to_string(),
                 isp: Some("Roblox".to_string()),
             };
-            if let Ok(mut cache) = get_cache().lock() {
-                cache.insert(ip.to_string(), loc.clone());
-            }
+            Self::cache_resolved_location(ip, &loc);
             return Some(loc);
         }
 
@@ -1274,9 +1279,43 @@ impl ServerTracker {
         None
     }
 
-    /// Handles detection of a newly joined server: resolves geolocation, measures/records ping, and sends OS Toast
+    /// Reads the currently signed-in Roblox account username from a LocalStorage `appStorage.json` file.
+    pub fn detect_username_from_app_storage_file(path: &std::path::Path) -> Option<String> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&content).ok()?;
+        let raw = val.get("Username").and_then(|v| v.as_str())?;
+        let trimmed = raw.trim();
+        if (2..=32).contains(&trimmed.len()) {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Reads the active signed-in Roblox account username from `%LocalAppData%\Roblox\LocalStorage\appStorage.json`.
+    /// Returns `None` inside test harnesses so live host credentials never leak into unit tests.
+    pub fn detect_local_roblox_username() -> Option<String> {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return None;
+        }
+        let app_storage = crate::config::Paths::roblox_dir()
+            .join("LocalStorage")
+            .join("appStorage.json");
+        Self::detect_username_from_app_storage_file(&app_storage)
+    }
+
+    /// Handles detection of a newly joined server: resolves geolocation + ping in parallel and sends OS Toast immediately.
     pub fn on_server_detected(ip: &str, enable_notification: bool, initial_ping: Option<u32>, pid: Option<u32>) {
-        let location = Self::resolve_location(ip).unwrap_or_else(|| ServerLocation {
+        let (location_opt, ping) = std::thread::scope(|s| {
+            let loc_handle = s.spawn(|| Self::resolve_location(ip));
+            let ping_handle = s.spawn(|| initial_ping.or_else(|| Self::measure_ping(ip)));
+            (
+                loc_handle.join().ok().flatten(),
+                ping_handle.join().ok().flatten(),
+            )
+        });
+
+        let location = location_opt.unwrap_or_else(|| ServerLocation {
             ip: ip.to_string(),
             country: "Unknown Location".to_string(),
             region: String::new(),
@@ -1285,12 +1324,7 @@ impl ServerTracker {
         });
         let summary = location.formatted_string();
 
-        let ping = initial_ping.or_else(|| Self::measure_ping(ip));
-
-        // Update persistent transient runtime state so the UI displays active server info & ping
-        ActiveServerState::set_in_game(ip, &summary, ping, pid);
-
-        // Trigger configured server join notification channels (Windows OS Toast and/or Custom Top-Right HUD Overlay)
+        // Trigger configured server join notification channels first for minimal UI latency
         if enable_notification {
             let live_cfg = crate::config::AppConfig::load();
             if live_cfg.enable_server_notification
@@ -1307,6 +1341,9 @@ impl ServerTracker {
                 );
             }
         }
+
+        // Update persistent transient runtime state so the UI displays active server info, username & ping
+        ActiveServerState::set_in_game(ip, &summary, ping, pid);
     }
 }
 
@@ -1638,22 +1675,39 @@ impl ActiveServerState {
     }
 
     pub fn update_session_username(pid: u32, username: &str) {
-        let _lock = ActiveStateFileLock::acquire();
-        let mut state = Self::load_raw_or_default();
-        let now = current_unix_secs();
-        let session = state.sessions.entry(pid).or_insert_with(|| RobloxSession {
-            pid,
-            status: crate::config::ServerStatus::InMenu,
-            updated_at: now,
-            ..Default::default()
-        });
-        session.username = Some(username.to_string());
-        session.updated_at = now;
-        if state.pid == Some(pid) || state.pid.is_none() {
-            state.username = Some(username.to_string());
+        let (sess_place, sess_job, sess_ip) = {
+            let _lock = ActiveStateFileLock::acquire();
+            let mut state = Self::load_raw_or_default();
+            let now = current_unix_secs();
+            let session = state.sessions.entry(pid).or_insert_with(|| RobloxSession {
+                pid,
+                status: crate::config::ServerStatus::InMenu,
+                updated_at: now,
+                ..Default::default()
+            });
+            session.username = Some(username.to_string());
+            session.updated_at = now;
+            if state.pid == Some(pid) || state.pid.is_none() {
+                state.username = Some(username.to_string());
+            }
+            let meta = (
+                session.place_id.or(state.place_id),
+                session.job_id.clone().or_else(|| state.job_id.clone()),
+                session.server_ip.clone().or_else(|| state.ip.clone()),
+            );
+            state.sync_primary();
+            let _ = state.save_unlocked();
+            meta
+        };
+
+        if sess_ip.is_some() || sess_job.is_some() {
+            crate::config::AppState::update_server_history_username(
+                sess_place,
+                sess_job.as_deref(),
+                sess_ip.as_deref(),
+                username,
+            );
         }
-        state.sync_primary();
-        let _ = state.save_unlocked();
     }
 
     pub fn update_session_game_info(pid: u32, job_id: Option<&str>, place_id: Option<u64>) {
@@ -1720,6 +1774,8 @@ impl ActiveServerState {
             session.server_ip = None;
             session.server_location = None;
             session.ping_ms = None;
+            session.job_id = None;
+            session.place_id = None;
             session.status = crate::config::ServerStatus::InMenu;
             session.updated_at = now;
         } else {
@@ -1727,6 +1783,8 @@ impl ActiveServerState {
             state.ip = None;
             state.location = None;
             state.ping_ms = None;
+            state.job_id = None;
+            state.place_id = None;
             state.status = crate::config::ServerStatus::InMenu;
             state.updated_at = now;
             state.sessions.clear();
@@ -1763,13 +1821,12 @@ impl ActiveServerState {
     }
 
     pub fn set_in_game(ip: &str, location: &str, ping_ms: Option<u32>, pid: Option<u32>) {
-        let (recorded_place, recorded_job) = {
+        let (recorded_place, recorded_job, recorded_user) = {
             let _lock = ActiveStateFileLock::acquire();
             let mut state = Self::load_raw_or_default();
             let now = current_unix_secs();
-            let mut sess_place = state.place_id;
-            let mut sess_job = state.job_id.clone();
-            if let Some(p) = pid {
+            let fallback_user = ServerTracker::detect_local_roblox_username();
+            let (sess_place, sess_job, sess_user) = if let Some(p) = pid {
                 let session = state.sessions.entry(p).or_insert_with(|| RobloxSession {
                     pid: p,
                     ..Default::default()
@@ -1777,35 +1834,46 @@ impl ActiveServerState {
                 session.server_ip = Some(ip.to_string());
                 session.server_location = Some(location.to_string());
                 session.ping_ms = ping_ms.or(session.ping_ms);
+                if session.username.is_none() {
+                    session.username = fallback_user.clone().or_else(|| state.username.clone());
+                }
                 session.status = crate::config::ServerStatus::InGame;
                 session.updated_at = now;
-                if session.place_id.is_some() {
-                    sess_place = session.place_id;
-                }
-                if session.job_id.is_some() {
-                    sess_job = session.job_id.clone();
-                }
                 state.pid = Some(p);
+                (
+                    session.place_id.or(state.place_id),
+                    session.job_id.clone().or_else(|| state.job_id.clone()),
+                    session.username.clone(),
+                )
             } else {
                 state.pid = None;
                 state.sessions.clear();
-            }
+                (
+                    state.place_id,
+                    state.job_id.clone(),
+                    state.username.clone().or(fallback_user),
+                )
+            };
             state.ip = Some(ip.to_string());
             state.location = Some(location.to_string());
             state.ping_ms = ping_ms;
+            if state.username.is_none() {
+                state.username = sess_user.clone();
+            }
             state.status = crate::config::ServerStatus::InGame;
             state.updated_at = now;
             state.sync_primary();
             let _ = state.save_unlocked();
-            (sess_place.or(state.place_id), sess_job.or(state.job_id))
+            (sess_place, sess_job, sess_user)
         };
 
-        crate::config::AppState::record_server_history(
+        crate::config::AppState::record_server_history_with_user(
             ip,
             location,
             ping_ms,
             recorded_place,
             recorded_job,
+            recorded_user,
         );
     }
 

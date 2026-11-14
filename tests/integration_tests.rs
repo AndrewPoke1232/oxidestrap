@@ -2886,6 +2886,7 @@ fn test_categorized_format_json_server_history_and_log_target_filter() {
             location: "Los Angeles, US".to_string(),
             ping_ms: Some(32),
             timestamp: 1000,
+            username: None,
         },
         ServerHistoryEntry {
             server_ip: "128.116.45.12".to_string(),
@@ -2895,6 +2896,7 @@ fn test_categorized_format_json_server_history_and_log_target_filter() {
             location: "Chicago, US".to_string(),
             ping_ms: Some(48),
             timestamp: 2000,
+            username: None,
         },
         ServerHistoryEntry {
             server_ip: "128.116.88.90".to_string(),
@@ -2904,6 +2906,7 @@ fn test_categorized_format_json_server_history_and_log_target_filter() {
             location: "Newark, US".to_string(),
             ping_ms: Some(61),
             timestamp: 3000,
+            username: None,
         },
     ];
 

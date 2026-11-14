@@ -111,7 +111,25 @@ pub struct InstalledPlayerVersion {
     pub version_guid: String,
     pub path: PathBuf,
     pub modified_secs: u64,
+    pub installed_secs: u64,
     pub is_latest_cached: bool,
+}
+
+impl InstalledPlayerVersion {
+    /// Returns the local installation timestamp formatted as YYYY-MM-DD HH:MM, or "Unknown" if 0.
+    pub fn formatted_install_date(&self) -> String {
+        let secs = if self.installed_secs > 0 {
+            self.installed_secs
+        } else {
+            self.modified_secs
+        };
+        if secs == 0 {
+            return "Unknown".to_string();
+        }
+        let st = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let dt: chrono::DateTime<chrono::Local> = st.into();
+        dt.format("%Y-%m-%d %H:%M").to_string()
+    }
 }
 
 impl RobloxUpdater {
@@ -349,12 +367,21 @@ impl RobloxUpdater {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let installed_secs = dir
+                .metadata()
+                .and_then(|m| m.created())
+                .or_else(|_| player_exe.metadata().and_then(|m| m.created()))
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(modified_secs);
             let is_latest_cached = state.cached_version_guid.as_deref() == Some(version_guid.as_str());
 
             versions.push(InstalledPlayerVersion {
                 version_guid,
                 path: dir,
                 modified_secs,
+                installed_secs,
                 is_latest_cached,
             });
         }
@@ -2173,5 +2200,41 @@ mod tests {
 
         Paths::set_test_roblox_studio_dir(None);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_installed_player_version_formatted_install_date() {
+        let with_installed = InstalledPlayerVersion {
+            version_guid: "version-abc".to_string(),
+            path: PathBuf::from("version-abc"),
+            modified_secs: 1_700_000_000,
+            installed_secs: 1_700_100_000,
+            is_latest_cached: false,
+        };
+        let fmt_installed = with_installed.formatted_install_date();
+        assert_ne!(fmt_installed, "Unknown");
+        assert_eq!(fmt_installed.len(), 16);
+        assert_eq!(&fmt_installed[4..5], "-");
+        assert_eq!(&fmt_installed[7..8], "-");
+        assert_eq!(&fmt_installed[10..11], " ");
+        assert_eq!(&fmt_installed[13..14], ":");
+
+        let fallback_modified = InstalledPlayerVersion {
+            version_guid: "version-def".to_string(),
+            path: PathBuf::from("version-def"),
+            modified_secs: 1_700_000_000,
+            installed_secs: 0,
+            is_latest_cached: false,
+        };
+        assert_ne!(fallback_modified.formatted_install_date(), "Unknown");
+
+        let unknown = InstalledPlayerVersion {
+            version_guid: "version-zero".to_string(),
+            path: PathBuf::from("version-zero"),
+            modified_secs: 0,
+            installed_secs: 0,
+            is_latest_cached: false,
+        };
+        assert_eq!(unknown.formatted_install_date(), "Unknown");
     }
 }

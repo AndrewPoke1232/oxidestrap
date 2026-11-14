@@ -877,8 +877,68 @@ fn collect_roblox_and_crash_pids() -> (Vec<u32>, Vec<u32>) {
 
 /// Scans running Roblox processes for headless orphans (processes that have NO visible window,
 /// NO active game session, and have been abandoned for >= 120 seconds).
-/// Also cleans up orphan `RobloxCrashHandler.exe` processes only when NO RobloxPlayerBeta is running.
-pub fn clean_orphan_roblox_zombies() -> usize {
+fn query_process_image_path(pid: u32) -> Option<String> {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut name_buf = [0u16; 512];
+        let mut size = name_buf.len() as u32;
+        let path = if QueryFullProcessImageNameW(handle, 0, name_buf.as_mut_ptr(), &mut size) != 0
+            && size > 0
+        {
+            Some(String::from_utf16_lossy(&name_buf[..size as usize]))
+        } else {
+            None
+        };
+        CloseHandle(handle);
+        path
+    }
+}
+
+fn is_studio_crash_handler(pid: u32, studio_running: bool, studio_dirs: &[std::path::PathBuf]) -> bool {
+    if !studio_running {
+        return false;
+    }
+    if let Some(img_path) = query_process_image_path(pid) {
+        let lower = img_path.to_ascii_lowercase();
+        if lower.contains("studio") {
+            return true;
+        }
+        let p = std::path::Path::new(&img_path);
+        if let Some(parent) = p.parent() {
+            if studio_dirs.iter().any(|sd| sd == parent) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn should_terminate_orphan_player_process(
+    elapsed: Duration,
+    min_age: Duration,
+    has_visible_window: bool,
+    has_active_session: bool,
+    has_watcher: bool,
+    enforce_on_exit: bool,
+) -> bool {
+    if has_visible_window || elapsed < min_age {
+        return false;
+    }
+    if enforce_on_exit {
+        // On explicit game/client exit, any headless process without a visible window or live watcher
+        // is an orphaned background holdover even if a stale session entry has not yet flushed.
+        return !has_watcher;
+    }
+    !has_active_session && !has_watcher
+}
+
+fn clean_orphan_roblox_processes_with_age(min_age: Duration, enforce_on_exit: bool) -> usize {
     let (pids, crash_pids) = collect_roblox_and_crash_pids();
     if pids.is_empty() && crash_pids.is_empty() {
         return 0;
@@ -894,18 +954,23 @@ pub fn clean_orphan_roblox_zombies() -> usize {
             .collect();
 
         for pid in &pids {
-            // Never kill a process that is actively tracked in a game session or has a watcher running
-            if active_pids.contains(pid) || is_watcher_running(*pid) {
-                continue;
-            }
+            let has_visible = process_has_visible_window(*pid);
+            let has_active_session = active_pids.contains(pid);
+            let has_watcher = is_watcher_running(*pid);
 
             if let Some(creation_time) = crate::rpc::discord::DiscordRpc::get_process_creation_time(*pid) {
                 if let Ok(elapsed) = std::time::SystemTime::now().duration_since(creation_time) {
-                    // Must be running for at least 120 seconds with NO visible window and NO active session
-                    if elapsed >= Duration::from_secs(120) && !process_has_visible_window(*pid) {
+                    if should_terminate_orphan_player_process(
+                        elapsed,
+                        min_age,
+                        has_visible,
+                        has_active_session,
+                        has_watcher,
+                        enforce_on_exit,
+                    ) {
                         eprintln!(
-                            "[OxideStrap] Cleaned abandoned headless Roblox zombie process (PID {}, running for {:?})",
-                            pid, elapsed
+                            "[OxideStrap] Cleaned abandoned headless Roblox zombie process (PID {}, running for {:?}, enforce_exit={})",
+                            pid, elapsed, enforce_on_exit
                         );
                         if terminate_process_by_pid(*pid, 0) {
                             cleaned += 1;
@@ -917,11 +982,20 @@ pub fn clean_orphan_roblox_zombies() -> usize {
         }
     }
 
-    // Only clean up RobloxCrashHandler.exe if NO RobloxPlayerBeta is running.
-    // RobloxCrashHandler is Google Crashpad and is legitimately required by RobloxPlayerBeta while running.
+    // Only clean up non-Studio RobloxCrashHandler.exe processes once NO RobloxPlayerBeta remains.
+    // RobloxStudioBeta.exe (and its own crash handler) must never be touched.
     let no_roblox_left = pids.len() == killed_roblox;
     if no_roblox_left && !crash_pids.is_empty() {
+        let studio_running = !find_roblox_studio_pids().is_empty();
+        let studio_dirs = if studio_running {
+            crate::launcher::updater::RobloxUpdater::get_all_installed_studio_dirs()
+        } else {
+            Vec::new()
+        };
         for pid in crash_pids {
+            if is_studio_crash_handler(pid, studio_running, &studio_dirs) {
+                continue;
+            }
             if terminate_process_by_pid(pid, 0) {
                 cleaned += 1;
             }
@@ -939,6 +1013,21 @@ pub fn clean_orphan_roblox_zombies() -> usize {
         }
     }
     cleaned
+}
+
+/// Scans for abandoned headless `RobloxPlayerBeta.exe` processes during periodic ticks
+/// (older than 20s with no visible window and no active watcher/session).
+/// Also cleans up orphan non-Studio `RobloxCrashHandler.exe` processes when no RobloxPlayerBeta is running.
+pub fn clean_orphan_roblox_zombies() -> usize {
+    clean_orphan_roblox_processes_with_age(Duration::from_secs(20), false)
+}
+
+/// Immediately enforces cleanup of headless orphan `RobloxPlayerBeta.exe` and non-Studio
+/// `RobloxCrashHandler.exe` processes when a Roblox client session exits.
+/// Visible or minimized active Player windows (multi-instance) and Roblox Studio are never harmed.
+pub fn enforce_clean_orphan_roblox_on_exit() -> usize {
+    invalidate_process_cache();
+    clean_orphan_roblox_processes_with_age(Duration::from_secs(3), true)
 }
 
 /// Terminates all currently active `RobloxCrashHandler.exe` processes.
@@ -1101,8 +1190,67 @@ mod tests {
         set_test_safety_guard(true);
         set_mock_roblox_pids(None);
         let cleaned = clean_orphan_roblox_zombies();
-        println!("Cleaned orphan zombies: {}", cleaned);
+        let enforced = enforce_clean_orphan_roblox_on_exit();
+        println!("Cleaned orphan zombies: {}, enforced: {}", cleaned, enforced);
         set_test_safety_guard(false);
+    }
+
+    #[test]
+    fn test_should_terminate_orphan_player_process_guards_active_and_visible() {
+        // Visible or minimized active window is never terminated
+        assert!(!should_terminate_orphan_player_process(
+            Duration::from_secs(300),
+            Duration::from_secs(3),
+            true,
+            false,
+            false,
+            true,
+        ));
+        // Newly spawned headless process (< min_age) is protected during startup
+        assert!(!should_terminate_orphan_player_process(
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+            false,
+            false,
+            false,
+            true,
+        ));
+        // Live watcher protects process
+        assert!(!should_terminate_orphan_player_process(
+            Duration::from_secs(60),
+            Duration::from_secs(3),
+            false,
+            true,
+            true,
+            true,
+        ));
+        // Periodic sweep skips headless process if session still active
+        assert!(!should_terminate_orphan_player_process(
+            Duration::from_secs(30),
+            Duration::from_secs(20),
+            false,
+            true,
+            false,
+            false,
+        ));
+        // Enforce-on-exit cleans headless orphan without watcher even if session record remained
+        assert!(should_terminate_orphan_player_process(
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+            false,
+            true,
+            false,
+            true,
+        ));
+        // Periodic sweep cleans headless process >= 20s with no session/watcher
+        assert!(should_terminate_orphan_player_process(
+            Duration::from_secs(25),
+            Duration::from_secs(20),
+            false,
+            false,
+            false,
+            false,
+        ));
     }
 
     #[test]

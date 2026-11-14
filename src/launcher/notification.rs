@@ -46,19 +46,25 @@ pub struct OsNotifier;
 
 impl OsNotifier {
     /// Ensures that authentic OxideStrap icon assets (icon.png and icon.ico)
-    /// are persisted in %LocalAppData%\OxideStrap for notification rendering.
+    /// are persisted in %LocalAppData%\OxideStrap once per process for zero-latency notification dispatch.
     pub fn ensure_icons_persisted() {
-        let _ = crate::config::Paths::ensure_directories();
+        static ICONS_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ICONS_INIT.get_or_init(|| {
+            let _ = crate::config::Paths::ensure_directories();
+        });
     }
 
     /// Ensures that the OxideStrap AppUserModelId is registered in the Windows Registry
-    /// so modern Toast Notifications display "OxideStrap" and the authentic Oxide icon in the toast header.
+    /// once per process so modern Toast Notifications display "OxideStrap" without repeated registry I/O.
     pub fn ensure_aumid_registered() {
         #[cfg(windows)]
         {
-            if !crate::installer::registry::RegistryManager::is_aumid_registered() {
-                let _ = crate::installer::registry::RegistryManager::register_aumid();
-            }
+            static AUMID_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            AUMID_INIT.get_or_init(|| {
+                if !crate::installer::registry::RegistryManager::is_aumid_registered() {
+                    let _ = crate::installer::registry::RegistryManager::register_aumid();
+                }
+            });
         }
     }
 
@@ -699,6 +705,7 @@ impl OsNotifier {
 
             let mut cmd = Command::new("powershell.exe");
             cmd.args([
+                "-NoLogo",
                 "-WindowStyle",
                 "Hidden",
                 "-NoProfile",

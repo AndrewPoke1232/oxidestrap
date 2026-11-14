@@ -45,6 +45,7 @@ fn test_ring_buffer_strict_upper_bound_at_10k_pushes() {
             },
             message: format!("Sequential entry #{:05}", i),
             raw: format!("Raw sequential entry #{:05}", i),
+            in_game: true,
         });
 
         // Invariant: at no point may len() exceed 2,000
@@ -85,6 +86,7 @@ fn test_ring_buffer_small_capacities_and_clear() {
             channel: "[Output]".into(),
             message: format!("Val {}", i),
             raw: format!("Val {}", i),
+            in_game: true,
         });
         assert_eq!(single_slot.len(), 1);
     }
@@ -107,6 +109,7 @@ fn test_ring_buffer_small_capacities_and_clear() {
             channel: "[Output]".into(),
             message: format!("Item {}", i),
             raw: format!("Item {}", i),
+            in_game: true,
         });
     }
     assert_eq!(cap_10.len(), 10);
@@ -122,6 +125,7 @@ fn test_ring_buffer_small_capacities_and_clear() {
         channel: "[Output]".into(),
         message: "Item 10".into(),
         raw: "Item 10".into(),
+        in_game: true,
     });
     assert_eq!(cap_10.len(), 10);
     assert_eq!(cap_10.get_entries().first().unwrap().message, "Item 1");
@@ -163,6 +167,7 @@ fn test_high_concurrency_stress_writers_and_readers() {
                     },
                     message: format!("Payload from writer {} seq {}", thread_id, i),
                     raw: format!("raw from writer {} seq {}", thread_id, i),
+                    in_game: true,
                 });
             }
         }));
@@ -577,6 +582,7 @@ fn test_adversarial_filter_metacharacters_and_massive_queries() {
         channel: "[FLog::Special.*+]".into(),
         message: "Crash in regex (group|choice) [a-z]+ with $100 price & 50% discount \\path\\to\\file".into(),
         raw: "raw content".into(),
+        in_game: false,
     });
 
     // Test regex metacharacters literal matching without panic

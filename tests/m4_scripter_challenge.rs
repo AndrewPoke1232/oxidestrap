@@ -57,6 +57,7 @@ fn test_m4_challenge_02_log_ring_buffer_concurrency_and_capacity() {
                     channel: "[Output]".to_string(),
                     message: format!("Thread {} event {}", thread_idx, i),
                     raw: format!("Thread {} event {}", thread_idx, i),
+                    in_game: true,
                 });
             }
         }));

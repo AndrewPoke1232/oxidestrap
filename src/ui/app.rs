@@ -327,6 +327,7 @@ pub struct MainWindow {
     history_probe_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     history_probe_results: std::sync::Arc<std::sync::Mutex<Option<Vec<(String, Option<u32>, Option<String>, bool)>>>>,
     removed_closed_servers_log: Vec<(String, Instant)>,
+    dismissed_closed_server_notices: std::collections::HashSet<String>,
     // FastFlags smooth scroll, visual line highlight & section navigation state
     flags_highlighted_keys: Vec<String>,
     flags_highlight_start: Option<Instant>,
@@ -547,6 +548,7 @@ impl MainWindow {
             history_probe_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             history_probe_results: std::sync::Arc::new(std::sync::Mutex::new(None)),
             removed_closed_servers_log: Vec::new(),
+            dismissed_closed_server_notices: std::collections::HashSet::new(),
             flags_highlighted_keys: Vec::new(),
             flags_highlight_start: None,
             flags_pending_scroll_to_editor: false,
@@ -889,7 +891,50 @@ impl MainWindow {
         self.flags_pending_scroll_to_editor = false;
     }
 
+    fn push_auto_removed_notice_if_new(&mut self) {
+        if let Some((ref notice_desc, notice_ts)) = self.state.last_auto_removed_server_notice {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if now_unix.saturating_sub(notice_ts) < 45 {
+                let msg = format!("Closed server automatically removed: {}", notice_desc);
+                if !self.dismissed_closed_server_notices.contains(&msg)
+                    && !self.removed_closed_servers_log.iter().any(|(m, _)| m == &msg)
+                {
+                    self.removed_closed_servers_log.push((msg, Instant::now()));
+                }
+            }
+        }
+    }
+
+    fn sync_and_autosave_live_editor(&mut self) {
+        let stripped = FastFlagManager::strip_json_comments(&self.flags_editor_text);
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&stripped) {
+            Ok(map) => {
+                self.flags_syntax_error = None;
+                if !self.editing_studio_flags {
+                    FastFlagManager::sync_config_from_flags_map(&map, &mut self.config);
+                }
+                if self.config.autosave_enabled {
+                    if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                        self.flags_disk_path = Some(target_path);
+                        self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                        self.last_saved_config = self.config.clone();
+                        self.refresh_flags_disk_timestamp();
+                    }
+                }
+            }
+            Err(e) => {
+                self.flags_syntax_error = Some(e.to_string());
+            }
+        }
+    }
+
     fn apply_preset_update(&mut self, update: crate::fastflags::manager::PresetUpdate) {
+        if self.editing_studio_flags {
+            return;
+        }
         if let Ok(updated_json) = FastFlagManager::update_preset_in_json(&self.flags_editor_text, &update) {
             self.flags_editor_text = updated_json;
             self.flags_syntax_error = None;
@@ -960,6 +1005,9 @@ impl MainWindow {
     }
 
     pub fn check_external_flags_disk_update(&mut self, ctx: &egui::Context) {
+        if self.editing_studio_flags || self.fps_slider_dragging {
+            return;
+        }
         let Some(path) = self
             .flags_disk_path
             .clone()
@@ -1167,16 +1215,7 @@ impl MainWindow {
                     false,
                     Instant::now(),
                 ));
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&self.flags_editor_text) {
-                    FastFlagManager::sync_config_from_flags_map(&parsed, &mut self.config);
-                    if self.config.autosave_enabled {
-                        if let Ok((_, target_path)) = FastFlagManager::save_from_json(&self.flags_editor_text, &mut self.config, None) {
-                            self.flags_disk_path = Some(target_path);
-                            self.flags_editor_last_clean_text = self.flags_editor_text.clone();
-                            self.last_saved_config = self.config.clone();
-                        }
-                    }
-                }
+                self.sync_and_autosave_live_editor();
             }
             Err(e) => {
                 self.status_msg = Some((format!("Import failed: {}", e), true, Instant::now()));
@@ -1444,19 +1483,7 @@ impl MainWindow {
             }
         }
 
-        if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&self.flags_editor_text) {
-            self.flags_syntax_error = None;
-            FastFlagManager::sync_config_from_flags_map(&map, &mut self.config);
-            if self.config.autosave_enabled {
-                if let Ok((_, target_path)) = FastFlagManager::save_from_json(&self.flags_editor_text, &mut self.config, None) {
-                    self.flags_disk_path = Some(target_path);
-                    self.flags_editor_last_clean_text = self.flags_editor_text.clone();
-                    self.last_saved_config = self.config.clone();
-                }
-            }
-        } else if let Err(e) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&self.flags_editor_text) {
-            self.flags_syntax_error = Some(e.to_string());
-        }
+        self.sync_and_autosave_live_editor();
     }
 
     pub const FPS_SLIDER_MIN: u32 = 0;
@@ -3266,22 +3293,9 @@ impl MainWindow {
 
         if self.last_state_refresh.elapsed() >= refresh_interval {
             self.last_state_refresh = Instant::now();
-            if !self.cached_roblox_running {
-                let _ = crate::launcher::process::clean_orphan_roblox_zombies();
-            }
+            let _ = crate::launcher::process::clean_orphan_roblox_zombies();
             self.state = AppState::load_if_changed(&mut self.state_disk_cache);
-            if let Some((ref notice_desc, notice_ts)) = self.state.last_auto_removed_server_notice {
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                if now_unix.saturating_sub(notice_ts) < 45 {
-                    let msg = format!("Closed server automatically removed: {}", notice_desc);
-                    if !self.removed_closed_servers_log.iter().any(|(m, _)| m == &msg) {
-                        self.removed_closed_servers_log.push((msg, Instant::now()));
-                    }
-                }
-            }
+            self.push_auto_removed_notice_if_new();
             let was_running = self.cached_roblox_running;
             self.cached_roblox_running = crate::launcher::process::is_roblox_running();
             self.cached_studio_running = crate::launcher::process::is_roblox_studio_running();
@@ -3362,40 +3376,34 @@ impl MainWindow {
             }
 
             // Apply completed background server history ping & closed-server probe results
-            if let Ok(mut guard) = self.history_probe_results.lock() {
-                if let Some(results) = guard.take() {
-                    let removed = AppState::apply_server_history_probe_results(&results);
-                    self.state_disk_cache = None;
-                    self.state = AppState::load_if_changed(&mut self.state_disk_cache);
-            if let Some((ref notice_desc, notice_ts)) = self.state.last_auto_removed_server_notice {
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                if now_unix.saturating_sub(notice_ts) < 45 {
-                    let msg = format!("Closed server automatically removed: {}", notice_desc);
-                    if !self.removed_closed_servers_log.iter().any(|(m, _)| m == &msg) {
-                        self.removed_closed_servers_log.push((msg, Instant::now()));
-                    }
-                }
-            }
-                    if !removed.is_empty() {
-                        let now = Instant::now();
-                        for desc in &removed {
-                            self.removed_closed_servers_log.push((
-                                format!("Closed server automatically removed: {}", desc),
-                                now,
-                            ));
+            let completed_probe = self
+                .history_probe_results
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(results) = completed_probe {
+                let removed = AppState::apply_server_history_probe_results(&results);
+                self.state_disk_cache = None;
+                self.state = AppState::load_if_changed(&mut self.state_disk_cache);
+                self.push_auto_removed_notice_if_new();
+                if !removed.is_empty() {
+                    let now = Instant::now();
+                    for desc in &removed {
+                        let msg = format!("Closed server automatically removed: {}", desc);
+                        if !self.dismissed_closed_server_notices.contains(&msg)
+                            && !self.removed_closed_servers_log.iter().any(|(m, _)| m == &msg)
+                        {
+                            self.removed_closed_servers_log.push((msg, now));
                         }
-                        self.status_msg = Some((
-                            format!(
-                                "Auto-removed {} closed game server(s) from history.",
-                                removed.len()
-                            ),
-                            false,
-                            now,
-                        ));
                     }
+                    self.status_msg = Some((
+                        format!(
+                            "Auto-removed {} closed game server(s) from history.",
+                            removed.len()
+                        ),
+                        false,
+                        now,
+                    ));
                 }
             }
 
@@ -4278,7 +4286,11 @@ impl MainWindow {
                         });
                     });
                 if clear_notices {
-                    self.removed_closed_servers_log.clear();
+                    for (msg, _) in self.removed_closed_servers_log.drain(..) {
+                        self.dismissed_closed_server_notices.insert(msg);
+                    }
+                    self.state.dismiss_auto_removed_server_notice();
+                    self.state_disk_cache = None;
                 }
             }
 
@@ -4388,6 +4400,15 @@ impl MainWindow {
 
                                         ui.label("|");
                                         ui.weak(age_str);
+                                        if let Some(ref user) = entry.username {
+                                            ui.label("|");
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(165, 220, 255),
+                                                egui::RichText::new(format!("User: {}", user))
+                                                    .size(11.0)
+                                                    .strong(),
+                                            );
+                                        }
                                     });
 
                                     ui.add_space(3.0);
@@ -4725,25 +4746,27 @@ impl MainWindow {
                             .size(11.5)
                             .color(egui::Color32::from_rgb(175, 190, 215)),
                     );
-                    if ui.small_button("[1. FPS & Refresh]").clicked() {
-                        self.flags_collapse_visual_presets = false;
-                        self.flags_pending_section_scroll = Some(1);
-                    }
-                    if ui.small_button("[2. Rendering & Lighting]").clicked() {
-                        self.flags_collapse_visual_presets = false;
-                        self.flags_pending_section_scroll = Some(2);
-                    }
-                    if ui.small_button("[3. Graphics & Textures]").clicked() {
-                        self.flags_collapse_visual_presets = false;
-                        self.flags_pending_section_scroll = Some(3);
-                    }
-                    if ui.small_button("[4. Network & Hit-Reg]").clicked() {
-                        self.flags_collapse_visual_presets = false;
-                        self.flags_pending_section_scroll = Some(4);
-                    }
-                    if ui.small_button("[5. UI & Avatar]").clicked() {
-                        self.flags_collapse_visual_presets = false;
-                        self.flags_pending_section_scroll = Some(5);
+                    if !self.editing_studio_flags {
+                        if ui.small_button("[1. FPS & Refresh]").clicked() {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(1);
+                        }
+                        if ui.small_button("[2. Rendering & Lighting]").clicked() {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(2);
+                        }
+                        if ui.small_button("[3. Graphics & Textures]").clicked() {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(3);
+                        }
+                        if ui.small_button("[4. Network & Hit-Reg]").clicked() {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(4);
+                        }
+                        if ui.small_button("[5. UI & Avatar]").clicked() {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(5);
+                        }
                     }
                     if ui
                         .button(
@@ -4757,16 +4780,18 @@ impl MainWindow {
                         self.flags_pending_section_scroll = Some(6);
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let collapse_label = if self.flags_collapse_visual_presets {
-                            "[+] Expand Visual Preset Cards"
-                        } else {
-                            "[-] Collapse Visual Preset Cards"
-                        };
-                        if ui.small_button(collapse_label).clicked() {
-                            self.flags_collapse_visual_presets = !self.flags_collapse_visual_presets;
-                        }
-                    });
+                    if !self.editing_studio_flags {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let collapse_label = if self.flags_collapse_visual_presets {
+                                "[+] Expand Visual Preset Cards"
+                            } else {
+                                "[-] Collapse Visual Preset Cards"
+                            };
+                            if ui.small_button(collapse_label).clicked() {
+                                self.flags_collapse_visual_presets = !self.flags_collapse_visual_presets;
+                            }
+                        });
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -4830,6 +4855,14 @@ impl MainWindow {
                         self.insert_flag_preset("FFlagTaskSchedulerLimitTargetFpsTo2402", serde_json::json!("False"));
                         self.insert_flag_preset("FFlagDebugGraphicsDisableDirect3D11", serde_json::json!("False"));
                     }
+                    if ui.button("Studio 240 FPS").clicked() {
+                        self.insert_flag_preset("DFIntTaskSchedulerTargetFps", serde_json::json!(240));
+                        self.insert_flag_preset("FFlagTaskSchedulerLimitTargetFpsTo2402", serde_json::json!("False"));
+                    }
+                    if ui.button("Studio 165 FPS").clicked() {
+                        self.insert_flag_preset("DFIntTaskSchedulerTargetFps", serde_json::json!(165));
+                        self.insert_flag_preset("FFlagTaskSchedulerLimitTargetFpsTo2402", serde_json::json!("False"));
+                    }
                     if ui.button("Studio 144 FPS").clicked() {
                         self.insert_flag_preset("DFIntTaskSchedulerTargetFps", serde_json::json!(144));
                         self.insert_flag_preset("FFlagTaskSchedulerLimitTargetFpsTo2402", serde_json::json!("False"));
@@ -4860,12 +4893,14 @@ impl MainWindow {
                         self.status_msg = Some(("Cleared custom Roblox Studio FastFlag overrides.".to_string(), false, Instant::now()));
                     }
                 });
+                ui.add_space(4.0);
+                ui.weak("Roblox Player preset cards [Section 1..5] are hidden while editing Studio so Studio flags never modify Roblox Player flags.");
             });
             ui.add_space(10.0);
         }
 
         let mut fps_slider_drag_stopped = false;
-        if !self.flags_collapse_visual_presets {
+        if !self.editing_studio_flags && !self.flags_collapse_visual_presets {
         let sec1_resp = ui.group(|ui| {
             ui.label(
                 egui::RichText::new("[Section 1] Framerate Limiter & Display Refresh Rate (FPS)")
@@ -4911,15 +4946,15 @@ impl MainWindow {
             }
 
             ui.add_space(8.0);
-            let mut fps_val = self.config.target_fps;
+            let target_fps_ref = &mut self.config.target_fps;
             let slider_resp = ui.add(
                 egui::Slider::from_get_set(
                     (Self::FPS_SLIDER_MIN as f64)..=Self::FPS_SLIDER_UNCAPPED_POS,
-                    move |new_pos| {
+                    |new_pos| {
                         if let Some(pos) = new_pos {
-                            fps_val = Self::slider_pos_to_fps(pos);
+                            *target_fps_ref = Self::slider_pos_to_fps(pos);
                         }
-                        Self::fps_to_slider_pos(fps_val)
+                        Self::fps_to_slider_pos(*target_fps_ref)
                     },
                 )
                 .step_by(1.0)
@@ -4933,16 +4968,13 @@ impl MainWindow {
                 .custom_parser(Self::parse_fps_slider_text)
                 .text("Target FPS (0-500, rightmost = Uncapped)"),
             );
-            if fps_val == 0 {
+            if self.config.target_fps == 0 {
                 ui.colored_label(
                     egui::Color32::from_rgb(245, 180, 60),
                     "Warning: 0 FPS hangs Roblox startup solid white (LuaApp freeze). Native XML cap is clamped to 1 FPS on launch.",
                 );
             }
             let changed_during_drag = slider_resp.changed();
-            if changed_during_drag {
-                self.config.target_fps = fps_val;
-            }
             let is_dragging = slider_resp.dragged();
             if self.fps_slider_dragging && !is_dragging {
                 fps_slider_drag_stopped = true;
@@ -5491,17 +5523,30 @@ impl MainWindow {
                 .on_hover_text("Scans for conflicting graphics flags, deprecated crash-inducing keys, and corrupt FPS targets, automatically resolving them while preserving custom FPS caps")
                 .clicked()
             {
-                let report = crate::launcher::crash_doctor::CrashDoctor::auto_repair(&mut self.config, &mut self.flags_editor_text);
+                let (report, preserved_fps) = if self.editing_studio_flags {
+                    let mut studio_cfg = self.config.clone();
+                    let r = crate::launcher::crash_doctor::CrashDoctor::auto_repair(&mut studio_cfg, &mut self.flags_editor_text);
+                    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                        &FastFlagManager::strip_json_comments(&self.flags_editor_text),
+                    ) {
+                        FastFlagManager::sanitize_studio_flags_map(&mut parsed);
+                        self.flags_editor_text = FastFlagManager::format_flags_map_categorized(&parsed);
+                    }
+                    (r, studio_cfg.target_fps)
+                } else {
+                    let r = crate::launcher::crash_doctor::CrashDoctor::auto_repair(&mut self.config, &mut self.flags_editor_text);
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                    (r, self.config.target_fps)
+                };
                 if let Ok((_, target_path)) = self.save_active_editor_flags() {
                     self.flags_disk_path = Some(target_path);
                 }
-                let _ = self.config.save();
                 self.flags_editor_last_clean_text = self.flags_editor_text.clone();
-                self.last_saved_config = self.config.clone();
                 self.flags_syntax_error = None;
                 self.refresh_flags_disk_timestamp();
                 self.status_msg = Some((
-                    format!("Crash Doctor: {} issue(s) repaired. Preserved FPS: {}", report.repaired_issues, self.config.target_fps),
+                    format!("Crash Doctor: {} issue(s) repaired. Preserved FPS: {}", report.repaired_issues, preserved_fps),
                     false,
                     Instant::now(),
                 ));
@@ -6093,21 +6138,7 @@ impl MainWindow {
             }
 
             if changed {
-                // Update validation & UI presets
-                let stripped_changed = FastFlagManager::strip_json_comments(&self.flags_editor_text);
-                if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&stripped_changed) {
-                    self.flags_syntax_error = None;
-                    FastFlagManager::sync_config_from_flags_map(&map, &mut self.config);
-                    if self.config.autosave_enabled {
-                        if let Ok((_, target_path)) = FastFlagManager::save_from_json(&self.flags_editor_text, &mut self.config, None) {
-                            self.flags_disk_path = Some(target_path);
-                            self.flags_editor_last_clean_text = self.flags_editor_text.clone();
-                            self.last_saved_config = self.config.clone();
-                        }
-                    }
-                } else if let Err(e) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&stripped_changed) {
-                    self.flags_syntax_error = Some(e.to_string());
-                }
+                self.sync_and_autosave_live_editor();
             }
         }
 
@@ -6678,28 +6709,7 @@ impl MainWindow {
         // Real-time live validation & auto-save on modification
         if editor_response.changed() {
             self.autocomplete_click_suppressed = false;
-            let stripped = FastFlagManager::strip_json_comments(&self.flags_editor_text);
-            match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&stripped) {
-                Ok(map) => {
-                    self.flags_syntax_error = None;
-                    if !self.editing_studio_flags {
-                        // Live two-way sync: update UI presets immediately as valid JSON is typed for Player!
-                        FastFlagManager::sync_config_from_flags_map(&map, &mut self.config);
-                    }
-
-                    if self.config.autosave_enabled {
-                        if let Ok((_, target_path)) = self.save_active_editor_flags() {
-                            self.flags_disk_path = Some(target_path.clone());
-                            self.flags_disk_last_modified = std::fs::metadata(&target_path).and_then(|m| m.modified()).ok();
-                            self.flags_editor_last_clean_text = self.flags_editor_text.clone();
-                            self.last_saved_config = self.config.clone();
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.flags_syntax_error = Some(e.to_string());
-                }
-            }
+            self.sync_and_autosave_live_editor();
         }
     }
 
@@ -6953,7 +6963,11 @@ impl MainWindow {
             }
 
             let is_luau = self.dev_console_channel_filter.as_deref() == Some("[Output]");
-            if ui.selectable_label(is_luau, "Luau [Output]").clicked() {
+            if ui
+                .selectable_label(is_luau, "Luau [Output]")
+                .on_hover_text("In-game Luau script console output only (not captured when out of game)")
+                .clicked()
+            {
                 if is_luau {
                     self.dev_console_channel_filter = None;
                 } else {
@@ -6962,18 +6976,36 @@ impl MainWindow {
                 }
             }
 
-            let is_info = self.dev_console_level_filter == Some(crate::launcher::log_watcher::LogLevel::Info);
-            if ui.selectable_label(is_info, "Info").clicked() {
+            let is_info = self.dev_console_level_filter == Some(crate::launcher::log_watcher::LogLevel::Info)
+                && self.dev_console_channel_filter.is_none();
+            if ui
+                .selectable_label(is_info, "Info")
+                .on_hover_text("Engine & software info logs (excludes in-game Luau [Output])")
+                .clicked()
+            {
+                self.dev_console_channel_filter = None;
                 self.dev_console_level_filter = if is_info { None } else { Some(crate::launcher::log_watcher::LogLevel::Info) };
             }
 
-            let is_warn = self.dev_console_level_filter == Some(crate::launcher::log_watcher::LogLevel::Warning);
-            if ui.selectable_label(is_warn, "Warnings").clicked() {
+            let is_warn = self.dev_console_level_filter == Some(crate::launcher::log_watcher::LogLevel::Warning)
+                && self.dev_console_channel_filter.is_none();
+            if ui
+                .selectable_label(is_warn, "Warnings")
+                .on_hover_text("Engine & software warning logs (excludes in-game Luau [Output])")
+                .clicked()
+            {
+                self.dev_console_channel_filter = None;
                 self.dev_console_level_filter = if is_warn { None } else { Some(crate::launcher::log_watcher::LogLevel::Warning) };
             }
 
-            let is_err = self.dev_console_level_filter == Some(crate::launcher::log_watcher::LogLevel::Error);
-            if ui.selectable_label(is_err, "Errors").clicked() {
+            let is_err = self.dev_console_level_filter == Some(crate::launcher::log_watcher::LogLevel::Error)
+                && self.dev_console_channel_filter.is_none();
+            if ui
+                .selectable_label(is_err, "Errors")
+                .on_hover_text("Engine & software error logs (excludes in-game Luau [Output])")
+                .clicked()
+            {
+                self.dev_console_channel_filter = None;
                 self.dev_console_level_filter = if is_err { None } else { Some(crate::launcher::log_watcher::LogLevel::Error) };
             }
 
@@ -7010,10 +7042,14 @@ impl MainWindow {
                 || self.dev_console_cached_level != self.dev_console_level_filter
                 || self.dev_console_cached_channel != self.dev_console_channel_filter
             {
-                self.dev_console_cached_entries = self.log_mirror.filter_entries(
+                let exclude_luau = self.dev_console_level_filter.is_some()
+                    && self.dev_console_channel_filter.is_none();
+                self.dev_console_cached_entries = self.log_mirror.filter_entries_with_options(
                     &self.dev_console_search,
                     self.dev_console_level_filter,
                     self.dev_console_channel_filter.as_deref(),
+                    exclude_luau,
+                    true,
                 );
                 self.dev_console_cached_gen = current_gen;
                 self.dev_console_cached_search = self.dev_console_search.clone();
@@ -7335,6 +7371,11 @@ impl MainWindow {
                     egui::RichText::new(sound_status_label).strong().size(12.5),
                 );
             });
+            ui.add_space(4.0);
+            ui.colored_label(
+                egui::Color32::from_rgb(200, 205, 220),
+                "Note: If you select Classic 'OOF', Minecraft, or a custom sound, it may not work in some experiences (for example, The Strongest Battlegrounds) where the game replaces default Roblox sounds with its own game-specific audio.",
+            );
         });
 
         // Detect sound theme change and apply immediately to installed client
@@ -7981,6 +8022,10 @@ impl MainWindow {
                         }
 
                         ui.monospace(egui::RichText::new(&ver.version_guid).strong());
+                        ui.colored_label(
+                            egui::Color32::from_rgb(155, 200, 240),
+                            format!("[Installed: {}]", ver.formatted_install_date()),
+                        );
                         if ver.is_latest_cached {
                             ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "[Latest Cached]");
                         }

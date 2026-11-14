@@ -472,7 +472,8 @@ impl FastFlagManager {
 
     /// Updates specific preset keys within an existing JSON text while preserving all custom flags and formatting
     pub fn update_preset_in_json(raw_json: &str, update: &PresetUpdate) -> Result<String, String> {
-        let mut map: serde_json::Map<String, Value> = serde_json::from_str(raw_json)
+        let cleaned = Self::strip_json_comments(raw_json);
+        let mut map: serde_json::Map<String, Value> = serde_json::from_str(&cleaned)
             .map_err(|e| format!("Invalid JSON: {}", e))?;
 
         match update {
@@ -1028,26 +1029,30 @@ impl FastFlagManager {
         Ok((parsed.len(), target_path))
     }
 
-    /// Generates the default / configured FastFlags map specifically for Roblox Studio
+    /// Generates the default / configured FastFlags map specifically for Roblox Studio.
+    /// Once `config.studio_custom_flags` is populated, Studio runs purely from its own isolated flags
+    /// so Player FPS/flag edits never bleed into Studio (and vice versa).
     pub fn generate_studio_flags(config: &AppConfig) -> HashMap<String, Value> {
         let mut flags = HashMap::new();
-        let fps = if config.target_fps >= 2147483647 {
-            crate::config::UNLIMITED_FPS
+        if config.studio_custom_flags.is_empty() {
+            let fps = if config.target_fps >= 2147483647 {
+                crate::config::UNLIMITED_FPS
+            } else {
+                config.target_fps
+            };
+            flags.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(fps));
+            flags.insert("FFlagTaskSchedulerLimitTargetFpsTo240".to_string(), json!("False"));
+            flags.insert("FFlagTaskSchedulerLimitTargetFpsTo2402".to_string(), json!("False"));
+            flags.insert("FFlagEnableRefreshRateGuard".to_string(), json!("False"));
         } else {
-            config.target_fps
-        };
-        flags.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(fps));
-        flags.insert("FFlagTaskSchedulerLimitTargetFpsTo240".to_string(), json!("False"));
-        flags.insert("FFlagTaskSchedulerLimitTargetFpsTo2402".to_string(), json!("False"));
-        flags.insert("FFlagEnableRefreshRateGuard".to_string(), json!("False"));
-
-        for (k, v) in &config.studio_custom_flags {
-            if k == "FFlagDebugGraphicsDisableDirect3D11"
-                || k == "FFlagHandleAltEnterFullscreenManually"
-            {
-                continue;
+            for (k, v) in &config.studio_custom_flags {
+                if k == "FFlagDebugGraphicsDisableDirect3D11"
+                    || k == "FFlagHandleAltEnterFullscreenManually"
+                {
+                    continue;
+                }
+                flags.insert(k.clone(), v.clone());
             }
-            flags.insert(k.clone(), v.clone());
         }
         flags
     }
@@ -1831,15 +1836,20 @@ impl FastFlagManager {
         let existing_target = fs::read_to_string(&target_file).ok();
         let mut flags: serde_json::Map<String, Value> = if has_dedicated_studio_profile {
             let mut m = serde_json::Map::new();
+            let mut loaded_from_disk_profile = false;
             if is_live_studio && studio_profile_file.exists() {
                 if let Ok(content) = fs::read_to_string(&studio_profile_file) {
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Map<String, Value>>(&content) {
+                    let cleaned = Self::strip_json_comments(&content);
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Map<String, Value>>(&cleaned) {
                         m = parsed;
+                        loaded_from_disk_profile = true;
                     }
                 }
             }
-            for (k, v) in Self::generate_studio_flags(config) {
-                m.insert(k, v);
+            if !loaded_from_disk_profile || !config.studio_custom_flags.is_empty() {
+                for (k, v) in Self::generate_studio_flags(config) {
+                    m.insert(k, v);
+                }
             }
             m
         } else {
@@ -2741,6 +2751,31 @@ mod tests {
         assert!(!boost_xml.contains("<int name=\"FramerateCap\">0</int>"));
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_studio_flags_isolation_and_commented_preset_update() {
+        let mut config = AppConfig::default();
+        config.target_fps = 120;
+        config.studio_custom_flags.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(9999));
+        config.studio_custom_flags.insert("FFlagStudioOnly".to_string(), json!("True"));
+
+        let studio_flags = FastFlagManager::generate_studio_flags(&config);
+        assert_eq!(studio_flags.get("DFIntTaskSchedulerTargetFps"), Some(&json!(9999)));
+        assert_eq!(studio_flags.get("FFlagStudioOnly"), Some(&json!("True")));
+        // Removing DFIntTaskSchedulerTargetFps from studio_custom_flags must not re-inject Player's 120 FPS
+        config.studio_custom_flags.remove("DFIntTaskSchedulerTargetFps");
+        let studio_flags_no_fps = FastFlagManager::generate_studio_flags(&config);
+        assert!(!studio_flags_no_fps.contains_key("DFIntTaskSchedulerTargetFps"));
+
+        // update_preset_in_json handles comments cleanly when dragging sliders
+        let commented = "{\n  // Target FPS\n  \"DFIntTaskSchedulerTargetFps\": 9999\n}";
+        let updated = FastFlagManager::update_preset_in_json(
+            commented,
+            &PresetUpdate::Fps(240),
+        )
+        .expect("Commented JSON must accept FPS update");
+        assert!(updated.contains("\"DFIntTaskSchedulerTargetFps\": 240"));
     }
 }
 

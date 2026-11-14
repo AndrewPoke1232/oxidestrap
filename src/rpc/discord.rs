@@ -305,18 +305,19 @@ impl DiscordRpc {
             let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
             let mut configured_vulkan = config.rendering_api == crate::config::RenderingApi::Vulkan;
             let mut swapchain_tracker = SwapchainRecoveryTracker::default();
-            let mut detected_username: Option<String> = None;
+            let mut log_username_detected = false;
+            if let (Some(pid), Some(fallback_user)) = (
+                child_pid,
+                crate::launcher::server_tracker::ServerTracker::detect_local_roblox_username(),
+            ) {
+                crate::launcher::server_tracker::ActiveServerState::update_session_username(pid, &fallback_user);
+            }
 
             while running.load(Ordering::Relaxed) {
                 if let Some(pid) = child_pid {
                     if !Self::is_process_running(pid) {
-                        // Roblox process has actually closed/exited.
-                        // Clean up any headless TrayMode zombie left behind by Roblox 0.743
-                        for r_pid in crate::launcher::process::find_roblox_pids() {
-                            if !crate::launcher::process::process_has_visible_window(r_pid) {
-                                let _ = crate::launcher::process::terminate_process_by_pid(r_pid, 0);
-                            }
-                        }
+                        // Roblox process has actually closed/exited: enforce orphan headless Player & CrashHandler cleanup.
+                        let _ = crate::launcher::process::enforce_clean_orphan_roblox_on_exit();
                         if config.disable_crash_handler {
                             let _ = crate::launcher::process::kill_crash_handler_processes();
                         }
@@ -339,9 +340,9 @@ impl DiscordRpc {
                     let mut has_failed_join_in_batch = false;
 
                     for line in &lines {
-                        if detected_username.is_none() {
+                        if !log_username_detected {
                             if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
-                                detected_username = Some(user.clone());
+                                log_username_detected = true;
                                 if let Some(pid) = child_pid {
                                     crate::launcher::server_tracker::ActiveServerState::update_session_username(pid, &user);
                                 }
@@ -362,13 +363,18 @@ impl DiscordRpc {
                         if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
                             latest_ping_in_batch = Some(ping);
                         }
-                        if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
-                            current_batch_ip = Some(server_ip);
-                        }
                         if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                            current_batch_ip = None;
+                            has_leave_in_batch = false;
                             has_join_in_batch = true;
                         }
+                        if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
+                            current_batch_ip = Some(server_ip);
+                            has_leave_in_batch = false;
+                        }
                         if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
+                            current_batch_ip = None;
+                            has_join_in_batch = false;
                             has_leave_in_batch = true;
                         }
                         swapchain_tracker.observe_log_line(line);
@@ -422,6 +428,7 @@ impl DiscordRpc {
                         Some(crate::config::ServerStatus::InMenu) => {
                             last_notified_server_ip = None;
                             last_detected_place_id = None;
+                            last_join_job_id = None;
                             crate::launcher::server_tracker::ActiveServerState::set_in_menu(child_pid);
                             if let Some(ref mut p) = pipe {
                                 Self::send_initial_activity(p, child_pid.unwrap_or(0), start_time);
@@ -478,7 +485,7 @@ impl DiscordRpc {
                     swapchain_tracker.tick_for_pid(pid, configured_vulkan);
                 }
 
-                for _ in 0..6 {
+                for _ in 0..2 {
                     if let Some(pid) = child_pid {
                         if !Self::is_process_running(pid) {
                             break;
@@ -486,7 +493,7 @@ impl DiscordRpc {
                     } else if !crate::launcher::process::is_roblox_running() {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(250));
+                    thread::sleep(Duration::from_millis(75));
                 }
             }
 
@@ -575,7 +582,10 @@ impl DiscordRpc {
         let mut last_ping_poll = Instant::now();
         let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, Some(child_pid));
         let mut swapchain_tracker = SwapchainRecoveryTracker::default();
-        let mut detected_username: Option<String> = None;
+        let mut log_username_detected = false;
+        if let Some(fallback_user) = crate::launcher::server_tracker::ServerTracker::detect_local_roblox_username() {
+            crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &fallback_user);
+        }
         let existing_pid_server_ip = crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
             .into_iter()
             .find(|s| s.pid == child_pid)
@@ -592,9 +602,9 @@ impl DiscordRpc {
 
             for line in &lines {
                 swapchain_tracker.observe_log_line(line);
-                if detected_username.is_none() {
+                if !log_username_detected {
                     if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
-                        detected_username = Some(user.clone());
+                        log_username_detected = true;
                         crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &user);
                     }
                 }
@@ -611,6 +621,7 @@ impl DiscordRpc {
                 }
                 if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
                     latest_ip = None;
+                    last_join_job_id = None;
                     has_leave_event = false;
                     has_join_attempt = true;
                 }
@@ -620,6 +631,7 @@ impl DiscordRpc {
                 }
                 if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
                     latest_ip = None;
+                    last_join_job_id = None;
                     has_join_attempt = false;
                     has_leave_event = true;
                 }
@@ -728,12 +740,8 @@ impl DiscordRpc {
         };
 
         let cleanup_zombies_on_exit = || {
-            // Clean up any headless TrayMode zombie left behind by Roblox 0.743
-            for r_pid in crate::launcher::process::find_roblox_pids() {
-                if !crate::launcher::process::process_has_visible_window(r_pid) {
-                    let _ = crate::launcher::process::terminate_process_by_pid(r_pid, 0);
-                }
-            }
+            // Enforce cleanup of headless TrayMode orphans & non-Studio crash handlers when Roblox closes.
+            let _ = crate::launcher::process::enforce_clean_orphan_roblox_on_exit();
             if config.disable_crash_handler {
                 let _ = crate::launcher::process::kill_crash_handler_processes();
             }
@@ -808,9 +816,9 @@ impl DiscordRpc {
                 let mut has_failed_join_in_batch = false;
 
                 for line in &lines {
-                    if detected_username.is_none() {
+                    if !log_username_detected {
                         if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
-                            detected_username = Some(user.clone());
+                            log_username_detected = true;
                             crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &user);
                         }
                     }
@@ -827,6 +835,7 @@ impl DiscordRpc {
                     }
                     if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
                         current_batch_ip = None;
+                        last_join_job_id = None;
                         has_leave_in_batch = false;
                         has_join_in_batch = true;
                     }
@@ -836,6 +845,7 @@ impl DiscordRpc {
                     }
                     if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
                         current_batch_ip = None;
+                        last_join_job_id = None;
                         has_join_in_batch = false;
                         has_leave_in_batch = true;
                     }
@@ -890,6 +900,7 @@ impl DiscordRpc {
                         // Player left game back to Roblox menu
                         last_notified_server_ip = None;
                         last_detected_place_id = None;
+                        last_join_job_id = None;
                         crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(child_pid));
                         if let Some(ref mut p) = pipe {
                             Self::send_initial_activity(p, child_pid, start_time);
@@ -952,7 +963,7 @@ impl DiscordRpc {
             {
                 if !proc_wait_handle.is_null() {
                     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-                    if unsafe { WaitForSingleObject(proc_wait_handle, 1000) == 0 } {
+                    if unsafe { WaitForSingleObject(proc_wait_handle, 150) == 0 } {
                         handoff_pid = find_handoff_pid(
                             child_pid,
                             monitor_start.elapsed(),
@@ -975,7 +986,7 @@ impl DiscordRpc {
                         }
                         break;
                     }
-                    thread::sleep(Duration::from_millis(1000));
+                    thread::sleep(Duration::from_millis(150));
                 }
             }
             #[cfg(not(windows))]
@@ -991,7 +1002,7 @@ impl DiscordRpc {
                     }
                     break;
                 }
-                thread::sleep(Duration::from_millis(1000));
+                thread::sleep(Duration::from_millis(150));
             }
         }
 
