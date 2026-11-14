@@ -71,6 +71,16 @@ fn find_pids_by_exe_k32_fallback(target_exe: &str) -> Vec<u32> {
     pids
 }
 
+fn eq_utf16_ascii_case(wide: &[u16], ascii_target: &str) -> bool {
+    let tb = ascii_target.as_bytes();
+    if wide.len() != tb.len() {
+        return false;
+    }
+    wide.iter()
+        .zip(tb.iter())
+        .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+}
+
 /// Queries running processes for all instances matching the given executable filename (case-insensitive).
 /// Dual-pipeline resilient: attempts `CreateToolhelp32Snapshot` first, then seamlessly falls back
 /// to `K32EnumProcesses` if restricted tokens or security policies deny snapshot creation.
@@ -89,8 +99,7 @@ pub fn find_pids_by_exe(target_exe: &str) -> Vec<u32> {
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
-                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                    if name.eq_ignore_ascii_case(target_exe) {
+                    if eq_utf16_ascii_case(&entry.szExeFile[..len], target_exe) {
                         pids.push(entry.th32ProcessID);
                     }
 

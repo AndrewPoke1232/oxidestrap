@@ -221,10 +221,12 @@ pub struct MainWindow {
     config: AppConfig,
     last_saved_config: AppConfig,
     state: AppState,
+    state_disk_cache: Option<(SystemTime, u64, AppState)>,
     current_tab: ActiveTab,
     installed_version: Option<String>,
     installed_studio_version: Option<String>,
     is_registered: bool,
+    is_studio_registered: bool,
     status_msg: Option<(String, bool, Instant)>, // (message, is_error, timestamp)
     is_maximized: bool,
     // FastFlags live code editor state
@@ -311,6 +313,11 @@ pub struct MainWindow {
     dev_console_level_filter: Option<crate::launcher::log_watcher::LogLevel>,
     dev_console_channel_filter: Option<String>,
     dev_console_auto_scroll: bool,
+    dev_console_cached_gen: u64,
+    dev_console_cached_search: String,
+    dev_console_cached_level: Option<crate::launcher::log_watcher::LogLevel>,
+    dev_console_cached_channel: Option<String>,
+    dev_console_cached_entries: Vec<crate::launcher::log_watcher::LogEntry>,
     // Recent Game Servers selection, live ping probe & closed-server auto-removal state
     selected_server_history: std::collections::HashSet<String>,
     last_history_ping_poll: Instant,
@@ -323,6 +330,11 @@ pub struct MainWindow {
     flags_pending_scroll_to_editor: bool,
     flags_pending_section_scroll: Option<u8>,
     flags_collapse_visual_presets: bool,
+    flags_cached_hash: u64,
+    flags_cached_len: usize,
+    flags_cached_section_counts: Vec<(crate::fastflags::manager::FlagSection, usize, String)>,
+    flags_cached_line_meta: Vec<(usize, usize, Option<String>, bool)>,
+    flags_cached_section_banners: Vec<(usize, crate::fastflags::manager::FlagSection, bool)>,
 }
 
 impl MainWindow {
@@ -345,6 +357,13 @@ impl MainWindow {
 
         let state = AppState::load();
         let is_registered = Installer::is_installed();
+        let mut is_studio_registered = Installer::is_studio_registered();
+        if !crate::launcher::gpu_driver::is_test_harness_active() && is_registered && !is_studio_registered {
+            let target_exe = Installer::get_target_exe_path();
+            if crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe).is_ok() {
+                is_studio_registered = Installer::is_studio_registered();
+            }
+        }
         let installed_version = RobloxUpdater::get_installed_version_fast().map(|(v, _)| v);
         let installed_studio_version = RobloxUpdater::find_local_studio().map(|s| s.version_name);
         let cached_desktop_shortcut_exists = Installer::has_desktop_shortcut();
@@ -367,19 +386,30 @@ impl MainWindow {
         let flags_disk_last_modified = flags_disk_path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
         let last_saved_config = config.clone();
         let flags_editor_last_clean_text = flags_editor_text.clone();
-        let cached_online = crate::fastflags::catalog::OnlineFlagCatalog::load_cached()
-            .unwrap_or_else(crate::fastflags::catalog::OnlineFlagCatalog::fallback_curated);
-        let online_flags = std::sync::Arc::new(std::sync::RwLock::new(cached_online));
+        // Start instantly with lightweight curated list; load 25,000+ cache & CDN flags asynchronously off the UI thread
+        let online_flags = std::sync::Arc::new(std::sync::RwLock::new(
+            crate::fastflags::catalog::OnlineFlagCatalog::fallback_curated(),
+        ));
         let is_syncing_online_flags = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        if online_flags.read().map(|f| f.len() <= 100).unwrap_or(true) {
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
             let flags_clone = std::sync::Arc::clone(&online_flags);
             let syncing_clone = std::sync::Arc::clone(&is_syncing_online_flags);
             std::thread::spawn(move || {
                 syncing_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-                if let Ok(fetched) = crate::fastflags::catalog::OnlineFlagCatalog::fetch_and_cache() {
+                let mut need_fetch = true;
+                if let Some(cached) = crate::fastflags::catalog::OnlineFlagCatalog::load_cached() {
+                    if cached.len() > 100 {
+                        need_fetch = false;
+                    }
                     if let Ok(mut lock) = flags_clone.write() {
-                        *lock = fetched;
+                        *lock = cached;
+                    }
+                }
+                if need_fetch {
+                    if let Ok(fetched) = crate::fastflags::catalog::OnlineFlagCatalog::fetch_and_cache() {
+                        if let Ok(mut lock) = flags_clone.write() {
+                            *lock = fetched;
+                        }
                     }
                 }
                 syncing_clone.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -402,10 +432,12 @@ impl MainWindow {
             config,
             last_saved_config,
             state,
+            state_disk_cache: None,
             current_tab: ActiveTab::Dashboard,
             installed_version,
             installed_studio_version,
             is_registered,
+            is_studio_registered,
             status_msg: None,
             is_maximized: false,
             editing_studio_flags: false,
@@ -499,6 +531,11 @@ impl MainWindow {
             dev_console_level_filter: None,
             dev_console_channel_filter: None,
             dev_console_auto_scroll: true,
+            dev_console_cached_gen: u64::MAX,
+            dev_console_cached_search: String::new(),
+            dev_console_cached_level: None,
+            dev_console_cached_channel: None,
+            dev_console_cached_entries: Vec::new(),
             selected_server_history: std::collections::HashSet::new(),
             last_history_ping_poll: Instant::now() - Duration::from_secs(60),
             history_probe_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -509,6 +546,11 @@ impl MainWindow {
             flags_pending_scroll_to_editor: false,
             flags_pending_section_scroll: None,
             flags_collapse_visual_presets: false,
+            flags_cached_hash: 0,
+            flags_cached_len: usize::MAX,
+            flags_cached_section_counts: Vec::new(),
+            flags_cached_line_meta: Vec::new(),
+            flags_cached_section_banners: Vec::new(),
         };
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             let _ = crate::launcher::process::configure_crash_handler_for_installed(win.config.disable_crash_handler);
@@ -2241,13 +2283,93 @@ impl MainWindow {
             ));
             return;
         }
-        match crate::launcher::fast_launch::FastLaunchEngine::launch_studio(place, &self.config) {
-            Ok(res) => {
+        match crate::ui::splash::SplashApp::spawn_studio_loader_process(place) {
+            Ok(_) => {
                 self.cached_studio_running = true;
-                self.status_msg = Some((res.message, false, Instant::now()));
+                self.status_msg = Some((
+                    "Roblox Studio splash launcher started with Studio FastFlags!".to_string(),
+                    false,
+                    Instant::now(),
+                ));
             }
             Err(err) => {
-                self.status_msg = Some((format!("Failed to launch Roblox Studio: {}", err), true, Instant::now()));
+                self.status_msg = Some((format!("Failed to start Roblox Studio launcher: {}", err), true, Instant::now()));
+            }
+        }
+    }
+
+    fn ensure_flags_metadata_cache(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.flags_editor_text.hash(&mut h);
+        let hash = h.finish();
+        let len = self.flags_editor_text.len();
+        if self.flags_cached_hash == hash && self.flags_cached_len == len {
+            return;
+        }
+        self.flags_cached_hash = hash;
+        self.flags_cached_len = len;
+        self.flags_cached_section_counts = FastFlagManager::count_flags_by_section(&self.flags_editor_text);
+
+        self.flags_cached_line_meta.clear();
+        let mut char_cursor = 0usize;
+        for raw_line in self.flags_editor_text.split('\n') {
+            let line_len = raw_line.chars().count();
+            let trimmed = raw_line.trim();
+            let is_blank = trimmed.is_empty();
+            let extracted_key = if trimmed.starts_with('"') {
+                if let Some(end_q) = trimmed[1..].find('"') {
+                    let after_q = trimmed[1 + end_q + 1..].trim_start();
+                    if after_q.starts_with(':') {
+                        Some(trimmed[1..1 + end_q].to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.flags_cached_line_meta
+                .push((char_cursor, char_cursor + line_len, extracted_key, is_blank));
+            char_cursor += line_len + 1;
+        }
+
+        self.flags_cached_section_banners.clear();
+        let mut prev_section: Option<crate::fastflags::manager::FlagSection> = None;
+        for idx in 0..self.flags_cached_line_meta.len() {
+            if let Some(ref key) = self.flags_cached_line_meta[idx].2 {
+                let sec = FastFlagManager::classify_flag_section(key);
+                if prev_section != Some(sec) {
+                    if idx > 0 && self.flags_cached_line_meta[idx - 1].3 {
+                        self.flags_cached_section_banners
+                            .push((self.flags_cached_line_meta[idx - 1].0, sec, true));
+                    } else if prev_section.is_none() && idx > 0 {
+                        self.flags_cached_section_banners
+                            .push((self.flags_cached_line_meta[0].1, sec, false));
+                    }
+                    prev_section = Some(sec);
+                }
+            }
+        }
+    }
+
+    fn next_caret_blink_delay(idle_time: f32) -> Duration {
+        if idle_time < 0.45 {
+            Duration::from_secs_f32((0.45 - idle_time).max(0.032))
+        } else {
+            let cycle_t = (idle_time - 0.45) % 1.0;
+            if cycle_t >= 0.25 && cycle_t <= 0.72 {
+                // Steady dark phase (alpha == 0.0): sleep until fade-in edge instead of spinning at 60 FPS
+                Duration::from_secs_f32((0.75 - cycle_t).max(0.032))
+            } else if cycle_t < 0.17 || cycle_t >= 0.83 {
+                // Steady solid bright phase (alpha == 1.0): sleep until fade-out edge
+                let next_edge = if cycle_t < 0.17 { 0.20 - cycle_t } else { 1.20 - cycle_t };
+                Duration::from_secs_f32(next_edge.max(0.032))
+            } else {
+                // Smooth fade ramp
+                Duration::from_millis(33)
             }
         }
     }
@@ -2606,17 +2728,29 @@ impl MainWindow {
             }
         }
 
-        // Periodic check for external modifications to ClientAppSettings.json
-        if self.flags_disk_last_poll.elapsed() >= Duration::from_millis(500) {
+        let is_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        self.log_mirror.set_ui_active(
+            !is_minimized
+                && (self.current_tab == ActiveTab::DeveloperConsole
+                    || self.cached_roblox_running
+                    || self.cached_studio_running),
+        );
+
+        // Periodic check for external modifications to ClientAppSettings.json (fast when editing FastFlags, relaxed otherwise)
+        let flags_poll_interval = if self.current_tab == ActiveTab::FastFlags {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(2500)
+        };
+        if !is_minimized && self.flags_disk_last_poll.elapsed() >= flags_poll_interval {
             self.flags_disk_last_poll = Instant::now();
             if !self.editing_studio_flags {
                 self.check_external_flags_disk_update(ctx);
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
 
-        // Periodic monitor scan: refresh list every 5 seconds
-        if self.last_monitor_scan.elapsed() >= Duration::from_secs(5) {
+        // Periodic monitor scan: refresh list every 5 seconds when active (skip while minimized)
+        if !is_minimized && self.last_monitor_scan.elapsed() >= Duration::from_secs(5) {
             self.cached_monitors = DisplayManager::get_connected_monitors();
             self.last_monitor_scan = Instant::now();
         }
@@ -2902,11 +3036,13 @@ impl MainWindow {
                 });
         }
 
-        // Synchronize process and active session state at throttled intervals
+        // Synchronize process and active session state at adaptive intervals (minimized/idle saves CPU)
         let refresh_interval = if self.cached_roblox_running || self.cached_studio_running {
             Duration::from_millis(1200)
+        } else if is_minimized {
+            Duration::from_millis(8000)
         } else {
-            Duration::from_millis(2500)
+            Duration::from_millis(4000)
         };
 
         if self.last_state_refresh.elapsed() >= refresh_interval {
@@ -2914,7 +3050,7 @@ impl MainWindow {
             if !self.cached_roblox_running {
                 let _ = crate::launcher::process::clean_orphan_roblox_zombies();
             }
-            self.state = AppState::load();
+            self.state = AppState::load_if_changed(&mut self.state_disk_cache);
             if let Some((ref notice_desc, notice_ts)) = self.state.last_auto_removed_server_notice {
                 let now_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -2941,21 +3077,35 @@ impl MainWindow {
             };
         }
 
-        // Reactive repaint and telemetry poller:
-        // When Roblox or Studio is running or Developer Console is open, repaint gently to stream live data.
-        if self.current_tab == ActiveTab::DeveloperConsole
+        // Compute adaptive idle wake interval instead of spinning continuously when idle
+        let any_bg_task_active = self.install_task_active.load(std::sync::atomic::Ordering::Relaxed)
+            || self.studio_install_active.load(std::sync::atomic::Ordering::Relaxed)
+            || self.update_check_active.load(std::sync::atomic::Ordering::Relaxed)
+            || self.studio_update_check_active.load(std::sync::atomic::Ordering::Relaxed)
+            || self.launcher_update_active.load(std::sync::atomic::Ordering::Relaxed)
+            || self.self_update_active.load(std::sync::atomic::Ordering::Relaxed)
+            || self.is_syncing_online_flags.load(std::sync::atomic::Ordering::Relaxed);
+
+        let next_idle_wake = if any_bg_task_active {
+            Duration::from_millis(120)
+        } else if !is_minimized
+            && self.current_tab == ActiveTab::DeveloperConsole
             && !self.log_mirror.is_paused()
             && (self.cached_roblox_running || self.cached_studio_running)
         {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-
-        if self.cached_studio_running && !self.cached_roblox_running {
-            ctx.request_repaint_after(Duration::from_millis(800));
-        }
+            Duration::from_millis(200)
+        } else if self.status_msg.as_ref().map_or(false, |(_, _, t)| t.elapsed() < Duration::from_secs(6)) {
+            Duration::from_millis(500)
+        } else if self.cached_roblox_running || self.cached_studio_running {
+            Duration::from_millis(1000)
+        } else if is_minimized {
+            Duration::from_millis(5000)
+        } else {
+            Duration::from_millis(2000)
+        };
+        ctx.request_repaint_after(next_idle_wake);
 
         if self.cached_roblox_running {
-            ctx.request_repaint_after(Duration::from_millis(1000));
 
             // Periodic UI-side active server ping poller:
             // Refreshes the server ping dynamically every 3 seconds for all active in-game sessions
@@ -2996,7 +3146,8 @@ impl MainWindow {
             if let Ok(mut guard) = self.history_probe_results.lock() {
                 if let Some(results) = guard.take() {
                     let removed = AppState::apply_server_history_probe_results(&results);
-                    self.state = AppState::load();
+                    self.state_disk_cache = None;
+                    self.state = AppState::load_if_changed(&mut self.state_disk_cache);
             if let Some((ref notice_desc, notice_ts)) = self.state.last_auto_removed_server_notice {
                 let now_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -3034,8 +3185,14 @@ impl MainWindow {
                 .retain(|(_, ts)| ts.elapsed() < Duration::from_secs(45));
 
             // Periodically probe Recent Game Servers for live ping (ms), experience name resolution, and closed-server status
-            if !self.state.server_history.is_empty()
-                && self.last_history_ping_poll.elapsed() >= Duration::from_millis(4500)
+            let history_probe_interval = if self.current_tab == ActiveTab::Dashboard {
+                Duration::from_millis(5000)
+            } else {
+                Duration::from_millis(12000)
+            };
+            if !is_minimized
+                && !self.state.server_history.is_empty()
+                && self.last_history_ping_poll.elapsed() >= history_probe_interval
                 && !crate::launcher::gpu_driver::is_test_harness_active()
             {
                 self.last_history_ping_poll = Instant::now();
@@ -5652,8 +5809,8 @@ impl MainWindow {
         }
 
         // Organized JSON Section Breakdown Bar (Click any section pill to highlight & jump to those flags)
-        let section_counts = FastFlagManager::count_flags_by_section(&self.flags_editor_text);
-        let total_organized_flags: usize = section_counts.iter().map(|(_, c, _)| *c).sum();
+        self.ensure_flags_metadata_cache();
+        let total_organized_flags: usize = self.flags_cached_section_counts.iter().map(|(_, c, _)| *c).sum();
         if total_organized_flags > 0 {
             let mut section_to_focus: Option<crate::fastflags::manager::FlagSection> = None;
             egui::Frame::none()
@@ -5669,7 +5826,7 @@ impl MainWindow {
                                 .strong()
                                 .color(egui::Color32::from_rgb(155, 195, 245)),
                         );
-                        for (sec, count, _first_key) in &section_counts {
+                        for (sec, count, _first_key) in &self.flags_cached_section_counts {
                             if *count == 0 {
                                 continue;
                             }
@@ -5793,79 +5950,37 @@ impl MainWindow {
 
         self.flags_editor_id = Some(editor_response.id);
 
-        // --- Visual Section Banner Overlay & Smooth-Scroll Line Highlighter ---
+        // --- Cached Visual Section Banner Overlay & Smooth-Scroll Line Highlighter ---
+        self.ensure_flags_metadata_cache();
         {
             let total_chars = self.flags_editor_text.chars().count();
             let overlay_painter = ui.painter().with_clip_rect(editor_response.rect);
 
-            // Compute line start/end char offsets and extract JSON key per line
-            let mut line_meta: Vec<(usize, usize, Option<String>, bool)> = Vec::new();
-            let mut char_cursor = 0usize;
-            for raw_line in self.flags_editor_text.split('\n') {
-                let line_len = raw_line.chars().count();
-                let trimmed = raw_line.trim();
-                let is_blank = trimmed.is_empty();
-                let extracted_key = if trimmed.starts_with('"') {
-                    if let Some(end_q) = trimmed[1..].find('"') {
-                        let after_q = trimmed[1 + end_q + 1..].trim_start();
-                        if after_q.starts_with(':') {
-                            Some(trimmed[1..1 + end_q].to_string())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+            // 1. Paint subtle inline section headers from cached transition table (zero per-frame string splitting)
+            for &(char_pos, sec, is_blank_prev) in &self.flags_cached_section_banners {
+                let banner_text = sec.banner_comment();
+                let banner_color = match sec {
+                    crate::fastflags::manager::FlagSection::FpsAndRefresh => egui::Color32::from_rgba_unmultiplied(90, 225, 155, 195),
+                    crate::fastflags::manager::FlagSection::NetworkAndReplication => egui::Color32::from_rgba_unmultiplied(85, 200, 255, 195),
+                    crate::fastflags::manager::FlagSection::GraphicsAndRendering => egui::Color32::from_rgba_unmultiplied(195, 150, 255, 195),
+                    crate::fastflags::manager::FlagSection::LightingAndPostFx => egui::Color32::from_rgba_unmultiplied(255, 200, 95, 195),
+                    crate::fastflags::manager::FlagSection::InterfaceAndAvatar => egui::Color32::from_rgba_unmultiplied(255, 140, 185, 195),
+                    crate::fastflags::manager::FlagSection::DebugAndCustom => egui::Color32::from_rgba_unmultiplied(165, 185, 215, 195),
                 };
-                line_meta.push((char_cursor, char_cursor + line_len, extracted_key, is_blank));
-                char_cursor += line_len + 1;
-            }
-
-            // 1. Paint subtle inline section headers on blank separator lines (and first section badge on opening `{`)
-            let mut prev_section: Option<crate::fastflags::manager::FlagSection> = None;
-            for idx in 0..line_meta.len() {
-                if let Some(ref key) = line_meta[idx].2 {
-                    let sec = FastFlagManager::classify_flag_section(key);
-                    if prev_section != Some(sec) {
-                        let banner_text = sec.banner_comment();
-                        let banner_color = match sec {
-                            crate::fastflags::manager::FlagSection::FpsAndRefresh => egui::Color32::from_rgba_unmultiplied(90, 225, 155, 195),
-                            crate::fastflags::manager::FlagSection::NetworkAndReplication => egui::Color32::from_rgba_unmultiplied(85, 200, 255, 195),
-                            crate::fastflags::manager::FlagSection::GraphicsAndRendering => egui::Color32::from_rgba_unmultiplied(195, 150, 255, 195),
-                            crate::fastflags::manager::FlagSection::LightingAndPostFx => egui::Color32::from_rgba_unmultiplied(255, 200, 95, 195),
-                            crate::fastflags::manager::FlagSection::InterfaceAndAvatar => egui::Color32::from_rgba_unmultiplied(255, 140, 185, 195),
-                            crate::fastflags::manager::FlagSection::DebugAndCustom => egui::Color32::from_rgba_unmultiplied(165, 185, 215, 195),
-                        };
-                        // If the immediately preceding line is blank (categorized separator), draw the banner right on that blank line!
-                        if idx > 0 && line_meta[idx - 1].3 {
-                            let blank_char = line_meta[idx - 1].0.min(total_chars);
-                            let c = galley.from_ccursor(egui::text::CCursor::new(blank_char));
-                            let r = galley.pos_from_cursor(&c).translate(galley_pos.to_vec2());
-                            overlay_painter.text(
-                                egui::pos2(galley_pos.x + 14.0, r.min.y + 1.0),
-                                egui::Align2::LEFT_TOP,
-                                banner_text,
-                                egui::FontId::monospace(11.0),
-                                banner_color,
-                            );
-                        } else if prev_section.is_none() && idx > 0 {
-                            // First section right after `{` on line 0
-                            let open_char = line_meta[0].1.min(total_chars);
-                            let c = galley.from_ccursor(egui::text::CCursor::new(open_char));
-                            let r = galley.pos_from_cursor(&c).translate(galley_pos.to_vec2());
-                            overlay_painter.text(
-                                egui::pos2(r.max.x + 14.0, r.min.y + 1.0),
-                                egui::Align2::LEFT_TOP,
-                                banner_text,
-                                egui::FontId::monospace(11.0),
-                                banner_color,
-                            );
-                        }
-                        prev_section = Some(sec);
-                    }
-                }
+                let c = galley.from_ccursor(egui::text::CCursor::new(char_pos.min(total_chars)));
+                let r = galley.pos_from_cursor(&c).translate(galley_pos.to_vec2());
+                let x_pos = if is_blank_prev {
+                    galley_pos.x + 14.0
+                } else {
+                    r.max.x + 14.0
+                };
+                overlay_painter.text(
+                    egui::pos2(x_pos, r.min.y + 1.0),
+                    egui::Align2::LEFT_TOP,
+                    banner_text,
+                    egui::FontId::monospace(11.0),
+                    banner_color,
+                );
             }
 
             // 2. Persistent Line Highlight (stays visible until the user focuses/clicks the editor)
@@ -5891,7 +6006,7 @@ impl MainWindow {
 
                 // Gentle pulse for the first 2 seconds, then steady high-contrast highlight with zero idle repaint overhead
                 let (fill_alpha, border_alpha) = if elapsed < 2.0 {
-                    ui.ctx().request_repaint_after(Duration::from_millis(20));
+                    ui.ctx().request_repaint_after(Duration::from_millis(24));
                     let pulse = (elapsed * 6.5).sin() * 0.5 + 0.5;
                     (
                         (44.0 + pulse * 46.0) as u8,
@@ -5905,7 +6020,7 @@ impl MainWindow {
                 let mut first_line_rect: Option<egui::Rect> = None;
                 let mut matched_count = 0usize;
 
-                for (line_start, _line_end, maybe_key, _) in &line_meta {
+                for (line_start, _line_end, maybe_key, _) in &self.flags_cached_line_meta {
                     let is_match = if let Some(ref k) = maybe_key {
                         self.flags_highlighted_keys.iter().any(|hk| hk == k)
                     } else {
@@ -6162,9 +6277,9 @@ impl MainWindow {
                         }
                     };
 
-                    // Request continuous repaint for smooth pulsing when idle
+                    // Smart idle wake at next blink phase edge instead of spinning at 60 FPS continuously
                     if !is_animating {
-                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                        ui.ctx().request_repaint_after(Self::next_caret_blink_delay(idle_time));
                     }
 
                     // Render skinny white caret line (1.0px width) without chunky glow box
@@ -6201,7 +6316,7 @@ impl MainWindow {
                     }
                 };
 
-                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                ui.ctx().request_repaint_after(Self::next_caret_blink_delay(idle_time));
 
                 if alpha > 0.01 {
                     let painter = ui.painter().with_clip_rect(editor_response.rect);
@@ -6582,16 +6697,28 @@ impl MainWindow {
                 self.log_mirror.clear();
             }
 
-            let entries = self.log_mirror.filter_entries(
-                &self.dev_console_search,
-                self.dev_console_level_filter,
-                self.dev_console_channel_filter.as_deref(),
-            );
+            let current_gen = self.log_mirror.generation();
+            if self.dev_console_cached_gen != current_gen
+                || self.dev_console_cached_search != self.dev_console_search
+                || self.dev_console_cached_level != self.dev_console_level_filter
+                || self.dev_console_cached_channel != self.dev_console_channel_filter
+            {
+                self.dev_console_cached_entries = self.log_mirror.filter_entries(
+                    &self.dev_console_search,
+                    self.dev_console_level_filter,
+                    self.dev_console_channel_filter.as_deref(),
+                );
+                self.dev_console_cached_gen = current_gen;
+                self.dev_console_cached_search = self.dev_console_search.clone();
+                self.dev_console_cached_level = self.dev_console_level_filter;
+                self.dev_console_cached_channel = self.dev_console_channel_filter.clone();
+            }
 
             if ui.button("Copy to Clipboard").on_hover_text("Copy currently filtered log lines to clipboard").clicked() {
-                let text: String = entries.iter().map(|e| e.format_display()).collect::<Vec<_>>().join("\n");
+                let text: String = self.dev_console_cached_entries.iter().map(|e| e.format_display()).collect::<Vec<_>>().join("\n");
+                let count = self.dev_console_cached_entries.len();
                 ui.output_mut(|o| o.copied_text = text);
-                self.status_msg = Some((format!("Copied {} log entries to clipboard!", entries.len()), false, Instant::now()));
+                self.status_msg = Some((format!("Copied {} log entries to clipboard!", count), false, Instant::now()));
             }
 
             if ui.button("Open Logs Folder").on_hover_text("Open %LocalAppData%\\Roblox\\logs in File Explorer").clicked() {
@@ -6601,13 +6728,7 @@ impl MainWindow {
 
         ui.add_space(6.0);
 
-        let entries = self.log_mirror.filter_entries(
-            &self.dev_console_search,
-            self.dev_console_level_filter,
-            self.dev_console_channel_filter.as_deref(),
-        );
-
-        // Terminal Log View Box
+        // Virtualized Terminal Log View Box (renders only visible viewport rows instead of 2,000+ rows per frame)
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(12, 14, 20))
             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(34, 38, 50)))
@@ -6619,8 +6740,9 @@ impl MainWindow {
                     .max_height(ui.available_height().max(200.0))
                     .auto_shrink([false, false]);
 
-                scroll.show(ui, |ui| {
-                    if entries.is_empty() {
+                let total_rows = self.dev_console_cached_entries.len();
+                if total_rows == 0 {
+                    scroll.show(ui, |ui| {
                         ui.add_space(20.0);
                         ui.vertical_centered(|ui| {
                             ui.colored_label(
@@ -6633,52 +6755,61 @@ impl MainWindow {
                             );
                         });
                         ui.add_space(20.0);
-                    } else {
-                        for entry in &entries {
-                            ui.horizontal(|ui| {
-                                if !entry.timestamp.is_empty() {
-                                    // Extract time portion if full ISO timestamp
-                                    let time_display = if entry.timestamp.len() >= 19 && entry.timestamp.contains('T') {
-                                        &entry.timestamp[11..19]
-                                    } else {
-                                        &entry.timestamp
-                                    };
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(110, 120, 140),
-                                        egui::RichText::new(time_display).size(10.5).monospace(),
-                                    );
-                                }
-
-                                let chan_color = if entry.channel == "[Output]" {
-                                    egui::Color32::from_rgb(0, 210, 255)
-                                } else {
-                                    egui::Color32::from_rgb(160, 175, 195)
-                                };
-                                ui.colored_label(chan_color, egui::RichText::new(&entry.channel).size(10.5).monospace());
-
-                                let (level_tag, level_color) = match entry.level {
-                                    crate::launcher::log_watcher::LogLevel::Error => ("[ERROR]", egui::Color32::from_rgb(255, 90, 90)),
-                                    crate::launcher::log_watcher::LogLevel::Warning => ("[WARN]", egui::Color32::from_rgb(255, 205, 75)),
-                                    crate::launcher::log_watcher::LogLevel::Info => ("[INFO]", egui::Color32::from_rgb(140, 150, 170)),
-                                };
-                                ui.colored_label(level_color, egui::RichText::new(level_tag).size(10.0).monospace());
-
-                                let msg_color = match entry.level {
-                                    crate::launcher::log_watcher::LogLevel::Error => egui::Color32::from_rgb(255, 110, 110),
-                                    crate::launcher::log_watcher::LogLevel::Warning => egui::Color32::from_rgb(255, 215, 100),
-                                    crate::launcher::log_watcher::LogLevel::Info => {
-                                        if entry.channel == "[Output]" {
-                                            egui::Color32::from_rgb(230, 240, 255)
+                    });
+                } else {
+                    let row_height = 18.0_f32;
+                    scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
+                        for row_idx in row_range {
+                            if let Some(entry) = self.dev_console_cached_entries.get(row_idx) {
+                                ui.horizontal(|ui| {
+                                    ui.set_height(row_height);
+                                    if !entry.timestamp.is_empty() {
+                                        let time_display = if entry.timestamp.len() >= 19 && entry.timestamp.contains('T') {
+                                            &entry.timestamp[11..19]
                                         } else {
-                                            egui::Color32::from_rgb(195, 202, 215)
-                                        }
+                                            &entry.timestamp
+                                        };
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(110, 120, 140),
+                                            egui::RichText::new(time_display).size(10.5).monospace(),
+                                        );
                                     }
-                                };
-                                ui.colored_label(msg_color, egui::RichText::new(&entry.message).monospace());
-                            });
+
+                                    let chan_color = if entry.channel == "[Output]" {
+                                        egui::Color32::from_rgb(0, 210, 255)
+                                    } else {
+                                        egui::Color32::from_rgb(160, 175, 195)
+                                    };
+                                    ui.colored_label(chan_color, egui::RichText::new(&entry.channel).size(10.5).monospace());
+
+                                    let (level_tag, level_color) = match entry.level {
+                                        crate::launcher::log_watcher::LogLevel::Error => ("[ERROR]", egui::Color32::from_rgb(255, 90, 90)),
+                                        crate::launcher::log_watcher::LogLevel::Warning => ("[WARN]", egui::Color32::from_rgb(255, 205, 75)),
+                                        crate::launcher::log_watcher::LogLevel::Info => ("[INFO]", egui::Color32::from_rgb(140, 150, 170)),
+                                    };
+                                    ui.colored_label(level_color, egui::RichText::new(level_tag).size(10.0).monospace());
+
+                                    let msg_color = match entry.level {
+                                        crate::launcher::log_watcher::LogLevel::Error => egui::Color32::from_rgb(255, 110, 110),
+                                        crate::launcher::log_watcher::LogLevel::Warning => egui::Color32::from_rgb(255, 215, 100),
+                                        crate::launcher::log_watcher::LogLevel::Info => {
+                                            if entry.channel == "[Output]" {
+                                                egui::Color32::from_rgb(230, 240, 255)
+                                            } else {
+                                                egui::Color32::from_rgb(195, 202, 215)
+                                            }
+                                        }
+                                    };
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(&entry.message).color(msg_color).monospace())
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&entry.raw);
+                                });
+                            }
                         }
-                    }
-                });
+                    });
+                }
             });
     }
 
@@ -7153,17 +7284,60 @@ impl MainWindow {
         ui.add_space(12.0);
 
         if self.is_registered {
-            ui.colored_label(egui::Color32::GREEN, "OxideStrap is registered as the default handler for roblox-player://");
-            ui.add_space(8.0);
-            if ui.button("Unregister Protocol Handlers").clicked() {
-                match Installer::uninstall() {
-                    Ok(_) => {
-                        self.is_registered = false;
-                        self.status_msg = Some(("Unregistered successfully.".to_string(), false, Instant::now()));
-                    }
-                    Err(e) => self.status_msg = Some((e, true, Instant::now())),
-                }
+            if self.is_studio_registered {
+                ui.colored_label(
+                    egui::Color32::GREEN,
+                    "OxideStrap is registered for roblox-player:// (Play) and roblox-studio:// (Website Edit).",
+                );
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 205, 80),
+                    "OxideStrap handles roblox-player://, while roblox-studio:// (Website Edit) is pointing elsewhere.",
+                );
             }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if !self.is_studio_registered
+                    && ui.button("Bind Website Edit (roblox-studio://) to OxideStrap").clicked()
+                {
+                    let target_exe = Installer::get_target_exe_path();
+                    match crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe) {
+                        Ok(_) => {
+                            self.is_studio_registered = Installer::is_studio_registered();
+                            self.status_msg = Some((
+                                "Registered roblox-studio:// Website Edit handler to OxideStrap!".to_string(),
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                    }
+                }
+                if ui.button("Re-Register Player & Studio Protocols").clicked() {
+                    match Installer::install() {
+                        Ok(_) => {
+                            self.is_registered = Installer::is_installed();
+                            self.is_studio_registered = Installer::is_studio_registered();
+                            self.status_msg = Some((
+                                "Re-registered roblox-player:// and roblox-studio:// protocols!".to_string(),
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                    }
+                }
+                if ui.button("Unregister Protocol Handlers").clicked() {
+                    match Installer::uninstall() {
+                        Ok(_) => {
+                            self.is_registered = false;
+                            self.is_studio_registered = false;
+                            self.status_msg = Some(("Unregistered successfully.".to_string(), false, Instant::now()));
+                        }
+                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                    }
+                }
+            });
         } else {
             ui.colored_label(egui::Color32::YELLOW, "OxideStrap is not registered as the default launcher.");
             ui.add_space(8.0);
@@ -7171,6 +7345,7 @@ impl MainWindow {
                 match Installer::install() {
                     Ok(_) => {
                         self.is_registered = true;
+                        self.is_studio_registered = Installer::is_studio_registered();
                         self.status_msg = Some(("Installed and registered successfully!".to_string(), false, Instant::now()));
                     }
                     Err(e) => self.status_msg = Some((e, true, Instant::now())),

@@ -64,17 +64,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = state.save();
     }
 
-    // Check if invoked via URI protocol (roblox-player:... or roblox:...) - shows aesthetic loader
-    if let Some(uri_arg) = args.iter().skip(1).find(|a| {
-        let clean = a.trim_matches('"').trim_matches('\'').trim();
-        clean.starts_with("roblox-player:") || clean.starts_with("roblox:")
-    }) {
+    // Check if invoked via URI protocol (roblox-player:, roblox:, roblox-studio:, roblox-studio-auth:)
+    if let Some(uri_arg) = args.iter().skip(1).find(|a| LaunchParams::is_supported_uri_arg(a)) {
         let params = LaunchParams::parse(uri_arg);
         SplashApp::run(params, config)?;
         return Ok(());
     }
 
-    // Support -player or --player arguments from external launchers / Bloxstrap
+    // Support -player / --player or -studio / --studio arguments from external launchers / shortcuts
     if let Some(player_idx) = args.iter().position(|a| a == "-player" || a == "--player") {
         if let Some(uri_arg) = args.get(player_idx + 1) {
             let params = LaunchParams::parse(uri_arg);
@@ -82,8 +79,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
+    if let Some(studio_idx) = args.iter().position(|a| a == "-studio" || a == "--studio") {
+        if let Some(uri_arg) = args.get(studio_idx + 1) {
+            let mut params = LaunchParams::parse(uri_arg);
+            params.is_studio = true;
+            SplashApp::run(params, config)?;
+            return Ok(());
+        } else {
+            let params = LaunchParams::from_studio_place(None);
+            SplashApp::run(params, config)?;
+            return Ok(());
+        }
+    }
 
-    // Check if invoked to show loader from UI play button (--splash)
+    // Check if invoked to show Studio splash loader from UI (--splash-studio [optional_place_file])
+    if let Some(splash_idx) = args.iter().position(|a| a == "--splash-studio") {
+        let place_path = args.get(splash_idx + 1).map(std::path::Path::new);
+        let params = LaunchParams::from_studio_place(place_path);
+        SplashApp::run(params, config)?;
+        return Ok(());
+    }
+
+    // Check if invoked to show Player loader from UI play button (--splash)
     if args.iter().any(|a| a == "--splash") {
         let params = LaunchParams::default();
         SplashApp::run(params, config)?;

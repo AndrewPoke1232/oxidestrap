@@ -896,45 +896,52 @@ impl RobloxStudioUpdater {
                 RegCloseKey(hkey);
             }
 
-            // 2. Register HKCU\Software\Classes\roblox-studio\shell\open\command to the installed RobloxStudioBeta.exe
-            let studio_exe = studio_dir.join("RobloxStudioBeta.exe");
-            if studio_exe.is_file() {
-                let proto_base = wide_null(r"Software\Classes\roblox-studio");
-                let mut hp_base: HKEY = std::ptr::null_mut();
-                if RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    proto_base.as_ptr(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    KEY_WRITE | KEY_READ,
-                    std::ptr::null(),
-                    &mut hp_base,
-                    &mut disp,
-                ) == 0
-                {
-                    set_sz(hp_base, None, "URL: Roblox Studio Protocol");
-                    set_sz(hp_base, Some("URL Protocol"), "");
-                    RegCloseKey(hp_base);
-                }
+            // 2. Register HKCU\Software\Classes\roblox-studio\shell\open\command:
+            // Preserve OxideStrap's Studio Edit URI interceptor whenever OxideStrap is already installed/registered,
+            // falling back to direct RobloxStudioBeta.exe only on standalone non-OxideStrap setups.
+            let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
+            if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe) {
+                let _ = crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe);
+            } else {
+                let studio_exe = studio_dir.join("RobloxStudioBeta.exe");
+                if studio_exe.is_file() {
+                    let proto_base = wide_null(r"Software\Classes\roblox-studio");
+                    let mut hp_base: HKEY = std::ptr::null_mut();
+                    if RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        proto_base.as_ptr(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        KEY_WRITE | KEY_READ,
+                        std::ptr::null(),
+                        &mut hp_base,
+                        &mut disp,
+                    ) == 0
+                    {
+                        set_sz(hp_base, None, "URL: Roblox Studio Protocol");
+                        set_sz(hp_base, Some("URL Protocol"), "");
+                        RegCloseKey(hp_base);
+                    }
 
-                let proto_cmd = wide_null(r"Software\Classes\roblox-studio\shell\open\command");
-                let mut hp_cmd: HKEY = std::ptr::null_mut();
-                if RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    proto_cmd.as_ptr(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    KEY_WRITE | KEY_READ,
-                    std::ptr::null(),
-                    &mut hp_cmd,
-                    &mut disp,
-                ) == 0
-                {
-                    let cmd_str = format!("\"{}\" %1", studio_exe.to_string_lossy());
-                    set_sz(hp_cmd, None, &cmd_str);
-                    RegCloseKey(hp_cmd);
+                    let proto_cmd = wide_null(r"Software\Classes\roblox-studio\shell\open\command");
+                    let mut hp_cmd: HKEY = std::ptr::null_mut();
+                    if RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        proto_cmd.as_ptr(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        KEY_WRITE | KEY_READ,
+                        std::ptr::null(),
+                        &mut hp_cmd,
+                        &mut disp,
+                    ) == 0
+                    {
+                        let cmd_str = format!("\"{}\" %1", studio_exe.to_string_lossy());
+                        set_sz(hp_cmd, None, &cmd_str);
+                        RegCloseKey(hp_cmd);
+                    }
                 }
             }
         }

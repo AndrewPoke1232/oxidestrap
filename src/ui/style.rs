@@ -46,6 +46,25 @@ impl StyleManager {
         ctx.set_fonts(fonts);
     }
 
+    /// Lightweight font setup for fast-boot splash windows (skips preview fonts like Minecraft/BuilderSans).
+    pub fn setup_splash_fonts(ctx: &egui::Context) {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "NotoSans".to_owned(),
+            egui::FontData::from_static(include_bytes!("../assets/NotoSans-Regular.ttf")),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "NotoSans".to_owned());
+        fonts.families.insert(
+            FontFamily::Name("TitleFont".into()),
+            vec!["Ubuntu-Light".to_owned(), "NotoSans".to_owned()],
+        );
+        ctx.set_fonts(fonts);
+    }
+
     pub fn apply_preview_font(ctx: &egui::Context, config: &crate::config::AppConfig) {
         let mut fonts = egui::FontDefinitions::default();
 

@@ -1375,7 +1375,7 @@ impl FastFlagFilterState {
             return;
         }
 
-        let q = self.cached_query.to_lowercase();
+        let q = self.cached_query.as_str();
         let cat = self.cached_category;
         let scp = self.cached_scope;
 
@@ -1398,12 +1398,11 @@ impl FastFlagFilterState {
                         return None;
                     }
                 }
-                if !q.is_empty() {
-                    let name_match = flag.name.to_lowercase().contains(&q);
-                    let desc_match = flag.description.to_lowercase().contains(&q);
-                    if !name_match && !desc_match {
-                        return None;
-                    }
+                if !q.is_empty()
+                    && !contains_ignore_ascii_case(&flag.name, q)
+                    && !contains_ignore_ascii_case(&flag.description, q)
+                {
+                    return None;
                 }
                 Some(idx)
             })

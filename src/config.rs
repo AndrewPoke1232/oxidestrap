@@ -771,6 +771,28 @@ impl AppConfig {
         AppConfig::default()
     }
 
+    /// Fast metadata-guarded loader for polling loops: only locks and re-parses `config.json`
+    /// when its `(modified_time, byte_len)` actually changes on disk.
+    pub fn load_if_changed(
+        cache: &mut Option<(std::time::SystemTime, u64, AppConfig)>,
+    ) -> Self {
+        let path = Paths::config_file();
+        if let Ok(meta) = fs::metadata(&path) {
+            if let Ok(modified) = meta.modified() {
+                let len = meta.len();
+                if let Some((c_mod, c_len, ref cfg)) = cache {
+                    if *c_mod == modified && *c_len == len {
+                        return cfg.clone();
+                    }
+                }
+                let loaded = Self::load();
+                *cache = Some((modified, len, loaded.clone()));
+                return loaded;
+            }
+        }
+        Self::load()
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         let _lock = ConfigFileLock::acquire();
         let _ = Paths::ensure_directories();
@@ -861,6 +883,52 @@ impl AppState {
             }
         }
         AppState::default()
+    }
+
+    /// Fast metadata-guarded loader for UI refresh loops: only re-reads `state.json` when
+    /// `(modified_time, byte_len)` actually changed on disk, while keeping live Roblox session state fresh.
+    pub fn load_if_changed(
+        cache: &mut Option<(std::time::SystemTime, u64, AppState)>,
+    ) -> Self {
+        let path = Paths::state_file();
+        let mut base_state = None;
+        if let Ok(meta) = fs::metadata(&path) {
+            if let Ok(modified) = meta.modified() {
+                let len = meta.len();
+                if let Some((c_mod, c_len, ref cached)) = cache {
+                    if *c_mod == modified && *c_len == len {
+                        base_state = Some(cached.clone());
+                    }
+                }
+                if base_state.is_none() {
+                    let raw = Self::load_raw();
+                    *cache = Some((modified, len, raw.clone()));
+                    base_state = Some(raw);
+                }
+            }
+        }
+        let mut state = base_state.unwrap_or_else(Self::load_raw);
+        let is_running = crate::launcher::process::is_roblox_running();
+        if is_running {
+            if let Some(active) = crate::launcher::server_tracker::ActiveServerState::load() {
+                state.last_server_ip = active.ip;
+                state.last_server_location = active.location;
+                state.last_server_ping = active.ping_ms;
+                state.server_status = active.status;
+            } else {
+                state.last_server_ip = None;
+                state.last_server_location = None;
+                state.last_server_ping = None;
+                state.server_status = ServerStatus::InMenu;
+            }
+        } else {
+            state.last_server_ip = None;
+            state.last_server_location = None;
+            state.last_server_ping = None;
+            state.server_status = ServerStatus::NotRunning;
+            crate::launcher::server_tracker::ActiveServerState::clear();
+        }
+        state
     }
 
     pub fn save(&self) -> std::io::Result<()> {

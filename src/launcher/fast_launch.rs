@@ -340,31 +340,56 @@ impl FastLaunchEngine {
         args
     }
 
-    /// Launches Roblox Studio with pre-injected FastFlags and optional local place file (.rbxl / .rbxlx)
-    #[allow(dead_code)]
-    pub fn launch_studio(
-        place_path: Option<&Path>,
+    /// Launches Roblox Studio with pre-injected Studio FastFlags, Splash HUD telemetry,
+    /// and support for website `roblox-studio:` Edit URIs or local `.rbxl` / `.rbxlx` files.
+    pub fn launch_studio_with_params(
+        params: &LaunchParams,
         config: &AppConfig,
+        mut progress_cb: impl FnMut(f32, &str),
     ) -> Result<LaunchResult, String> {
+        let handshake_label = params.handshake_summary();
+        progress_cb(0.10, &format!("{} | Locating Roblox Studio build...", handshake_label));
+
         let studio = RobloxUpdater::find_local_studio()
-            .ok_or_else(|| "Roblox Studio installation not found on this system".to_string())?;
+            .ok_or_else(|| "Roblox Studio installation not found on this system. Open OxideStrap -> Installation to download & install Studio.".to_string())?;
 
         if !studio.exe_path.is_file() {
             return Err(format!("Roblox Studio executable not found at {:?}", studio.exe_path));
         }
 
-        // 1. Pre-inject FastFlags to Studio's ClientAppSettings.json
+        // 1. Pre-inject Studio FastFlags to Studio's isolated ClientAppSettings.json
+        progress_cb(0.38, &format!("Injecting Studio FastFlags ({})...", studio.version_name));
         if let Err(e) = FastFlagManager::apply_to_studio_version(&studio.version_dir, config) {
             eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
         }
 
+        // Ensure roblox-studio:// remains bound to OxideStrap if OxideStrap is installed
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
+            if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
+                && !crate::installer::registry::RegistryManager::is_studio_registered(&oxidestrap_exe)
+            {
+                let _ = crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe);
+            }
+        }
+
         // 2. Guarantee AppSettings.xml, native XML FramerateCap, and GPU VSync overrides are synchronized BEFORE spawn
+        progress_cb(0.68, "Synchronizing Studio engine XML & GPU presentation...");
         let _ = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
         let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
-        let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
+        if let Some(profile) = config
+            .active_network_boost
+            .as_deref()
+            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+        {
+            let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile));
+        } else {
+            let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
+        }
 
-        // 3. Build Studio launch command
-        let args = Self::build_studio_args(place_path);
+        // 3. Build Studio launch command (website Edit URI or `-task EditFile -localPlaceFile` or blank start)
+        progress_cb(0.90, "Spawning RobloxStudioBeta.exe...");
+        let args = params.to_studio_exec_args();
         let mut cmd = Command::new(&studio.exe_path);
         cmd.args(&args);
         cmd.current_dir(&studio.version_dir);
@@ -385,6 +410,8 @@ impl FastLaunchEngine {
         if config.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer();
         }
+
+        progress_cb(1.0, &format!("Roblox Studio active (PID {})!", pid));
 
         // 4. Update cached state and check for Studio updates asynchronously
         let version_dir_clone = studio.version_dir.clone();
@@ -411,6 +438,16 @@ impl FastLaunchEngine {
             message: "Roblox Studio launched successfully with pre-configured FastFlags.".to_string(),
             child_pid: Some(pid),
         })
+    }
+
+    /// Launches Roblox Studio with pre-injected FastFlags and optional local place file (.rbxl / .rbxlx)
+    #[allow(dead_code)]
+    pub fn launch_studio(
+        place_path: Option<&Path>,
+        config: &AppConfig,
+    ) -> Result<LaunchResult, String> {
+        let params = LaunchParams::from_studio_place(place_path);
+        Self::launch_studio_with_params(&params, config, |_, _| {})
     }
 
     /// Background thread to verify Roblox Studio version without delaying launch

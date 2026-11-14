@@ -270,6 +270,11 @@ impl Installer {
         target_exe.exists() && RegistryManager::is_registered(&target_exe)
     }
 
+    pub fn is_studio_registered() -> bool {
+        let target_exe = Self::get_target_exe_path();
+        target_exe.exists() && RegistryManager::is_studio_registered(&target_exe)
+    }
+
     #[cfg(test)]
     pub fn set_test_shortcut_dirs(desktop: Option<PathBuf>, taskbar: Option<PathBuf>) {
         TEST_DESKTOP_DIR.with(|d| *d.borrow_mut() = desktop);

@@ -1605,6 +1605,9 @@ impl ActiveServerState {
     }
 
     pub fn clear() {
+        if !crate::config::Paths::server_state_file().exists() {
+            return;
+        }
         let _lock = ActiveStateFileLock::acquire();
         Self::clear_unlocked();
     }

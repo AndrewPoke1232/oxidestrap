@@ -14,15 +14,30 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 impl RegistryManager {
-    /// Registers the executable as the handler for `roblox-player:` and `roblox:` URI protocols.
+    /// Registers the executable as the handler for Player (`roblox-player:`, `roblox:`)
+    /// and Studio (`roblox-studio:`, `roblox-studio-auth:`) URI protocols.
     /// Defensively handles restricted or read-only registry policies on `HKCU\Software\Classes`.
     pub fn register_protocols(exe_path: &Path) -> Result<(), String> {
         let exe_str = exe_path.to_str().ok_or("Invalid exe path string")?;
         let cmd_val = format!("\"{}\" \"%1\"", exe_str);
+        let icon_val = format!("\"{}\",0", exe_str);
 
-        Self::register_single_protocol("roblox-player", "URL:Roblox Protocol", &cmd_val)?;
-        Self::register_single_protocol("roblox", "URL:Roblox Protocol", &cmd_val)?;
+        Self::register_single_protocol("roblox-player", "URL:Roblox Protocol", &cmd_val, Some(&icon_val))?;
+        Self::register_single_protocol("roblox", "URL:Roblox Protocol", &cmd_val, Some(&icon_val))?;
+        Self::register_single_protocol("roblox-studio", "URL: Roblox Studio Protocol", &cmd_val, Some(&icon_val))?;
+        Self::register_single_protocol("roblox-studio-auth", "URL: Roblox Studio Auth Protocol", &cmd_val, Some(&icon_val))?;
 
+        Ok(())
+    }
+
+    /// Registers or repairs only the Roblox Studio website/OAuth URI handlers (`roblox-studio:`, `roblox-studio-auth:`).
+    pub fn register_studio_protocols(exe_path: &Path) -> Result<(), String> {
+        let exe_str = exe_path.to_str().ok_or("Invalid exe path string")?;
+        let cmd_val = format!("\"{}\" \"%1\"", exe_str);
+        let icon_val = format!("\"{}\",0", exe_str);
+
+        Self::register_single_protocol("roblox-studio", "URL: Roblox Studio Protocol", &cmd_val, Some(&icon_val))?;
+        Self::register_single_protocol("roblox-studio-auth", "URL: Roblox Studio Auth Protocol", &cmd_val, Some(&icon_val))?;
         Ok(())
     }
 
@@ -159,9 +174,11 @@ impl RegistryManager {
         scheme: &str,
         description: &str,
         command: &str,
+        default_icon: Option<&str>,
     ) -> Result<(), String> {
         let base_sub_key = format!(r"Software\Classes\{}", scheme);
         let cmd_sub_key = format!(r"Software\Classes\{}\shell\open\command", scheme);
+        let icon_sub_key = format!(r"Software\Classes\{}\DefaultIcon", scheme);
 
         unsafe {
             // 1. Create or open base key with defensive access rights
@@ -339,19 +356,48 @@ impl RegistryManager {
                     cmd_sub_key, set_cmd_status
                 ));
             }
+
+            // 3. Optional DefaultIcon subkey (non-fatal if restricted)
+            if let Some(icon_str) = default_icon {
+                let mut icon_hkey: HKEY = std::ptr::null_mut();
+                let icon_sub_key_w = to_wide_null(&icon_sub_key);
+                let mut icon_disp = 0u32;
+                if RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    icon_sub_key_w.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    KEY_WRITE | KEY_READ,
+                    std::ptr::null(),
+                    &mut icon_hkey,
+                    &mut icon_disp,
+                ) == ERROR_SUCCESS
+                {
+                    let icon_w = to_wide_null(icon_str);
+                    RegSetValueExW(
+                        icon_hkey,
+                        std::ptr::null(),
+                        0,
+                        REG_SZ,
+                        icon_w.as_ptr() as *const u8,
+                        (icon_w.len() * 2) as u32,
+                    );
+                    RegCloseKey(icon_hkey);
+                }
+            }
         }
 
         Ok(())
     }
 
-    /// Checks if OxideStrap is registered as the protocol handler using read-only access.
-    pub fn is_registered(exe_path: &Path) -> bool {
+    fn is_scheme_registered(scheme_cmd_sub_key: &str, exe_path: &Path) -> bool {
         let exe_str = match exe_path.to_str() {
-            Some(s) => s.to_lowercase(),
+            Some(s) => s,
             None => return false,
         };
 
-        let cmd_sub_key_w = to_wide_null(r"Software\Classes\roblox-player\shell\open\command");
+        let cmd_sub_key_w = to_wide_null(scheme_cmd_sub_key);
         unsafe {
             let mut hkey: HKEY = std::ptr::null_mut();
             if RegOpenKeyExW(HKEY_CURRENT_USER, cmd_sub_key_w.as_ptr(), 0, KEY_READ, &mut hkey)
@@ -373,24 +419,48 @@ impl RegistryManager {
             RegCloseKey(hkey);
 
             if query_status == ERROR_SUCCESS {
-                let val_str = String::from_utf16_lossy(&buffer).to_lowercase();
-                return val_str.contains(&exe_str);
+                let u16_len = ((buf_size as usize) / 2).min(buffer.len());
+                let trimmed_len = buffer[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+                let val_str = String::from_utf16_lossy(&buffer[..trimmed_len]);
+                return contains_ignore_ascii_case(&val_str, exe_str);
             }
         }
         false
     }
 
+    /// Checks if OxideStrap is registered as the `roblox-player:` protocol handler using read-only access.
+    pub fn is_registered(exe_path: &Path) -> bool {
+        Self::is_scheme_registered(r"Software\Classes\roblox-player\shell\open\command", exe_path)
+    }
+
+    /// Checks if OxideStrap is registered as the website Edit (`roblox-studio:`) protocol handler.
+    pub fn is_studio_registered(exe_path: &Path) -> bool {
+        Self::is_scheme_registered(r"Software\Classes\roblox-studio\shell\open\command", exe_path)
+    }
+
     /// Unregisters protocol handlers with clear error reporting on restricted registry keys.
     pub fn unregister_protocols() -> Result<(), String> {
         let keys_to_delete = [
+            r"Software\Classes\roblox-player\DefaultIcon",
             r"Software\Classes\roblox-player\shell\open\command",
             r"Software\Classes\roblox-player\shell\open",
             r"Software\Classes\roblox-player\shell",
             r"Software\Classes\roblox-player",
+            r"Software\Classes\roblox\DefaultIcon",
             r"Software\Classes\roblox\shell\open\command",
             r"Software\Classes\roblox\shell\open",
             r"Software\Classes\roblox\shell",
             r"Software\Classes\roblox",
+            r"Software\Classes\roblox-studio\DefaultIcon",
+            r"Software\Classes\roblox-studio\shell\open\command",
+            r"Software\Classes\roblox-studio\shell\open",
+            r"Software\Classes\roblox-studio\shell",
+            r"Software\Classes\roblox-studio",
+            r"Software\Classes\roblox-studio-auth\DefaultIcon",
+            r"Software\Classes\roblox-studio-auth\shell\open\command",
+            r"Software\Classes\roblox-studio-auth\shell\open",
+            r"Software\Classes\roblox-studio-auth\shell",
+            r"Software\Classes\roblox-studio-auth",
             r"Software\Classes\AppUserModelId\OxideStrap",
         ];
 
@@ -415,6 +485,18 @@ impl RegistryManager {
             Ok(())
         }
     }
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 #[cfg(test)]

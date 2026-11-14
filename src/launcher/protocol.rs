@@ -7,9 +7,37 @@ pub struct LaunchParams {
     pub place_id: Option<u64>,
     pub job_id: Option<String>,
     pub launch_time: Option<String>,
+    pub is_studio: bool,
+    pub local_place_file: Option<String>,
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 impl LaunchParams {
+    /// Returns true if raw CLI arg is a supported Roblox Player or Roblox Studio protocol URI.
+    pub fn is_supported_uri_arg(raw_arg: &str) -> bool {
+        let clean = raw_arg.trim_matches('"').trim_matches('\'').trim();
+        starts_with_ignore_ascii_case(clean, "roblox-player:")
+            || starts_with_ignore_ascii_case(clean, "roblox:")
+            || starts_with_ignore_ascii_case(clean, "roblox-studio:")
+            || starts_with_ignore_ascii_case(clean, "roblox-studio-auth:")
+            || starts_with_ignore_ascii_case(clean, "roblox%3a")
+            || starts_with_ignore_ascii_case(clean, "roblox-studio%3a")
+            || starts_with_ignore_ascii_case(clean, "roblox-studio-auth%3a")
+    }
+
+    /// Creates launch parameters for a direct Studio launch from Dashboard or local `.rbxl` / `.rbxlx`.
+    pub fn from_studio_place(place_path: Option<&std::path::Path>) -> Self {
+        Self {
+            is_studio: true,
+            launch_mode: Some(if place_path.is_some() { "editfile" } else { "studio" }.to_string()),
+            local_place_file: place_path.map(|p| p.to_string_lossy().into_owned()),
+            ..Default::default()
+        }
+    }
+
     pub fn parse(raw_arg: &str) -> Self {
         let trimmed = raw_arg.trim_matches('"').trim_matches('\'').trim();
         let mut params = LaunchParams {
@@ -25,15 +53,77 @@ impl LaunchParams {
             trimmed
         };
 
-        // Handle percent-encoded roblox%3A scheme
-        let normalized = if stripped.starts_with("roblox%3A") || stripped.starts_with("roblox%3a") {
+        // Handle percent-encoded scheme prefixes (roblox%3A, roblox-studio%3A, roblox-studio-auth%3A)
+        let normalized = if starts_with_ignore_ascii_case(stripped, "roblox%3a")
+            || starts_with_ignore_ascii_case(stripped, "roblox-studio%3a")
+            || starts_with_ignore_ascii_case(stripped, "roblox-studio-auth%3a")
+        {
             Self::url_decode(stripped)
         } else {
             stripped.to_string()
         };
 
-        if normalized.starts_with("roblox:") {
-            let query = normalized.trim_start_matches("roblox://").trim_start_matches("roblox:");
+        if starts_with_ignore_ascii_case(&normalized, "roblox-studio-auth:") {
+            params.is_studio = true;
+            params.launch_mode = Some("auth".to_string());
+            params.raw = normalized;
+            return params;
+        }
+
+        if starts_with_ignore_ascii_case(&normalized, "roblox-studio:") {
+            params.is_studio = true;
+            params.raw = normalized.clone();
+            let payload = &normalized["roblox-studio:".len()..];
+            if payload.starts_with("//") {
+                if let Some(id) = Self::extract_place_id(payload) {
+                    params.place_id = Some(id);
+                }
+                if let Some(jid) = Self::extract_job_id(payload) {
+                    params.job_id = Some(jid);
+                }
+                if params.launch_mode.is_none() {
+                    params.launch_mode = Some("edit".to_string());
+                }
+            } else {
+                for part in payload.split('+') {
+                    if let Some((key, val)) = part.split_once(':') {
+                        let decoded_val = Self::url_decode(val);
+                        match key.to_ascii_lowercase().as_str() {
+                            "launchmode" => params.launch_mode = Some(decoded_val),
+                            "gameinfo" => params.ticket = Some(decoded_val),
+                            "launchtime" => params.launch_time = Some(decoded_val),
+                            "placeid" => {
+                                if let Ok(id) = decoded_val.trim().parse::<u64>() {
+                                    if id > 0 {
+                                        params.place_id = Some(id);
+                                    }
+                                }
+                            }
+                            "placelauncherurl" => {
+                                if let Some(id) = Self::extract_place_id(&decoded_val) {
+                                    params.place_id = Some(id);
+                                }
+                                if let Some(jid) = Self::extract_job_id(&decoded_val) {
+                                    params.job_id = Some(jid);
+                                }
+                                params.place_launcher_url = Some(decoded_val);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if params.place_id.is_none() {
+                    params.place_id = Self::extract_place_id(payload);
+                }
+                if params.launch_mode.is_none() {
+                    params.launch_mode = Some("edit".to_string());
+                }
+            }
+            return params;
+        }
+
+        if starts_with_ignore_ascii_case(&normalized, "roblox:") {
+            let query = normalized[7..].trim_start_matches("//");
             let place_id_opt = Self::extract_place_id(query);
             let job_id_opt = Self::extract_job_id(query);
 
@@ -49,18 +139,16 @@ impl LaunchParams {
             return params;
         }
 
-        if !trimmed.starts_with("roblox-player:") {
+        if !starts_with_ignore_ascii_case(trimmed, "roblox-player:") {
             return params;
         }
 
         let payload = &trimmed["roblox-player:".len()..];
         // The payload usually starts with "1+" or similar version prefix
-        let parts: Vec<&str> = payload.split('+').collect();
-
-        for part in parts {
+        for part in payload.split('+') {
             if let Some((key, val)) = part.split_once(':') {
                 let decoded_val = Self::url_decode(val);
-                match key.to_lowercase().as_str() {
+                match key.to_ascii_lowercase().as_str() {
                     "launchmode" => params.launch_mode = Some(decoded_val),
                     "gameinfo" => params.ticket = Some(decoded_val),
                     "launchtime" => params.launch_time = Some(decoded_val),
@@ -172,6 +260,36 @@ impl LaunchParams {
     /// Concise human-readable description of the active launch handshake for the splash HUD.
     pub fn handshake_summary(&self) -> String {
         let lower = self.raw.to_ascii_lowercase();
+        if self.is_studio || starts_with_ignore_ascii_case(&lower, "roblox-studio") {
+            if starts_with_ignore_ascii_case(&lower, "roblox-studio-auth:") {
+                return "URI Handshake: roblox-studio-auth (Studio OAuth Session)".to_string();
+            }
+            if let Some(ref place_file) = self.local_place_file {
+                let file_name = std::path::Path::new(place_file)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Place File");
+                return format!("Local Place File: {} (Isolated Studio Flags)", file_name);
+            }
+            return match (self.place_id, self.ticket.as_ref()) {
+                (Some(pid), Some(_)) => {
+                    format!("URI Handshake: roblox-studio (Edit Place #{} | Auth OK)", pid)
+                }
+                (Some(pid), None) => format!("URI Handshake: roblox-studio (Edit Place #{})", pid),
+                (None, Some(_)) => {
+                    let mode = self.launch_mode.as_deref().unwrap_or("edit");
+                    format!("URI Handshake: roblox-studio ({} | Auth OK)", mode)
+                }
+                (None, None) => {
+                    if starts_with_ignore_ascii_case(&lower, "roblox-studio:") {
+                        "URI Handshake: roblox-studio Protocol".to_string()
+                    } else {
+                        "Direct Studio Launch | Isolated Studio Flags".to_string()
+                    }
+                }
+            };
+        }
+
         if lower.starts_with("roblox-player:") {
             match (self.place_id, self.ticket.as_ref()) {
                 (Some(pid), Some(_)) => {
@@ -200,14 +318,34 @@ impl LaunchParams {
     /// Generates arguments to pass to RobloxPlayerBeta.exe
     pub fn to_exec_args(&self) -> Vec<String> {
         let clean = self.raw.trim_matches('"').trim_matches('\'').trim();
-        if clean.starts_with("roblox-player:") {
-            vec![clean.to_string()]
-        } else if clean.starts_with("roblox:") {
-            vec![clean.to_string()]
-        } else if !clean.is_empty() {
+        if starts_with_ignore_ascii_case(clean, "roblox-player:")
+            || starts_with_ignore_ascii_case(clean, "roblox:")
+            || !clean.is_empty()
+        {
             vec![clean.to_string()]
         } else {
             vec!["--app".to_string()]
+        }
+    }
+
+    /// Generates arguments to pass to RobloxStudioBeta.exe (`roblox-studio:` website Edit URIs, OAuth URIs, or local `.rbxl`/`.rbxlx` files)
+    pub fn to_studio_exec_args(&self) -> Vec<std::ffi::OsString> {
+        if let Some(ref place) = self.local_place_file {
+            return vec![
+                std::ffi::OsString::from("-task"),
+                std::ffi::OsString::from("EditFile"),
+                std::ffi::OsString::from("-localPlaceFile"),
+                std::ffi::OsString::from(place),
+            ];
+        }
+        let clean = self.raw.trim_matches('"').trim_matches('\'').trim();
+        if starts_with_ignore_ascii_case(clean, "roblox-studio:")
+            || starts_with_ignore_ascii_case(clean, "roblox-studio-auth:")
+            || !clean.is_empty()
+        {
+            vec![std::ffi::OsString::from(clean)]
+        } else {
+            Vec::new()
         }
     }
 }
@@ -321,5 +459,36 @@ mod tests {
         let parsed2 = LaunchParams::parse(uri2);
         assert_eq!(parsed2.place_id, Some(98765));
         assert_eq!(parsed2.job_id.as_deref(), Some("another-job"));
+    }
+
+    #[test]
+    fn test_parse_roblox_studio_website_edit_and_auth() {
+        let edit_uri = "roblox-studio:1+launchmode:edit+task:EditPlace+placeId:445566+universeId:9988+gameinfo:STUDIO_TICKET+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3Frequest%3DRequestGame%26placeId%3D445566";
+        assert!(LaunchParams::is_supported_uri_arg(edit_uri));
+        let parsed = LaunchParams::parse(edit_uri);
+        assert!(parsed.is_studio);
+        assert_eq!(parsed.launch_mode.as_deref(), Some("edit"));
+        assert_eq!(parsed.place_id, Some(445566));
+        assert_eq!(parsed.ticket.as_deref(), Some("STUDIO_TICKET"));
+        assert!(parsed.handshake_summary().contains("roblox-studio"));
+        assert!(parsed.handshake_summary().contains("445566"));
+        let exec_args = parsed.to_studio_exec_args();
+        assert_eq!(exec_args.len(), 1);
+        assert_eq!(exec_args[0].to_string_lossy(), edit_uri);
+
+        let auth_uri = "ROBLOX-STUDIO-AUTH:1+code:abc123";
+        assert!(LaunchParams::is_supported_uri_arg(auth_uri));
+        let parsed_auth = LaunchParams::parse(auth_uri);
+        assert!(parsed_auth.is_studio);
+        assert_eq!(parsed_auth.launch_mode.as_deref(), Some("auth"));
+        assert!(parsed_auth.handshake_summary().contains("roblox-studio-auth"));
+
+        let local_place = LaunchParams::from_studio_place(Some(std::path::Path::new(r"C:\Places\Demo.rbxl")));
+        assert!(local_place.is_studio);
+        assert!(local_place.handshake_summary().contains("Demo.rbxl"));
+        let local_args = local_place.to_studio_exec_args();
+        assert_eq!(local_args.len(), 4);
+        assert_eq!(local_args[0], "-task");
+        assert_eq!(local_args[1], "EditFile");
     }
 }

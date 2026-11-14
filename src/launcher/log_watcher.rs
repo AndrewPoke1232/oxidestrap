@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -227,6 +227,8 @@ pub struct LogMirror {
     force_rescan: Arc<AtomicBool>,
     is_running: Arc<AtomicBool>,
     is_paused: Arc<AtomicBool>,
+    ui_active: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     capacity: usize,
     worker_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -252,9 +254,19 @@ impl LogMirror {
             force_rescan: Arc::new(AtomicBool::new(false)),
             is_running: Arc::new(AtomicBool::new(false)),
             is_paused: Arc::new(AtomicBool::new(false)),
+            ui_active: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
             capacity,
             worker_handle: None,
         }
+    }
+
+    pub fn set_ui_active(&self, active: bool) {
+        self.ui_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn set_target_filter(&self, filter: LogTargetFilter) {
@@ -285,6 +297,8 @@ impl LogMirror {
         let rescan_flag = Arc::clone(&self.force_rescan);
         let running_flag = Arc::clone(&self.is_running);
         let paused_flag = Arc::clone(&self.is_paused);
+        let ui_active_flag = Arc::clone(&self.ui_active);
+        let generation_ref = Arc::clone(&self.generation);
         let max_capacity = self.capacity;
 
         let handle = std::thread::Builder::new()
@@ -297,13 +311,20 @@ impl LogMirror {
 
                 while running_flag.load(Ordering::SeqCst) {
                     if paused_flag.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(200));
+                        std::thread::sleep(Duration::from_millis(250));
                         continue;
                     }
 
+                    let active_mode = ui_active_flag.load(Ordering::Relaxed);
+                    let scan_interval = if active_mode {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_millis(2500)
+                    };
+
                     // Periodically re-check for newly created log files or explicit filter switch
                     let forced = rescan_flag.swap(false, Ordering::SeqCst);
-                    if forced || last_scan.elapsed() >= Duration::from_millis(450) {
+                    if forced || last_scan.elapsed() >= scan_interval {
                         last_scan = Instant::now();
                         let logs_dir = crate::config::Paths::roblox_logs_dir();
                         let active_filter = filter_ref
@@ -317,6 +338,7 @@ impl LogMirror {
                                 file_offset = 0; // Read from beginning for full session history
                                 if let Ok(mut lock) = entries_ref.write() {
                                     lock.clear();
+                                    generation_ref.fetch_add(1, Ordering::Release);
                                 }
                                 if let Ok(mut lock) = active_path_ref.write() {
                                     *lock = Some(newest);
@@ -327,6 +349,7 @@ impl LogMirror {
                             file_offset = 0;
                             if let Ok(mut lock) = entries_ref.write() {
                                 lock.clear();
+                                generation_ref.fetch_add(1, Ordering::Release);
                             }
                             if let Ok(mut lock) = active_path_ref.write() {
                                 *lock = None;
@@ -335,11 +358,10 @@ impl LogMirror {
                     }
 
                     if let Some(ref path) = current_path {
-                        // Standard Windows File::open opens with FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-                        if let Ok(mut file) = File::open(path) {
-                            if let Ok(meta) = file.metadata() {
-                                let file_len = meta.len();
-                                if file_len > file_offset {
+                        if let Ok(meta) = std::fs::metadata(path) {
+                            let file_len = meta.len();
+                            if file_len > file_offset {
+                                if let Ok(mut file) = File::open(path) {
                                     if file.seek(SeekFrom::Start(file_offset)).is_ok() {
                                         read_buffer.clear();
                                         if let Ok(bytes_read) = file.read_to_end(&mut read_buffer) {
@@ -354,7 +376,7 @@ impl LogMirror {
                                                 if valid_len > 0 {
                                                     file_offset += valid_len as u64;
                                                     let text = String::from_utf8_lossy(&read_buffer[..valid_len]);
-
+                                                    let mut pushed_any = false;
                                                     if let Ok(mut lock) = entries_ref.write() {
                                                         for line in text.lines() {
                                                             if !line.trim().is_empty() {
@@ -363,22 +385,31 @@ impl LogMirror {
                                                                     lock.pop_front();
                                                                 }
                                                                 lock.push_back(entry);
+                                                                pushed_any = true;
                                                             }
                                                         }
+                                                    }
+                                                    if pushed_any {
+                                                        generation_ref.fetch_add(1, Ordering::Release);
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                } else if file_len < file_offset {
-                                    // File truncated or rotated
-                                    file_offset = 0;
                                 }
+                            } else if file_len < file_offset {
+                                // File truncated or rotated
+                                file_offset = 0;
                             }
                         }
                     }
 
-                    std::thread::sleep(Duration::from_millis(120));
+                    let sleep_ms = if ui_active_flag.load(Ordering::Relaxed) {
+                        140
+                    } else {
+                        900
+                    };
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             })
             .ok();
@@ -413,6 +444,7 @@ impl LogMirror {
     pub fn clear(&self) {
         if let Ok(mut lock) = self.entries.write() {
             lock.clear();
+            self.generation.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -448,21 +480,23 @@ impl LogMirror {
                 lock.pop_front();
             }
             lock.push_back(entry);
+            self.generation.fetch_add(1, Ordering::Release);
         }
     }
 
-    /// Filters entries by text search, optional level, and optional channel
+    /// Filters entries by text search, optional level, and optional channel without per-entry lowercasing allocations
     pub fn filter_entries(
         &self,
         search: &str,
         level_filter: Option<LogLevel>,
         channel_filter: Option<&str>,
     ) -> Vec<LogEntry> {
-        let entries = self.get_entries();
-        let search_lower = search.to_ascii_lowercase();
+        let search_trimmed = search.trim();
+        let Ok(lock) = self.entries.read() else {
+            return Vec::new();
+        };
 
-        entries
-            .into_iter()
+        lock.iter()
             .filter(|entry| {
                 if let Some(expected_level) = level_filter {
                     if entry.level != expected_level {
@@ -476,19 +510,31 @@ impl LogMirror {
                     }
                 }
 
-                if !search_lower.is_empty() {
-                    let matches_msg = entry.message.to_ascii_lowercase().contains(&search_lower);
-                    let matches_chan = entry.channel.to_ascii_lowercase().contains(&search_lower);
-                    let matches_raw = entry.raw.to_ascii_lowercase().contains(&search_lower);
-                    if !matches_msg && !matches_chan && !matches_raw {
-                        return false;
-                    }
+                if !search_trimmed.is_empty()
+                    && !contains_ignore_ascii_case(&entry.message, search_trimmed)
+                    && !contains_ignore_ascii_case(&entry.channel, search_trimmed)
+                    && !contains_ignore_ascii_case(&entry.raw, search_trimmed)
+                {
+                    return false;
                 }
 
                 true
             })
+            .cloned()
             .collect()
     }
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 impl Drop for LogMirror {

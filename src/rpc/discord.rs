@@ -214,6 +214,7 @@ impl DiscordRpc {
             let mut last_ping_poll = Instant::now();
             let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, child_pid);
             let mut last_fps_guard = Instant::now();
+            let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
             let mut detected_username: Option<String> = None;
 
             while running.load(Ordering::Relaxed) {
@@ -236,7 +237,7 @@ impl DiscordRpc {
                 // Guard target FPS gently without continuous disk thrashing
                 if last_fps_guard.elapsed() >= Duration::from_secs(15) {
                     last_fps_guard = Instant::now();
-                    let current_fps = crate::config::AppConfig::load().target_fps;
+                    let current_fps = AppConfig::load_if_changed(&mut fps_cfg_cache).target_fps;
                     let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
                 }
 
@@ -577,6 +578,7 @@ impl DiscordRpc {
         }
 
         let mut last_fps_guard = Instant::now();
+        let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
         let mut last_roblox_version_check = Instant::now();
         if config.auto_alert_roblox_update {
             if let Some((current_ver, _)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
@@ -584,18 +586,45 @@ impl DiscordRpc {
             }
         }
 
+        #[cfg(windows)]
+        let proc_wait_handle = {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+            unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, child_pid) }
+        };
+
+        let cleanup_zombies_on_exit = || {
+            // Clean up any headless TrayMode zombie left behind by Roblox 0.743
+            for r_pid in crate::launcher::process::find_roblox_pids() {
+                if !crate::launcher::process::process_has_visible_window(r_pid) {
+                    let _ = crate::launcher::process::terminate_process_by_pid(r_pid, 0);
+                }
+            }
+            if config.disable_crash_handler {
+                let _ = crate::launcher::process::kill_crash_handler_processes();
+            }
+        };
+
         loop {
-            if !Self::is_process_running(child_pid) {
-                // Roblox process has actually closed/exited.
-                // Clean up any headless TrayMode zombie left behind by Roblox 0.743
-                for r_pid in crate::launcher::process::find_roblox_pids() {
-                    if !crate::launcher::process::process_has_visible_window(r_pid) {
-                        let _ = crate::launcher::process::terminate_process_by_pid(r_pid, 0);
+            let exited_top = {
+                #[cfg(windows)]
+                {
+                    if !proc_wait_handle.is_null() {
+                        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                        unsafe { WaitForSingleObject(proc_wait_handle, 0) == 0 }
+                    } else {
+                        !Self::is_process_running(child_pid)
                     }
                 }
-                if config.disable_crash_handler {
-                    let _ = crate::launcher::process::kill_crash_handler_processes();
+                #[cfg(not(windows))]
+                {
+                    !Self::is_process_running(child_pid)
                 }
+            };
+            if exited_top {
+                cleanup_zombies_on_exit();
                 break;
             }
 
@@ -610,7 +639,7 @@ impl DiscordRpc {
             // Guard target FPS gently without continuous disk thrashing
             if last_fps_guard.elapsed() >= Duration::from_secs(15) {
                 last_fps_guard = Instant::now();
-                let current_fps = crate::config::AppConfig::load().target_fps;
+                let current_fps = AppConfig::load_if_changed(&mut fps_cfg_cache).target_fps;
                 let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
             }
 
@@ -751,10 +780,35 @@ impl DiscordRpc {
                 }
             }
 
-            if !Self::is_process_running(child_pid) {
-                break;
+            #[cfg(windows)]
+            {
+                if !proc_wait_handle.is_null() {
+                    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                    if unsafe { WaitForSingleObject(proc_wait_handle, 1000) == 0 } {
+                        cleanup_zombies_on_exit();
+                        break;
+                    }
+                } else {
+                    if !Self::is_process_running(child_pid) {
+                        cleanup_zombies_on_exit();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1000));
+                }
             }
-            thread::sleep(Duration::from_millis(1000));
+            #[cfg(not(windows))]
+            {
+                if !Self::is_process_running(child_pid) {
+                    cleanup_zombies_on_exit();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1000));
+            }
+        }
+
+        #[cfg(windows)]
+        if !proc_wait_handle.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(proc_wait_handle) };
         }
 
         // Real-time Lifecycle Updates: Remove this session from ActiveServerState
@@ -894,16 +948,16 @@ impl DiscordRpc {
                             .iter()
                             .position(|&c| c == 0)
                             .unwrap_or(pe.szExeFile.len());
-                        let name_bytes: Vec<u8> =
-                            pe.szExeFile[..name_len].iter().map(|&c| c as u8).collect();
-                        if let Ok(name) = std::str::from_utf8(&name_bytes) {
-                            if name.eq_ignore_ascii_case("Discord.exe")
-                                || name.eq_ignore_ascii_case("DiscordCanary.exe")
-                                || name.eq_ignore_ascii_case("DiscordPTB.exe")
-                            {
-                                CloseHandle(snapshot);
-                                return true;
-                            }
+                        let name_u8: &[u8] = std::slice::from_raw_parts(
+                            pe.szExeFile.as_ptr() as *const u8,
+                            name_len,
+                        );
+                        if name_u8.eq_ignore_ascii_case(b"Discord.exe")
+                            || name_u8.eq_ignore_ascii_case(b"DiscordCanary.exe")
+                            || name_u8.eq_ignore_ascii_case(b"DiscordPTB.exe")
+                        {
+                            CloseHandle(snapshot);
+                            return true;
                         }
                         if Process32Next(snapshot, &mut pe) == 0 {
                             break;
