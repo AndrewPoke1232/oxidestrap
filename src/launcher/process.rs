@@ -645,35 +645,92 @@ pub fn kill_roblox_processes() -> usize {
     killed
 }
 
-/// Scans running Roblox processes for headless orphans (processes that have been running for >= 20 seconds with NO visible window).
+/// Single ToolHelp32 snapshot returning `(roblox_player_pids, crash_handler_pids)` in one pass.
+fn collect_roblox_and_crash_pids() -> (Vec<u32>, Vec<u32>) {
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        if let Ok(guard) = MOCK_ROBLOX_PIDS.read() {
+            if let Some(ref pids) = *guard {
+                return (pids.clone(), pids.clone());
+            }
+        }
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut roblox = Vec::new();
+    let mut crash = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let wide = &entry.szExeFile[..len];
+                    if eq_utf16_ascii_case(wide, "robloxplayerbeta.exe") {
+                        roblox.push(entry.th32ProcessID);
+                    } else if eq_utf16_ascii_case(wide, "robloxcrashhandler.exe") {
+                        crash.push(entry.th32ProcessID);
+                    }
+
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+
+            CloseHandle(snapshot);
+            return (roblox, crash);
+        }
+    }
+
+    (
+        find_pids_by_exe_k32_fallback("robloxplayerbeta.exe"),
+        find_pids_by_exe_k32_fallback("robloxcrashhandler.exe"),
+    )
+}
+
 /// Scans running Roblox processes for headless orphans (processes that have NO visible window,
 /// NO active game session, and have been abandoned for >= 120 seconds).
 /// Also cleans up orphan `RobloxCrashHandler.exe` processes only when NO RobloxPlayerBeta is running.
 pub fn clean_orphan_roblox_zombies() -> usize {
-    let pids = find_roblox_pids();
+    let (pids, crash_pids) = collect_roblox_and_crash_pids();
+    if pids.is_empty() && crash_pids.is_empty() {
+        return 0;
+    }
+
     let mut cleaned = 0;
+    let mut killed_roblox = 0;
 
-    let active_pids: Vec<u32> = crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
-        .into_iter()
-        .map(|s| s.pid)
-        .collect();
+    if !pids.is_empty() {
+        let active_pids: Vec<u32> = crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
+            .into_iter()
+            .map(|s| s.pid)
+            .collect();
 
-    for pid in &pids {
-        // Never kill a process that is actively tracked in a game session or has a watcher running
-        if active_pids.contains(pid) || is_watcher_running(*pid) {
-            continue;
-        }
+        for pid in &pids {
+            // Never kill a process that is actively tracked in a game session or has a watcher running
+            if active_pids.contains(pid) || is_watcher_running(*pid) {
+                continue;
+            }
 
-        if let Some(creation_time) = crate::rpc::discord::DiscordRpc::get_process_creation_time(*pid) {
-            if let Ok(elapsed) = std::time::SystemTime::now().duration_since(creation_time) {
-                // Must be running for at least 120 seconds with NO visible window and NO active session
-                if elapsed >= Duration::from_secs(120) && !process_has_visible_window(*pid) {
-                    eprintln!(
-                        "[OxideStrap] Cleaned abandoned headless Roblox zombie process (PID {}, running for {:?})",
-                        pid, elapsed
-                    );
-                    if terminate_process_by_pid(*pid, 0) {
-                        cleaned += 1;
+            if let Some(creation_time) = crate::rpc::discord::DiscordRpc::get_process_creation_time(*pid) {
+                if let Ok(elapsed) = std::time::SystemTime::now().duration_since(creation_time) {
+                    // Must be running for at least 120 seconds with NO visible window and NO active session
+                    if elapsed >= Duration::from_secs(120) && !process_has_visible_window(*pid) {
+                        eprintln!(
+                            "[OxideStrap] Cleaned abandoned headless Roblox zombie process (PID {}, running for {:?})",
+                            pid, elapsed
+                        );
+                        if terminate_process_by_pid(*pid, 0) {
+                            cleaned += 1;
+                            killed_roblox += 1;
+                        }
                     }
                 }
             }
@@ -682,9 +739,8 @@ pub fn clean_orphan_roblox_zombies() -> usize {
 
     // Only clean up RobloxCrashHandler.exe if NO RobloxPlayerBeta is running.
     // RobloxCrashHandler is Google Crashpad and is legitimately required by RobloxPlayerBeta while running.
-    let remaining_roblox = find_roblox_pids();
-    if remaining_roblox.is_empty() {
-        let crash_pids = find_roblox_crash_handler_pids();
+    let no_roblox_left = pids.len() == killed_roblox;
+    if no_roblox_left && !crash_pids.is_empty() {
         for pid in crash_pids {
             if terminate_process_by_pid(pid, 0) {
                 cleaned += 1;

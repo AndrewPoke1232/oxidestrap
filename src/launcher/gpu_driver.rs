@@ -192,7 +192,82 @@ pub fn sync_gpu_presentation_for_fps(target_fps: u32) -> GpuPresentationSyncRepo
 pub fn sync_gpu_presentation_force(target_fps: u32) -> GpuPresentationSyncReport {
     invalidate_gpu_sync_cache();
     let max_hz = DisplayManager::get_max_refresh_rate();
-    sync_gpu_presentation_with_hz(target_fps, max_hz)
+    let report = sync_gpu_presentation_with_hz(target_fps, max_hz);
+    if !report.isolated_mock {
+        let mut state = crate::config::AppState::load_raw();
+        if state.cached_gpu_sync_sig.is_some() || state.cached_gpu_sync_at != 0 {
+            state.cached_gpu_sync_sig = None;
+            state.cached_gpu_sync_at = 0;
+            let _ = state.save();
+        }
+    }
+    report
+}
+
+/// Fast target-scoped GPU presentation synchronization for launch hot paths.
+/// When `(target_fps, max_hz, is_studio, target_exe)` matches the persistent `AppState` signature
+/// within the last 12 hours, skips full NVAPI DRS reload + multi-directory enumeration and verifies
+/// only the target executable's DirectX / Studio frame state in <0.2ms.
+/// On mismatch or cold cache, performs a full GPU/DirectX sync and records the new signature.
+pub fn sync_gpu_presentation_for_target(
+    target_fps: u32,
+    target_exe: &std::path::Path,
+    is_studio: bool,
+) -> GpuPresentationSyncReport {
+    let max_hz = DisplayManager::get_max_refresh_rate().max(60);
+    let bypass_vsync = should_bypass_monitor_vsync(target_fps, max_hz);
+
+    if is_gpu_driver_mock_active() {
+        return sync_gpu_presentation_with_hz(target_fps, max_hz);
+    }
+
+    let sig = format!("nvapi|{}|{}", target_fps, max_hz);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let state = crate::config::AppState::load_raw();
+    if state.cached_gpu_sync_sig.as_deref() == Some(sig.as_str())
+        && now_secs.saturating_sub(state.cached_gpu_sync_at) < 43_200
+    {
+        #[cfg(windows)]
+        let dx_updated = {
+            let one_exe = vec![target_exe.to_path_buf()];
+            if is_studio {
+                let removed = directx_prefs::remove_directx_flip_model_prefs(&one_exe);
+                directx_prefs::repair_studio_window_frame_geometry();
+                removed
+            } else if bypass_vsync {
+                directx_prefs::apply_directx_flip_model_prefs(&one_exe)
+            } else {
+                0
+            }
+        };
+        #[cfg(not(windows))]
+        let dx_updated = 0;
+
+        if let Ok(mut c) = last_synced_cache().lock() {
+            *c = Some((target_fps, max_hz));
+        }
+
+        return GpuPresentationSyncReport {
+            target_fps,
+            max_monitor_hz: max_hz,
+            bypass_monitor_vsync: bypass_vsync,
+            nvapi_available: false,
+            nvapi_profiles_updated: 0,
+            directx_entries_updated: dx_updated,
+            isolated_mock: false,
+        };
+    }
+
+    let report = sync_gpu_presentation_with_hz(target_fps, max_hz);
+    let mut updated_state = state;
+    updated_state.cached_gpu_sync_sig = Some(sig);
+    updated_state.cached_gpu_sync_at = now_secs;
+    let _ = updated_state.save();
+    report
 }
 
 pub fn sync_gpu_presentation_with_hz(target_fps: u32, max_monitor_hz: u32) -> GpuPresentationSyncReport {

@@ -1579,31 +1579,53 @@ impl FastFlagManager {
     }
 
     /// Synchronizes `GlobalBasicSettings_13.xml` with native C++ `UserGameSettings` optimizations for a 1-Click profile
+    /// in a single read/compare/write pass.
     pub fn apply_engine_xml_boost_profile_at(
         target_fps: u32,
         profile: Option<NetworkBoostProfile>,
         settings_path: &Path,
     ) -> std::io::Result<()> {
-        Self::update_global_basic_settings_at(target_fps, settings_path)?;
+        let cap_val = if target_fps >= 2147483647 {
+            crate::config::UNLIMITED_FPS
+        } else {
+            target_fps
+        };
+
+        let is_boost = matches!(
+            profile,
+            Some(NetworkBoostProfile::CompetitiveHitReg)
+                | Some(NetworkBoostProfile::MaxResponsiveness)
+                | Some(NetworkBoostProfile::SmoothAntiJitter)
+        );
+
         if !settings_path.exists() {
+            if let Some(parent) = settings_path.parent() {
+                if parent.is_dir() {
+                    let mut xml = format!(
+                        "<roblox xmlns:xmime=\"http://www.w3.org/2005/05/xmlmime\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"http://www.roblox.com/roblox.xsd\" version=\"4\">\n\t<External>null</External>\n\t<External>nil</External>\n\t<Item class=\"UserGameSettings\" referent=\"RBX0\">\n\t\t<Properties>\n\t\t\t<int name=\"FramerateCap\">{}</int>\n\t\t</Properties>\n\t</Item>\n</roblox>\n",
+                        cap_val
+                    );
+                    xml = Self::upsert_xml_property(&xml, "token", "GraphicsOptimizationMode", "1");
+                    if is_boost {
+                        xml = Self::upsert_xml_property(&xml, "bool", "MicroProfilerWebServerEnabled", "false");
+                        xml = Self::upsert_xml_property(&xml, "bool", "OnScreenProfilerEnabled", "false");
+                    }
+                    crate::config::atomic_write_file(settings_path, &xml)?;
+                }
+            }
             return Ok(());
         }
 
         let content = fs::read_to_string(settings_path)?;
-        let mut updated = content.clone();
+        let mut updated = Self::upsert_xml_property(&content, "int", "FramerateCap", &cap_val.to_string());
 
-        match profile {
-            Some(NetworkBoostProfile::CompetitiveHitReg)
-            | Some(NetworkBoostProfile::MaxResponsiveness)
-            | Some(NetworkBoostProfile::SmoothAntiJitter) => {
-                // Keep GraphicsOptimizationMode=1 so Roblox's in-game Graphics Quality slider (1-10) renders at full native fidelity!
-                updated = Self::upsert_xml_property(&updated, "token", "GraphicsOptimizationMode", "1");
-                updated = Self::upsert_xml_property(&updated, "bool", "MicroProfilerWebServerEnabled", "false");
-                updated = Self::upsert_xml_property(&updated, "bool", "OnScreenProfilerEnabled", "false");
-            }
-            Some(NetworkBoostProfile::VanillaDefault) | None => {
-                updated = Self::upsert_xml_property(&updated, "token", "GraphicsOptimizationMode", "1");
-            }
+        if is_boost {
+            // Keep GraphicsOptimizationMode=1 so Roblox's in-game Graphics Quality slider (1-10) renders at full native fidelity!
+            updated = Self::upsert_xml_property(&updated, "token", "GraphicsOptimizationMode", "1");
+            updated = Self::upsert_xml_property(&updated, "bool", "MicroProfilerWebServerEnabled", "false");
+            updated = Self::upsert_xml_property(&updated, "bool", "OnScreenProfilerEnabled", "false");
+        } else {
+            updated = Self::upsert_xml_property(&updated, "token", "GraphicsOptimizationMode", "1");
         }
 
         if updated != content {
@@ -1669,15 +1691,11 @@ impl FastFlagManager {
         let settings_dir = version_dir.join("ClientSettings");
         let target_file = settings_dir.join("ClientAppSettings.json");
 
-        let mut flags: serde_json::Map<String, Value> = if target_file.exists() {
-            if let Ok(content) = fs::read_to_string(&target_file) {
-                serde_json::from_str(&content).unwrap_or_default()
-            } else {
-                serde_json::Map::new()
-            }
-        } else {
-            serde_json::Map::new()
-        };
+        let existing_target = fs::read_to_string(&target_file).ok();
+        let mut flags: serde_json::Map<String, Value> = existing_target
+            .as_deref()
+            .and_then(|c| serde_json::from_str(c).ok())
+            .unwrap_or_default();
 
         // 1. Purge all preset keys unconditionally so obsolete choices do not linger
         flags.remove("FFlagTaskSchedulerLimitTargetFpsTo240");
@@ -1727,11 +1745,8 @@ impl FastFlagManager {
 
         let serialized = Self::format_flags_map_categorized(&flags);
 
-        // Sub-millisecond fast check: avoid redundant disk write if content is unchanged
-        let needs_write = match fs::read_to_string(&target_file) {
-            Ok(existing) => existing != serialized,
-            Err(_) => true,
-        };
+        // Sub-millisecond fast check using the already-loaded content to avoid redundant disk reads/writes
+        let needs_write = existing_target.as_deref() != Some(serialized.as_str());
 
         if needs_write {
             fs::create_dir_all(&settings_dir)?;
@@ -1811,6 +1826,7 @@ impl FastFlagManager {
         let has_dedicated_studio_profile = !config.studio_custom_flags.is_empty()
             || (is_live_studio && studio_profile_file.exists());
 
+        let existing_target = fs::read_to_string(&target_file).ok();
         let mut flags: serde_json::Map<String, Value> = if has_dedicated_studio_profile {
             let mut m = serde_json::Map::new();
             if is_live_studio && studio_profile_file.exists() {
@@ -1825,15 +1841,10 @@ impl FastFlagManager {
             }
             m
         } else {
-            let mut m: serde_json::Map<String, Value> = if target_file.exists() {
-                if let Ok(content) = fs::read_to_string(&target_file) {
-                    serde_json::from_str(&content).unwrap_or_default()
-                } else {
-                    serde_json::Map::new()
-                }
-            } else {
-                serde_json::Map::new()
-            };
+            let mut m: serde_json::Map<String, Value> = existing_target
+                .as_deref()
+                .and_then(|c| serde_json::from_str(c).ok())
+                .unwrap_or_default();
 
             // Purge preset keys before applying config
             m.remove("FFlagTaskSchedulerLimitTargetFpsTo240");
@@ -1878,10 +1889,7 @@ impl FastFlagManager {
 
         let serialized = Self::format_flags_map_categorized(&flags);
 
-        let needs_write = match fs::read_to_string(&target_file) {
-            Ok(existing) => existing != serialized,
-            Err(_) => true,
-        };
+        let needs_write = existing_target.as_deref() != Some(serialized.as_str());
 
         if needs_write {
             fs::create_dir_all(&settings_dir)?;
@@ -2672,6 +2680,41 @@ mod tests {
         assert!(xml_text.contains("<int name=\"FramerateCap\">9999</int>"));
         assert!(xml_text.contains("<token name=\"GraphicsOptimizationMode\">1</token>"));
         assert!(xml_text.contains("<bool name=\"MicroProfilerWebServerEnabled\">false</bool>"));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_apply_engine_xml_boost_profile_single_pass_idempotent() {
+        let base_dir = std::env::temp_dir().join(format!("oxidestrap_xml_single_pass_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+
+        let xml_path = base_dir.join("GlobalBasicSettings_13.xml");
+        FastFlagManager::apply_engine_xml_boost_profile_at(
+            9999,
+            Some(NetworkBoostProfile::MaxResponsiveness),
+            &xml_path,
+        )
+        .unwrap();
+
+        let first_content = fs::read_to_string(&xml_path).unwrap();
+        assert!(first_content.contains("<int name=\"FramerateCap\">9999</int>"));
+        assert!(first_content.contains("<token name=\"GraphicsOptimizationMode\">1</token>"));
+        assert!(first_content.contains("<bool name=\"MicroProfilerWebServerEnabled\">false</bool>"));
+        assert!(first_content.contains("<bool name=\"OnScreenProfilerEnabled\">false</bool>"));
+
+        let mod_1 = fs::metadata(&xml_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // Second pass with identical values must skip disk write completely
+        FastFlagManager::apply_engine_xml_boost_profile_at(
+            9999,
+            Some(NetworkBoostProfile::MaxResponsiveness),
+            &xml_path,
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&xml_path).unwrap().modified().unwrap(), mod_1);
 
         let _ = fs::remove_dir_all(&base_dir);
     }

@@ -418,7 +418,7 @@ impl ServerTracker {
         let ipinfo_url = format!("https://ipinfo.io/{}/json", ip);
         if let Ok(resp) = agent.get(&ipinfo_url)
             .set("User-Agent", "OxideStrap-Roblox-Launcher/0.1")
-            .timeout(Duration::from_millis(3000))
+            .timeout(Duration::from_millis(1500))
             .call()
         {
             if let Ok(parsed) = resp.into_json::<IpInfoResp>() {
@@ -448,7 +448,7 @@ impl ServerTracker {
         let ipwhois_url = format!("https://ipwho.is/{}", ip);
         if let Ok(resp) = agent.get(&ipwhois_url)
             .set("User-Agent", "OxideStrap-Roblox-Launcher/0.1")
-            .timeout(Duration::from_millis(3000))
+            .timeout(Duration::from_millis(1500))
             .call()
         {
             if let Ok(parsed) = resp.into_json::<IpWhoIsResp>() {
@@ -477,7 +477,7 @@ impl ServerTracker {
         // 5. Fallback Provider: ip-api.com with ANTI-POISON / FALSE-LOCATION GUARD
         let ipapi_url = format!("http://ip-api.com/json/{}?fields=status,country,regionName,city,isp,org,as", ip);
         if let Ok(resp) = agent.get(&ipapi_url)
-            .timeout(Duration::from_millis(3000))
+            .timeout(Duration::from_millis(1500))
             .call()
         {
             if let Ok(parsed) = resp.into_json::<IpApiResp>() {
@@ -933,36 +933,37 @@ impl ServerTracker {
             }
         };
 
-        // 1. Direct server IP ping (400ms timeout)
-        if let Some(rtt) = ping_addr(ip_u32, 400) {
-            return Some(rtt);
-        }
-
-        // 2. Direct subnet edge router probing (.3, .4, .1, .2 in the same /24 subnet):
-        // In Roblox datacenters (like 128.116.86.33 São Paulo), game instances drop ICMP,
-        // but edge nodes at .3 / .4 in the SAME facility subnet respond with exact latency (~190ms).
+        // Build ordered priority probe list (direct IP -> /24 subnet edge nodes -> regional facility edge)
+        // and execute concurrently to cap worst-case timeout at ~300ms instead of 2.5s sequential wait.
+        let mut probe_targets: Vec<u32> = Vec::with_capacity(6);
+        probe_targets.push(ip_u32);
         for host in [3, 4, 1, 2] {
             if host != ip_bytes[3] {
                 let edge_octets = [ip_bytes[0], ip_bytes[1], ip_bytes[2], host];
-                let edge_u32 = u32::from_ne_bytes(edge_octets);
-                if let Some(rtt) = ping_addr(edge_u32, 400) {
-                    return Some(rtt);
-                }
+                probe_targets.push(u32::from_ne_bytes(edge_octets));
             }
         }
-
-        // 3. Known regional facility edge router:
-        // Pings the verified edge router located within the exact same metropolitan datacenter facility.
         if let Some(edge_ip_str) = Self::get_regional_edge_ip(ip_str) {
             if let Ok(edge_v4) = Ipv4Addr::from_str(edge_ip_str) {
                 let edge_u32 = u32::from_ne_bytes(edge_v4.octets());
-                if let Some(rtt) = ping_addr(edge_u32, 500) {
-                    return Some(rtt);
+                if !probe_targets.contains(&edge_u32) {
+                    probe_targets.push(edge_u32);
                 }
             }
         }
 
-        None
+        let results: Vec<Option<u32>> = std::thread::scope(|s| {
+            let handles: Vec<_> = probe_targets
+                .iter()
+                .map(|&target| s.spawn(move || ping_addr(target, 300)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+
+        results.into_iter().flatten().next()
     }
 
     #[cfg(not(windows))]
@@ -2549,5 +2550,23 @@ mod tests {
 
         crate::config::Paths::set_test_oxidestrap_dir(None);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parallel_measure_ping_timeout_bound_and_datacenter_accuracy() {
+        // Test-only RFC 5737 blackhole IP: parallel probes must finish in ~300ms (< 1100ms),
+        // never 2500ms sequential timeouts.
+        let t0 = std::time::Instant::now();
+        let _ = ServerTracker::measure_ping("192.0.2.33");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(1100),
+            "Parallel measure_ping exceeded 1100ms timeout bound: {:?}",
+            elapsed
+        );
+
+        let nyc = ServerTracker::resolve_location("128.116.30.33").unwrap();
+        assert_eq!(nyc.country, "United States");
+        assert_eq!(nyc.city, "New York City");
     }
 }

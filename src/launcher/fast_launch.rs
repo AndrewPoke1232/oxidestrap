@@ -275,49 +275,63 @@ impl FastLaunchEngine {
             stages,
         );
 
-        // Stage 1: FastFlags (ClientAppSettings.json), AppSettings.xml, crash handler & GPU flip-model
-        let mut stage1_warn = false;
-        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
-        if crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler).is_err() {
-            stage1_warn = true;
-        }
-        if let Err(e) = FastFlagManager::apply_to_version(&version_path, config) {
-            eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
-            stage1_warn = true;
-        }
-        if RobloxUpdater::ensure_app_settings_xml(&version_path).is_err() {
-            stage1_warn = true;
-        }
+        // Run Stage 1 (FastFlags, CrashHandler, AppSettings, GPU/XML) and Stage 2 (Mods) in parallel
+        let (stage1_warn, mod_res) = std::thread::scope(|s| {
+            let h_flags = s.spawn(|| {
+                let mut warn = false;
+                crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+                if crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler).is_err() {
+                    warn = true;
+                }
+                if let Err(e) = FastFlagManager::apply_to_version(&version_path, config) {
+                    eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
+                    warn = true;
+                }
+                if RobloxUpdater::ensure_app_settings_xml(&version_path).is_err() {
+                    warn = true;
+                }
+                warn
+            });
 
-        telemetry_cb(
-            0.55,
-            "Synchronizing XML FramerateCap & GPU driver flip-model...",
-            stages,
-        );
-        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
-        let xml_res = if let Some(profile) = config
-            .active_network_boost
-            .as_deref()
-            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
-        {
-            FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile))
-        } else {
-            FastFlagManager::update_global_basic_settings(config.target_fps)
-        };
-        if xml_res.is_err() {
-            stage1_warn = true;
-        }
+            let h_gpu_xml = s.spawn(|| {
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target(
+                    config.target_fps,
+                    &player_exe,
+                    false,
+                );
+                let xml_res = if let Some(profile) = config
+                    .active_network_boost
+                    .as_deref()
+                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+                {
+                    FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile))
+                } else {
+                    FastFlagManager::update_global_basic_settings(config.target_fps)
+                };
+                xml_res.is_err()
+            });
 
-        stages[1] = if stage1_warn {
-            StageState::Warned
-        } else {
-            StageState::Done
-        };
-        stages[2] = StageState::Active;
-        telemetry_cb(0.68, "Applying sound, font & asset mods...", stages);
+            let h_mods = s.spawn(|| AssetModManager::apply_mods(&version_path, config));
 
-        // Stage 2: Asset mods (sound & font themes)
-        let mod_res = AssetModManager::apply_mods(&version_path, config);
+            let flags_warn = h_flags.join().unwrap_or(true);
+            let xml_warn = h_gpu_xml.join().unwrap_or(true);
+            let s1_warn = flags_warn || xml_warn;
+
+            stages[1] = if s1_warn {
+                StageState::Warned
+            } else {
+                StageState::Done
+            };
+            stages[2] = StageState::Active;
+            telemetry_cb(0.68, "Applying sound, font & asset mods...", stages);
+
+            let mods_res = h_mods
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::Other, "Mod worker panicked")));
+            (s1_warn, mods_res)
+        });
+        let _ = stage1_warn;
+
         stages[2] = if let Err(e) = mod_res {
             eprintln!("[OxideStrap] Warning: Failed to apply mods: {}", e);
             StageState::Warned
@@ -372,16 +386,27 @@ impl FastLaunchEngine {
         let job_id_opt = params.job_id.clone();
 
         thread::spawn(move || {
-            let mut s = AppState::load();
-            if let Some(pid) = place_id_opt {
-                s.last_place_id = Some(pid);
+            let mut s = AppState::load_raw();
+            let mut dirty = false;
+            if place_id_opt.is_some() && s.last_place_id != place_id_opt {
+                s.last_place_id = place_id_opt;
+                dirty = true;
             }
-            if let Some(ref jid) = job_id_opt {
-                s.last_job_id = Some(jid.clone());
+            if job_id_opt.is_some() && s.last_job_id != job_id_opt {
+                s.last_job_id = job_id_opt;
+                dirty = true;
             }
-            s.cached_version_dir = Some(version_path_clone);
-            s.cached_version_guid = Some(version_name_clone.clone());
-            let _ = s.save();
+            if s.cached_version_dir.as_ref() != Some(&version_path_clone) {
+                s.cached_version_dir = Some(version_path_clone);
+                dirty = true;
+            }
+            if s.cached_version_guid.as_ref() != Some(&version_name_clone) {
+                s.cached_version_guid = Some(version_name_clone.clone());
+                dirty = true;
+            }
+            if dirty {
+                let _ = s.save();
+            }
 
             if config_clone.fast_launch_cache_enabled {
                 Self::background_version_verifier(version_name_clone, &config_clone);
@@ -517,47 +542,68 @@ impl FastLaunchEngine {
             stages,
         );
 
-        // Stage 1: Inject isolated Studio FastFlags and ensure roblox-studio:// binding
-        let flags_res = FastFlagManager::apply_to_studio_version(&studio.version_dir, config);
-        if let Err(ref e) = flags_res {
-            eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
-        }
+        // Run Stage 1 (isolated Studio FastFlags + protocol check) and Stage 2 (AppSettings, XML, GPU/Qt frame) in parallel
+        let (stage1_warn, app_xml_res, engine_xml_res) = std::thread::scope(|s| {
+            let h_stage1 = s.spawn(|| {
+                let flags_res = FastFlagManager::apply_to_studio_version(&studio.version_dir, config);
+                if let Err(ref e) = flags_res {
+                    eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
+                }
 
-        let mut stage1_warn = flags_res.is_err();
-        if !crate::launcher::gpu_driver::is_test_harness_active() {
-            let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
-            if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
-                && !crate::installer::registry::RegistryManager::is_studio_registered(&oxidestrap_exe)
-                && crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe).is_err()
-            {
-                stage1_warn = true;
-            }
-        }
+                let mut warn = flags_res.is_err();
+                if !crate::launcher::gpu_driver::is_test_harness_active() {
+                    let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
+                    if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
+                        && !crate::installer::registry::RegistryManager::is_studio_registered(&oxidestrap_exe)
+                        && crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe).is_err()
+                    {
+                        warn = true;
+                    }
+                }
+                warn
+            });
 
-        stages[1] = if stage1_warn {
-            StageState::Warned
-        } else {
-            StageState::Done
-        };
-        stages[2] = StageState::Active;
-        telemetry_cb(
-            0.66,
-            "Synchronizing Studio engine XML & GPU presentation...",
-            stages,
-        );
+            let h_stage2 = s.spawn(|| {
+                let app_res = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target(
+                    config.target_fps,
+                    &studio.exe_path,
+                    true,
+                );
+                let eng_res = if let Some(profile) = config
+                    .active_network_boost
+                    .as_deref()
+                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+                {
+                    FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile))
+                } else {
+                    FastFlagManager::update_global_basic_settings(config.target_fps)
+                };
+                (app_res, eng_res)
+            });
 
-        // Stage 2: Guarantee AppSettings.xml, native XML FramerateCap, and GPU VSync overrides BEFORE spawn
-        let app_xml_res = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
-        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
-        let engine_xml_res = if let Some(profile) = config
-            .active_network_boost
-            .as_deref()
-            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
-        {
-            FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile))
-        } else {
-            FastFlagManager::update_global_basic_settings(config.target_fps)
-        };
+            let s1_warn = h_stage1.join().unwrap_or(true);
+            stages[1] = if s1_warn {
+                StageState::Warned
+            } else {
+                StageState::Done
+            };
+            stages[2] = StageState::Active;
+            telemetry_cb(
+                0.66,
+                "Synchronizing Studio engine XML & GPU presentation...",
+                stages,
+            );
+
+            let (app_res, eng_res) = h_stage2.join().unwrap_or_else(|_| {
+                (
+                    Err(std::io::Error::new(std::io::ErrorKind::Other, "AppSettings worker panicked")),
+                    Err(std::io::Error::new(std::io::ErrorKind::Other, "XML worker panicked")),
+                )
+            });
+            (s1_warn, app_res, eng_res)
+        });
+        let _ = stage1_warn;
 
         stages[2] = if app_xml_res.is_err() || engine_xml_res.is_err() {
             StageState::Warned
@@ -605,11 +651,18 @@ impl FastLaunchEngine {
         let version_name_clone = studio.version_name.clone();
         let config_clone = config.clone();
         thread::spawn(move || {
-            let mut state = AppState::load();
-            state.cached_studio_dir = Some(version_dir_clone);
-            state.cached_studio_exe = Some(exe_path_clone);
-            state.cached_studio_version = Some(version_name_clone.clone());
-            let _ = state.save();
+            if !crate::config::Paths::has_test_roblox_studio_dir() {
+                let mut state = AppState::load_raw();
+                if state.cached_studio_dir.as_ref() != Some(&version_dir_clone)
+                    || state.cached_studio_exe.as_ref() != Some(&exe_path_clone)
+                    || state.cached_studio_version.as_ref() != Some(&version_name_clone)
+                {
+                    state.cached_studio_dir = Some(version_dir_clone);
+                    state.cached_studio_exe = Some(exe_path_clone);
+                    state.cached_studio_version = Some(version_name_clone.clone());
+                    let _ = state.save();
+                }
+            }
 
             if config_clone.fast_launch_cache_enabled
                 && !crate::launcher::gpu_driver::is_test_harness_active()
@@ -831,6 +884,44 @@ mod tests {
                 StageState::Pending,
                 StageState::Pending,
             ])
+        );
+
+        crate::config::Paths::set_test_roblox_studio_dir(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_studio_parallel_pre_spawn_stages_complete_cleanly() {
+        let temp_dir = std::env::temp_dir().join(format!("test_studio_parallel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let studio_fake_exe = temp_dir.join("RobloxStudioBeta.exe");
+        let sys_exe = Path::new(r"C:\Windows\System32\where.exe");
+        if sys_exe.is_file() {
+            fs::copy(sys_exe, &studio_fake_exe).unwrap();
+        } else {
+            fs::copy(r"C:\Windows\System32\cmd.exe", &studio_fake_exe).unwrap();
+        }
+
+        crate::config::Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
+
+        let mut config = AppConfig::default();
+        config.target_fps = 240;
+        let params = LaunchParams::from_studio_place(None);
+
+        let t0 = std::time::Instant::now();
+        let res = FastLaunchEngine::launch_studio_with_telemetry(&params, &config, |_pct, _msg, _stages| {})
+            .expect("Parallel Studio launch must succeed");
+        let elapsed = t0.elapsed();
+
+        assert!(res.success);
+        assert!(temp_dir.join("AppSettings.xml").is_file());
+        assert!(temp_dir.join("ClientSettings").join("ClientAppSettings.json").is_file());
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "Isolated parallel Studio launch unexpectedly slow: {:?}",
+            elapsed
         );
 
         crate::config::Paths::set_test_roblox_studio_dir(None);

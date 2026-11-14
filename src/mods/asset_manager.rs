@@ -91,21 +91,30 @@ impl AssetModManager {
         if config.font_theme == FontTheme::Default {
             // Restore vanilla fonts if backup exists
             if backup_dir.exists() {
+                let copy_if_changed = |src: &Path, dst: &Path| {
+                    if let Ok(src_bytes) = fs::read(src) {
+                        let same = fs::metadata(dst).ok().map(|m| m.len()) == Some(src_bytes.len() as u64)
+                            && fs::read(dst).ok().as_deref() == Some(src_bytes.as_slice());
+                        if !same {
+                            let _ = fs::write(dst, &src_bytes);
+                        }
+                    }
+                };
                 for file_name in Self::TARGET_FONT_FILES {
                     let backup_file = backup_dir.join(file_name);
                     if backup_file.exists() {
-                        let _ = fs::copy(&backup_file, fonts_dir.join(file_name));
+                        copy_if_changed(&backup_file, &fonts_dir.join(file_name));
                     }
                 }
                 let backup_families = backup_dir.join("families");
                 if backup_families.exists() {
                     let bs_backup = backup_families.join("BuilderSans.json");
                     if bs_backup.exists() {
-                        let _ = fs::copy(&bs_backup, families_dir.join("BuilderSans.json"));
+                        copy_if_changed(&bs_backup, &families_dir.join("BuilderSans.json"));
                     }
                     let ssp_backup = backup_families.join("SourceSansPro.json");
                     if ssp_backup.exists() {
-                        let _ = fs::copy(&ssp_backup, families_dir.join("SourceSansPro.json"));
+                        copy_if_changed(&ssp_backup, &families_dir.join("SourceSansPro.json"));
                     }
                 }
                 let _ = fs::remove_dir_all(&backup_dir);
@@ -138,13 +147,25 @@ impl AssetModManager {
                 }
             }
 
-            // 2. Overwrite target font files with the selected font
-            for file_name in Self::TARGET_FONT_FILES {
-                let dst_path = fonts_dir.join(file_name);
-                let _ = fs::copy(&font_source, dst_path);
+            // 2. Overwrite target font files only when length/bytes differ (eliminates 9x Defender-scanned writes on hot launches)
+            if let Ok(font_bytes) = fs::read(&font_source) {
+                let expected_len = font_bytes.len() as u64;
+                for file_name in Self::TARGET_FONT_FILES {
+                    let dst_path = fonts_dir.join(file_name);
+                    let already_matches = fs::metadata(&dst_path).ok().map(|m| m.len()) == Some(expected_len)
+                        && fs::read(&dst_path).ok().as_deref() == Some(font_bytes.as_slice());
+                    if !already_matches {
+                        let _ = fs::write(&dst_path, &font_bytes);
+                    }
+                }
+            } else {
+                for file_name in Self::TARGET_FONT_FILES {
+                    let dst_path = fonts_dir.join(file_name);
+                    let _ = fs::copy(&font_source, dst_path);
+                }
             }
 
-            // 3. Update family manifests in content/fonts/families if present
+            // 3. Update family manifests in content/fonts/families only if content changed
             if families_dir.exists() {
                 let builder_sans_manifest = serde_json::json!({
                     "name": "Builder Sans",
@@ -166,10 +187,16 @@ impl AssetModManager {
                     ]
                 });
                 if let Ok(serialized) = serde_json::to_string_pretty(&builder_sans_manifest) {
-                    let _ = fs::write(families_dir.join("BuilderSans.json"), serialized);
+                    let bs_target = families_dir.join("BuilderSans.json");
+                    if fs::read_to_string(&bs_target).ok().as_deref() != Some(serialized.as_str()) {
+                        let _ = fs::write(bs_target, serialized);
+                    }
                 }
                 if let Ok(serialized) = serde_json::to_string_pretty(&source_sans_manifest) {
-                    let _ = fs::write(families_dir.join("SourceSansPro.json"), serialized);
+                    let ssp_target = families_dir.join("SourceSansPro.json");
+                    if fs::read_to_string(&ssp_target).ok().as_deref() != Some(serialized.as_str()) {
+                        let _ = fs::write(ssp_target, serialized);
+                    }
                 }
             }
         }
@@ -267,9 +294,14 @@ impl AssetModManager {
         let backup_oof = backup_dir.join("oof.ogg");
         let backup_ouch_mp3 = backup_dir.join("ouch.mp3");
 
-        // Helper to safely write bytes even if the file has read-only permissions or is opened by a running client
+        // Helper to safely write bytes only when target length or content differs (eliminates redundant disk writes/AV scans)
         let safe_write = |path: &Path, data: &[u8]| -> std::io::Result<()> {
             if let Ok(meta) = fs::metadata(path) {
+                if meta.len() == data.len() as u64
+                    && fs::read(path).ok().as_deref() == Some(data)
+                {
+                    return Ok(());
+                }
                 if meta.permissions().readonly() {
                     let mut perms = meta.permissions();
                     perms.set_readonly(false);
@@ -291,11 +323,24 @@ impl AssetModManager {
             }
         };
 
-        // Helper to safely copy a file even if the target has read-only permissions or is opened by a running client
+        // Helper to safely copy a file only when target length or content differs
         let safe_copy = |src: &Path, dst: &Path| -> std::io::Result<()> {
-            if let Ok(meta) = fs::metadata(dst) {
-                if meta.permissions().readonly() {
-                    let mut perms = meta.permissions();
+            if let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(src), fs::metadata(dst)) {
+                if src_meta.len() == dst_meta.len() {
+                    if let (Ok(sb), Ok(db)) = (fs::read(src), fs::read(dst)) {
+                        if sb == db {
+                            return Ok(());
+                        }
+                    }
+                }
+                if dst_meta.permissions().readonly() {
+                    let mut perms = dst_meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(dst, perms);
+                }
+            } else if let Ok(dst_meta) = fs::metadata(dst) {
+                if dst_meta.permissions().readonly() {
+                    let mut perms = dst_meta.permissions();
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(dst, perms);
                 }
@@ -676,6 +721,61 @@ mod tests {
         assert_eq!(fs::read_to_string(fonts_dir.join("SourceSansPro-Regular.ttf")).unwrap(), "vanilla source sans");
         assert!(!backup_dir.exists());
 
+        let _ = fs::remove_dir_all(&temp_version);
+    }
+
+    #[test]
+    fn test_apply_sound_and_font_mods_skip_unchanged_rewrites() {
+        let temp_version = std::env::temp_dir().join(format!("oxidestrap_skip_write_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_version);
+        let fonts_dir = temp_version.join("content").join("fonts");
+        let families_dir = fonts_dir.join("families");
+        let sounds_dir = temp_version.join("content").join("sounds");
+        fs::create_dir_all(&families_dir).unwrap();
+        fs::create_dir_all(&sounds_dir).unwrap();
+
+        fs::write(fonts_dir.join("BuilderSans-Regular.otf"), "vanilla").unwrap();
+        fs::write(families_dir.join("BuilderSans.json"), r#"{"name": "Builder Sans"}"#).unwrap();
+
+        let custom_font = temp_version.join("CustomSkipTest.ttf");
+        fs::write(&custom_font, "skip_test_font_payload_v1").unwrap();
+
+        let mut config = AppConfig::default();
+        config.font_theme = FontTheme::Custom;
+        config.custom_font_path = Some(custom_font.to_string_lossy().to_string());
+        config.sound_theme = crate::config::SoundTheme::Minecraft;
+
+        // First apply writes custom font & minecraft ouch/oof
+        AssetModManager::apply_font_theme(&temp_version, &config).unwrap();
+        AssetModManager::apply_sound_theme(&temp_version, &config).unwrap();
+
+        let font_target = fonts_dir.join("BuilderSans-Regular.otf");
+        let sound_target = sounds_dir.join("ouch.ogg");
+        assert_eq!(fs::read(&sound_target).unwrap(), AssetModManager::SOUND_MINECRAFT_HURT);
+
+        // Mark targets read-only; unchanged second pass must skip writes without failing or rewriting
+        for p in [&font_target, &sound_target] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(p, perms).unwrap();
+        }
+        let m_font_1 = fs::metadata(&font_target).unwrap().modified().unwrap();
+        let m_sound_1 = fs::metadata(&sound_target).unwrap().modified().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        AssetModManager::apply_font_theme(&temp_version, &config).unwrap();
+        AssetModManager::apply_sound_theme(&temp_version, &config).unwrap();
+
+        assert_eq!(fs::metadata(&font_target).unwrap().modified().unwrap(), m_font_1);
+        assert_eq!(fs::metadata(&sound_target).unwrap().modified().unwrap(), m_sound_1);
+
+        for p in [&font_target, &sound_target] {
+            if let Ok(m) = fs::metadata(p) {
+                let mut perms = m.permissions();
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(p, perms);
+            }
+        }
         let _ = fs::remove_dir_all(&temp_version);
     }
 }

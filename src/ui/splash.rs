@@ -164,7 +164,7 @@ impl SplashApp {
                         }
                         wake_ui(&egui_ctx_worker);
 
-                        // Spawn detached background watcher for Player Discord RPC & live server tracking
+                        // Spawn detached background watcher if worker finished early without one
                         if !is_studio {
                             if let Some(pid) = result.child_pid {
                                 if !crate::launcher::process::is_watcher_running(pid) {
@@ -317,7 +317,7 @@ impl eframe::App for SplashApp {
         }
 
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        let min_display_time = 0.28_f32;
+        let min_display_time = 0.16_f32;
 
         let (progress, status, handshake_info, stages, elapsed_ms, finished, error) = if self.preview_mode {
             let cycle = elapsed % 5.4;

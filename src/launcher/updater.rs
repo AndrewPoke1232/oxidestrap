@@ -132,28 +132,55 @@ impl RobloxUpdater {
     ];
 
     /// Ensures that AppSettings.xml exists and is valid in the specified version directory.
+    /// Ensures valid AppSettings.xml exists in the Roblox/Studio version directory.
     /// Without a valid AppSettings.xml (e.g. if missing or 0 bytes), RobloxPlayerBeta.exe cannot locate content directories and immediately exits with error code 1.
     pub fn ensure_app_settings_xml(version_dir: &std::path::Path) -> std::io::Result<()> {
+        static VALIDATED_DIRS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+            std::sync::OnceLock::new();
         let app_settings = version_dir.join("AppSettings.xml");
-        let needs_write = if !app_settings.is_file() {
-            true
-        } else if let Ok(meta) = fs::metadata(&app_settings) {
-            if meta.len() == 0 {
-                true
-            } else if let Ok(content) = fs::read_to_string(&app_settings) {
-                !content.contains("<ContentFolder>") || !content.contains("<BaseUrl>")
-            } else {
-                true
+        let meta = fs::metadata(&app_settings);
+
+        if let Ok(ref m) = meta {
+            if m.len() >= 60 {
+                let cache = VALIDATED_DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                if let Ok(guard) = cache.lock() {
+                    if guard.contains(version_dir) {
+                        return Ok(());
+                    }
+                }
             }
-        } else {
-            true
+        }
+
+        let needs_write = match meta {
+            Ok(m) if m.len() > 0 => {
+                if let Ok(content) = fs::read_to_string(&app_settings) {
+                    !content.contains("<ContentFolder>") || !content.contains("<BaseUrl>")
+                } else {
+                    true
+                }
+            }
+            _ => true,
         };
 
         if needs_write {
             let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Settings>\r\n\t<ContentFolder>content</ContentFolder>\r\n\t<BaseUrl>http://www.roblox.com</BaseUrl>\r\n</Settings>\r\n";
-            fs::write(app_settings, xml)?;
+            fs::write(&app_settings, xml)?;
+        }
+
+        let cache = VALIDATED_DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(version_dir.to_path_buf());
         }
         Ok(())
+    }
+
+    #[inline]
+    fn dir_mtime_ms(path: &std::path::Path) -> Option<u64> {
+        fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
     }
 
     /// Maps Roblox Player or Studio package zip file to its relative subdirectory inside the version folder
@@ -367,13 +394,28 @@ impl RobloxUpdater {
         Self::get_installed_version_fast()
     }
 
-    /// Fast local version lookup that prefers the freshest installed version directory
+    /// Fast local version lookup with O(1) directory-mtime validated cache before scanning disk.
     pub fn get_installed_version_fast() -> Option<(String, PathBuf)> {
+        let versions_mtime = Self::dir_mtime_ms(&Paths::roblox_versions_dir());
+        let state = AppState::load_raw();
+
+        if versions_mtime.is_some() && state.cached_versions_dir_mtime_ms == versions_mtime {
+            if let Some(ref dir) = state.cached_version_dir {
+                if dir.join("RobloxPlayerBeta.exe").is_file() {
+                    let _ = Self::ensure_app_settings_xml(dir);
+                    let name = dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| state.cached_version_guid.clone().unwrap_or_else(|| "Roblox".to_string()));
+                    return Some((name, dir.clone()));
+                }
+            }
+        }
+
         if let Some((name, path)) = Self::find_local_installed_version() {
             return Some((name, path));
         }
 
-        let state = AppState::load_raw();
         if let Some(ref dir) = state.cached_version_dir {
             if dir.join("RobloxPlayerBeta.exe").is_file() {
                 let _ = Self::ensure_app_settings_xml(dir);
@@ -390,8 +432,10 @@ impl RobloxUpdater {
 
     /// Finds the latest installed local Roblox directory
     pub fn find_local_installed_version() -> Option<(String, PathBuf)> {
+        let versions_dir_main = Paths::roblox_versions_dir();
+        let versions_mtime = Self::dir_mtime_ms(&versions_dir_main);
         let mut candidate_dirs = vec![
-            Paths::roblox_versions_dir(),
+            versions_dir_main,
             Paths::bloxstrap_versions_dir(),
         ];
 
@@ -437,9 +481,13 @@ impl RobloxUpdater {
         if let Some((ref folder_name, ref path)) = candidate {
             let _ = Self::ensure_app_settings_xml(path);
             let mut state = AppState::load_raw();
-            if state.cached_version_dir.as_ref() != Some(path) || state.cached_version_guid.as_ref() != Some(folder_name) {
+            if state.cached_version_dir.as_ref() != Some(path)
+                || state.cached_version_guid.as_ref() != Some(folder_name)
+                || state.cached_versions_dir_mtime_ms != versions_mtime
+            {
                 state.cached_version_dir = Some(path.clone());
                 state.cached_version_guid = Some(folder_name.clone());
+                state.cached_versions_dir_mtime_ms = versions_mtime;
                 let _ = state.save();
             }
         }
@@ -536,9 +584,63 @@ impl RobloxUpdater {
         candidate_dirs
     }
 
-    /// Finds the freshest installed local Roblox Studio installation across LocalAppData, registry, and versions
+    /// Finds the freshest installed local Roblox Studio installation across LocalAppData, registry, and versions.
+    /// Uses an O(1) directory-mtime validated cache to skip multi-root filesystem/registry enumeration on hot launches.
     #[allow(dead_code)]
     pub fn find_local_studio() -> Option<RobloxStudioInfo> {
+        let test_override = Paths::has_test_roblox_studio_dir();
+        if test_override {
+            let test_dir = Paths::roblox_studio_dir();
+            let test_exe = test_dir.join("RobloxStudioBeta.exe");
+            if test_exe.is_file() {
+                let _ = Self::ensure_app_settings_xml(&test_dir);
+                let version_name = test_dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Roblox Studio".to_string());
+                return Some(RobloxStudioInfo {
+                    version_dir: test_dir,
+                    exe_path: test_exe,
+                    version_name,
+                });
+            }
+            return None;
+        }
+
+        let versions_mtime = Self::dir_mtime_ms(&Paths::roblox_versions_dir());
+        let mut state = AppState::load_raw();
+
+        if versions_mtime.is_some() && state.cached_studio_versions_dir_mtime_ms == versions_mtime {
+            if let (Some(dir), Some(exe), Some(ver)) = (
+                &state.cached_studio_dir,
+                &state.cached_studio_exe,
+                &state.cached_studio_version,
+            ) {
+                if exe.is_file() {
+                    let standalone_exe = Paths::roblox_studio_exe();
+                    let standalone_newer = if standalone_exe != *exe && standalone_exe.is_file() {
+                        let stand_m = standalone_exe.metadata().and_then(|m| m.modified()).ok();
+                        let cached_m = exe.metadata().and_then(|m| m.modified()).ok();
+                        match (stand_m, cached_m) {
+                            (Some(s), Some(c)) => s > c,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+
+                    if !standalone_newer {
+                        let _ = Self::ensure_app_settings_xml(dir);
+                        return Some(RobloxStudioInfo {
+                            version_dir: dir.clone(),
+                            exe_path: exe.clone(),
+                            version_name: ver.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
         let candidate_dirs = Self::get_all_installed_studio_dirs();
         let mut best: Option<(PathBuf, PathBuf, std::time::SystemTime)> = None;
 
@@ -581,14 +683,15 @@ impl RobloxUpdater {
                 reg_ver.unwrap_or(folder_name)
             };
 
-            let mut state = AppState::load_raw();
             if state.cached_studio_dir.as_ref() != Some(&version_dir)
                 || state.cached_studio_exe.as_ref() != Some(&exe_path)
                 || state.cached_studio_version.as_ref() != Some(&version_name)
+                || state.cached_studio_versions_dir_mtime_ms != versions_mtime
             {
                 state.cached_studio_dir = Some(version_dir.clone());
                 state.cached_studio_exe = Some(exe_path.clone());
                 state.cached_studio_version = Some(version_name.clone());
+                state.cached_studio_versions_dir_mtime_ms = versions_mtime;
                 let _ = state.save();
             }
 
@@ -2040,5 +2143,35 @@ mod tests {
             assert!(resp.client_version_upload.starts_with("version-"));
             assert!(!resp.version.is_empty());
         }
+    }
+
+    #[test]
+    fn test_updater_dir_mtime_app_settings_and_studio_override() {
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_updater_fast_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let mt1 = RobloxUpdater::dir_mtime_ms(&temp_dir);
+        assert!(mt1.is_some());
+
+        // AppSettings.xml creation + idempotent validation
+        RobloxUpdater::ensure_app_settings_xml(&temp_dir).unwrap();
+        let xml_path = temp_dir.join("AppSettings.xml");
+        assert!(xml_path.is_file());
+        let mod1 = fs::metadata(&xml_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        RobloxUpdater::ensure_app_settings_xml(&temp_dir).unwrap();
+        assert_eq!(fs::metadata(&xml_path).unwrap().modified().unwrap(), mod1);
+
+        // Studio test override resolves instantly without touching real Studio install
+        let fake_exe = temp_dir.join("RobloxStudioBeta.exe");
+        fs::write(&fake_exe, b"MZ").unwrap();
+        Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
+        let found = RobloxUpdater::find_local_studio().expect("Studio test override must resolve");
+        assert_eq!(found.version_dir, temp_dir);
+        assert_eq!(found.exe_path, fake_exe);
+
+        Paths::set_test_roblox_studio_dir(None);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

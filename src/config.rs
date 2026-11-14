@@ -350,6 +350,14 @@ pub struct AppState {
     pub cached_studio_exe: Option<PathBuf>,
     pub cached_studio_version: Option<String>,
     #[serde(default)]
+    pub cached_versions_dir_mtime_ms: Option<u64>,
+    #[serde(default)]
+    pub cached_studio_versions_dir_mtime_ms: Option<u64>,
+    #[serde(default)]
+    pub cached_gpu_sync_sig: Option<String>,
+    #[serde(default)]
+    pub cached_gpu_sync_at: u64,
+    #[serde(default)]
     pub server_history: Vec<ServerHistoryEntry>,
     #[serde(default)]
     pub last_auto_removed_server_notice: Option<(String, u64)>,
@@ -600,6 +608,17 @@ impl Paths {
     #[cfg(test)]
     pub fn set_test_roblox_studio_dir(path: Option<PathBuf>) {
         TEST_ROBLOX_STUDIO_DIR.with(|p| *p.borrow_mut() = path);
+    }
+
+    pub fn has_test_roblox_studio_dir() -> bool {
+        #[cfg(test)]
+        {
+            return TEST_ROBLOX_STUDIO_DIR.with(|d| d.borrow().is_some());
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     #[allow(dead_code)]

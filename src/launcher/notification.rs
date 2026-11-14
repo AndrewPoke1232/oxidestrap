@@ -176,74 +176,186 @@ impl OsNotifier {
         }
         #[cfg(windows)]
         {
+            use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+            use windows_sys::Win32::Graphics::Gdi::{
+                BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+                CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, InvalidateRect,
+                SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow, CLEARTYPE_QUALITY,
+                DEFAULT_CHARSET, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+                PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+            };
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
+                DrawIconEx, GetSystemMetrics, PeekMessageW, RegisterClassW,
+                SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, DI_NORMAL,
+                HICON, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SM_CXSCREEN,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+                WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            };
+
+            struct HudPaintState {
+                win_w: i32,
+                win_h: i32,
+                hicon: HICON,
+                brush_border: HBRUSH,
+                brush_bg: HBRUSH,
+                brush_accent: HBRUSH,
+                font_title: HFONT,
+                font_line1: HFONT,
+                font_line2: HFONT,
+                title_w: Vec<u16>,
+                line1_w: Vec<u16>,
+                line2_w: Vec<u16>,
+            }
+
+            thread_local! {
+                static HUD_PAINT_STATE: std::cell::RefCell<Option<HudPaintState>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+
+            unsafe extern "system" fn hud_overlay_wndproc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                match msg {
+                    WM_ERASEBKGND => 1,
+                    WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+                    WM_PAINT => {
+                        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                        let hdc = BeginPaint(hwnd, &mut ps);
+                        if !hdc.is_null() {
+                            HUD_PAINT_STATE.with(|slot| {
+                                if let Some(ref st) = *slot.borrow() {
+                                    let mem_dc = CreateCompatibleDC(hdc);
+                                    let mem_bmp =
+                                        CreateCompatibleBitmap(hdc, st.win_w, st.win_h);
+                                    let old_bmp = SelectObject(mem_dc, mem_bmp as _);
+
+                                    let outer = RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: st.win_w,
+                                        bottom: st.win_h,
+                                    };
+                                    let inner = RECT {
+                                        left: 1,
+                                        top: 1,
+                                        right: st.win_w - 1,
+                                        bottom: st.win_h - 1,
+                                    };
+                                    let accent = RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: 4,
+                                        bottom: st.win_h,
+                                    };
+
+                                    FillRect(mem_dc, &outer, st.brush_border);
+                                    FillRect(mem_dc, &inner, st.brush_bg);
+                                    FillRect(mem_dc, &accent, st.brush_accent);
+
+                                    if !st.hicon.is_null() {
+                                        DrawIconEx(
+                                            mem_dc,
+                                            14,
+                                            16,
+                                            st.hicon,
+                                            24,
+                                            24,
+                                            0,
+                                            std::ptr::null_mut(),
+                                            DI_NORMAL,
+                                        );
+                                    }
+
+                                    SetBkMode(mem_dc, TRANSPARENT as i32);
+
+                                    let old_font = SelectObject(mem_dc, st.font_title as _);
+                                    SetTextColor(mem_dc, 0x00FFFFFF); // Pure White
+                                    TextOutW(
+                                        mem_dc,
+                                        46,
+                                        11,
+                                        st.title_w.as_ptr(),
+                                        st.title_w.len() as i32,
+                                    );
+
+                                    if !st.line1_w.is_empty() {
+                                        SelectObject(mem_dc, st.font_line1 as _);
+                                        SetTextColor(mem_dc, 0x00FFD200); // Oxide Cyan
+                                        TextOutW(
+                                            mem_dc,
+                                            46,
+                                            33,
+                                            st.line1_w.as_ptr(),
+                                            st.line1_w.len() as i32,
+                                        );
+                                    }
+
+                                    if !st.line2_w.is_empty() {
+                                        SelectObject(mem_dc, st.font_line2 as _);
+                                        SetTextColor(mem_dc, 0x00E0C8B8); // Soft Silver-Blue
+                                        TextOutW(
+                                            mem_dc,
+                                            46,
+                                            53,
+                                            st.line2_w.as_ptr(),
+                                            st.line2_w.len() as i32,
+                                        );
+                                    }
+
+                                    SelectObject(mem_dc, old_font);
+                                    BitBlt(hdc, 0, 0, st.win_w, st.win_h, mem_dc, 0, 0, SRCCOPY);
+                                    SelectObject(mem_dc, old_bmp);
+                                    DeleteObject(mem_bmp as _);
+                                    DeleteDC(mem_dc);
+                                }
+                            });
+                            EndPaint(hwnd, &ps);
+                        }
+                        0
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+
+            static HUD_CLASS_REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
             let title_owned = title.to_string();
             let msg_owned = message.to_string();
             let _ = std::thread::Builder::new()
                 .name("oxidestrap-hud-overlay".to_string())
                 .spawn(move || unsafe {
-                    use windows_sys::Win32::Foundation::RECT;
-                    use windows_sys::Win32::Graphics::Gdi::{
-                        CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC,
-                        SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY,
-                        DEFAULT_CHARSET, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD, OUT_DEFAULT_PRECIS,
-                        TRANSPARENT,
-                    };
-                    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
-                        GetSystemMetrics, PeekMessageW, SetLayeredWindowAttributes, SetWindowPos,
-                        ShowWindow, TranslateMessage, DI_NORMAL, HWND_TOPMOST, LWA_ALPHA, MSG,
-                        PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                        SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-                    };
-
                     let screen_w = GetSystemMetrics(SM_CXSCREEN);
                     let win_w: i32 = 368;
                     let win_h: i32 = 82;
                     let pos_x: i32 = (screen_w - win_w - 22).max(12);
                     let pos_y: i32 = 22;
 
-                    let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                    let class_name: Vec<u16> =
+                        "OxideStrapHudOverlayClass\0".encode_utf16().collect();
                     let win_name: Vec<u16> = "OxideStrapHudBanner\0".encode_utf16().collect();
                     let hinstance = GetModuleHandleW(std::ptr::null());
 
-                    let ex_style = WS_EX_TOPMOST
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_NOACTIVATE
-                        | WS_EX_LAYERED
-                        | WS_EX_TRANSPARENT;
-
-                    let hwnd = CreateWindowExW(
-                        ex_style,
-                        class_name.as_ptr(),
-                        win_name.as_ptr(),
-                        WS_POPUP,
-                        pos_x,
-                        pos_y,
-                        win_w,
-                        win_h,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        hinstance,
-                        std::ptr::null(),
-                    );
-
-                    if hwnd.is_null() {
-                        return;
-                    }
-
-                    SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA);
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        pos_x,
-                        pos_y,
-                        win_w,
-                        win_h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+                    HUD_CLASS_REGISTERED.get_or_init(|| {
+                        let wc = WNDCLASSW {
+                            style: 0,
+                            lpfnWndProc: Some(hud_overlay_wndproc),
+                            cbClsExtra: 0,
+                            cbWndExtra: 0,
+                            hInstance: hinstance,
+                            hIcon: std::ptr::null_mut(),
+                            hCursor: std::ptr::null_mut(),
+                            hbrBackground: std::ptr::null_mut(),
+                            lpszMenuName: std::ptr::null(),
+                            lpszClassName: class_name.as_ptr(),
+                        };
+                        let _ = RegisterClassW(&wc);
+                    });
 
                     let (hicon, should_destroy_icon) = Self::load_app_hicon();
 
@@ -310,78 +422,100 @@ impl OsNotifier {
                     let line1_w: Vec<u16> = line1_str.encode_utf16().collect();
                     let line2_w: Vec<u16> = line2_str.encode_utf16().collect();
 
-                    let paint_hud = || {
-                        let hdc = GetDC(hwnd);
-                        if !hdc.is_null() {
-                            let outer = RECT { left: 0, top: 0, right: win_w, bottom: win_h };
-                            let inner = RECT { left: 1, top: 1, right: win_w - 1, bottom: win_h - 1 };
-                            let accent = RECT { left: 0, top: 0, right: 4, bottom: win_h };
+                    HUD_PAINT_STATE.with(|slot| {
+                        *slot.borrow_mut() = Some(HudPaintState {
+                            win_w,
+                            win_h,
+                            hicon,
+                            brush_border,
+                            brush_bg,
+                            brush_accent,
+                            font_title,
+                            font_line1,
+                            font_line2,
+                            title_w,
+                            line1_w,
+                            line2_w,
+                        });
+                    });
 
-                            FillRect(hdc, &outer, brush_border);
-                            FillRect(hdc, &inner, brush_bg);
-                            FillRect(hdc, &accent, brush_accent);
+                    let ex_style = WS_EX_TOPMOST
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT;
 
-                            if !hicon.is_null() {
-                                DrawIconEx(hdc, 14, 16, hicon, 24, 24, 0, std::ptr::null_mut(), DI_NORMAL);
+                    let hwnd = CreateWindowExW(
+                        ex_style,
+                        class_name.as_ptr(),
+                        win_name.as_ptr(),
+                        WS_POPUP,
+                        pos_x,
+                        pos_y,
+                        win_w,
+                        win_h,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        hinstance,
+                        std::ptr::null(),
+                    );
+
+                    if !hwnd.is_null() {
+                        SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA);
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            pos_x,
+                            pos_y,
+                            win_w,
+                            win_h,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        UpdateWindow(hwnd);
+
+                        let start = std::time::Instant::now();
+                        let mut last_topmost_refresh = std::time::Instant::now();
+                        let mut msg: MSG = std::mem::zeroed();
+
+                        while start.elapsed() < Duration::from_millis(4600) {
+                            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
                             }
-
-                            SetBkMode(hdc, TRANSPARENT as i32);
-
-                            let old_font = SelectObject(hdc, font_title as _);
-                            SetTextColor(hdc, 0x00FFFFFF); // Pure White
-                            TextOutW(hdc, 46, 11, title_w.as_ptr(), title_w.len() as i32);
-
-                            if !line1_w.is_empty() {
-                                SelectObject(hdc, font_line1 as _);
-                                SetTextColor(hdc, 0x00FFD200); // Oxide Cyan
-                                TextOutW(hdc, 46, 33, line1_w.as_ptr(), line1_w.len() as i32);
+                            if last_topmost_refresh.elapsed() >= Duration::from_millis(350) {
+                                last_topmost_refresh = std::time::Instant::now();
+                                SetWindowPos(
+                                    hwnd,
+                                    HWND_TOPMOST,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                                );
                             }
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
 
-                            if !line2_w.is_empty() {
-                                SelectObject(hdc, font_line2 as _);
-                                SetTextColor(hdc, 0x00E0C8B8); // Soft Silver-Blue
-                                TextOutW(hdc, 46, 53, line2_w.as_ptr(), line2_w.len() as i32);
+                        // Smooth fade-out
+                        for step in (0..=8).rev() {
+                            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
                             }
-
-                            SelectObject(hdc, old_font);
-                            ReleaseDC(hwnd, hdc);
+                            let alpha = (step * 28) as u8;
+                            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                            std::thread::sleep(Duration::from_millis(20));
                         }
-                    };
 
-                    paint_hud();
-
-                    let start = std::time::Instant::now();
-                    let mut last_topmost_refresh = std::time::Instant::now();
-                    let mut msg: MSG = std::mem::zeroed();
-
-                    while start.elapsed() < Duration::from_millis(4600) {
-                        while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
-                            TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
-                        }
-                        if last_topmost_refresh.elapsed() >= Duration::from_millis(350) {
-                            last_topmost_refresh = std::time::Instant::now();
-                            SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                            );
-                        }
-                        paint_hud();
-                        std::thread::sleep(Duration::from_millis(60));
+                        DestroyWindow(hwnd);
                     }
 
-                    // Smooth fade-out
-                    for step in (0..=8).rev() {
-                        let alpha = (step * 28) as u8;
-                        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-
+                    HUD_PAINT_STATE.with(|slot| {
+                        *slot.borrow_mut() = None;
+                    });
                     if !font_title.is_null() {
                         DeleteObject(font_title as _);
                     }
@@ -403,7 +537,6 @@ impl OsNotifier {
                     if should_destroy_icon && !hicon.is_null() {
                         DestroyIcon(hicon);
                     }
-                    DestroyWindow(hwnd);
                 });
         }
         #[cfg(not(windows))]
