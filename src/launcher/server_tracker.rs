@@ -654,6 +654,44 @@ impl ServerTracker {
         None
     }
 
+    /// Extracts numeric Roblox `userid` from client log lines (for example
+    /// `[FLog::GameJoinLoadTime] Report game_join_loadtime: ..., userid:2827905923,`).
+    pub fn extract_user_id(line: &str) -> Option<u64> {
+        let normalized = if line.contains('%') {
+            Self::url_decode_line(line)
+        } else {
+            line.to_string()
+        };
+        let lower = normalized.to_lowercase();
+        let patterns = [
+            "\"userid\":",
+            "\"userid\" :",
+            "userid:",
+            "userid :",
+            "userid=",
+            "userid =",
+            "\"user_id\":",
+            "user_id:",
+            "user_id=",
+        ];
+
+        for pat in patterns {
+            if let Some(idx) = lower.find(pat) {
+                let slice = &normalized[idx + pat.len()..];
+                let trimmed = slice.trim_start_matches(|c: char| {
+                    c.is_whitespace() || c == '"' || c == '\'' || c == ':' || c == '='
+                });
+                let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(uid) = digits.parse::<u64>() {
+                    if uid > 0 {
+                        return Some(uid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Helper to decode percent-encoded characters (%3a, %22, %2c, etc.) in log lines
     pub fn url_decode_line(s: &str) -> String {
         let mut result = String::with_capacity(s.len());
@@ -1279,29 +1317,93 @@ impl ServerTracker {
         None
     }
 
-    /// Reads the currently signed-in Roblox account username from a LocalStorage `appStorage.json` file.
-    pub fn detect_username_from_app_storage_file(path: &std::path::Path) -> Option<String> {
+    /// Reads both `(UserId, Username)` from a LocalStorage `appStorage.json` file.
+    pub fn detect_account_from_app_storage_file(path: &std::path::Path) -> Option<(Option<u64>, String)> {
         let content = std::fs::read_to_string(path).ok()?;
         let val: serde_json::Value = serde_json::from_str(&content).ok()?;
-        let raw = val.get("Username").and_then(|v| v.as_str())?;
-        let trimmed = raw.trim();
-        if (2..=32).contains(&trimmed.len()) {
-            Some(trimmed.to_string())
-        } else {
-            None
+        let raw_name = val.get("Username").and_then(|v| v.as_str())?;
+        let trimmed = raw_name.trim();
+        if !(2..=32).contains(&trimmed.len()) {
+            return None;
         }
+        let user_id = val.get("UserId").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+        let clean_uid = user_id.filter(|&id| id > 0);
+        Some((clean_uid, trimmed.to_string()))
     }
 
-    /// Reads the active signed-in Roblox account username from `%LocalAppData%\Roblox\LocalStorage\appStorage.json`.
+    /// Reads `(Option<UserId>, Username)` from `%LocalAppData%\Roblox\LocalStorage\appStorage.json`.
     /// Returns `None` inside test harnesses so live host credentials never leak into unit tests.
-    pub fn detect_local_roblox_username() -> Option<String> {
+    pub fn detect_local_roblox_account() -> Option<(Option<u64>, String)> {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return None;
         }
         let app_storage = crate::config::Paths::roblox_dir()
             .join("LocalStorage")
             .join("appStorage.json");
-        Self::detect_username_from_app_storage_file(&app_storage)
+        Self::detect_account_from_app_storage_file(&app_storage)
+    }
+
+    fn user_id_username_cache() -> &'static std::sync::Mutex<HashMap<u64, String>> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, String>>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    }
+
+    pub fn cache_user_id_username(user_id: u64, username: &str) {
+        let clean = username.trim();
+        if user_id == 0 || !(2..=32).contains(&clean.len()) {
+            return;
+        }
+        if let Ok(mut guard) = Self::user_id_username_cache().lock() {
+            guard.insert(user_id, clean.to_string());
+        }
+    }
+
+    pub fn get_cached_username_by_user_id(user_id: u64) -> Option<String> {
+        if user_id == 0 {
+            return None;
+        }
+        if let Ok(guard) = Self::user_id_username_cache().lock() {
+            if let Some(name) = guard.get(&user_id) {
+                return Some(name.clone());
+            }
+        }
+        if let Some((Some(local_uid), local_name)) = Self::detect_local_roblox_account() {
+            if local_uid == user_id {
+                Self::cache_user_id_username(user_id, &local_name);
+                return Some(local_name);
+            }
+        }
+        None
+    }
+
+    /// Resolves a Roblox numeric UserId to its current `@username` via cache/local storage or `users.roblox.com`.
+    pub fn resolve_username_by_user_id(user_id: u64) -> Option<String> {
+        if user_id == 0 {
+            return None;
+        }
+        if let Some(cached) = Self::get_cached_username_by_user_id(user_id) {
+            return Some(cached);
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return None;
+        }
+        let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent().ok()?;
+        let url = format!("https://users.roblox.com/v1/users/{}", user_id);
+        let resp = agent.get(&url).call().ok()?;
+        let text = resp.into_string().ok()?;
+        let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let raw_name = val.get("name").and_then(|v| v.as_str())?;
+        let trimmed = raw_name.trim();
+        if (2..=32).contains(&trimmed.len()) {
+            Self::cache_user_id_username(user_id, trimmed);
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
     }
 
     /// Handles detection of a newly joined server: resolves geolocation + ping in parallel and sends OS Toast immediately.
@@ -1360,6 +1462,10 @@ pub struct RobloxSession {
     pub pid: u32,
     #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub username_verified: bool,
     pub server_ip: Option<String>,
     pub server_location: Option<String>,
     pub ping_ms: Option<u32>,
@@ -1582,7 +1688,7 @@ impl ActiveServerState {
                             place_id: state.place_id,
                             status: state.status,
                             updated_at: state.updated_at,
-                            log_file: None,
+                            ..Default::default()
                         });
                     }
 
@@ -1667,37 +1773,133 @@ impl ActiveServerState {
                     place_id: state.place_id,
                     status: state.status,
                     updated_at: state.updated_at,
-                    log_file: None,
+                    ..Default::default()
                 }];
             }
         }
         Vec::new()
     }
 
-    pub fn update_session_username(pid: u32, username: &str) {
+    /// Associates a session with a parsed Roblox numeric `user_id`.
+    /// Immediately applies any cached/matching local username; otherwise clears any unverified
+    /// `appStorage.json` fallback username so a different account from an old login is never stamped.
+    pub fn set_session_user_id_pending(pid: Option<u32>, user_id: u64) -> Option<String> {
+        let resolved_cached = ServerTracker::get_cached_username_by_user_id(user_id);
+        let history_target = {
+            let _lock = ActiveStateFileLock::acquire();
+            let mut state = Self::load_raw_or_default();
+            let now = current_unix_secs();
+            if let Some(p) = pid {
+                let session = state.sessions.entry(p).or_insert_with(|| RobloxSession {
+                    pid: p,
+                    status: crate::config::ServerStatus::Connecting,
+                    updated_at: now,
+                    ..Default::default()
+                });
+                let switched_uid = session.user_id.is_some() && session.user_id != Some(user_id);
+                session.user_id = Some(user_id);
+                session.updated_at = now;
+                if let Some(ref name) = resolved_cached {
+                    session.username = Some(name.clone());
+                    session.username_verified = true;
+                    if state.pid == Some(p) || state.pid.is_none() {
+                        state.username = Some(name.clone());
+                    }
+                } else if switched_uid || !session.username_verified {
+                    session.username = None;
+                    session.username_verified = false;
+                    if state.pid == Some(p) || state.pid.is_none() {
+                        state.username = None;
+                    }
+                }
+                let meta = (
+                    session.place_id.or(state.place_id),
+                    session.job_id.clone().or_else(|| state.job_id.clone()),
+                    session.server_ip.clone().or_else(|| state.ip.clone()),
+                );
+                state.sync_primary();
+                let _ = state.save_unlocked();
+                meta
+            } else {
+                if let Some(ref name) = resolved_cached {
+                    state.username = Some(name.clone());
+                } else {
+                    state.username = None;
+                }
+                state.updated_at = now;
+                let meta = (state.place_id, state.job_id.clone(), state.ip.clone());
+                let _ = state.save_unlocked();
+                meta
+            }
+        };
+
+        if let Some(ref name) = resolved_cached {
+            if history_target.2.is_some() || history_target.1.is_some() {
+                crate::config::AppState::update_server_history_username(
+                    history_target.0,
+                    history_target.1.as_deref(),
+                    history_target.2.as_deref(),
+                    name,
+                );
+            }
+        }
+        resolved_cached
+    }
+
+    /// Updates a session's authoritative account username (and optional user_id) and propagates
+    /// it to both `active_server.json` and matching entries in `server_history`.
+    pub fn update_session_verified_account(pid: Option<u32>, user_id: Option<u64>, username: &str) {
+        let clean = username.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(uid) = user_id {
+            ServerTracker::cache_user_id_username(uid, clean);
+        }
         let (sess_place, sess_job, sess_ip) = {
             let _lock = ActiveStateFileLock::acquire();
             let mut state = Self::load_raw_or_default();
             let now = current_unix_secs();
-            let session = state.sessions.entry(pid).or_insert_with(|| RobloxSession {
-                pid,
-                status: crate::config::ServerStatus::InMenu,
-                updated_at: now,
-                ..Default::default()
-            });
-            session.username = Some(username.to_string());
-            session.updated_at = now;
-            if state.pid == Some(pid) || state.pid.is_none() {
-                state.username = Some(username.to_string());
+            if let Some(p) = pid {
+                let session = state.sessions.entry(p).or_insert_with(|| RobloxSession {
+                    pid: p,
+                    status: crate::config::ServerStatus::InMenu,
+                    updated_at: now,
+                    ..Default::default()
+                });
+                if let Some(uid) = user_id {
+                    session.user_id = Some(uid);
+                }
+                session.username = Some(clean.to_string());
+                session.username_verified = true;
+                session.updated_at = now;
+                if state.pid == Some(p) || state.pid.is_none() {
+                    state.username = Some(clean.to_string());
+                }
+                let meta = (
+                    session.place_id.or(state.place_id),
+                    session.job_id.clone().or_else(|| state.job_id.clone()),
+                    session.server_ip.clone().or_else(|| state.ip.clone()),
+                );
+                state.sync_primary();
+                let _ = state.save_unlocked();
+                meta
+            } else {
+                state.username = Some(clean.to_string());
+                state.updated_at = now;
+                for session in state.sessions.values_mut() {
+                    if user_id.is_none() || session.user_id == user_id || session.user_id.is_none() {
+                        if let Some(uid) = user_id {
+                            session.user_id = Some(uid);
+                        }
+                        session.username = Some(clean.to_string());
+                        session.username_verified = true;
+                    }
+                }
+                let meta = (state.place_id, state.job_id.clone(), state.ip.clone());
+                let _ = state.save_unlocked();
+                meta
             }
-            let meta = (
-                session.place_id.or(state.place_id),
-                session.job_id.clone().or_else(|| state.job_id.clone()),
-                session.server_ip.clone().or_else(|| state.ip.clone()),
-            );
-            state.sync_primary();
-            let _ = state.save_unlocked();
-            meta
         };
 
         if sess_ip.is_some() || sess_job.is_some() {
@@ -1705,9 +1907,13 @@ impl ActiveServerState {
                 sess_place,
                 sess_job.as_deref(),
                 sess_ip.as_deref(),
-                username,
+                clean,
             );
         }
+    }
+
+    pub fn update_session_username(pid: u32, username: &str) {
+        Self::update_session_verified_account(Some(pid), None, username);
     }
 
     pub fn update_session_game_info(pid: u32, job_id: Option<&str>, place_id: Option<u64>) {
@@ -1825,7 +2031,7 @@ impl ActiveServerState {
             let _lock = ActiveStateFileLock::acquire();
             let mut state = Self::load_raw_or_default();
             let now = current_unix_secs();
-            let fallback_user = ServerTracker::detect_local_roblox_username();
+            let local_account = ServerTracker::detect_local_roblox_account();
             let (sess_place, sess_job, sess_user) = if let Some(p) = pid {
                 let session = state.sessions.entry(p).or_insert_with(|| RobloxSession {
                     pid: p,
@@ -1834,8 +2040,20 @@ impl ActiveServerState {
                 session.server_ip = Some(ip.to_string());
                 session.server_location = Some(location.to_string());
                 session.ping_ms = ping_ms.or(session.ping_ms);
-                if session.username.is_none() {
-                    session.username = fallback_user.clone().or_else(|| state.username.clone());
+                if let Some(uid) = session.user_id {
+                    if !session.username_verified {
+                        if let Some(resolved) = ServerTracker::get_cached_username_by_user_id(uid) {
+                            session.username = Some(resolved);
+                            session.username_verified = true;
+                        } else if let Some((Some(local_uid), ref local_name)) = local_account {
+                            if local_uid == uid {
+                                session.username = Some(local_name.clone());
+                                session.username_verified = true;
+                            }
+                        }
+                    }
+                } else if session.username.is_none() {
+                    session.username = local_account.as_ref().map(|(_, u)| u.clone());
                 }
                 session.status = crate::config::ServerStatus::InGame;
                 session.updated_at = now;
@@ -1851,15 +2069,13 @@ impl ActiveServerState {
                 (
                     state.place_id,
                     state.job_id.clone(),
-                    state.username.clone().or(fallback_user),
+                    local_account.map(|(_, u)| u).or_else(|| state.username.clone()),
                 )
             };
             state.ip = Some(ip.to_string());
             state.location = Some(location.to_string());
             state.ping_ms = ping_ms;
-            if state.username.is_none() {
-                state.username = sess_user.clone();
-            }
+            state.username = sess_user.clone();
             state.status = crate::config::ServerStatus::InGame;
             state.updated_at = now;
             state.sync_primary();
@@ -2636,5 +2852,59 @@ mod tests {
         let nyc = ServerTracker::resolve_location("128.116.30.33").unwrap();
         assert_eq!(nyc.country, "United States");
         assert_eq!(nyc.city, "New York City");
+    }
+
+    #[test]
+    fn test_user_id_extraction_and_account_switch_overrides_stale_fallback() {
+        let log_line = "2026-11-15T01:26:51.285Z,1.285949,5d00,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:10449761463, join_time:0.65, universeid:3808081382, referral_page:RequestGameJob, sid:124e539e, clienttime:1794706012.0, userid:2827905923,";
+        assert_eq!(ServerTracker::extract_user_id(log_line), Some(2827905923));
+        assert_eq!(ServerTracker::extract_user_id("no user id here"), None);
+
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_acct_sw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let storage_file = temp_dir.join("appStorage.json");
+        std::fs::write(&storage_file, r#"{"Username":"shchukinFederation","UserId":"11828153769"}"#).unwrap();
+        let parsed = ServerTracker::detect_account_from_app_storage_file(&storage_file);
+        assert_eq!(parsed, Some((Some(11828153769), "shchukinFederation".to_string())));
+
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        crate::config::Paths::set_test_server_state_path(Some(temp_dir.join("active_server.json")));
+
+        let live_pid = std::process::id();
+        // Simulate unverified fallback from previous login on live_pid, then switch to UserId 2827905923
+        ActiveServerState::update_session_game_info(live_pid, Some("job-switch-test"), Some(10449761463));
+        ActiveServerState::set_in_game("128.116.1.33", "Los Angeles, US", Some(24), Some(live_pid));
+        {
+            // Force unverified legacy username before user_id arrives
+            let _lock = ActiveStateFileLock::acquire();
+            let mut st = ActiveServerState::load_raw_or_default();
+            if let Some(s) = st.sessions.get_mut(&live_pid) {
+                s.username = Some("shchukinFederation".to_string());
+                s.username_verified = false;
+            }
+            st.username = Some("shchukinFederation".to_string());
+            let _ = st.save_unlocked();
+        }
+
+        // Switching to uncached new userid must clear unverified stale fallback instead of keeping it
+        let immediate = ActiveServerState::set_session_user_id_pending(Some(live_pid), 2827905923);
+        assert!(immediate.is_none());
+        let pending_state = ActiveServerState::load().unwrap();
+        assert!(pending_state.username.is_none());
+
+        // Verified account resolution stamps the new username into both session state and server_history
+        ActiveServerState::update_session_verified_account(Some(live_pid), Some(2827905923), "AndrewPoke1232lol");
+        let resolved_state = ActiveServerState::load().unwrap();
+        assert_eq!(resolved_state.username.as_deref(), Some("AndrewPoke1232lol"));
+
+        let hist = crate::config::AppState::load_raw();
+        let entry = hist.server_history.iter().find(|e| e.job_id.as_deref() == Some("job-switch-test")).unwrap();
+        assert_eq!(entry.username.as_deref(), Some("AndrewPoke1232lol"));
+
+        ActiveServerState::clear();
+        crate::config::Paths::set_test_server_state_path(None);
+        crate::config::Paths::set_test_oxidestrap_dir(None);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

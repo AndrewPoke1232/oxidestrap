@@ -257,6 +257,51 @@ impl DiscordRpc {
         }
     }
 
+    fn observe_account_log_line(
+        line: &str,
+        pid: Option<u32>,
+        last_user_id: &mut Option<u64>,
+        last_username: &mut Option<String>,
+    ) {
+        let extracted_uid = crate::launcher::server_tracker::ServerTracker::extract_user_id(line);
+        let extracted_user = crate::launcher::server_tracker::ServerTracker::extract_username(line);
+
+        if let (Some(uid), Some(ref user)) = (extracted_uid, &extracted_user) {
+            crate::launcher::server_tracker::ServerTracker::cache_user_id_username(uid, user);
+        }
+
+        if let Some(uid) = extracted_uid {
+            if Some(uid) != *last_user_id {
+                *last_user_id = Some(uid);
+                if let Some(resolved) = crate::launcher::server_tracker::ActiveServerState::set_session_user_id_pending(pid, uid) {
+                    *last_username = Some(resolved);
+                } else {
+                    *last_username = None;
+                    thread::spawn(move || {
+                        if let Some(resolved_name) = crate::launcher::server_tracker::ServerTracker::resolve_username_by_user_id(uid) {
+                            crate::launcher::server_tracker::ActiveServerState::update_session_verified_account(
+                                pid,
+                                Some(uid),
+                                &resolved_name,
+                            );
+                        }
+                    });
+                }
+            }
+        }
+
+        if let Some(user) = extracted_user {
+            if last_username.as_deref() != Some(user.as_str()) {
+                *last_username = Some(user.clone());
+                crate::launcher::server_tracker::ActiveServerState::update_session_verified_account(
+                    pid,
+                    *last_user_id,
+                    &user,
+                );
+            }
+        }
+    }
+
     /// Checks if a process with the specified PID is currently running using Win32 API.
     pub fn is_process_running(pid: u32) -> bool {
         if pid == 0 {
@@ -392,13 +437,8 @@ impl DiscordRpc {
             let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
             let mut configured_vulkan = config.rendering_api == crate::config::RenderingApi::Vulkan;
             let mut swapchain_tracker = SwapchainRecoveryTracker::default();
-            let mut log_username_detected = false;
-            if let (Some(pid), Some(fallback_user)) = (
-                child_pid,
-                crate::launcher::server_tracker::ServerTracker::detect_local_roblox_username(),
-            ) {
-                crate::launcher::server_tracker::ActiveServerState::update_session_username(pid, &fallback_user);
-            }
+            let mut last_user_id: Option<u64> = None;
+            let mut last_username: Option<String> = None;
 
             while running.load(Ordering::Relaxed) {
                 if let Some(pid) = child_pid {
@@ -427,13 +467,12 @@ impl DiscordRpc {
                     let mut has_failed_join_in_batch = false;
 
                     for line in &lines {
-                        if !log_username_detected {
-                            if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
-                                log_username_detected = true;
-                                if let Some(pid) = child_pid {
-                                    crate::launcher::server_tracker::ActiveServerState::update_session_username(pid, &user);
-                                }
-                            }
+                        Self::observe_account_log_line(line, child_pid, &mut last_user_id, &mut last_username);
+                        if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                            current_batch_ip = None;
+                            last_join_job_id = None;
+                            has_leave_in_batch = false;
+                            has_join_in_batch = true;
                         }
                         if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
                             last_join_job_id = Some(jid.clone());
@@ -449,11 +488,6 @@ impl DiscordRpc {
                         }
                         if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
                             latest_ping_in_batch = Some(ping);
-                        }
-                        if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
-                            current_batch_ip = None;
-                            has_leave_in_batch = false;
-                            has_join_in_batch = true;
                         }
                         if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
                             current_batch_ip = Some(server_ip);
@@ -683,10 +717,8 @@ impl DiscordRpc {
         let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, Some(child_pid));
         let mut swapchain_tracker = SwapchainRecoveryTracker::default();
         let mut exit_tracker = ClientExitTracker::default();
-        let mut log_username_detected = false;
-        if let Some(fallback_user) = crate::launcher::server_tracker::ServerTracker::detect_local_roblox_username() {
-            crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &fallback_user);
-        }
+        let mut last_user_id: Option<u64> = None;
+        let mut last_username: Option<String> = None;
         let existing_pid_server_ip = crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
             .into_iter()
             .find(|s| s.pid == child_pid)
@@ -704,11 +736,12 @@ impl DiscordRpc {
             for line in &lines {
                 swapchain_tracker.observe_log_line(line);
                 exit_tracker.observe_log_line(line);
-                if !log_username_detected {
-                    if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
-                        log_username_detected = true;
-                        crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &user);
-                    }
+                Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
+                if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                    latest_ip = None;
+                    last_join_job_id = None;
+                    has_leave_event = false;
+                    has_join_attempt = true;
                 }
                 if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
                     last_join_job_id = Some(jid.clone());
@@ -720,12 +753,6 @@ impl DiscordRpc {
                 }
                 if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
                     latest_ping = Some(ping);
-                }
-                if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
-                    latest_ip = None;
-                    last_join_job_id = None;
-                    has_leave_event = false;
-                    has_join_attempt = true;
                 }
                 if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
                     latest_ip = Some(server_ip);
@@ -932,11 +959,12 @@ impl DiscordRpc {
                 let mut has_failed_join_in_batch = false;
 
                 for line in &lines {
-                    if !log_username_detected {
-                        if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
-                            log_username_detected = true;
-                            crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &user);
-                        }
+                    Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
+                    if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                        current_batch_ip = None;
+                        last_join_job_id = None;
+                        has_leave_in_batch = false;
+                        has_join_in_batch = true;
                     }
                     if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
                         last_join_job_id = Some(jid.clone());
@@ -948,12 +976,6 @@ impl DiscordRpc {
                     }
                     if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
                         latest_ping_in_batch = Some(ping);
-                    }
-                    if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
-                        current_batch_ip = None;
-                        last_join_job_id = None;
-                        has_leave_in_batch = false;
-                        has_join_in_batch = true;
                     }
                     if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
                         current_batch_ip = Some(server_ip);

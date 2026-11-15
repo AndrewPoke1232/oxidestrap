@@ -1152,13 +1152,20 @@ impl AppState {
         if clean.is_empty() {
             return;
         }
+        let active_job = job_id.map(str::trim).filter(|j| !j.is_empty());
         let _lock = ConfigFileLock::acquire();
         let mut state = Self::load_raw();
         let mut changed = false;
         for entry in &mut state.server_history {
-            let matches_job = job_id
-                .filter(|j| !j.is_empty())
-                .map_or(false, |j| entry.job_id.as_deref() == Some(j));
+            let entry_job = entry.job_id.as_deref().map(str::trim).filter(|j| !j.is_empty());
+            let has_conflicting_job = match (active_job, entry_job) {
+                (Some(aj), Some(ej)) => !aj.eq_ignore_ascii_case(ej),
+                _ => false,
+            };
+            if has_conflicting_job {
+                continue;
+            }
+            let matches_job = active_job.map_or(false, |aj| entry_job.map_or(false, |ej| aj.eq_ignore_ascii_case(ej)));
             let matches_ip = server_ip
                 .filter(|ip| !ip.is_empty())
                 .map_or(false, |ip| entry.server_ip == ip);
@@ -1548,6 +1555,49 @@ mod tests {
         assert!(live_state.last_auto_removed_server_notice.is_none());
         let reloaded = AppState::load_raw();
         assert!(reloaded.last_auto_removed_server_notice.is_none());
+
+        // Switching accounts across two servers sharing the same Roblox edge IP must keep each server's own username,
+        // and rejoining a server on a different account must update that server's username.
+        AppState::record_server_history_with_user(
+            "128.116.1.33",
+            "Los Angeles, US",
+            Some(22),
+            Some(10449761463),
+            Some("job-acct-a".to_string()),
+            Some("shchukinFederation".to_string()),
+        );
+        AppState::record_server_history_with_user(
+            "128.116.1.33",
+            "Los Angeles, US",
+            Some(23),
+            Some(10449761463),
+            Some("job-acct-b".to_string()),
+            None,
+        );
+        AppState::update_server_history_username(
+            Some(10449761463),
+            Some("job-acct-b"),
+            Some("128.116.1.33"),
+            "AndrewPoke1232lol",
+        );
+        let after_switch = AppState::load_raw();
+        let entry_a = after_switch.server_history.iter().find(|e| e.job_id.as_deref() == Some("job-acct-a")).unwrap();
+        let entry_b = after_switch.server_history.iter().find(|e| e.job_id.as_deref() == Some("job-acct-b")).unwrap();
+        assert_eq!(entry_a.username.as_deref(), Some("shchukinFederation"));
+        assert_eq!(entry_b.username.as_deref(), Some("AndrewPoke1232lol"));
+
+        // Rejoining job-acct-a on Account B must update job-acct-a's username
+        AppState::record_server_history_with_user(
+            "128.116.1.33",
+            "Los Angeles, US",
+            Some(21),
+            Some(10449761463),
+            Some("job-acct-a".to_string()),
+            Some("AndrewPoke1232lol".to_string()),
+        );
+        let after_rejoin = AppState::load_raw();
+        let entry_a2 = after_rejoin.server_history.iter().find(|e| e.job_id.as_deref() == Some("job-acct-a")).unwrap();
+        assert_eq!(entry_a2.username.as_deref(), Some("AndrewPoke1232lol"));
 
         drop(_guard);
         let _ = fs::remove_dir_all(&temp_dir);

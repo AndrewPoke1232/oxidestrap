@@ -22,9 +22,27 @@ pub struct SplashApp {
     config: AppConfig,
     is_studio: bool,
     preview_mode: bool,
+    #[allow(dead_code)]
     start_time: std::time::Instant,
+    first_painted_at: Option<std::time::Instant>,
+    rendered_frames: u32,
     icon_tex: Option<egui::TextureHandle>,
     is_closing: bool,
+}
+
+pub(crate) fn splash_ready_to_auto_close(
+    preview_mode: bool,
+    rendered_frames: u32,
+    finished: bool,
+    has_error: bool,
+    visible_elapsed_secs: f32,
+    min_visible_secs: f32,
+) -> bool {
+    !preview_mode
+        && rendered_frames >= 2
+        && finished
+        && !has_error
+        && visible_elapsed_secs >= min_visible_secs
 }
 
 impl SplashApp {
@@ -260,6 +278,8 @@ impl SplashApp {
                     is_studio,
                     preview_mode,
                     start_time,
+                    first_painted_at: None,
+                    rendered_frames: 0,
                     icon_tex: None,
                     is_closing: false,
                 }))
@@ -324,6 +344,12 @@ impl eframe::App for SplashApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
+}
+
+impl SplashApp {
+    pub fn update_ui(&mut self, ctx: &egui::Context) {
         if self.is_closing {
             crate::ui::handle_closing_repaint(ctx);
             return;
@@ -334,7 +360,11 @@ impl eframe::App for SplashApp {
         }
 
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        let min_display_time = 0.16_f32;
+        let min_visible_time = 0.85_f32;
+        let visible_elapsed = self
+            .first_painted_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
 
         let (progress, status, handshake_info, stages, elapsed_ms, finished, error) = if self.preview_mode {
             let cycle = elapsed % 5.4;
@@ -416,17 +446,24 @@ impl eframe::App for SplashApp {
             progress.clamp(0.0, 0.99)
         };
 
-        // Auto-close promptly once real execution completes
-        if !self.preview_mode && finished && error.is_none() && elapsed >= min_display_time {
+        // Auto-close promptly once splash has genuinely rendered and held visibly for at least min_visible_time
+        if splash_ready_to_auto_close(
+            self.preview_mode,
+            self.rendered_frames,
+            finished,
+            error.is_some(),
+            visible_elapsed,
+            min_visible_time,
+        ) {
             self.begin_fast_close(ctx);
             return;
         }
 
-        // Worker wakes UI immediately via request_repaint(); 20ms fallback keeps progress bar smooth
+        // Worker wakes UI immediately via request_repaint(); keep pumping frames until min_visible_time passes
         if self.preview_mode {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        } else if !finished || elapsed < min_display_time {
-            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+        } else if !finished || self.rendered_frames < 2 || visible_elapsed < min_visible_time {
+            ctx.request_repaint_after(std::time::Duration::from_millis(25));
         }
 
         self.paint_outer_frame(ctx);
@@ -441,10 +478,10 @@ impl eframe::App for SplashApp {
             finished,
             error,
         );
+        self.first_painted_at.get_or_insert_with(std::time::Instant::now);
+        self.rendered_frames = self.rendered_frames.saturating_add(1);
     }
-}
 
-impl SplashApp {
     /// Unified OxideStrap outer frame matching both the main menu and Player Beta splash.
     fn paint_outer_frame(&self, ctx: &egui::Context) {
         let window_rect = ctx.screen_rect();
@@ -766,5 +803,71 @@ impl SplashApp {
                 });
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_splash_renders_before_auto_closing_for_player_and_studio() {
+        assert!(!splash_ready_to_auto_close(false, 0, true, false, 1.5, 0.85));
+        assert!(!splash_ready_to_auto_close(false, 1, true, false, 1.5, 0.85));
+        assert!(!splash_ready_to_auto_close(false, 2, true, false, 0.40, 0.85));
+        assert!(!splash_ready_to_auto_close(false, 2, false, false, 1.5, 0.85));
+        assert!(!splash_ready_to_auto_close(false, 2, true, true, 1.5, 0.85));
+        assert!(!splash_ready_to_auto_close(true, 10, true, false, 5.0, 0.85));
+        assert!(splash_ready_to_auto_close(false, 2, true, false, 0.85, 0.85));
+
+        for is_studio in [false, true] {
+            let state = Arc::new(Mutex::new(SplashState {
+                progress: 1.0,
+                status: "Spawned".to_string(),
+                handshake_info: "Ready".to_string(),
+                stages: [StageState::Done; 4],
+                elapsed_ms: Some(18),
+                finished: true,
+                error: None,
+                child_pid: Some(1234),
+            }));
+            let mut splash = SplashApp {
+                state,
+                config: AppConfig::default(),
+                is_studio,
+                preview_mode: false,
+                start_time: std::time::Instant::now() - std::time::Duration::from_secs(2),
+                first_painted_at: None,
+                rendered_frames: 0,
+                icon_tex: None,
+                is_closing: false,
+            };
+            let ctx = egui::Context::default();
+            crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+
+            // Frames 1 and 2 must paint shapes instead of closing immediately even when worker already finished
+            let out1 = ctx.run(egui::RawInput::default(), |ctx| {
+                splash.update_ui(ctx);
+            });
+            assert!(!splash.is_closing);
+            assert_eq!(splash.rendered_frames, 1);
+            assert!(splash.first_painted_at.is_some());
+            assert!(!out1.shapes.is_empty());
+
+            let out2 = ctx.run(egui::RawInput::default(), |ctx| {
+                splash.update_ui(ctx);
+            });
+            assert!(!splash.is_closing);
+            assert_eq!(splash.rendered_frames, 2);
+            assert!(!out2.shapes.is_empty());
+
+            // Once rendered >= 2 frames and visible duration has elapsed, next update_ui enters closing state
+            splash.first_painted_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+            let out3 = ctx.run(egui::RawInput::default(), |ctx| {
+                splash.update_ui(ctx);
+            });
+            assert!(splash.is_closing);
+            assert!(out3.shapes.is_empty());
+        }
     }
 }
