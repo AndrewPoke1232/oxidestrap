@@ -919,6 +919,111 @@ fn is_studio_crash_handler(pid: u32, studio_running: bool, studio_dirs: &[std::p
     false
 }
 
+fn query_process_command_line(pid: u32) -> Option<String> {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return None;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *mut u16,
+        }
+
+        type NtQueryInformationProcessFn = unsafe extern "system" fn(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut core::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+
+        const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        if ntdll.is_null() {
+            return None;
+        }
+        let proc_addr = GetProcAddress(ntdll, b"NtQueryInformationProcess\0".as_ptr())?;
+        let nt_query: NtQueryInformationProcessFn = std::mem::transmute(proc_addr);
+
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let mut words = vec![0usize; 512];
+        let mut ret_len = 0u32;
+        let mut status = nt_query(
+            handle,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            words.as_mut_ptr() as *mut core::ffi::c_void,
+            (words.len() * std::mem::size_of::<usize>()) as u32,
+            &mut ret_len,
+        );
+        if status == STATUS_INFO_LENGTH_MISMATCH && ret_len > 0 {
+            let word_sz = std::mem::size_of::<usize>();
+            let needed_words = (ret_len as usize + word_sz - 1) / word_sz + 4;
+            words.resize(needed_words, 0);
+            status = nt_query(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                words.as_mut_ptr() as *mut core::ffi::c_void,
+                (words.len() * word_sz) as u32,
+                &mut ret_len,
+            );
+        }
+        CloseHandle(handle);
+
+        if status < 0 {
+            return None;
+        }
+
+        let buf_start = words.as_ptr() as usize;
+        let buf_end = buf_start + words.len() * std::mem::size_of::<usize>();
+        let us = &*(buf_start as *const UnicodeString);
+        if us.buffer.is_null() || us.length < 2 {
+            return Some(String::new());
+        }
+        let str_start = us.buffer as usize;
+        let char_len = (us.length as usize) / 2;
+        let str_end = str_start.saturating_add(char_len.saturating_mul(2));
+        if str_start < buf_start || str_end > buf_end {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(us.buffer, char_len);
+        Some(String::from_utf16_lossy(slice))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Returns true if a process command line carries `--launch-to-tray` (Roblox's
+/// background systray mode spawned when clicking the window Close `X` button).
+pub fn is_tray_launch_command_line(cmd_line: &str) -> bool {
+    cmd_line
+        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .any(|tok| tok.eq_ignore_ascii_case("--launch-to-tray"))
+}
+
+/// Queries whether the target PID was launched with `--launch-to-tray` so OxideStrap can
+/// terminate systray holdover orphans immediately without attaching watchers or waiting.
+pub fn is_tray_launch_process(pid: u32) -> bool {
+    query_process_command_line(pid)
+        .as_deref()
+        .map(is_tray_launch_command_line)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
 fn should_terminate_orphan_player_process(
     elapsed: Duration,
     min_age: Duration,
@@ -927,7 +1032,35 @@ fn should_terminate_orphan_player_process(
     has_watcher: bool,
     enforce_on_exit: bool,
 ) -> bool {
-    if has_visible_window || elapsed < min_age {
+    should_terminate_orphan_player_process_with_mode(
+        elapsed,
+        min_age,
+        has_visible_window,
+        has_active_session,
+        has_watcher,
+        enforce_on_exit,
+        false,
+    )
+}
+
+fn should_terminate_orphan_player_process_with_mode(
+    elapsed: Duration,
+    min_age: Duration,
+    has_visible_window: bool,
+    has_active_session: bool,
+    has_watcher: bool,
+    enforce_on_exit: bool,
+    is_tray_mode: bool,
+) -> bool {
+    if has_visible_window {
+        return false;
+    }
+    if is_tray_mode {
+        // `--launch-to-tray` background holdovers spawned when closing Roblox's X button
+        // must be cleaned immediately regardless of age, session state, or stray watchers.
+        return true;
+    }
+    if elapsed < min_age {
         return false;
     }
     if enforce_on_exit {
@@ -955,18 +1088,32 @@ fn clean_orphan_roblox_processes_with_age(min_age: Duration, enforce_on_exit: bo
 
         for pid in &pids {
             let has_visible = process_has_visible_window(*pid);
+            let is_tray_mode = !has_visible && is_tray_launch_process(*pid);
+            if is_tray_mode {
+                eprintln!(
+                    "[OxideStrap] Cleaned Roblox `--launch-to-tray` orphan process (PID {}, enforce_exit={})",
+                    pid, enforce_on_exit
+                );
+                if terminate_process_by_pid(*pid, 0) {
+                    cleaned += 1;
+                    killed_roblox += 1;
+                }
+                continue;
+            }
+
             let has_active_session = active_pids.contains(pid);
             let has_watcher = is_watcher_running(*pid);
 
             if let Some(creation_time) = crate::rpc::discord::DiscordRpc::get_process_creation_time(*pid) {
                 if let Ok(elapsed) = std::time::SystemTime::now().duration_since(creation_time) {
-                    if should_terminate_orphan_player_process(
+                    if should_terminate_orphan_player_process_with_mode(
                         elapsed,
                         min_age,
                         has_visible,
                         has_active_session,
                         has_watcher,
                         enforce_on_exit,
+                        false,
                     ) {
                         eprintln!(
                             "[OxideStrap] Cleaned abandoned headless Roblox zombie process (PID {}, running for {:?}, enforce_exit={})",
@@ -1251,6 +1398,53 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn test_tray_launch_command_line_detection_and_immediate_orphan_cleanup() {
+        assert!(is_tray_launch_command_line(
+            r#""C:\Users\Admin\AppData\Local\Roblox\Versions\version-4ea\RobloxPlayerBeta.exe" --launch-to-tray"#
+        ));
+        assert!(is_tray_launch_command_line(
+            r#"C:\Roblox\RobloxPlayerBeta.exe --LAUNCH-TO-TRAY --app"#
+        ));
+        assert!(!is_tray_launch_command_line(
+            r#""C:\Roblox\RobloxPlayerBeta.exe" roblox://experiences/start?placeId=12345"#
+        ));
+
+        // `--launch-to-tray` without a visible window is terminated immediately regardless of age/watcher/session
+        assert!(should_terminate_orphan_player_process_with_mode(
+            Duration::from_millis(50),
+            Duration::from_secs(20),
+            false,
+            true,
+            true,
+            false,
+            true,
+        ));
+        // Visible/minimized window still takes precedence and protects active user windows
+        assert!(!should_terminate_orphan_player_process_with_mode(
+            Duration::from_secs(120),
+            Duration::from_secs(3),
+            true,
+            false,
+            false,
+            true,
+            true,
+        ));
+
+        // Live command-line query reads current test binary without panicking and respects safety guard
+        let _lock = acquire_process_test_lock();
+        set_test_safety_guard(false);
+        let self_cmd = query_process_command_line(std::process::id());
+        assert!(
+            self_cmd.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            "NtQueryInformationProcess should read non-empty command line for current process"
+        );
+        set_test_safety_guard(true);
+        assert_eq!(query_process_command_line(std::process::id()), None);
+        assert!(!is_tray_launch_process(std::process::id()));
+        set_test_safety_guard(false);
     }
 
     #[test]

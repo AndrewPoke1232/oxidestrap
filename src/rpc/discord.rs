@@ -94,6 +94,93 @@ impl SwapchainRecoveryTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientExitAction {
+    None,
+    CleanSystraySiblingsOnly,
+    ForceTerminateClosedClient,
+}
+
+/// Tracks visible window lifetime and shutdown/systray logs for a monitored `RobloxPlayerBeta.exe`
+/// PID so closing Roblox's top-right `X` button never leaves a windowless or tray holdover orphan alive.
+#[derive(Debug, Default)]
+struct ClientExitTracker {
+    had_visible_window: bool,
+    window_lost_at: Option<Instant>,
+    saw_systray_launch: bool,
+    saw_app_shutdown: bool,
+    last_systray_sweep: Option<Instant>,
+}
+
+impl ClientExitTracker {
+    fn observe_log_line(&mut self, line: &str) {
+        if line.contains("[FLog::Systray] Successfully launched new process in systray mode") {
+            self.saw_systray_launch = true;
+        }
+        if line.contains("[FLog::SingleSurfaceApp] shutDown:")
+            || line.contains("Vulkan: destroying window frame buffer")
+            || line.contains("Platform handler was destroyed")
+        {
+            self.saw_app_shutdown = true;
+        }
+    }
+
+    fn should_suppress_handoff(&self) -> bool {
+        self.saw_systray_launch || self.saw_app_shutdown
+    }
+
+    fn should_sweep_systray_now(&mut self, now: Instant) -> bool {
+        if !self.saw_systray_launch {
+            return false;
+        }
+        let cooled = self
+            .last_systray_sweep
+            .map(|t| now.duration_since(t) >= Duration::from_millis(250))
+            .unwrap_or(true);
+        if cooled {
+            self.last_systray_sweep = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn tick(&mut self, has_visible_window: bool, now: Instant) -> ClientExitAction {
+        if has_visible_window {
+            self.had_visible_window = true;
+            self.window_lost_at = None;
+            if self.should_sweep_systray_now(now) {
+                return ClientExitAction::CleanSystraySiblingsOnly;
+            }
+            return ClientExitAction::None;
+        }
+
+        let lost_at = *self.window_lost_at.get_or_insert(now);
+        let lost_for = now.duration_since(lost_at);
+
+        if self.had_visible_window {
+            if (self.saw_app_shutdown || self.saw_systray_launch)
+                && lost_for >= Duration::from_millis(900)
+            {
+                return ClientExitAction::ForceTerminateClosedClient;
+            }
+            if lost_for >= Duration::from_millis(2500) {
+                return ClientExitAction::ForceTerminateClosedClient;
+            }
+        } else if (self.saw_app_shutdown || self.saw_systray_launch)
+            && lost_for >= Duration::from_millis(1200)
+        {
+            return ClientExitAction::ForceTerminateClosedClient;
+        }
+
+        if self.should_sweep_systray_now(now) {
+            return ClientExitAction::CleanSystraySiblingsOnly;
+        }
+
+        ClientExitAction::None
+    }
+}
+
 pub struct DiscordRpc;
 
 impl DiscordRpc {
@@ -544,6 +631,19 @@ impl DiscordRpc {
             return;
         }
 
+        if !crate::launcher::process::process_has_visible_window(child_pid)
+            && crate::launcher::process::is_tray_launch_process(child_pid)
+        {
+            let _ = crate::launcher::process::terminate_process_by_pid(child_pid, 0);
+            let _ = crate::launcher::process::enforce_clean_orphan_roblox_on_exit();
+            if let Some(h) = lock_handle {
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+            }
+            return;
+        }
+
         let start_time = start_time_secs.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -582,6 +682,7 @@ impl DiscordRpc {
         let mut last_ping_poll = Instant::now();
         let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, Some(child_pid));
         let mut swapchain_tracker = SwapchainRecoveryTracker::default();
+        let mut exit_tracker = ClientExitTracker::default();
         let mut log_username_detected = false;
         if let Some(fallback_user) = crate::launcher::server_tracker::ServerTracker::detect_local_roblox_username() {
             crate::launcher::server_tracker::ActiveServerState::update_session_username(child_pid, &fallback_user);
@@ -602,6 +703,7 @@ impl DiscordRpc {
 
             for line in &lines {
                 swapchain_tracker.observe_log_line(line);
+                exit_tracker.observe_log_line(line);
                 if !log_username_detected {
                     if let Some(user) = crate::launcher::server_tracker::ServerTracker::extract_username(line) {
                         log_username_detected = true;
@@ -747,17 +849,30 @@ impl DiscordRpc {
             }
         };
 
+        let _ = exit_tracker.tick(
+            crate::launcher::process::process_has_visible_window(child_pid),
+            Instant::now(),
+        );
+
         let handoff_pid: Option<u32>;
         let find_handoff_pid = |dead_pid: u32,
                                 elapsed: Duration,
-                                already_notified: &Option<String>|
+                                already_notified: &Option<String>,
+                                suppress_handoff: bool|
          -> Option<u32> {
-            // Roblox WebPlay NoReload stub exits in <1s after forwarding join to an active TrayMode host.
-            // If we exited within 20s before any game server join, transfer the watcher instead of tearing down.
+            // Never transfer the watcher after an explicit app shutdown or systray exit.
+            if suppress_handoff {
+                return None;
+            }
+            // Roblox WebPlay NoReload stub exits in <1s after forwarding join to an active host.
+            // Ignore any `--launch-to-tray` holdover processes when looking for a real handoff target.
             if already_notified.is_none() && elapsed < Duration::from_secs(20) {
                 crate::launcher::process::invalidate_process_cache();
                 for p in crate::launcher::process::find_roblox_pids() {
-                    if p != dead_pid && !crate::launcher::process::is_watcher_running(p) {
+                    if p != dead_pid
+                        && !crate::launcher::process::is_watcher_running(p)
+                        && !crate::launcher::process::is_tray_launch_process(p)
+                    {
                         return Some(p);
                     }
                 }
@@ -786,6 +901,7 @@ impl DiscordRpc {
                     child_pid,
                     monitor_start.elapsed(),
                     &last_notified_server_ip,
+                    exit_tracker.should_suppress_handoff(),
                 );
                 if handoff_pid.is_none() {
                     cleanup_zombies_on_exit();
@@ -850,6 +966,7 @@ impl DiscordRpc {
                         has_leave_in_batch = true;
                     }
                     swapchain_tracker.observe_log_line(line);
+                    exit_tracker.observe_log_line(line);
                     if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
                         has_failed_join_in_batch = true;
                     }
@@ -959,6 +1076,24 @@ impl DiscordRpc {
 
             swapchain_tracker.tick_for_pid(child_pid, configured_vulkan);
 
+            let has_visible = crate::launcher::process::process_has_visible_window(child_pid);
+            match exit_tracker.tick(has_visible, Instant::now()) {
+                ClientExitAction::None => {}
+                ClientExitAction::CleanSystraySiblingsOnly => {
+                    let _ = crate::launcher::process::enforce_clean_orphan_roblox_on_exit();
+                }
+                ClientExitAction::ForceTerminateClosedClient => {
+                    eprintln!(
+                        "[OxideStrap] Roblox Player window closed (PID {}); terminating lingering headless holdover and systray orphans.",
+                        child_pid
+                    );
+                    let _ = crate::launcher::process::terminate_process_by_pid(child_pid, 0);
+                    handoff_pid = None;
+                    cleanup_zombies_on_exit();
+                    break;
+                }
+            }
+
             #[cfg(windows)]
             {
                 if !proc_wait_handle.is_null() {
@@ -968,6 +1103,7 @@ impl DiscordRpc {
                             child_pid,
                             monitor_start.elapsed(),
                             &last_notified_server_ip,
+                            exit_tracker.should_suppress_handoff(),
                         );
                         if handoff_pid.is_none() {
                             cleanup_zombies_on_exit();
@@ -980,6 +1116,7 @@ impl DiscordRpc {
                             child_pid,
                             monitor_start.elapsed(),
                             &last_notified_server_ip,
+                            exit_tracker.should_suppress_handoff(),
                         );
                         if handoff_pid.is_none() {
                             cleanup_zombies_on_exit();
@@ -996,6 +1133,7 @@ impl DiscordRpc {
                         child_pid,
                         monitor_start.elapsed(),
                         &last_notified_server_ip,
+                        exit_tracker.should_suppress_handoff(),
                     );
                     if handoff_pid.is_none() {
                         cleanup_zombies_on_exit();
@@ -1060,6 +1198,46 @@ impl DiscordRpc {
         }
         if let Some(ref mut p) = pipe {
             Self::clear_activity(p, child_pid);
+        }
+
+        // Roblox often spawns `RobloxPlayerBeta.exe --launch-to-tray` asynchronously ~0.5-1.5s
+        // after the main game process exits. Sweep briefly before ending --watch so late
+        // systray orphans and non-Studio crash handlers are killed even if the GUI is closed.
+        let saw_shutdown_or_systray = exit_tracker.should_suppress_handoff();
+        let sweep_delays_ms: &[u64] = if saw_shutdown_or_systray {
+            &[200, 350, 500, 700, 800]
+        } else {
+            &[250, 500]
+        };
+        let mut killed_delayed_tray = false;
+        for &ms in sweep_delays_ms {
+            thread::sleep(Duration::from_millis(ms));
+            crate::launcher::process::invalidate_process_cache();
+            if crate::launcher::process::enforce_clean_orphan_roblox_on_exit() > 0 {
+                killed_delayed_tray = true;
+            }
+            if config.disable_crash_handler {
+                let _ = crate::launcher::process::kill_crash_handler_processes();
+            }
+            let remaining = crate::launcher::process::find_roblox_pids();
+            let any_visible = remaining
+                .iter()
+                .any(|&pid| crate::launcher::process::process_has_visible_window(pid));
+            let any_tray = remaining
+                .iter()
+                .any(|&pid| crate::launcher::process::is_tray_launch_process(pid));
+            if any_visible && !any_tray {
+                break;
+            }
+            if killed_delayed_tray && remaining.is_empty() {
+                break;
+            }
+        }
+        if !crate::launcher::process::is_roblox_running() {
+            crate::launcher::process::set_multi_instance_enabled(false);
+            if config.multi_instance_enabled {
+                crate::launcher::process::set_multi_instance_enabled(true);
+            }
         }
 
         if let Some(h) = lock_handle {
@@ -1671,5 +1849,55 @@ mod tests {
         tracker.observe_log_line("[FLog::Error] VK_ERROR_SURFACE_LOST_KHR");
         assert!(!tracker.evaluate_tick(Some(true), true, t0 + Duration::from_secs(6)));
         assert!(!tracker.evaluate_tick(None, true, t0 + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn test_client_exit_tracker_detects_closed_window_and_systray_exit() {
+        let t0 = Instant::now();
+        let mut tracker = ClientExitTracker::default();
+
+        // While Roblox window is visible (or minimized), never force terminate
+        assert_eq!(tracker.tick(true, t0), ClientExitAction::None);
+        assert!(!tracker.should_suppress_handoff());
+
+        // Leaving a game back to Universal App menu must NOT suppress handoff or terminate
+        tracker.observe_log_line("[FLog::SingleSurfaceApp] leaveUGCGameInternal");
+        assert!(!tracker.should_suppress_handoff());
+        assert_eq!(
+            tracker.tick(true, t0 + Duration::from_secs(5)),
+            ClientExitAction::None
+        );
+
+        // User clicks top-right X -> Roblox spawns systray process and begins shutdown
+        tracker.observe_log_line(
+            "2026-11-15T00:42:40.940Z,89.940437,6b8c,6,Info [FLog::Systray] Successfully launched new process in systray mode",
+        );
+        tracker.observe_log_line(
+            "2026-11-15T00:42:41.003Z,90.003105,6b8c,6 [FLog::SingleSurfaceApp] shutDown: (stage:UGCGame).",
+        );
+        assert!(tracker.should_suppress_handoff());
+
+        // First moment window closes: immediately sweep systray siblings, hold brief grace on main PID
+        assert_eq!(
+            tracker.tick(false, t0 + Duration::from_secs(6)),
+            ClientExitAction::CleanSystraySiblingsOnly
+        );
+        // After >= 900ms windowless post-shutdown: terminate lingering holdover process
+        assert_eq!(
+            tracker.tick(false, t0 + Duration::from_secs(7)),
+            ClientExitAction::ForceTerminateClosedClient
+        );
+
+        // Fallback without shutdown log lines: window vanished continuously >= 2500ms after being visible
+        let mut no_log_tracker = ClientExitTracker::default();
+        assert_eq!(no_log_tracker.tick(true, t0), ClientExitAction::None);
+        assert_eq!(
+            no_log_tracker.tick(false, t0 + Duration::from_millis(500)),
+            ClientExitAction::None
+        );
+        assert_eq!(
+            no_log_tracker.tick(false, t0 + Duration::from_millis(3100)),
+            ClientExitAction::ForceTerminateClosedClient
+        );
     }
 }

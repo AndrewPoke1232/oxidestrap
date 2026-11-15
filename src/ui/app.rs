@@ -1142,9 +1142,7 @@ impl MainWindow {
         self.is_closing = true;
         self.flush_pending_autosave_on_exit();
         self.log_mirror.signal_stop();
-        crate::ui::hide_current_process_windows();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        crate::ui::drive_fast_close_frame(ctx);
     }
 
     fn poll_startup_warm_and_shortcuts(&mut self) {
@@ -3127,6 +3125,7 @@ impl eframe::App for MainWindow {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::ui::hide_current_process_windows();
         self.flush_pending_autosave_on_exit();
         self.log_mirror.signal_stop();
     }
@@ -3135,6 +3134,7 @@ impl eframe::App for MainWindow {
 impl MainWindow {
     pub fn update_ui(&mut self, ctx: &egui::Context) {
         if self.is_closing {
+            crate::ui::handle_closing_repaint(ctx);
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -3747,6 +3747,10 @@ impl MainWindow {
             let was_running = self.cached_roblox_running;
             self.cached_roblox_running = crate::launcher::process::is_roblox_running();
             self.cached_studio_running = crate::launcher::process::is_roblox_studio_running();
+            if was_running && !self.cached_roblox_running {
+                let _ = crate::launcher::process::enforce_clean_orphan_roblox_on_exit();
+                self.cached_roblox_running = crate::launcher::process::is_roblox_running();
+            }
             if was_running && !self.cached_roblox_running && !self.cached_studio_running && self.config.high_res_timer_enabled {
                 crate::launcher::process::disable_high_resolution_timer();
             }
@@ -3811,12 +3815,16 @@ impl MainWindow {
             }
 
                 // Background watcher auto-attacher: If Roblox is running without an active watcher,
-                // spawn a detached watcher so server IP and Discord RPC work in real-time.
+                // spawn a detached watcher only for real windowed/minimized client instances
+                // (never attach to headless `--launch-to-tray` holdovers so orphan sweep cleans them).
                 if self.last_watcher_check.elapsed() >= Duration::from_millis(2000) {
                     self.last_watcher_check = Instant::now();
                     let pids = crate::launcher::process::get_cached_roblox_pids();
                     for pid in pids {
-                        if !crate::launcher::process::is_watcher_running(pid) {
+                        if !crate::launcher::process::is_watcher_running(pid)
+                            && !crate::launcher::process::is_tray_launch_process(pid)
+                            && crate::launcher::process::process_has_visible_window(pid)
+                        {
                             let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
                         }
                     }

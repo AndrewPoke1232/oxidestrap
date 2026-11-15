@@ -268,10 +268,11 @@ impl SplashApp {
     }
 
     fn begin_fast_close(&mut self, ctx: &egui::Context) {
+        if self.is_closing {
+            return;
+        }
         self.is_closing = true;
-        crate::ui::hide_current_process_windows();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        crate::ui::drive_fast_close_frame(ctx);
     }
 
     fn render_btn(ui: &mut egui::Ui, is_minimize: bool) -> egui::Response {
@@ -324,6 +325,7 @@ impl eframe::App for SplashApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.is_closing {
+            crate::ui::handle_closing_repaint(ctx);
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {

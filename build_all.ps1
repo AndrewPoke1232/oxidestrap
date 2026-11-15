@@ -177,15 +177,17 @@ if ($cert) {
     Set-AuthenticodeSignature -FilePath "dist\x64\OxideStrap-Installer-x64.exe" -Certificate $cert -HashAlgorithm SHA256 | Out-Null
 }
 
-# Deploy signed x64 binary to LocalAppData using NTFS rename fallback if a background --watch process is active
+# Deploy signed x64 binary to LocalAppData using unique NTFS rename fallback if a background --watch process is active
 $deployedExe = Join-Path $installDir "OxideStrap.exe"
-$deployedOld = Join-Path $installDir "OxideStrap.exe.old"
 if (-not $env:OXIDESTRAP_SKIP_LOCAL_DEPLOY) {
+    Get-ChildItem -Path $installDir -Filter "OxideStrap.exe.old*" -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+    }
     try {
         Copy-Item "dist\x64\OxideStrap.exe" $deployedExe -Force -ErrorAction Stop
     } catch {
-        Remove-Item $deployedOld -Force -ErrorAction SilentlyContinue
-        Move-Item -Path $deployedExe -Destination $deployedOld -Force -ErrorAction SilentlyContinue
+        $deployedOld = Join-Path $installDir ("OxideStrap.exe.old." + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+        Move-Item -Path $deployedExe -Destination $deployedOld -Force -ErrorAction Stop
         Copy-Item "dist\x64\OxideStrap.exe" $deployedExe -Force -ErrorAction Stop
         Remove-Item $deployedOld -Force -ErrorAction SilentlyContinue
     }
