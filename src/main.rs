@@ -20,15 +20,15 @@ use ui::splash::SplashApp;
 
 
 fn prepare_player_launch_env(multi_instance_enabled: bool) {
-    crate::launcher::process::set_multi_instance_enabled(multi_instance_enabled);
+    // Synchronously reap any leftover `--launch-to-tray` or >=20s zombie holdovers before
+    // configuring multi-instance handles and launching `RobloxPlayerBeta.exe`.
+    crate::launcher::process::clean_tray_holdover_processes_before_launch();
     if crate::config::Paths::server_state_file().exists()
         && !crate::launcher::process::is_roblox_running()
     {
         crate::launcher::server_tracker::ActiveServerState::clear();
     }
-    std::thread::spawn(|| {
-        crate::launcher::process::clean_orphan_roblox_zombies();
-    });
+    crate::launcher::process::set_multi_instance_enabled(multi_instance_enabled);
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

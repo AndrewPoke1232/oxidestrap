@@ -446,7 +446,7 @@ impl DiscordRpc {
                         // Roblox process has actually closed/exited: enforce orphan headless Player & CrashHandler cleanup.
                         let _ = crate::launcher::process::enforce_clean_orphan_roblox_on_exit();
                         if config.disable_crash_handler {
-                            let _ = crate::launcher::process::kill_crash_handler_processes();
+                            let _ = crate::launcher::process::kill_orphan_crash_handler_processes();
                         }
                         break;
                     }
@@ -735,7 +735,9 @@ impl DiscordRpc {
 
             for line in &lines {
                 swapchain_tracker.observe_log_line(line);
-                exit_tracker.observe_log_line(line);
+                if log_reader.is_verified_for_pid() || exit_tracker.had_visible_window {
+                    exit_tracker.observe_log_line(line);
+                }
                 Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
                 if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
                     latest_ip = None;
@@ -872,7 +874,7 @@ impl DiscordRpc {
             // Enforce cleanup of headless TrayMode orphans & non-Studio crash handlers when Roblox closes.
             let _ = crate::launcher::process::enforce_clean_orphan_roblox_on_exit();
             if config.disable_crash_handler {
-                let _ = crate::launcher::process::kill_crash_handler_processes();
+                let _ = crate::launcher::process::kill_orphan_crash_handler_processes();
             }
         };
 
@@ -988,7 +990,9 @@ impl DiscordRpc {
                         has_leave_in_batch = true;
                     }
                     swapchain_tracker.observe_log_line(line);
-                    exit_tracker.observe_log_line(line);
+                    if log_reader.is_verified_for_pid() || exit_tracker.had_visible_window {
+                        exit_tracker.observe_log_line(line);
+                    }
                     if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
                         has_failed_join_in_batch = true;
                     }
@@ -1239,16 +1243,18 @@ impl DiscordRpc {
                 killed_delayed_tray = true;
             }
             if config.disable_crash_handler {
-                let _ = crate::launcher::process::kill_crash_handler_processes();
+                let _ = crate::launcher::process::kill_orphan_crash_handler_processes();
             }
             let remaining = crate::launcher::process::find_roblox_pids();
-            let any_visible = remaining
-                .iter()
-                .any(|&pid| crate::launcher::process::process_has_visible_window(pid));
+            let any_active_non_tray = remaining.iter().any(|&pid| {
+                !crate::launcher::process::is_tray_launch_process(pid)
+                    && (crate::launcher::process::process_has_visible_window(pid)
+                        || crate::launcher::process::is_watcher_running(pid))
+            });
             let any_tray = remaining
                 .iter()
                 .any(|&pid| crate::launcher::process::is_tray_launch_process(pid));
-            if any_visible && !any_tray {
+            if any_active_non_tray && !any_tray {
                 break;
             }
             if killed_delayed_tray && remaining.is_empty() {
@@ -1668,16 +1674,57 @@ impl LogTailer {
         None
     }
 
+    fn is_verified_for_pid(&self) -> bool {
+        self.target_pid.is_none() || self.verified_for_pid
+    }
+
+    fn log_contains_exit_marker(path: &Path) -> bool {
+        let Ok(mut file) = File::open(path) else {
+            return false;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        const TAIL_WINDOW: u64 = 16 * 1024;
+        if len > TAIL_WINDOW {
+            let _ = file.seek(SeekFrom::Start(len - TAIL_WINDOW));
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        text.contains("[FLog::SingleSurfaceApp] shutDown:")
+            || text.contains("[FLog::Systray] Successfully launched new process in systray mode")
+            || text.contains("Vulkan: destroying window frame buffer")
+            || text.contains("Platform handler was destroyed")
+    }
+
     fn find_latest_log(&mut self) -> Option<PathBuf> {
-        // Fast path: If a log file is already identified and exists, keep tailing it.
-        // A running Roblox process never switches its log file mid-session.
-        if let Some(ref path) = self.current_file_path {
-            if path.exists() {
-                return Some(path.clone());
+        let logs_dir = Paths::roblox_logs_dir();
+        let target_threads = if let Some(target_pid) = self.target_pid {
+            DiscordRpc::get_process_threads(target_pid)
+        } else {
+            std::collections::HashSet::new()
+        };
+        self.find_latest_log_in_dir(&logs_dir, &target_threads, SystemTime::now(), true)
+    }
+
+    fn find_latest_log_in_dir(
+        &mut self,
+        logs_dir: &Path,
+        target_threads: &std::collections::HashSet<u32>,
+        now: SystemTime,
+        check_claims: bool,
+    ) -> Option<PathBuf> {
+        // Fast path: Keep tailing once the PID's own log is verified and present.
+        // An unverified fallback must never lock out a later exact TID match.
+        if self.is_verified_for_pid() {
+            if let Some(ref path) = self.current_file_path {
+                if path.exists() {
+                    return Some(path.clone());
+                }
             }
         }
 
-        let logs_dir = Paths::roblox_logs_dir();
         if !logs_dir.exists() {
             return None;
         }
@@ -1688,12 +1735,15 @@ impl LogTailer {
         let mut latest = None;
         let mut latest_time = SystemTime::UNIX_EPOCH;
 
-        // Query target PID threads ONCE rather than querying for every file!
-        let target_threads = if let Some(target_pid) = self.target_pid {
-            DiscordRpc::get_process_threads(target_pid)
-        } else {
-            std::collections::HashSet::new()
-        };
+        // While booting (first 4s), require an exact TID match when tracking a specific PID
+        // so logs from an earlier closed session never hijack the startup monitor.
+        let process_age = now.duration_since(self.session_start).unwrap_or_default();
+        let allow_unverified_fallback =
+            self.target_pid.is_none() || process_age >= Duration::from_secs(4);
+        let fallback_min_time = self
+            .session_start
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or(self.session_start);
 
         if let Ok(entries) = fs::read_dir(logs_dir) {
             for entry in entries.flatten() {
@@ -1718,9 +1768,14 @@ impl LogTailer {
                 }
 
                 // Exclude any log file already claimed by another active PID
-                if let Some(target_pid) = self.target_pid {
-                    if crate::launcher::server_tracker::ActiveServerState::is_log_file_claimed(file_name, target_pid) {
-                        continue;
+                if check_claims {
+                    if let Some(target_pid) = self.target_pid {
+                        if crate::launcher::server_tracker::ActiveServerState::is_log_file_claimed(
+                            file_name,
+                            target_pid,
+                        ) {
+                            continue;
+                        }
                     }
                 }
 
@@ -1735,18 +1790,28 @@ impl LogTailer {
                 }
 
                 if self.target_pid.is_some() {
-                    let diff = if log_origin_time >= self.session_start {
-                        log_origin_time.duration_since(self.session_start).unwrap_or_default()
-                    } else {
-                        self.session_start.duration_since(log_origin_time).unwrap_or_default()
-                    };
-                    if diff < min_diff {
-                        min_diff = diff;
-                        best_candidate = Some((path.clone(), file_name.to_string()));
+                    if allow_unverified_fallback
+                        && log_origin_time >= fallback_min_time
+                        && (created == SystemTime::UNIX_EPOCH || created >= fallback_min_time)
+                    {
+                        let already_attached = self.current_file_path.as_ref() == Some(&path);
+                        if already_attached || !Self::log_contains_exit_marker(&path) {
+                            let diff = if log_origin_time >= self.session_start {
+                                log_origin_time
+                                    .duration_since(self.session_start)
+                                    .unwrap_or_default()
+                            } else {
+                                self.session_start
+                                    .duration_since(log_origin_time)
+                                    .unwrap_or_default()
+                            };
+                            if diff < min_diff {
+                                min_diff = diff;
+                                best_candidate = Some((path.clone(), file_name.to_string()));
+                            }
+                        }
                     }
-                }
-
-                if log_origin_time > latest_time {
+                } else if log_origin_time > latest_time {
                     latest_time = log_origin_time;
                     latest = Some((path.clone(), file_name.to_string()));
                 }
@@ -1755,29 +1820,41 @@ impl LogTailer {
 
         if let Some((exact_path, exact_name)) = exact_match {
             self.verified_for_pid = true;
-            self.current_file_path = Some(exact_path.clone());
-            if let Some(target_pid) = self.target_pid {
-                crate::launcher::server_tracker::ActiveServerState::claim_log_file(target_pid, &exact_name);
+            if self.current_file_path.as_ref() != Some(&exact_path) {
+                self.current_file_path = Some(exact_path.clone());
+                self.file_offset = 0;
+            }
+            if check_claims {
+                if let Some(target_pid) = self.target_pid {
+                    crate::launcher::server_tracker::ActiveServerState::claim_log_file(
+                        target_pid,
+                        &exact_name,
+                    );
+                }
             }
             return Some(exact_path);
         }
 
-        let selected = if self.target_pid.is_some() && best_candidate.is_some() {
+        let selected = if self.target_pid.is_some() {
             best_candidate
         } else {
             latest
         };
 
-        if let Some((ref sel_path, ref sel_name)) = selected {
-            self.verified_for_pid = true;
-            self.current_file_path = Some(sel_path.clone());
-            if let Some(target_pid) = self.target_pid {
-                crate::launcher::server_tracker::ActiveServerState::claim_log_file(target_pid, sel_name);
+        if let Some((ref sel_path, _)) = selected {
+            self.verified_for_pid = self.target_pid.is_none();
+            if self.current_file_path.as_ref() != Some(sel_path) {
+                self.current_file_path = Some(sel_path.clone());
+                self.file_offset = 0;
             }
             Some(sel_path.clone())
-        } else if let Some(ref path) = self.current_file_path {
-            if path.exists() {
-                Some(path.clone())
+        } else if self.is_verified_for_pid() {
+            if let Some(ref path) = self.current_file_path {
+                if path.exists() {
+                    Some(path.clone())
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -1921,5 +1998,87 @@ mod tests {
             no_log_tracker.tick(false, t0 + Duration::from_millis(3100)),
             ClientExitAction::ForceTerminateClosedClient
         );
+
+        // Pre-window without verified shutdown markers must never force-terminate a booting client
+        let mut pre_window_tracker = ClientExitTracker::default();
+        assert_eq!(pre_window_tracker.tick(false, t0), ClientExitAction::None);
+        assert_eq!(
+            pre_window_tracker.tick(false, t0 + Duration::from_secs(5)),
+            ClientExitAction::None
+        );
+    }
+
+    #[test]
+    fn test_log_tailer_skips_previous_closed_session_log_until_exact_tid_appears() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_log_tailer_race_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let session_start = chrono::NaiveDate::from_ymd_opt(2026, 11, 15)
+            .unwrap()
+            .and_hms_opt(18, 34, 28)
+            .unwrap()
+            .and_utc()
+            .into();
+        let min_log_time = session_start - Duration::from_secs(30);
+
+        // Previous session closed 10s before this session started and wrote shutDown/systray lines
+        let old_log = temp_dir.join("0.745.0.7450000_20261115T183418Z_Player_OLD01_last.log");
+        fs::write(
+            &old_log,
+            "2026-11-15T18:34:18.100Z,0.100,1111,6 [FLog::Output] old session\n\
+             2026-11-15T18:34:25.200Z,7.200,1111,6 [FLog::Systray] Successfully launched new process in systray mode\n\
+             2026-11-15T18:34:25.250Z,7.250,1111,6 [FLog::SingleSurfaceApp] shutDown: (stage:UGCGame).\n",
+        )
+        .unwrap();
+
+        let mut tailer = LogTailer::new_for_session(min_log_time, session_start, Some(99999));
+        let mut new_threads = std::collections::HashSet::new();
+        new_threads.insert(0x6b8c);
+
+        // During the initial 0..2s boot window (before new PID writes its log), old closed log MUST NOT match
+        assert_eq!(
+            tailer.find_latest_log_in_dir(
+                &temp_dir,
+                &new_threads,
+                session_start + Duration::from_millis(500),
+                false,
+            ),
+            None
+        );
+        assert!(!tailer.is_verified_for_pid());
+
+        // Even past 4s fallback threshold, an exited log older than session_start - 2s must be skipped
+        assert_eq!(
+            tailer.find_latest_log_in_dir(
+                &temp_dir,
+                &new_threads,
+                session_start + Duration::from_secs(5),
+                false,
+            ),
+            None
+        );
+
+        // Once the newly spawned Roblox process creates its own log at +2s with matching TID, attach & verify immediately
+        let new_log = temp_dir.join("0.745.0.7450000_20261115T183430Z_Player_NEW01_last.log");
+        fs::write(
+            &new_log,
+            "2026-11-15T18:34:30.106Z,0.010,6b8c,6,Info [FLog::RobloxStarter] Starting module: Logging\n",
+        )
+        .unwrap();
+
+        let matched = tailer.find_latest_log_in_dir(
+            &temp_dir,
+            &new_threads,
+            session_start + Duration::from_secs(2),
+            false,
+        );
+        assert_eq!(matched.as_ref(), Some(&new_log));
+        assert!(tailer.is_verified_for_pid());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

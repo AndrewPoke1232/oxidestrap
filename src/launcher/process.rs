@@ -330,10 +330,10 @@ pub fn set_multi_instance_enabled(enabled: bool) {
                         guard.push(SafeHandle(m_handle));
                     }
 
-                    // 2. Create/acquire ROBLOX_singletonEvent
-                    let mut e_handle = CreateEventW(&sa, 1, 1, event_name.as_ptr());
+                    // 2. Create/acquire ROBLOX_singletonEvent (must start non-signaled so booting clients do not receive a spurious wakeup signal)
+                    let mut e_handle = CreateEventW(&sa, 1, 0, event_name.as_ptr());
                     if e_handle.is_null() {
-                        e_handle = CreateEventW(std::ptr::null(), 1, 1, event_name.as_ptr());
+                        e_handle = CreateEventW(std::ptr::null(), 1, 0, event_name.as_ptr());
                         if e_handle.is_null() {
                             const SYNCHRONIZE: u32 = 0x00100000;
                             e_handle = OpenEventW(SYNCHRONIZE, 0, event_name.as_ptr());
@@ -1131,22 +1131,8 @@ fn clean_orphan_roblox_processes_with_age(min_age: Duration, enforce_on_exit: bo
 
     // Only clean up non-Studio RobloxCrashHandler.exe processes once NO RobloxPlayerBeta remains.
     // RobloxStudioBeta.exe (and its own crash handler) must never be touched.
-    let no_roblox_left = pids.len() == killed_roblox;
-    if no_roblox_left && !crash_pids.is_empty() {
-        let studio_running = !find_roblox_studio_pids().is_empty();
-        let studio_dirs = if studio_running {
-            crate::launcher::updater::RobloxUpdater::get_all_installed_studio_dirs()
-        } else {
-            Vec::new()
-        };
-        for pid in crash_pids {
-            if is_studio_crash_handler(pid, studio_running, &studio_dirs) {
-                continue;
-            }
-            if terminate_process_by_pid(pid, 0) {
-                cleaned += 1;
-            }
-        }
+    if pids.len() == killed_roblox && !crash_pids.is_empty() {
+        cleaned += terminate_non_studio_crash_handlers(&crash_pids);
     }
 
     if cleaned > 0 {
@@ -1158,6 +1144,101 @@ fn clean_orphan_roblox_processes_with_age(min_age: Duration, enforce_on_exit: bo
                 set_multi_instance_enabled(true);
             }
         }
+    }
+    cleaned
+}
+
+fn terminate_non_studio_crash_handlers(crash_pids: &[u32]) -> usize {
+    if crash_pids.is_empty() {
+        return 0;
+    }
+    let studio_running = !find_roblox_studio_pids().is_empty();
+    let studio_dirs = if studio_running {
+        crate::launcher::updater::RobloxUpdater::get_all_installed_studio_dirs()
+    } else {
+        Vec::new()
+    };
+    let mut terminated = 0;
+    for &pid in crash_pids {
+        if is_studio_crash_handler(pid, studio_running, &studio_dirs) {
+            continue;
+        }
+        if terminate_process_by_pid(pid, 0) {
+            terminated += 1;
+        }
+    }
+    terminated
+}
+
+/// Synchronously clears `--launch-to-tray` holdovers and >=20s abandoned zombies before spawning
+/// a new `RobloxPlayerBeta.exe`, without toggling `ROBLOX_singletonMutex`/`ROBLOX_singletonEvent`.
+pub fn clean_tray_holdover_processes_before_launch() -> usize {
+    invalidate_process_cache();
+    let (pids, crash_pids) = collect_roblox_and_crash_pids();
+    if pids.is_empty() && crash_pids.is_empty() {
+        return 0;
+    }
+
+    let mut cleaned = 0;
+    let mut killed_roblox = 0;
+    let active_pids: std::collections::HashSet<u32> = if pids.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
+            .into_iter()
+            .map(|s| s.pid)
+            .collect()
+    };
+
+    for &pid in &pids {
+        let has_visible = process_has_visible_window(pid);
+        if has_visible {
+            continue;
+        }
+        if is_tray_launch_process(pid) {
+            eprintln!(
+                "[OxideStrap] Cleaned pre-launch `--launch-to-tray` holdover process (PID {})",
+                pid
+            );
+            if terminate_process_by_pid(pid, 0) {
+                cleaned += 1;
+                killed_roblox += 1;
+            }
+            continue;
+        }
+
+        let has_active_session = active_pids.contains(&pid);
+        let has_watcher = is_watcher_running(pid);
+        if let Some(creation_time) = crate::rpc::discord::DiscordRpc::get_process_creation_time(pid) {
+            if let Ok(elapsed) = std::time::SystemTime::now().duration_since(creation_time) {
+                if should_terminate_orphan_player_process_with_mode(
+                    elapsed,
+                    Duration::from_secs(20),
+                    false,
+                    has_active_session,
+                    has_watcher,
+                    false,
+                    false,
+                ) {
+                    eprintln!(
+                        "[OxideStrap] Cleaned abandoned pre-launch zombie process (PID {}, age {:?})",
+                        pid, elapsed
+                    );
+                    if terminate_process_by_pid(pid, 0) {
+                        cleaned += 1;
+                        killed_roblox += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if pids.len() == killed_roblox && !crash_pids.is_empty() {
+        cleaned += terminate_non_studio_crash_handlers(&crash_pids);
+    }
+
+    if cleaned > 0 {
+        invalidate_process_cache();
     }
     cleaned
 }
@@ -1174,7 +1255,18 @@ pub fn clean_orphan_roblox_zombies() -> usize {
 /// Visible or minimized active Player windows (multi-instance) and Roblox Studio are never harmed.
 pub fn enforce_clean_orphan_roblox_on_exit() -> usize {
     invalidate_process_cache();
-    clean_orphan_roblox_processes_with_age(Duration::from_secs(3), true)
+    clean_orphan_roblox_processes_with_age(Duration::from_secs(8), true)
+}
+
+/// Terminates orphan non-Studio `RobloxCrashHandler.exe` processes only when no
+/// `RobloxPlayerBeta.exe` process is currently running or starting up.
+pub fn kill_orphan_crash_handler_processes() -> usize {
+    invalidate_process_cache();
+    let (pids, crash_pids) = collect_roblox_and_crash_pids();
+    if !pids.is_empty() || crash_pids.is_empty() {
+        return 0;
+    }
+    terminate_non_studio_crash_handlers(&crash_pids)
 }
 
 /// Terminates all currently active `RobloxCrashHandler.exe` processes.
@@ -1518,5 +1610,15 @@ mod tests {
         assert!(!recover_window_swapchain_resize_nudge(std::process::id()));
         assert_eq!(is_window_minimized_for_pid(std::process::id()), None);
         set_test_safety_guard(false);
+    }
+
+    #[test]
+    fn test_kill_orphan_crash_handler_processes_spares_when_player_running() {
+        let _lock = acquire_process_test_lock();
+        set_test_safety_guard(true);
+        set_mock_roblox_pids(Some(vec![88890]));
+        assert_eq!(kill_orphan_crash_handler_processes(), 0);
+        set_test_safety_guard(false);
+        set_mock_roblox_pids(None);
     }
 }

@@ -19,13 +19,20 @@ impl LaunchParams {
     /// Returns true if raw CLI arg is a supported Roblox Player or Roblox Studio protocol URI.
     pub fn is_supported_uri_arg(raw_arg: &str) -> bool {
         let clean = raw_arg.trim_matches('"').trim_matches('\'').trim();
-        starts_with_ignore_ascii_case(clean, "roblox-player:")
-            || starts_with_ignore_ascii_case(clean, "roblox:")
-            || starts_with_ignore_ascii_case(clean, "roblox-studio:")
-            || starts_with_ignore_ascii_case(clean, "roblox-studio-auth:")
-            || starts_with_ignore_ascii_case(clean, "roblox%3a")
-            || starts_with_ignore_ascii_case(clean, "roblox-studio%3a")
-            || starts_with_ignore_ascii_case(clean, "roblox-studio-auth%3a")
+        let after_deeplink = if let Some(idx) = clean.find("--deeplink") {
+            let after = &clean[idx + "--deeplink".len()..];
+            after.trim_matches(|c: char| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+        } else {
+            clean
+        };
+        starts_with_ignore_ascii_case(after_deeplink, "roblox-player:")
+            || starts_with_ignore_ascii_case(after_deeplink, "roblox:")
+            || starts_with_ignore_ascii_case(after_deeplink, "roblox-studio:")
+            || starts_with_ignore_ascii_case(after_deeplink, "roblox-studio-auth:")
+            || starts_with_ignore_ascii_case(after_deeplink, "roblox-player%3a")
+            || starts_with_ignore_ascii_case(after_deeplink, "roblox%3a")
+            || starts_with_ignore_ascii_case(after_deeplink, "roblox-studio%3a")
+            || starts_with_ignore_ascii_case(after_deeplink, "roblox-studio-auth%3a")
     }
 
     /// Creates launch parameters for a direct Studio launch from Dashboard or local `.rbxl` / `.rbxlx`.
@@ -53,8 +60,9 @@ impl LaunchParams {
             trimmed
         };
 
-        // Handle percent-encoded scheme prefixes (roblox%3A, roblox-studio%3A, roblox-studio-auth%3A)
-        let normalized = if starts_with_ignore_ascii_case(stripped, "roblox%3a")
+        // Handle percent-encoded scheme prefixes (roblox-player%3A, roblox%3A, roblox-studio%3A, roblox-studio-auth%3A)
+        let normalized = if starts_with_ignore_ascii_case(stripped, "roblox-player%3a")
+            || starts_with_ignore_ascii_case(stripped, "roblox%3a")
             || starts_with_ignore_ascii_case(stripped, "roblox-studio%3a")
             || starts_with_ignore_ascii_case(stripped, "roblox-studio-auth%3a")
         {
@@ -139,11 +147,11 @@ impl LaunchParams {
             return params;
         }
 
-        if !starts_with_ignore_ascii_case(trimmed, "roblox-player:") {
+        if !starts_with_ignore_ascii_case(&normalized, "roblox-player:") {
             return params;
         }
 
-        let payload = &trimmed["roblox-player:".len()..];
+        let payload = &normalized["roblox-player:".len()..];
         // The payload usually starts with "1+" or similar version prefix
         for part in payload.split('+') {
             if let Some((key, val)) = part.split_once(':') {
@@ -490,5 +498,22 @@ mod tests {
         assert_eq!(local_args.len(), 4);
         assert_eq!(local_args[0], "-task");
         assert_eq!(local_args[1], "EditFile");
+    }
+
+    #[test]
+    fn test_parse_percent_encoded_and_deeplink_roblox_player_uri() {
+        let encoded_uri = "roblox-player%3A1%2Blaunchmode%3Aplay%2Bgameinfo%3ATICKET123%2Bplacelauncherurl%3Ahttps%253A%252F%252Fassetgame.roblox.com%252Fgame%252FPlaceLauncher.ashx%253FplaceId%253D123456";
+        assert!(LaunchParams::is_supported_uri_arg(encoded_uri));
+        let parsed = LaunchParams::parse(encoded_uri);
+        assert!(!parsed.is_studio);
+        assert_eq!(parsed.launch_mode.as_deref(), Some("play"));
+        assert_eq!(parsed.ticket.as_deref(), Some("TICKET123"));
+        assert_eq!(parsed.place_id, Some(123456));
+
+        let deeplink_arg = "--deeplink=roblox-player:1+launchmode:play+gameinfo:DL99";
+        assert!(LaunchParams::is_supported_uri_arg(deeplink_arg));
+        let parsed_dl = LaunchParams::parse(deeplink_arg);
+        assert_eq!(parsed_dl.launch_mode.as_deref(), Some("play"));
+        assert_eq!(parsed_dl.ticket.as_deref(), Some("DL99"));
     }
 }
