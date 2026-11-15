@@ -24,6 +24,7 @@ pub struct SplashApp {
     preview_mode: bool,
     start_time: std::time::Instant,
     icon_tex: Option<egui::TextureHandle>,
+    is_closing: bool,
 }
 
 impl SplashApp {
@@ -91,6 +92,9 @@ impl SplashApp {
 
         let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
         let start_time = std::time::Instant::now();
+
+        // Warm emoji/symbol system font buffers concurrently with GL/Win32 window creation
+        thread::spawn(crate::ui::style::StyleManager::prewarm_system_fonts);
 
         if !preview_mode {
             let egui_ctx_worker = Arc::clone(&egui_ctx_slot);
@@ -257,9 +261,17 @@ impl SplashApp {
                     preview_mode,
                     start_time,
                     icon_tex: None,
+                    is_closing: false,
                 }))
             }),
         )
+    }
+
+    fn begin_fast_close(&mut self, ctx: &egui::Context) {
+        self.is_closing = true;
+        crate::ui::hide_current_process_windows();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn render_btn(ui: &mut egui::Ui, is_minimize: bool) -> egui::Response {
@@ -311,8 +323,11 @@ impl eframe::App for SplashApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if self.is_closing {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
+            self.begin_fast_close(ctx);
             return;
         }
 
@@ -401,7 +416,8 @@ impl eframe::App for SplashApp {
 
         // Auto-close promptly once real execution completes
         if !self.preview_mode && finished && error.is_none() && elapsed >= min_display_time {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.begin_fast_close(ctx);
+            return;
         }
 
         // Worker wakes UI immediately via request_repaint(); 20ms fallback keeps progress bar smooth
@@ -441,7 +457,7 @@ impl SplashApp {
     }
 
     /// Unified bottom status bar shared between Player Beta and Roblox Studio splash modes.
-    fn render_bottom_bar(&self, ctx: &egui::Context) {
+    fn render_bottom_bar(&mut self, ctx: &egui::Context) {
         let bottom_frame = egui::Frame::none()
             .rounding(egui::Rounding {
                 nw: 0.0,
@@ -489,7 +505,8 @@ impl SplashApp {
                             )
                             .clicked()
                         {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.begin_fast_close(ctx);
+                            return;
                         }
                         ui.add_space(6.0);
                         let arch_tag = match std::env::consts::ARCH {
@@ -548,29 +565,29 @@ impl SplashApp {
             });
 
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
-            // Draggable custom title bar matching Main Menu and Player Beta Splash
+            // Draggable custom title bar matching Main Menu and Player Beta Splash (trimmed right so drag never steals X/Min clicks)
             let titlebar_id = ui.id().with("custom_titlebar");
             let titlebar_rect = ui.available_rect_before_wrap();
-            let bar_rect = egui::Rect::from_min_size(
-                titlebar_rect.min,
-                egui::vec2(titlebar_rect.width(), 28.0),
-            );
+            let bar_rect = crate::ui::titlebar_drag_rect(titlebar_rect, 28.0, 68.0);
             let response = ui.interact(bar_rect, titlebar_id, egui::Sense::click_and_drag());
             if response.drag_started_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Primary) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
 
-            let icon_tex = self.icon_tex.get_or_insert_with(|| {
-                ctx.load_texture(
-                    "splash_app_icon",
-                    crate::assets::icon_data::get_color_image(),
-                    egui::TextureOptions::LINEAR,
-                )
-            });
+            let icon_id = self
+                .icon_tex
+                .get_or_insert_with(|| {
+                    ctx.load_texture(
+                        "splash_app_icon",
+                        crate::assets::icon_data::get_color_image(),
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+                .id();
 
             ui.horizontal(|ui| {
                 ui.add_space(2.0);
-                ui.image((icon_tex.id(), egui::vec2(19.0, 19.0)));
+                ui.image((icon_id, egui::vec2(19.0, 19.0)));
                 ui.add_space(3.0);
                 ui.label(
                     egui::RichText::new("OXIDESTRAP")
@@ -592,13 +609,18 @@ impl SplashApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Self::render_btn(ui, false).clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.begin_fast_close(ctx);
+                        return;
                     }
                     if Self::render_btn(ui, true).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     }
                 });
             });
+
+            if self.is_closing {
+                return;
+            }
 
             ui.add_space(6.0);
             ui.separator();
@@ -610,7 +632,7 @@ impl SplashApp {
                     ui.colored_label(egui::Color32::from_rgb(255, 90, 90), format!("{}: {}", prefix, err));
                     ui.add_space(10.0);
                     if ui.button("Dismiss").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.begin_fast_close(ctx);
                     }
                 });
             } else {
@@ -622,7 +644,7 @@ impl SplashApp {
 
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
-                        ui.image((icon_tex.id(), egui::vec2(38.0, 38.0)));
+                        ui.image((icon_id, egui::vec2(38.0, 38.0)));
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {

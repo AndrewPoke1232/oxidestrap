@@ -217,6 +217,25 @@ impl EditorTokenContext {
     }
 }
 
+struct StartupWarmData {
+    state: AppState,
+    cached_roblox_running: bool,
+    cached_studio_running: bool,
+    is_registered: bool,
+    is_studio_registered: bool,
+    installed_version: Option<String>,
+    installed_studio_version: Option<String>,
+    desktop_shortcut_exists: bool,
+    taskbar_shortcut_exists: bool,
+    hw_specs: HardwareFpsSpecs,
+    monitors: Vec<crate::launcher::display::MonitorInfo>,
+    os_info: crate::launcher::os_compat::OsInfo,
+    discord_pipe_available: bool,
+    active_sessions: Vec<crate::launcher::server_tracker::RobloxSession>,
+    flags_editor: (String, Option<PathBuf>),
+    studio_flags: (String, Option<PathBuf>),
+}
+
 pub struct MainWindow {
     config: AppConfig,
     last_saved_config: AppConfig,
@@ -339,27 +358,103 @@ pub struct MainWindow {
     flags_cached_section_counts: Vec<(crate::fastflags::manager::FlagSection, usize, String)>,
     flags_cached_line_meta: Vec<(usize, usize, Option<String>, bool)>,
     flags_cached_section_banners: Vec<(usize, crate::fastflags::manager::FlagSection, bool)>,
+    // Fast-close & non-blocking startup/shortcut background channels
+    is_closing: bool,
+    pending_startup_update_checks: bool,
+    startup_warm_slot: Option<std::sync::Arc<std::sync::Mutex<Option<StartupWarmData>>>>,
+    shortcut_probe_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shortcut_probe_results: std::sync::Arc<std::sync::Mutex<Option<(bool, bool)>>>,
 }
 
 impl MainWindow {
+    fn placeholder_hw_specs() -> HardwareFpsSpecs {
+        HardwareFpsSpecs {
+            cpu_brand: "Detecting processor...".to_string(),
+            cpu_threads: std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4),
+            has_avx2: true,
+            total_ram_mb: 8192,
+            avail_ram_mb: 4096,
+            gpu_name: "Detecting graphics adapter...".to_string(),
+            gpu_vram_mb: 0,
+            gpu_is_dedicated: false,
+            gpu_vendor: "Generic".to_string(),
+            max_monitor_hz: 60,
+        }
+    }
+
+    fn clean_transient_state_if_idle(roblox_running: bool) -> AppState {
+        if !roblox_running && crate::config::Paths::server_state_file().exists() {
+            crate::launcher::server_tracker::ActiveServerState::clear();
+        }
+        AppState::load()
+    }
+
+    fn apply_startup_config_reconcile(
+        config: &mut AppConfig,
+        flags_editor_text: &mut String,
+        flags_disk_path: &Option<PathBuf>,
+    ) {
+        if flags_disk_path.as_ref().map_or(false, |p| p.exists()) {
+            if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(flags_editor_text) {
+                FastFlagManager::sync_config_from_flags_map(&map, config);
+            }
+        } else {
+            if let Ok(reconciled) = FastFlagManager::update_preset_in_json(
+                flags_editor_text,
+                &crate::fastflags::manager::PresetUpdate::Rendering(config.rendering_api.clone()),
+            ) {
+                *flags_editor_text = reconciled;
+            }
+            if let Ok(reconciled) = FastFlagManager::update_preset_in_json(
+                flags_editor_text,
+                &crate::fastflags::manager::PresetUpdate::Fps(config.target_fps),
+            ) {
+                *flags_editor_text = reconciled;
+            }
+        }
+    }
+
+    fn spawn_online_flag_catalog_sync(
+        online_flags: &std::sync::Arc<std::sync::RwLock<Vec<crate::fastflags::catalog::OnlineFlagItem>>>,
+        is_syncing: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return;
+        }
+        let flags_clone = std::sync::Arc::clone(online_flags);
+        let syncing_clone = std::sync::Arc::clone(is_syncing);
+        std::thread::spawn(move || {
+            syncing_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut need_fetch = true;
+            if let Some(cached) = crate::fastflags::catalog::OnlineFlagCatalog::load_cached() {
+                if cached.len() > 100 {
+                    need_fetch = false;
+                }
+                if let Ok(mut lock) = flags_clone.write() {
+                    *lock = cached;
+                }
+            }
+            if need_fetch {
+                if let Ok(fetched) = crate::fastflags::catalog::OnlineFlagCatalog::fetch_and_cache() {
+                    if let Ok(mut lock) = flags_clone.write() {
+                        *lock = fetched;
+                    }
+                }
+            }
+            syncing_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    #[allow(dead_code)]
     pub fn new() -> Self {
         let mut config = AppConfig::load();
         let cached_roblox_running = crate::launcher::process::is_roblox_running();
         let cached_studio_running = crate::launcher::process::is_roblox_studio_running();
         crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
 
-        // If Roblox is not running on cold boot, unconditionally purge transient state
-        if !cached_roblox_running {
-            crate::launcher::server_tracker::ActiveServerState::clear();
-            let mut clean_state = AppState::load_raw();
-            clean_state.last_server_ip = None;
-            clean_state.last_server_location = None;
-            clean_state.last_server_ping = None;
-            clean_state.server_status = crate::config::ServerStatus::NotRunning;
-            let _ = clean_state.save();
-        }
-
-        let state = AppState::load();
+        let state = Self::clean_transient_state_if_idle(cached_roblox_running);
         let is_registered = Installer::is_installed();
         let mut is_studio_registered = Installer::is_studio_registered();
         if !crate::launcher::gpu_driver::is_test_harness_active() && is_registered && !is_studio_registered {
@@ -374,19 +469,7 @@ impl MainWindow {
         let cached_taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
         let cached_hw_specs = SmartFpsOptimizer::detect_hardware_specs();
         let (mut flags_editor_text, flags_disk_path) = FastFlagManager::get_live_flags_json(&config, None);
-        if flags_disk_path.as_ref().map_or(false, |p| p.exists()) {
-            if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&flags_editor_text) {
-                FastFlagManager::sync_config_from_flags_map(&map, &mut config);
-            }
-        } else {
-            // Reconcile user-selected presets into the editor text so they match config on startup
-            if let Ok(reconciled) = FastFlagManager::update_preset_in_json(&flags_editor_text, &crate::fastflags::manager::PresetUpdate::Rendering(config.rendering_api.clone())) {
-                flags_editor_text = reconciled;
-            }
-            if let Ok(reconciled) = FastFlagManager::update_preset_in_json(&flags_editor_text, &crate::fastflags::manager::PresetUpdate::Fps(config.target_fps)) {
-                flags_editor_text = reconciled;
-            }
-        }
+        Self::apply_startup_config_reconcile(&mut config, &mut flags_editor_text, &flags_disk_path);
         let flags_disk_last_modified = flags_disk_path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
         let last_saved_config = config.clone();
         let flags_editor_last_clean_text = flags_editor_text.clone();
@@ -395,30 +478,7 @@ impl MainWindow {
             crate::fastflags::catalog::OnlineFlagCatalog::fallback_curated(),
         ));
         let is_syncing_online_flags = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if !crate::launcher::gpu_driver::is_test_harness_active() {
-            let flags_clone = std::sync::Arc::clone(&online_flags);
-            let syncing_clone = std::sync::Arc::clone(&is_syncing_online_flags);
-            std::thread::spawn(move || {
-                syncing_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-                let mut need_fetch = true;
-                if let Some(cached) = crate::fastflags::catalog::OnlineFlagCatalog::load_cached() {
-                    if cached.len() > 100 {
-                        need_fetch = false;
-                    }
-                    if let Ok(mut lock) = flags_clone.write() {
-                        *lock = cached;
-                    }
-                }
-                if need_fetch {
-                    if let Ok(fetched) = crate::fastflags::catalog::OnlineFlagCatalog::fetch_and_cache() {
-                        if let Ok(mut lock) = flags_clone.write() {
-                            *lock = fetched;
-                        }
-                    }
-                }
-                syncing_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-            });
-        }
+        Self::spawn_online_flag_catalog_sync(&online_flags, &is_syncing_online_flags);
 
         let cached_monitors = DisplayManager::get_connected_monitors();
         let os_info = crate::launcher::os_compat::OsInfo::detect();
@@ -430,9 +490,218 @@ impl MainWindow {
         };
 
         let (studio_init_text, studio_init_path) = FastFlagManager::get_live_studio_flags_json(&config, None);
-        let custom_version_hash_input = config.pinned_player_version.clone().unwrap_or_default();
+        let mut win = Self::build_window_struct(
+            config,
+            last_saved_config,
+            state,
+            installed_version,
+            installed_studio_version,
+            is_registered,
+            is_studio_registered,
+            cached_desktop_shortcut_exists,
+            cached_taskbar_shortcut_exists,
+            cached_hw_specs,
+            cached_monitors,
+            os_info,
+            cached_discord_pipe_available,
+            cached_active_sessions,
+            cached_roblox_running,
+            cached_studio_running,
+            flags_editor_text,
+            flags_editor_last_clean_text,
+            flags_disk_path,
+            flags_disk_last_modified,
+            studio_init_text,
+            studio_init_path,
+            online_flags,
+            is_syncing_online_flags,
+            None,
+            None,
+            false,
+        );
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let _ = crate::launcher::process::configure_crash_handler_for_installed(win.config.disable_crash_handler);
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(win.config.target_fps);
+            if !win.cached_roblox_running {
+                let active_profile = win
+                    .config
+                    .active_network_boost
+                    .as_deref()
+                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
+                let _ = FastFlagManager::apply_engine_xml_boost_profile(win.config.target_fps, active_profile);
+                FastFlagManager::sync_to_installed_studio(&win.config);
+            }
+            let _ = AssetModManager::apply_font_theme_to_installed(&win.config);
+            let _ = AssetModManager::apply_sound_theme_to_installed(&win.config);
+            if win.config.auto_alert_roblox_update {
+                win.start_update_check();
+                win.start_studio_update_check();
+            }
+            if win.config.auto_check_launcher_updates {
+                win.launcher_check_manual = false;
+                win.last_auto_launcher_check = Instant::now();
+                win.start_launcher_update_check();
+            }
+        }
+        win.refresh_flags_disk_timestamp();
+        win
+    }
 
-        let mut win = Self {
+    fn new_fast_with_config(
+        mut config: AppConfig,
+        warm_slot: std::sync::Arc<std::sync::Mutex<Option<StartupWarmData>>>,
+    ) -> Self {
+        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        let warm_ready = warm_slot.try_lock().ok().and_then(|mut g| g.take());
+
+        let (
+            state,
+            cached_roblox_running,
+            cached_studio_running,
+            is_registered,
+            is_studio_registered,
+            installed_version,
+            installed_studio_version,
+            cached_desktop_shortcut_exists,
+            cached_taskbar_shortcut_exists,
+            cached_hw_specs,
+            cached_monitors,
+            os_info,
+            cached_discord_pipe_available,
+            cached_active_sessions,
+            flags_pair,
+            studio_pair,
+            still_warming,
+        ) = if let Some(w) = warm_ready {
+            (
+                w.state,
+                w.cached_roblox_running,
+                w.cached_studio_running,
+                w.is_registered,
+                w.is_studio_registered,
+                w.installed_version,
+                w.installed_studio_version,
+                w.desktop_shortcut_exists,
+                w.taskbar_shortcut_exists,
+                w.hw_specs,
+                w.monitors,
+                w.os_info,
+                w.discord_pipe_available,
+                w.active_sessions,
+                w.flags_editor,
+                w.studio_flags,
+                None,
+            )
+        } else {
+            let state = AppState::load();
+            let installed_version = state.cached_version_guid.clone();
+            let installed_studio_version = state.cached_studio_version.clone();
+            let flags_pair = FastFlagManager::get_live_flags_json(&config, None);
+            let studio_pair = FastFlagManager::get_live_studio_flags_json(&config, None);
+            (
+                state,
+                false,
+                false,
+                true,
+                true,
+                installed_version,
+                installed_studio_version,
+                false,
+                false,
+                Self::placeholder_hw_specs(),
+                Vec::new(),
+                crate::launcher::os_compat::OsInfo::detect(),
+                false,
+                Vec::new(),
+                flags_pair,
+                studio_pair,
+                Some(warm_slot),
+            )
+        };
+
+        let (mut flags_editor_text, flags_disk_path) = flags_pair;
+        Self::apply_startup_config_reconcile(&mut config, &mut flags_editor_text, &flags_disk_path);
+        let flags_disk_last_modified = flags_disk_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        let last_saved_config = config.clone();
+        let flags_editor_last_clean_text = flags_editor_text.clone();
+        let (studio_init_text, studio_init_path) = studio_pair;
+
+        let online_flags = std::sync::Arc::new(std::sync::RwLock::new(
+            crate::fastflags::catalog::OnlineFlagCatalog::fallback_curated(),
+        ));
+        let is_syncing_online_flags = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Self::spawn_online_flag_catalog_sync(&online_flags, &is_syncing_online_flags);
+
+        let initial_preview_theme = Some(config.font_theme.clone());
+        let initial_preview_custom = config.custom_font_path.clone();
+
+        let mut win = Self::build_window_struct(
+            config,
+            last_saved_config,
+            state,
+            installed_version,
+            installed_studio_version,
+            is_registered,
+            is_studio_registered,
+            cached_desktop_shortcut_exists,
+            cached_taskbar_shortcut_exists,
+            cached_hw_specs,
+            cached_monitors,
+            os_info,
+            cached_discord_pipe_available,
+            cached_active_sessions,
+            cached_roblox_running,
+            cached_studio_running,
+            flags_editor_text,
+            flags_editor_last_clean_text,
+            flags_disk_path,
+            flags_disk_last_modified,
+            studio_init_text,
+            studio_init_path,
+            online_flags,
+            is_syncing_online_flags,
+            initial_preview_theme,
+            initial_preview_custom,
+            !crate::launcher::gpu_driver::is_test_harness_active(),
+        );
+        win.startup_warm_slot = still_warming;
+        win
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_window_struct(
+        config: AppConfig,
+        last_saved_config: AppConfig,
+        state: AppState,
+        installed_version: Option<String>,
+        installed_studio_version: Option<String>,
+        is_registered: bool,
+        is_studio_registered: bool,
+        cached_desktop_shortcut_exists: bool,
+        cached_taskbar_shortcut_exists: bool,
+        cached_hw_specs: HardwareFpsSpecs,
+        cached_monitors: Vec<crate::launcher::display::MonitorInfo>,
+        os_info: crate::launcher::os_compat::OsInfo,
+        cached_discord_pipe_available: bool,
+        cached_active_sessions: Vec<crate::launcher::server_tracker::RobloxSession>,
+        cached_roblox_running: bool,
+        cached_studio_running: bool,
+        flags_editor_text: String,
+        flags_editor_last_clean_text: String,
+        flags_disk_path: Option<PathBuf>,
+        flags_disk_last_modified: Option<SystemTime>,
+        studio_init_text: String,
+        studio_init_path: Option<PathBuf>,
+        online_flags: std::sync::Arc<std::sync::RwLock<Vec<crate::fastflags::catalog::OnlineFlagItem>>>,
+        is_syncing_online_flags: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        active_preview_theme: Option<crate::config::FontTheme>,
+        active_preview_custom_path: Option<String>,
+        pending_startup_update_checks: bool,
+    ) -> Self {
+        let custom_version_hash_input = config.pinned_player_version.clone().unwrap_or_default();
+        Self {
             config,
             last_saved_config,
             state,
@@ -522,8 +791,8 @@ impl MainWindow {
             cached_monitors,
             last_monitor_scan: Instant::now(),
             os_info,
-            active_preview_theme: None,
-            active_preview_custom_path: None,
+            active_preview_theme,
+            active_preview_custom_path,
             flags_editor_id: None,
             online_flags,
             is_syncing_online_flags,
@@ -559,37 +828,101 @@ impl MainWindow {
             flags_cached_section_counts: Vec::new(),
             flags_cached_line_meta: Vec::new(),
             flags_cached_section_banners: Vec::new(),
-        };
-        if !crate::launcher::gpu_driver::is_test_harness_active() {
-            let _ = crate::launcher::process::configure_crash_handler_for_installed(win.config.disable_crash_handler);
-            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(win.config.target_fps);
-            if !win.cached_roblox_running {
-                let active_profile = win
-                    .config
-                    .active_network_boost
-                    .as_deref()
-                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
-                let _ = FastFlagManager::apply_engine_xml_boost_profile(win.config.target_fps, active_profile);
-                FastFlagManager::sync_to_installed_studio(&win.config);
-            }
-            let _ = AssetModManager::apply_font_theme_to_installed(&win.config);
-            let _ = AssetModManager::apply_sound_theme_to_installed(&win.config);
-            if win.config.auto_alert_roblox_update {
-                win.start_update_check();
-                win.start_studio_update_check();
-            }
-            if win.config.auto_check_launcher_updates {
-                // Silent background check; the user is only interrupted (with a choice) if a fully published update exists
-                win.launcher_check_manual = false;
-                win.last_auto_launcher_check = Instant::now();
-                win.start_launcher_update_check();
-            }
+            is_closing: false,
+            pending_startup_update_checks,
+            startup_warm_slot: None,
+            shortcut_probe_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shortcut_probe_results: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
-        win.refresh_flags_disk_timestamp();
-        win
     }
 
+    #[allow(dead_code)]
     pub fn run() -> Result<(), eframe::Error> {
+        Self::run_with_config(AppConfig::load())
+    }
+
+    pub fn run_with_config(config: AppConfig) -> Result<(), eframe::Error> {
+        let warm_slot: std::sync::Arc<std::sync::Mutex<Option<StartupWarmData>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let egui_ctx_slot: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let warm_bg = std::sync::Arc::clone(&warm_slot);
+            let ctx_bg = std::sync::Arc::clone(&egui_ctx_slot);
+            let cfg_bg = config.clone();
+            std::thread::spawn(move || {
+                crate::ui::style::StyleManager::prewarm_system_fonts();
+                let cached_roblox_running = crate::launcher::process::is_roblox_running();
+                let cached_studio_running = crate::launcher::process::is_roblox_studio_running();
+                let state = Self::clean_transient_state_if_idle(cached_roblox_running);
+                let is_registered = Installer::is_installed();
+                let mut is_studio_registered = Installer::is_studio_registered();
+                if is_registered && !is_studio_registered {
+                    let target_exe = Installer::get_target_exe_path();
+                    if crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe).is_ok() {
+                        is_studio_registered = Installer::is_studio_registered();
+                    }
+                }
+                let installed_version = RobloxUpdater::get_installed_version_fast().map(|(v, _)| v);
+                let installed_studio_version = RobloxUpdater::find_local_studio().map(|s| s.version_name);
+                let desktop_shortcut_exists = Installer::has_desktop_shortcut();
+                let taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
+                let hw_specs = SmartFpsOptimizer::detect_hardware_specs();
+                let monitors = DisplayManager::get_connected_monitors();
+                let os_info = crate::launcher::os_compat::OsInfo::detect();
+                let discord_pipe_available = crate::rpc::discord::DiscordRpc::is_discord_pipe_available();
+                let active_sessions = if cached_roblox_running {
+                    crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
+                } else {
+                    Vec::new()
+                };
+                let flags_editor = FastFlagManager::get_live_flags_json(&cfg_bg, None);
+                let studio_flags = FastFlagManager::get_live_studio_flags_json(&cfg_bg, None);
+
+                if let Ok(mut guard) = warm_bg.lock() {
+                    *guard = Some(StartupWarmData {
+                        state,
+                        cached_roblox_running,
+                        cached_studio_running,
+                        is_registered,
+                        is_studio_registered,
+                        installed_version,
+                        installed_studio_version,
+                        desktop_shortcut_exists,
+                        taskbar_shortcut_exists,
+                        hw_specs,
+                        monitors,
+                        os_info,
+                        discord_pipe_available,
+                        active_sessions,
+                        flags_editor,
+                        studio_flags,
+                    });
+                }
+                if let Ok(guard) = ctx_bg.lock() {
+                    if let Some(ref ctx) = *guard {
+                        ctx.request_repaint();
+                    }
+                }
+
+                // Heavy system/driver/mod maintenance runs off the UI startup critical path
+                crate::launcher::process::clean_orphan_roblox_zombies();
+                let _ = crate::launcher::process::configure_crash_handler_for_installed(cfg_bg.disable_crash_handler);
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(cfg_bg.target_fps);
+                if !cached_roblox_running {
+                    let active_profile = cfg_bg
+                        .active_network_boost
+                        .as_deref()
+                        .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
+                    let _ = FastFlagManager::apply_engine_xml_boost_profile(cfg_bg.target_fps, active_profile);
+                    FastFlagManager::sync_to_installed_studio(&cfg_bg);
+                }
+                let _ = AssetModManager::apply_font_theme_to_installed(&cfg_bg);
+                let _ = AssetModManager::apply_sound_theme_to_installed(&cfg_bg);
+            });
+        }
+
         let win_w = 780.0;
         let win_h = 580.0;
         let (screen_w, screen_h) = unsafe {
@@ -619,13 +952,23 @@ impl MainWindow {
             ..Default::default()
         };
 
+        let config_for_creator = config;
+        let warm_for_creator = std::sync::Arc::clone(&warm_slot);
+        let ctx_for_creator = std::sync::Arc::clone(&egui_ctx_slot);
+
         eframe::run_native(
             "OxideStrap",
             options,
-            Box::new(|cc| {
-                crate::ui::style::StyleManager::setup_fonts(&cc.egui_ctx);
+            Box::new(move |cc| {
+                if let Ok(mut guard) = ctx_for_creator.lock() {
+                    *guard = Some(cc.egui_ctx.clone());
+                }
+                crate::ui::style::StyleManager::setup_fonts_for_config(&cc.egui_ctx, &config_for_creator);
                 crate::ui::style::StyleManager::apply_theme(&cc.egui_ctx);
-                Ok(Box::new(MainWindow::new()))
+                Ok(Box::new(MainWindow::new_fast_with_config(
+                    config_for_creator,
+                    warm_for_creator,
+                )))
             }),
         )
     }
@@ -774,7 +1117,12 @@ impl MainWindow {
         if !self.config.autosave_enabled {
             return;
         }
-        if self.flags_editor_text != self.flags_editor_last_clean_text {
+        let editor_dirty = self.flags_editor_text != self.flags_editor_last_clean_text;
+        let config_dirty = self.config != self.last_saved_config;
+        if !editor_dirty && !config_dirty {
+            return;
+        }
+        if editor_dirty {
             if let Ok((_, target_path)) = self.save_active_editor_flags() {
                 self.flags_disk_path = Some(target_path);
                 self.flags_editor_last_clean_text = self.flags_editor_text.clone();
@@ -787,7 +1135,96 @@ impl MainWindow {
         }
     }
 
+    fn begin_fast_close(&mut self, ctx: &egui::Context) {
+        if self.is_closing {
+            return;
+        }
+        self.is_closing = true;
+        self.flush_pending_autosave_on_exit();
+        self.log_mirror.signal_stop();
+        crate::ui::hide_current_process_windows();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn poll_startup_warm_and_shortcuts(&mut self) {
+        let warm_opt = self
+            .startup_warm_slot
+            .as_ref()
+            .and_then(|slot| slot.try_lock().ok().and_then(|mut guard| guard.take()));
+        if let Some(warm) = warm_opt {
+            self.startup_warm_slot = None;
+            self.state = warm.state;
+            self.state_disk_cache = None;
+            self.cached_roblox_running = warm.cached_roblox_running;
+            self.cached_studio_running = warm.cached_studio_running;
+            self.is_registered = warm.is_registered;
+            self.is_studio_registered = warm.is_studio_registered;
+            if warm.installed_version.is_some() {
+                self.installed_version = warm.installed_version;
+            }
+            if warm.installed_studio_version.is_some() {
+                self.installed_studio_version = warm.installed_studio_version;
+            }
+            self.cached_desktop_shortcut_exists = warm.desktop_shortcut_exists;
+            self.cached_taskbar_shortcut_exists = warm.taskbar_shortcut_exists;
+            self.cached_hw_specs = warm.hw_specs;
+            if !warm.monitors.is_empty() {
+                self.cached_monitors = warm.monitors;
+            }
+            self.os_info = warm.os_info;
+            self.cached_discord_pipe_available = warm.discord_pipe_available;
+            self.cached_active_sessions = warm.active_sessions;
+            if !self.editing_studio_flags && self.flags_editor_text == self.flags_editor_last_clean_text {
+                let (mut text, path) = warm.flags_editor;
+                Self::apply_startup_config_reconcile(&mut self.config, &mut text, &path);
+                self.flags_editor_text = text.clone();
+                self.flags_editor_last_clean_text = text;
+                self.flags_disk_path = path.clone();
+                self.player_flags_stash = Some((
+                    self.flags_editor_text.clone(),
+                    self.flags_editor_last_clean_text.clone(),
+                    path,
+                ));
+            }
+            let (studio_text, studio_path) = warm.studio_flags;
+            if self.editing_studio_flags && self.flags_editor_text == self.flags_editor_last_clean_text {
+                self.flags_editor_text = studio_text.clone();
+                self.flags_editor_last_clean_text = studio_text.clone();
+                self.flags_disk_path = studio_path.clone();
+            }
+            self.studio_flags_stash = Some((studio_text.clone(), studio_text, studio_path));
+            self.refresh_flags_disk_timestamp();
+        }
+
+        if let Ok(mut guard) = self.shortcut_probe_results.try_lock() {
+            if let Some((desk, task)) = guard.take() {
+                self.cached_desktop_shortcut_exists = desk;
+                self.cached_taskbar_shortcut_exists = task;
+            }
+        }
+    }
+
+    fn spawn_shortcut_probe(&mut self) {
+        if self.shortcut_probe_active.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let active_flag = std::sync::Arc::clone(&self.shortcut_probe_active);
+        let result_slot = std::sync::Arc::clone(&self.shortcut_probe_results);
+        std::thread::spawn(move || {
+            let desk = Installer::has_desktop_shortcut();
+            let task = Installer::has_taskbar_shortcut();
+            if let Ok(mut guard) = result_slot.lock() {
+                *guard = Some((desk, task));
+            }
+            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
     fn check_autosave(&mut self) {
+        if self.is_closing {
+            return;
+        }
         if self.config.autosave_enabled && !self.fps_slider_dragging && self.config != self.last_saved_config {
             let prev_saved = self.last_saved_config.clone();
             crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
@@ -2691,11 +3128,21 @@ impl eframe::App for MainWindow {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_pending_autosave_on_exit();
+        self.log_mirror.signal_stop();
     }
 }
 
 impl MainWindow {
     pub fn update_ui(&mut self, ctx: &egui::Context) {
+        if self.is_closing {
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.begin_fast_close(ctx);
+            return;
+        }
+        self.poll_startup_warm_and_shortcuts();
+
         // Keep dynamic font preview in sync with active theme configuration
         if self.active_preview_theme.as_ref() != Some(&self.config.font_theme)
             || self.active_preview_custom_path != self.config.custom_font_path
@@ -2907,7 +3354,8 @@ impl MainWindow {
                 Ok(updated_path) => {
                     self.flush_pending_autosave_on_exit();
                     if std::process::Command::new(&updated_path).spawn().is_ok() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.begin_fast_close(ctx);
+                        return;
                     } else {
                         self.status_msg = Some((
                             format!(
@@ -3549,14 +3997,11 @@ impl MainWindow {
             });
 
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
-            // --- Custom Title Bar (Draggable + Vector Controls) ---
+            // --- Custom Title Bar (Draggable + Vector Controls; trimmed right so dragging never steals X/Min/Max clicks) ---
             let titlebar_id = ui.id().with("main_titlebar");
             let titlebar_rect = ui.available_rect_before_wrap();
             let titlebar_height = 28.0;
-            let bar_rect = egui::Rect::from_min_size(
-                titlebar_rect.min,
-                egui::vec2(titlebar_rect.width(), titlebar_height),
-            );
+            let bar_rect = crate::ui::titlebar_drag_rect(titlebar_rect, titlebar_height, 285.0);
 
             // Drag handling for entire titlebar with OS-native window move
             let response = ui.interact(bar_rect, titlebar_id, egui::Sense::click_and_drag());
@@ -3610,8 +4055,8 @@ impl MainWindow {
                 // Right-aligned custom window controls + Save / Auto-Save buttons
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Self::render_control_button(ui, WindowControl::Close).clicked() {
-                        self.flush_pending_autosave_on_exit();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.begin_fast_close(ctx);
+                        return;
                     }
 
                     if Self::render_control_button(ui, WindowControl::Maximize).clicked() {
@@ -3659,6 +4104,10 @@ impl MainWindow {
             ui.separator();
             ui.add_space(6.0);
 
+            if self.is_closing {
+                return;
+            }
+
             // Main scrollable content fills remaining CentralPanel space cleanly
             egui::ScrollArea::vertical().show(ui, |ui| {
                 match self.current_tab {
@@ -3672,6 +4121,24 @@ impl MainWindow {
                 }
             });
         });
+
+        if self.is_closing {
+            return;
+        }
+
+        // Kick off automatic update checks after Frame 1 paints so initial render finishes with zero contention
+        if self.pending_startup_update_checks {
+            self.pending_startup_update_checks = false;
+            if self.config.auto_alert_roblox_update {
+                self.start_update_check();
+                self.start_studio_update_check();
+            }
+            if self.config.auto_check_launcher_updates {
+                self.launcher_check_manual = false;
+                self.last_auto_launcher_check = Instant::now();
+                self.start_launcher_update_check();
+            }
+        }
 
         // Trigger autosave if enabled and modifications occurred
         self.check_autosave();
@@ -7706,9 +8173,8 @@ impl MainWindow {
         ui.add_space(12.0);
 
         if self.last_shortcut_poll.elapsed() >= Duration::from_secs(2) {
-            self.cached_desktop_shortcut_exists = Installer::has_desktop_shortcut();
-            self.cached_taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
             self.last_shortcut_poll = Instant::now();
+            self.spawn_shortcut_probe();
         }
 
         ui.heading("Desktop & Taskbar Shortcuts");
@@ -8332,5 +8798,30 @@ mod tests {
 
         let popup_bottom = list_pos.y + 28.0 + list_h + 10.0;
         assert!(popup_bottom <= caret.y);
+    }
+
+    #[test]
+    fn test_fast_close_and_non_blocking_startup_warm_path() {
+        let titlebar = egui::Rect::from_min_size(egui::pos2(12.0, 12.0), egui::vec2(756.0, 28.0));
+        let drag_rect = crate::ui::titlebar_drag_rect(titlebar, 28.0, 285.0);
+        // Close button rect sits at right edge of titlebar (around x=742..768) and must not overlap drag rect
+        let close_btn_x = 755.0;
+        assert!(drag_rect.max.x < close_btn_x);
+
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut window = MainWindow::new_fast_with_config(crate::config::AppConfig::default(), warm_slot);
+        assert!(!window.is_closing);
+        assert!(window.active_preview_theme.is_some());
+
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_fonts_for_config(&ctx, &window.config);
+        window.begin_fast_close(&ctx);
+        assert!(window.is_closing);
+
+        // Subsequent update_ui returns immediately while closing
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            window.update_ui(ctx);
+        });
+        assert!(output.shapes.is_empty());
     }
 }

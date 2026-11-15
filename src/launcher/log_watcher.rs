@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -303,12 +303,26 @@ pub struct LogMirror {
     ui_active: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     capacity: usize,
+    stop_wake: Arc<(Mutex<bool>, Condvar)>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Default for LogMirror {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn wait_for_poll_or_stop(stop_wake: &(Mutex<bool>, Condvar), running_flag: &AtomicBool, dur: Duration) {
+    if !running_flag.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(guard) = stop_wake.0.lock() {
+        let _ = stop_wake.1.wait_timeout_while(guard, dur, |stopped| {
+            !*stopped && running_flag.load(Ordering::SeqCst)
+        });
+    } else {
+        std::thread::sleep(dur);
     }
 }
 
@@ -330,6 +344,7 @@ impl LogMirror {
             ui_active: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             capacity,
+            stop_wake: Arc::new((Mutex::new(false), Condvar::new())),
             worker_handle: None,
         }
     }
@@ -363,6 +378,9 @@ impl LogMirror {
         if self.is_running.swap(true, Ordering::SeqCst) {
             return;
         }
+        if let Ok(mut stopped) = self.stop_wake.0.lock() {
+            *stopped = false;
+        }
 
         let entries_ref = Arc::clone(&self.entries);
         let active_path_ref = Arc::clone(&self.active_log_path);
@@ -372,6 +390,7 @@ impl LogMirror {
         let paused_flag = Arc::clone(&self.is_paused);
         let ui_active_flag = Arc::clone(&self.ui_active);
         let generation_ref = Arc::clone(&self.generation);
+        let stop_wake_ref = Arc::clone(&self.stop_wake);
         let max_capacity = self.capacity;
 
         let handle = std::thread::Builder::new()
@@ -385,7 +404,7 @@ impl LogMirror {
 
                 while running_flag.load(Ordering::SeqCst) {
                     if paused_flag.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(250));
+                        wait_for_poll_or_stop(&stop_wake_ref, &running_flag, Duration::from_millis(250));
                         continue;
                     }
 
@@ -485,7 +504,7 @@ impl LogMirror {
                     } else {
                         900
                     };
-                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                    wait_for_poll_or_stop(&stop_wake_ref, &running_flag, Duration::from_millis(sleep_ms));
                 }
             })
             .ok();
@@ -493,9 +512,18 @@ impl LogMirror {
         self.worker_handle = handle;
     }
 
-    /// Stops background tailing thread
-    pub fn stop(&mut self) {
+    /// Wakes the background log watcher immediately to begin exiting without blocking on join.
+    pub fn signal_stop(&self) {
         self.is_running.store(false, Ordering::SeqCst);
+        if let Ok(mut stopped) = self.stop_wake.0.lock() {
+            *stopped = true;
+            self.stop_wake.1.notify_all();
+        }
+    }
+
+    /// Stops background tailing thread immediately.
+    pub fn stop(&mut self) {
+        self.signal_stop();
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
@@ -854,5 +882,21 @@ mod tests {
         let _ = std::fs::remove_file(file1);
         let _ = std::fs::remove_file(file2);
         let _ = std::fs::remove_dir(temp_dir);
+    }
+
+    #[test]
+    fn test_log_mirror_stop_wakes_immediately_without_sleep_stall() {
+        let mut mirror = LogMirror::new();
+        mirror.set_ui_active(false);
+        mirror.start();
+        std::thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        mirror.stop();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "LogMirror::stop() should wake immediately via Condvar instead of waiting 900ms, took {:?}",
+            elapsed
+        );
     }
 }

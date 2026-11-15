@@ -2,10 +2,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use eframe::egui::{self, Color32, FontFamily, FontId, Rounding, Stroke, Visuals};
 
-static WINDOWS_EMOJI_FONT_BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-static WINDOWS_SYMBOL_FONT_BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static WINDOWS_EMOJI_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+static WINDOWS_SYMBOL_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
 
-fn load_windows_system_font(filename: &str) -> Option<Vec<u8>> {
+fn load_windows_system_font(filename: &str) -> Option<&'static [u8]> {
     let windir = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -16,23 +16,20 @@ fn load_windows_system_font(filename: &str) -> Option<Vec<u8>> {
     for path in &candidates {
         if let Ok(bytes) = std::fs::read(path) {
             if !bytes.is_empty() {
-                return Some(bytes);
+                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                return Some(leaked);
             }
         }
     }
     None
 }
 
-fn cached_emoji_font_bytes() -> Option<&'static Vec<u8>> {
-    WINDOWS_EMOJI_FONT_BYTES
-        .get_or_init(|| load_windows_system_font("seguiemj.ttf"))
-        .as_ref()
+fn cached_emoji_font_bytes() -> Option<&'static [u8]> {
+    *WINDOWS_EMOJI_FONT_BYTES.get_or_init(|| load_windows_system_font("seguiemj.ttf"))
 }
 
-fn cached_symbol_font_bytes() -> Option<&'static Vec<u8>> {
-    WINDOWS_SYMBOL_FONT_BYTES
-        .get_or_init(|| load_windows_system_font("seguisym.ttf"))
-        .as_ref()
+fn cached_symbol_font_bytes() -> Option<&'static [u8]> {
+    *WINDOWS_SYMBOL_FONT_BYTES.get_or_init(|| load_windows_system_font("seguisym.ttf"))
 }
 
 fn append_emoji_fallbacks(family_list: &mut Vec<String>, has_emoji: bool, has_symbol: bool) {
@@ -49,7 +46,22 @@ pub struct StyleManager;
 impl StyleManager {
     pub const PREVIEW_FONT_NAME: &'static str = "ActiveFontTheme";
 
-    fn build_base_fonts(include_preview_fonts: bool) -> (egui::FontDefinitions, bool, bool) {
+    /// Pre-loads Windows emoji/symbol fallback font buffers in parallel before GUI initialization.
+    pub fn prewarm_system_fonts() {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _ = cached_emoji_font_bytes();
+            });
+            s.spawn(|| {
+                let _ = cached_symbol_font_bytes();
+            });
+        });
+    }
+
+    fn build_fonts_internal(
+        include_preview_fonts: bool,
+        config: Option<&crate::config::AppConfig>,
+    ) -> egui::FontDefinitions {
         let mut fonts = egui::FontDefinitions::default();
 
         fonts.font_data.insert(
@@ -71,7 +83,7 @@ impl StyleManager {
         let has_emoji = if let Some(bytes) = cached_emoji_font_bytes() {
             fonts.font_data.insert(
                 "SegoeUIEmoji".to_owned(),
-                egui::FontData::from_owned(bytes.clone()),
+                egui::FontData::from_static(bytes),
             );
             true
         } else {
@@ -81,7 +93,7 @@ impl StyleManager {
         let has_symbol = if let Some(bytes) = cached_symbol_font_bytes() {
             fonts.font_data.insert(
                 "SegoeUISymbol".to_owned(),
-                egui::FontData::from_owned(bytes.clone()),
+                egui::FontData::from_static(bytes),
             );
             true
         } else {
@@ -97,63 +109,56 @@ impl StyleManager {
         fonts.families.insert(FontFamily::Name("TitleFont".into()), title_family);
 
         if include_preview_fonts {
-            let mut preview_family = vec!["BuilderSans".to_owned(), "NotoSans".to_owned()];
+            let mut preview_family = match config.map(|c| &c.font_theme) {
+                Some(crate::config::FontTheme::Minecraft) => {
+                    vec!["Minecraft".to_owned(), "NotoSans".to_owned()]
+                }
+                Some(crate::config::FontTheme::Default) | None => {
+                    vec!["BuilderSans".to_owned(), "NotoSans".to_owned()]
+                }
+                Some(_) => {
+                    let custom_bytes = config
+                        .and_then(crate::mods::asset_manager::AssetModManager::resolve_font_source)
+                        .and_then(|p| std::fs::read(&p).ok());
+                    if let Some(bytes) = custom_bytes {
+                        fonts.font_data.insert(
+                            Self::PREVIEW_FONT_NAME.to_owned(),
+                            egui::FontData::from_owned(bytes),
+                        );
+                        vec![Self::PREVIEW_FONT_NAME.to_owned(), "NotoSans".to_owned()]
+                    } else {
+                        vec!["BuilderSans".to_owned(), "NotoSans".to_owned()]
+                    }
+                }
+            };
             append_emoji_fallbacks(&mut preview_family, has_emoji, has_symbol);
             fonts
                 .families
                 .insert(FontFamily::Name(Self::PREVIEW_FONT_NAME.into()), preview_family);
         }
 
-        (fonts, has_emoji, has_symbol)
+        fonts
     }
 
     pub fn setup_fonts(ctx: &egui::Context) {
-        let (fonts, _, _) = Self::build_base_fonts(true);
+        let fonts = Self::build_fonts_internal(true, None);
+        ctx.set_fonts(fonts);
+    }
+
+    /// Single-pass font setup including the configured preview font theme (avoids double Frame 1 font rebuild).
+    pub fn setup_fonts_for_config(ctx: &egui::Context, config: &crate::config::AppConfig) {
+        let fonts = Self::build_fonts_internal(true, Some(config));
         ctx.set_fonts(fonts);
     }
 
     /// Lightweight font setup for fast-boot splash windows (skips preview fonts like Minecraft/BuilderSans).
     pub fn setup_splash_fonts(ctx: &egui::Context) {
-        let (fonts, _, _) = Self::build_base_fonts(false);
+        let fonts = Self::build_fonts_internal(false, None);
         ctx.set_fonts(fonts);
     }
 
     pub fn apply_preview_font(ctx: &egui::Context, config: &crate::config::AppConfig) {
-        let (mut fonts, has_emoji, has_symbol) = Self::build_base_fonts(true);
-
-        let mut preview_family = match config.font_theme {
-            crate::config::FontTheme::Default => {
-                vec!["BuilderSans".to_owned(), "NotoSans".to_owned()]
-            }
-            crate::config::FontTheme::Minecraft => {
-                vec!["Minecraft".to_owned(), "NotoSans".to_owned()]
-            }
-            _ => {
-                let custom_bytes = if let Some(font_path) =
-                    crate::mods::asset_manager::AssetModManager::resolve_font_source(config)
-                {
-                    std::fs::read(&font_path).ok()
-                } else {
-                    None
-                };
-
-                if let Some(bytes) = custom_bytes {
-                    fonts.font_data.insert(
-                        Self::PREVIEW_FONT_NAME.to_owned(),
-                        egui::FontData::from_owned(bytes),
-                    );
-                    vec![Self::PREVIEW_FONT_NAME.to_owned(), "NotoSans".to_owned()]
-                } else {
-                    vec!["BuilderSans".to_owned(), "NotoSans".to_owned()]
-                }
-            }
-        };
-
-        append_emoji_fallbacks(&mut preview_family, has_emoji, has_symbol);
-        fonts
-            .families
-            .insert(FontFamily::Name(Self::PREVIEW_FONT_NAME.into()), preview_family);
-
+        let fonts = Self::build_fonts_internal(true, Some(config));
         ctx.set_fonts(fonts);
     }
 

@@ -184,7 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    prepare_player_launch_env(config.multi_instance_enabled);
+    crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
 
     #[cfg(windows)]
     unsafe {
@@ -192,7 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(aumid.as_ptr());
     }
 
-    // Default action / --menu: Open Configuration Dashboard
-    MainWindow::run()?;
+    // Default action / --menu: Open Configuration Dashboard with pre-loaded config
+    MainWindow::run_with_config(config)?;
     Ok(())
 }
