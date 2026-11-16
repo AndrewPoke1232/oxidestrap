@@ -274,6 +274,12 @@ impl MainWindow {
         if needs_reload {
             let loaded = match AssetModManager::load_cursor_preview_rgba(&window.config) {
                 Ok((w, h, rgba, source_label)) => {
+                    let hotspot_norm = AssetModManager::detect_cursor_hotspot_norm(
+                        w,
+                        h,
+                        &rgba,
+                        &window.config.cursor_theme,
+                    );
                     let color_img = egui::ColorImage::from_rgba_unmultiplied(
                         [w as usize, h as usize],
                         &rgba,
@@ -281,17 +287,17 @@ impl MainWindow {
                     let tex = ui.ctx().load_texture(
                         format!("cursor_preview_{}", key),
                         color_img,
-                        egui::TextureOptions::NEAREST,
+                        egui::TextureOptions::LINEAR,
                     );
-                    Ok((w, h, source_label, tex))
+                    Ok((w, h, source_label, hotspot_norm, tex))
                 }
                 Err(err) => Err(err),
             };
             window.cursor_preview_cache = Some((key, loaded));
         }
 
-        let is_crosshair = window.config.cursor_theme == CursorTheme::Crosshair;
         let uv_full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
 
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(16, 20, 30))
@@ -300,23 +306,30 @@ impl MainWindow {
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
                 match window.cursor_preview_cache.as_ref().map(|(_, r)| r) {
-                    Some(Ok((w, h, source_label, tex))) => {
-                        let max_dim = 40.0_f32;
-                        let aspect = (*w as f32).max(1.0) / (*h as f32).max(1.0);
-                        let draw_size = if aspect >= 1.0 {
-                            egui::vec2(max_dim, (max_dim / aspect).max(12.0))
+                    Some(Ok((w, h, source_label, hotspot_norm, tex))) => {
+                        // Raw 1:1 physical pixel dimensions (caps oversized >96pt custom uploads cleanly)
+                        let raw_w = *w as f32 / ppp;
+                        let raw_h = *h as f32 / ppp;
+                        let max_pt = 96.0_f32;
+                        let draw_size = if raw_w > max_pt || raw_h > max_pt {
+                            let scale = (max_pt / raw_w).min(max_pt / raw_h);
+                            egui::vec2(raw_w * scale, raw_h * scale)
                         } else {
-                            egui::vec2((max_dim * aspect).max(12.0), max_dim)
+                            egui::vec2(raw_w, raw_h)
                         };
 
                         ui.horizontal_wrapped(|ui| {
                             let swatches = [
-                                ("Dark Preview", egui::Color32::from_rgb(20, 24, 34), egui::Color32::from_rgb(56, 70, 96)),
-                                ("Light Preview", egui::Color32::from_rgb(220, 226, 236), egui::Color32::from_rgb(140, 152, 174)),
+                                ("Dark", egui::Color32::from_rgb(20, 24, 34), egui::Color32::from_rgb(56, 70, 96)),
+                                ("Light", egui::Color32::from_rgb(220, 226, 236), egui::Color32::from_rgb(140, 152, 174)),
                             ];
+                            let pad_size = egui::vec2(
+                                (draw_size.x + 48.0).max(112.0),
+                                (draw_size.y + 32.0).max(96.0),
+                            );
                             for (swatch_label, fill, border) in swatches {
                                 let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(72.0, 62.0),
+                                    pad_size,
                                     egui::Sense::hover(),
                                 );
                                 let painter = ui.painter().with_clip_rect(rect);
@@ -327,39 +340,40 @@ impl MainWindow {
                                     egui::Stroke::new(1.0_f32, border),
                                 );
 
+                                let label_color = if fill.r() > 128 {
+                                    egui::Color32::from_rgb(52, 60, 76)
+                                } else {
+                                    egui::Color32::from_rgb(145, 160, 185)
+                                };
+                                painter.text(
+                                    egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
+                                    egui::Align2::LEFT_TOP,
+                                    swatch_label,
+                                    egui::FontId::proportional(9.5),
+                                    label_color,
+                                );
+
                                 let active_hover = resp.hovered();
-                                let cursor_center = if active_hover {
+                                let anchor_pos = if active_hover {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::None);
                                     resp.hover_pos().unwrap_or(rect.center())
                                 } else {
                                     rect.center()
                                 };
 
-                                let img_rect = if active_hover && !is_crosshair {
-                                    // Top-left hotspot alignment for pointer/arrow cursors
-                                    egui::Rect::from_min_size(cursor_center - egui::vec2(2.0, 2.0), draw_size)
-                                } else {
-                                    egui::Rect::from_center_size(cursor_center, draw_size)
-                                };
+                                // Place the sprite so its hotspot pixel aligns exactly on the cursor pointer
+                                let min_pos = anchor_pos
+                                    - egui::vec2(
+                                        draw_size.x * hotspot_norm[0],
+                                        draw_size.y * hotspot_norm[1],
+                                    );
+                                let img_rect = egui::Rect::from_min_size(min_pos, draw_size);
                                 painter.image(tex.id(), img_rect, uv_full, egui::Color32::WHITE);
-
-                                let label_color = if fill.r() > 128 {
-                                    egui::Color32::from_rgb(45, 52, 66)
-                                } else {
-                                    egui::Color32::from_rgb(145, 160, 185)
-                                };
-                                painter.text(
-                                    egui::pos2(rect.center().x, rect.max.y - 4.0),
-                                    egui::Align2::CENTER_BOTTOM,
-                                    swatch_label,
-                                    egui::FontId::proportional(9.5),
-                                    label_color,
-                                );
                             }
 
                             ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Live Cursor Preview")
+                                    egui::RichText::new("Live Raw Cursor Preview (1:1 Native)")
                                         .strong()
                                         .size(12.0)
                                         .color(egui::Color32::from_rgb(0, 215, 255)),
@@ -373,7 +387,7 @@ impl MainWindow {
                                 );
                                 ui.label(
                                     egui::RichText::new(
-                                        "Hover over either swatch to test cursor aim and visibility live.",
+                                        "Hover inside Dark or Light to test raw cursor quality and hotspot alignment live.",
                                     )
                                     .size(10.5)
                                     .weak(),
@@ -415,8 +429,9 @@ mod tests {
             .cursor_preview_cache
             .as_ref()
             .expect("Cursor preview cache must populate");
-        let (w, h, source, _) = cached.1.as_ref().expect("Classic2006 preview must decode");
-        assert_eq!((*w, *h), (32, 32));
+        let (w, h, source, hotspot, _) = cached.1.as_ref().expect("Classic2006 preview must decode");
+        assert_eq!((*w, *h), (64, 64));
+        assert_eq!(*hotspot, [0.5, 0.5]);
         assert!(source.contains("Classic 2006"));
     }
 }

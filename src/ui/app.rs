@@ -378,7 +378,7 @@ pub struct MainWindow {
     ),
     pub(in crate::ui) cursor_preview_cache: Option<(
         String,
-        Result<(u32, u32, String, egui::TextureHandle), String>,
+        Result<(u32, u32, String, [f32; 2], egui::TextureHandle), String>,
     )>,
 }
 

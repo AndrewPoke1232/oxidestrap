@@ -586,45 +586,60 @@ impl AssetModManager {
         }
     }
 
-    /// Generates raw RGBA pixels `(width, height, rgba_bytes)` for built-in cursor presets.
+    /// Generates raw RGBA pixels `(width, height, rgba_bytes)` for built-in cursor presets at 64x64 native resolution
+    /// with the active hotspot centered at `(32, 32)` to match Roblox's engine cursor alignment.
     pub fn generate_builtin_cursor_rgba(theme: &CursorTheme) -> Option<(u32, u32, Vec<u8>)> {
-        const SIZE: usize = 32;
+        const SIZE: usize = 64;
         let mut buf = vec![0u8; SIZE * SIZE * 4];
 
         match theme {
             CursorTheme::Classic2006 => {
-                // Paint crisp diagonal white arrow shape
-                for y in 2..=20isize {
-                    let max_x = if y <= 14 { y } else { 14 - (y - 14) };
-                    for x in 2..=max_x {
-                        Self::set_rgba_px(&mut buf, SIZE, x, y, 255, 255, 255, 255);
+                // Classic pointed arrow whose tip begins cleanly at center (32, 32)
+                let ox = 32isize;
+                let oy = 32isize;
+                for dy in 0..=21isize {
+                    let max_dx = if dy <= 14 { dy } else { 14 - (dy - 14) };
+                    for dx in 0..=max_dx {
+                        Self::set_rgba_px(&mut buf, SIZE, ox + dx, oy + dy, 255, 255, 255, 255);
                     }
                 }
-                for t in 13..=23isize {
-                    let cx = 7 + (t - 13) / 2;
-                    Self::set_rgba_px(&mut buf, SIZE, cx, t, 255, 255, 255, 255);
-                    Self::set_rgba_px(&mut buf, SIZE, cx + 1, t, 255, 255, 255, 255);
+                for dy in 13..=25isize {
+                    let sx = ox + 6 + (dy - 13) / 2;
+                    Self::set_rgba_px(&mut buf, SIZE, sx, oy + dy, 255, 255, 255, 255);
+                    Self::set_rgba_px(&mut buf, SIZE, sx + 1, oy + dy, 255, 255, 255, 255);
+                    Self::set_rgba_px(&mut buf, SIZE, sx + 2, oy + dy, 255, 255, 255, 255);
                 }
-                // Add clean 1px dark outline around filled pixels
+                // Crisp 1px dark outline + subtle 1px outer AA fringe
                 let snapshot = buf.clone();
                 for y in 0..SIZE as isize {
                     for x in 0..SIZE as isize {
                         let idx = (y as usize * SIZE + x as usize) * 4;
                         if snapshot[idx + 3] == 0 {
-                            let mut adj = false;
-                            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                                let nx = x + dx;
-                                let ny = y + dy;
-                                if nx >= 0 && ny >= 0 && (nx as usize) < SIZE && (ny as usize) < SIZE {
-                                    let nidx = (ny as usize * SIZE + nx as usize) * 4;
-                                    if snapshot[nidx + 3] == 255 {
-                                        adj = true;
-                                        break;
+                            let mut card_adj = false;
+                            let mut diag_adj = false;
+                            for dy in -1..=1isize {
+                                for dx in -1..=1isize {
+                                    if dx == 0 && dy == 0 {
+                                        continue;
+                                    }
+                                    let nx = x + dx;
+                                    let ny = y + dy;
+                                    if nx >= 0 && ny >= 0 && (nx as usize) < SIZE && (ny as usize) < SIZE {
+                                        let nidx = (ny as usize * SIZE + nx as usize) * 4;
+                                        if snapshot[nidx + 3] == 255 {
+                                            if dx == 0 || dy == 0 {
+                                                card_adj = true;
+                                            } else {
+                                                diag_adj = true;
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            if adj {
-                                Self::set_rgba_px(&mut buf, SIZE, x, y, 18, 20, 26, 255);
+                            if card_adj {
+                                Self::set_rgba_px(&mut buf, SIZE, x, y, 16, 18, 24, 255);
+                            } else if diag_adj {
+                                Self::set_rgba_px(&mut buf, SIZE, x, y, 16, 18, 24, 150);
                             }
                         }
                     }
@@ -632,18 +647,24 @@ impl AssetModManager {
                 Some((SIZE as u32, SIZE as u32, buf))
             }
             CursorTheme::Crosshair => {
-                let c = 15isize;
-                for d in [-8isize, -7, -6, -5, -4, 4, 5, 6, 7, 8] {
+                // Crisp 64x64 reticle centered identically at (32, 32)
+                let c = 32isize;
+                for d in [-10isize, -9, -8, -7, -6, -5, -4, 4, 5, 6, 7, 8, 9, 10] {
                     for off in -1..=1isize {
-                        Self::set_rgba_px(&mut buf, SIZE, c + d, c + off, 12, 16, 22, 235);
-                        Self::set_rgba_px(&mut buf, SIZE, c + off, c + d, 12, 16, 22, 235);
+                        Self::set_rgba_px(&mut buf, SIZE, c + d, c + off, 12, 16, 22, 230);
+                        Self::set_rgba_px(&mut buf, SIZE, c + off, c + d, 12, 16, 22, 230);
                     }
                 }
-                for d in [-7isize, -6, -5, -4, 4, 5, 6, 7] {
+                for d in [-9isize, -8, -7, -6, -5, 5, 6, 7, 8, 9] {
                     Self::set_rgba_px(&mut buf, SIZE, c + d, c, 0, 225, 255, 255);
                     Self::set_rgba_px(&mut buf, SIZE, c, c + d, 0, 225, 255, 255);
                 }
-                Self::set_rgba_px(&mut buf, SIZE, c, c, 255, 255, 255, 255);
+                for dy in -1..=1isize {
+                    for dx in -1..=1isize {
+                        let a = if dx == 0 && dy == 0 { 255 } else { 140 };
+                        Self::set_rgba_px(&mut buf, SIZE, c + dx, c + dy, 255, 255, 255, a);
+                    }
+                }
                 Some((SIZE as u32, SIZE as u32, buf))
             }
             CursorTheme::Default | CursorTheme::Custom => None,
@@ -666,6 +687,41 @@ impl AssetModManager {
             return Err("PNG image has zero dimensions.".to_string());
         }
         Ok((w, h, rgba.into_raw()))
+    }
+
+    /// Returns the normalized `(hx, hy)` cursor hotspot inside `[0.0..=1.0]` for aligning the texture
+    /// cleanly to the pointer. Roblox renders `ArrowCursor.png` centered at `(width/2, height/2)`.
+    pub fn detect_cursor_hotspot_norm(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        theme: &CursorTheme,
+    ) -> [f32; 2] {
+        if *theme != CursorTheme::Custom || width == 0 || height == 0 {
+            return [0.5, 0.5];
+        }
+        // If custom PNG already has a Roblox-style transparent margin around the top-left corner,
+        // Roblox places it centered at (0.5, 0.5). Only tight top-left cropped PNGs anchor near (0, 0).
+        let border_x = (width as usize / 6).max(2);
+        let border_y = (height as usize / 6).max(2);
+        let mut top_left_opaque = false;
+        for y in 0..border_y.min(height as usize) {
+            for x in 0..border_x.min(width as usize) {
+                let idx = (y * width as usize + x) * 4;
+                if rgba.get(idx + 3).copied().unwrap_or(0) > 20 {
+                    top_left_opaque = true;
+                    break;
+                }
+            }
+            if top_left_opaque {
+                break;
+            }
+        }
+        if top_left_opaque {
+            [0.06, 0.06]
+        } else {
+            [0.5, 0.5]
+        }
     }
 
     /// Loads RGBA preview pixels `(width, height, rgba, source_label)` for the active cursor theme.
@@ -729,7 +785,7 @@ impl AssetModManager {
                 }
                 // Fallback neutral dark Roblox-style pointer preview when local Roblox files are absent
                 let (w, h, mut rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Classic2006)
-                    .unwrap_or((32, 32, vec![0; 32 * 32 * 4]));
+                    .unwrap_or((64, 64, vec![0; 64 * 64 * 4]));
                 for px in rgba.chunks_exact_mut(4) {
                     if px[3] > 0 && px[0] > 200 && px[1] > 200 && px[2] > 200 {
                         px[0] = 36;
@@ -1278,9 +1334,13 @@ mod tests {
 
         cfg.cursor_theme = CursorTheme::Crosshair;
         let (cw, ch, crgba, clabel) = AssetModManager::load_cursor_preview_rgba(&cfg).unwrap();
-        assert_eq!((cw, ch), (32, 32));
-        assert_eq!(crgba.len(), 32 * 32 * 4);
+        assert_eq!((cw, ch), (64, 64));
+        assert_eq!(crgba.len(), 64 * 64 * 4);
         assert!(clabel.contains("Crosshair"));
+        assert_eq!(
+            AssetModManager::detect_cursor_hotspot_norm(cw, ch, &crgba, &cfg.cursor_theme),
+            [0.5, 0.5]
+        );
 
         AssetModManager::apply_cursor_theme(&temp_root.join("version"), &cfg).unwrap();
         let written = fs::read(cursors_dir.join("ArrowCursor.png")).unwrap();
@@ -1292,9 +1352,13 @@ mod tests {
         cfg.cursor_theme = CursorTheme::Custom;
         cfg.custom_cursor_path = Some(custom_png_path.to_string_lossy().to_string());
         let (pw, ph, prgba, plabel) = AssetModManager::load_cursor_preview_rgba(&cfg).unwrap();
-        assert_eq!((pw, ph), (32, 32));
-        assert_eq!(prgba.len(), 32 * 32 * 4);
+        assert_eq!((pw, ph), (64, 64));
+        assert_eq!(prgba.len(), 64 * 64 * 4);
         assert!(plabel.contains("my_custom_cursor.png"));
+        assert_eq!(
+            AssetModManager::detect_cursor_hotspot_norm(pw, ph, &prgba, &cfg.cursor_theme),
+            [0.5, 0.5]
+        );
 
         cfg.cursor_theme = CursorTheme::Default;
         AssetModManager::apply_cursor_theme(&temp_root.join("version"), &cfg).unwrap();
