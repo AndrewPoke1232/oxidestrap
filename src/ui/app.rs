@@ -217,7 +217,7 @@ impl EditorTokenContext {
     }
 }
 
-struct StartupWarmData {
+pub(in crate::ui) struct StartupWarmData {
     state: AppState,
     cached_roblox_running: bool,
     cached_studio_running: bool,
@@ -376,6 +376,10 @@ pub struct MainWindow {
         Vec<crate::mods::asset_manager::ModConflict>,
         Instant,
     ),
+    pub(in crate::ui) cursor_preview_cache: Option<(
+        String,
+        Result<(u32, u32, String, egui::TextureHandle), String>,
+    )>,
 }
 
 impl MainWindow {
@@ -559,7 +563,7 @@ impl MainWindow {
         win
     }
 
-    fn new_fast_with_config(
+    pub(in crate::ui) fn new_fast_with_config(
         mut config: AppConfig,
         warm_slot: std::sync::Arc<std::sync::Mutex<Option<StartupWarmData>>>,
     ) -> Self {
@@ -864,6 +868,7 @@ impl MainWindow {
                 Vec::new(),
                 Instant::now() - Duration::from_secs(60),
             ),
+            cursor_preview_cache: None,
         }
     }
 

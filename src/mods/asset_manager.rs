@@ -586,8 +586,8 @@ impl AssetModManager {
         }
     }
 
-    /// Generates procedural RGBA PNG bytes for built-in cursor presets.
-    pub fn generate_builtin_cursor_png(theme: &CursorTheme) -> Option<Vec<u8>> {
+    /// Generates raw RGBA pixels `(width, height, rgba_bytes)` for built-in cursor presets.
+    pub fn generate_builtin_cursor_rgba(theme: &CursorTheme) -> Option<(u32, u32, Vec<u8>)> {
         const SIZE: usize = 32;
         let mut buf = vec![0u8; SIZE * SIZE * 4];
 
@@ -629,7 +629,7 @@ impl AssetModManager {
                         }
                     }
                 }
-                Some(Self::encode_rgba_png(SIZE as u32, SIZE as u32, &buf))
+                Some((SIZE as u32, SIZE as u32, buf))
             }
             CursorTheme::Crosshair => {
                 let c = 15isize;
@@ -644,9 +644,105 @@ impl AssetModManager {
                     Self::set_rgba_px(&mut buf, SIZE, c, c + d, 0, 225, 255, 255);
                 }
                 Self::set_rgba_px(&mut buf, SIZE, c, c, 255, 255, 255, 255);
-                Some(Self::encode_rgba_png(SIZE as u32, SIZE as u32, &buf))
+                Some((SIZE as u32, SIZE as u32, buf))
             }
             CursorTheme::Default | CursorTheme::Custom => None,
+        }
+    }
+
+    /// Generates procedural RGBA PNG bytes for built-in cursor presets.
+    pub fn generate_builtin_cursor_png(theme: &CursorTheme) -> Option<Vec<u8>> {
+        let (w, h, rgba) = Self::generate_builtin_cursor_rgba(theme)?;
+        Some(Self::encode_rgba_png(w, h, &rgba))
+    }
+
+    /// Decodes a PNG image file into `(width, height, rgba_bytes)`.
+    pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .map_err(|e| format!("Invalid PNG cursor image: {}", e))?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return Err("PNG image has zero dimensions.".to_string());
+        }
+        Ok((w, h, rgba.into_raw()))
+    }
+
+    /// Loads RGBA preview pixels `(width, height, rgba, source_label)` for the active cursor theme.
+    pub fn load_cursor_preview_rgba(
+        config: &AppConfig,
+    ) -> Result<(u32, u32, Vec<u8>, String), String> {
+        match config.cursor_theme {
+            CursorTheme::Classic2006 => {
+                let (w, h, rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Classic2006)
+                    .ok_or_else(|| "Failed to build Classic 2006 preview".to_string())?;
+                Ok((w, h, rgba, "Classic 2006 Built-in Cursor".to_string()))
+            }
+            CursorTheme::Crosshair => {
+                let (w, h, rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Crosshair)
+                    .ok_or_else(|| "Failed to build Crosshair preview".to_string())?;
+                Ok((w, h, rgba, "Precision Cyan Crosshair Built-in".to_string()))
+            }
+            CursorTheme::Custom => {
+                let path_str = config
+                    .custom_cursor_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "No custom .png cursor selected yet.".to_string())?;
+                let path = Path::new(path_str);
+                let bytes = fs::read(path)
+                    .map_err(|e| format!("Could not read cursor file: {}", e))?;
+                let (w, h, rgba) = Self::decode_png_rgba(&bytes)?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Custom.png");
+                Ok((w, h, rgba, format!("Custom File: {}", name)))
+            }
+            CursorTheme::Default => {
+                if !crate::launcher::gpu_driver::is_test_harness_active() {
+                    if let Some((_, ver_dir)) =
+                        crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(config)
+                    {
+                        let cursors = ver_dir
+                            .join("content")
+                            .join("textures")
+                            .join("Cursors")
+                            .join("KeyboardMouse");
+                        let backup_arrow = cursors.join(".backup_cursors").join("ArrowCursor.png");
+                        let live_arrow = cursors.join("ArrowCursor.png");
+                        for candidate in [backup_arrow, live_arrow] {
+                            if candidate.is_file() {
+                                if let Ok(bytes) = fs::read(&candidate) {
+                                    if let Ok((w, h, rgba)) = Self::decode_png_rgba(&bytes) {
+                                        return Ok((
+                                            w,
+                                            h,
+                                            rgba,
+                                            "Vanilla Roblox Default (ArrowCursor.png)".to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Fallback neutral dark Roblox-style pointer preview when local Roblox files are absent
+                let (w, h, mut rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Classic2006)
+                    .unwrap_or((32, 32, vec![0; 32 * 32 * 4]));
+                for px in rgba.chunks_exact_mut(4) {
+                    if px[3] > 0 && px[0] > 200 && px[1] > 200 && px[2] > 200 {
+                        px[0] = 36;
+                        px[1] = 40;
+                        px[2] = 48;
+                    } else if px[3] > 0 {
+                        px[0] = 235;
+                        px[1] = 240;
+                        px[2] = 250;
+                    }
+                }
+                Ok((w, h, rgba, "Vanilla Roblox Default (Preview)".to_string()))
+            }
         }
     }
 
@@ -1181,9 +1277,24 @@ mod tests {
         fs::write(cursors_dir.join("ArrowFarCursor.png"), b"vanilla_far").unwrap();
 
         cfg.cursor_theme = CursorTheme::Crosshair;
+        let (cw, ch, crgba, clabel) = AssetModManager::load_cursor_preview_rgba(&cfg).unwrap();
+        assert_eq!((cw, ch), (32, 32));
+        assert_eq!(crgba.len(), 32 * 32 * 4);
+        assert!(clabel.contains("Crosshair"));
+
         AssetModManager::apply_cursor_theme(&temp_root.join("version"), &cfg).unwrap();
         let written = fs::read(cursors_dir.join("ArrowCursor.png")).unwrap();
         assert!(written.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Custom PNG decoding & preview support
+        let custom_png_path = temp_root.join("my_custom_cursor.png");
+        fs::write(&custom_png_path, &written).unwrap();
+        cfg.cursor_theme = CursorTheme::Custom;
+        cfg.custom_cursor_path = Some(custom_png_path.to_string_lossy().to_string());
+        let (pw, ph, prgba, plabel) = AssetModManager::load_cursor_preview_rgba(&cfg).unwrap();
+        assert_eq!((pw, ph), (32, 32));
+        assert_eq!(prgba.len(), 32 * 32 * 4);
+        assert!(plabel.contains("my_custom_cursor.png"));
 
         cfg.cursor_theme = CursorTheme::Default;
         AssetModManager::apply_cursor_theme(&temp_root.join("version"), &cfg).unwrap();

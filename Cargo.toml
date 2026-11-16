@@ -44,6 +44,7 @@ open = "5.3"
 chrono = "0.4"
 rayon = "1.10"
 sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 
 [profile.release]

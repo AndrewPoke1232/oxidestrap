@@ -77,6 +77,10 @@ impl MainWindow {
                     );
                 }
             }
+
+            // Live Visual Cursor Preview Card (Dark & Light game background swatches + interactive hover pad)
+            ui.add_space(8.0);
+            Self::render_cursor_live_preview(self, ui);
         });
 
         if self.config.cursor_theme != prev_cursor_theme || self.config.custom_cursor_path != prev_cursor_path {
@@ -234,5 +238,185 @@ impl MainWindow {
                 self.last_saved_config = self.config.clone();
             }
         });
+    }
+
+    fn cursor_preview_cache_key(&self) -> String {
+        let custom_meta = self
+            .config
+            .custom_cursor_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| {
+                let secs = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{}:{}", m.len(), secs)
+            })
+            .unwrap_or_default();
+        format!(
+            "{:?}|{}|{}",
+            self.config.cursor_theme,
+            self.config.custom_cursor_path.as_deref().unwrap_or(""),
+            custom_meta
+        )
+    }
+
+    fn render_cursor_live_preview(window: &mut MainWindow, ui: &mut egui::Ui) {
+        let key = window.cursor_preview_cache_key();
+        let needs_reload = window
+            .cursor_preview_cache
+            .as_ref()
+            .map_or(true, |(cached_key, _)| cached_key != &key);
+
+        if needs_reload {
+            let loaded = match AssetModManager::load_cursor_preview_rgba(&window.config) {
+                Ok((w, h, rgba, source_label)) => {
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &rgba,
+                    );
+                    let tex = ui.ctx().load_texture(
+                        format!("cursor_preview_{}", key),
+                        color_img,
+                        egui::TextureOptions::NEAREST,
+                    );
+                    Ok((w, h, source_label, tex))
+                }
+                Err(err) => Err(err),
+            };
+            window.cursor_preview_cache = Some((key, loaded));
+        }
+
+        let is_crosshair = window.config.cursor_theme == CursorTheme::Crosshair;
+        let uv_full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+        egui::Frame::none()
+            .fill(egui::Color32::from_rgb(16, 20, 30))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 58, 82)))
+            .rounding(6.0)
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                match window.cursor_preview_cache.as_ref().map(|(_, r)| r) {
+                    Some(Ok((w, h, source_label, tex))) => {
+                        let max_dim = 40.0_f32;
+                        let aspect = (*w as f32).max(1.0) / (*h as f32).max(1.0);
+                        let draw_size = if aspect >= 1.0 {
+                            egui::vec2(max_dim, (max_dim / aspect).max(12.0))
+                        } else {
+                            egui::vec2((max_dim * aspect).max(12.0), max_dim)
+                        };
+
+                        ui.horizontal_wrapped(|ui| {
+                            let swatches = [
+                                ("Dark Preview", egui::Color32::from_rgb(20, 24, 34), egui::Color32::from_rgb(56, 70, 96)),
+                                ("Light Preview", egui::Color32::from_rgb(220, 226, 236), egui::Color32::from_rgb(140, 152, 174)),
+                            ];
+                            for (swatch_label, fill, border) in swatches {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(72.0, 62.0),
+                                    egui::Sense::hover(),
+                                );
+                                let painter = ui.painter().with_clip_rect(rect);
+                                painter.rect_filled(rect, egui::Rounding::same(5.0), fill);
+                                painter.rect_stroke(
+                                    rect,
+                                    egui::Rounding::same(5.0),
+                                    egui::Stroke::new(1.0_f32, border),
+                                );
+
+                                let active_hover = resp.hovered();
+                                let cursor_center = if active_hover {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                                    resp.hover_pos().unwrap_or(rect.center())
+                                } else {
+                                    rect.center()
+                                };
+
+                                let img_rect = if active_hover && !is_crosshair {
+                                    // Top-left hotspot alignment for pointer/arrow cursors
+                                    egui::Rect::from_min_size(cursor_center - egui::vec2(2.0, 2.0), draw_size)
+                                } else {
+                                    egui::Rect::from_center_size(cursor_center, draw_size)
+                                };
+                                painter.image(tex.id(), img_rect, uv_full, egui::Color32::WHITE);
+
+                                let label_color = if fill.r() > 128 {
+                                    egui::Color32::from_rgb(45, 52, 66)
+                                } else {
+                                    egui::Color32::from_rgb(145, 160, 185)
+                                };
+                                painter.text(
+                                    egui::pos2(rect.center().x, rect.max.y - 4.0),
+                                    egui::Align2::CENTER_BOTTOM,
+                                    swatch_label,
+                                    egui::FontId::proportional(9.5),
+                                    label_color,
+                                );
+                            }
+
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Live Cursor Preview")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(0, 215, 255)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} ({} x {} px)",
+                                        source_label, w, h
+                                    ))
+                                    .size(11.0),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Hover over either swatch to test cursor aim and visibility live.",
+                                    )
+                                    .size(10.5)
+                                    .weak(),
+                                );
+                            });
+                        });
+                    }
+                    Some(Err(err_msg)) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 195, 85),
+                            format!("Cursor preview unavailable: {}", err_msg),
+                        );
+                    }
+                    None => {}
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::CursorTheme;
+
+    #[test]
+    fn test_cursor_preview_renders_across_themes_without_panicking() {
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.cursor_theme = CursorTheme::Classic2006;
+        let mut window = crate::ui::app::MainWindow::new_fast_with_config(cfg, warm_slot);
+
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_mods_extra_panels(ui);
+            });
+        });
+
+        let cached = window
+            .cursor_preview_cache
+            .as_ref()
+            .expect("Cursor preview cache must populate");
+        let (w, h, source, _) = cached.1.as_ref().expect("Classic2006 preview must decode");
+        assert_eq!((*w, *h), (32, 32));
+        assert!(source.contains("Classic 2006"));
     }
 }

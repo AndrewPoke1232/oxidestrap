@@ -206,6 +206,8 @@ impl Drop for SafeHandle {
 
 
 static PROCESS_CACHE: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
+static PROCESS_CACHE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static STUDIO_PROCESS_CACHE: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
 static MULTI_INSTANCE_HANDLES: Mutex<Vec<SafeHandle>> = Mutex::new(Vec::new());
 
@@ -277,6 +279,7 @@ pub fn is_roblox_studio_running() -> bool {
 
 /// Invalidate process cache when we know process state might have changed.
 pub fn invalidate_process_cache() {
+    PROCESS_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut guard) = PROCESS_CACHE.lock() {
         *guard = None;
     }
@@ -1367,10 +1370,18 @@ mod tests {
     #[test]
     fn test_process_cache_invalidation() {
         let _lock = acquire_process_test_lock();
-        let _ = is_roblox_running();
+        if let Ok(mut guard) = PROCESS_CACHE.lock() {
+            *guard = Some((Instant::now(), vec![999_999]));
+        }
+        let gen_before = PROCESS_CACHE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
         invalidate_process_cache();
+        let gen_after = PROCESS_CACHE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(gen_after > gen_before);
         if let Ok(guard) = PROCESS_CACHE.lock() {
-            assert!(guard.is_none());
+            // Even if another thread concurrently ran `get_cached_roblox_pids()`, the sentinel entry must be gone
+            assert!(guard
+                .as_ref()
+                .map_or(true, |(_, pids)| pids.as_slice() != [999_999]));
         }
     }
 
