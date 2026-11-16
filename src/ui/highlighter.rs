@@ -18,13 +18,11 @@ impl OneDarkPro {
 }
 
 #[derive(Clone)]
-struct CachedHighlightGalley {
+struct CachedHighlightJob {
     text_hash: u64,
     text: String,
-    wrap_width_bits: u32,
     selected_line_range: Option<(usize, usize)>,
-    ppp_bits: u32,
-    galley: Arc<egui::Galley>,
+    job: LayoutJob,
 }
 
 fn hash_text(s: &str) -> u64 {
@@ -40,18 +38,18 @@ pub fn highlight_json(
     selected_line_range: Option<(usize, usize)>,
 ) -> Arc<egui::Galley> {
     let text_hash = hash_text(text);
-    let wrap_width_bits = wrap_width.to_bits();
-    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
-    let cache_id = egui::Id::new("oxidestrap_json_galley_cache");
+    let cache_id = egui::Id::new("oxidestrap_json_layout_job_cache");
 
-    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedHighlightGalley>(cache_id)) {
+    // Reuse tokenized LayoutJob (NOT baked Galley UVs) so epaint's internal GalleyCache
+    // always re-bakes valid UV rects whenever the font atlas resizes, repacks, or reloads.
+    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedHighlightJob>(cache_id)) {
         if cached.text_hash == text_hash
-            && cached.wrap_width_bits == wrap_width_bits
             && cached.selected_line_range == selected_line_range
-            && cached.ppp_bits == ppp_bits
             && cached.text == text
         {
-            return cached.galley;
+            let mut job = cached.job;
+            job.wrap.max_width = wrap_width;
+            return ui.fonts(|f| f.layout_job(job));
         }
     }
 
@@ -224,19 +222,67 @@ pub fn highlight_json(
         }
     }
 
-    let galley = ui.fonts(|f| f.layout_job(job));
     ui.ctx().data_mut(|d| {
         d.insert_temp(
             cache_id,
-            CachedHighlightGalley {
+            CachedHighlightJob {
                 text_hash,
                 text: text.to_owned(),
-                wrap_width_bits,
                 selected_line_range,
-                ppp_bits,
-                galley: Arc::clone(&galley),
+                job: job.clone(),
             },
         );
     });
-    galley
+    ui.fonts(|f| f.layout_job(job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::highlight_json;
+
+    #[test]
+    fn test_highlighter_rebakes_galley_after_font_atlas_reset() {
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_fonts(&ctx);
+        let sample = "{\n  \"DFIntTaskSchedulerTargetFps\": 240\n}";
+
+        let mut g1 = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                g1 = Some(highlight_json(ui, sample, 600.0, None));
+            });
+        });
+        let first_galley = g1.unwrap();
+
+        // Switch to a different FontTheme so egui::Context replaces FontsDefinitions and resets atlas UVs
+        let mut cfg_mc = crate::config::AppConfig::default();
+        cfg_mc.font_theme = crate::config::FontTheme::Minecraft;
+        crate::ui::style::StyleManager::apply_preview_font(&ctx, &cfg_mc);
+        let mut g2 = None;
+        let mut fresh_direct = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 Mods Crosshair Classic 2006");
+                let highlighted = highlight_json(ui, sample, 600.0, None);
+                let direct = ui.fonts(|f| {
+                    f.layout_no_wrap(
+                        sample.to_string(),
+                        egui::FontId::monospace(12.5),
+                        egui::Color32::WHITE,
+                    )
+                });
+                g2 = Some(highlighted);
+                fresh_direct = Some(direct);
+            });
+        });
+
+        let second_galley = g2.unwrap();
+        let direct_galley = fresh_direct.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first_galley, &second_galley));
+        assert_eq!(
+            second_galley.rows[1].glyphs[2].uv_rect,
+            direct_galley.rows[1].glyphs[2].uv_rect,
+            "Cached highlighter output must use up-to-date font atlas UVs after font reset"
+        );
+    }
 }

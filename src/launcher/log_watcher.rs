@@ -457,10 +457,22 @@ impl LogMirror {
                             let file_len = meta.len();
                             if file_len > file_offset {
                                 if let Ok(mut file) = File::open(path) {
+                                    // Avoid parsing tens of megabytes of stale Studio history on initial attach
+                                    const MAX_INITIAL_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+                                    let mut skipped_prefix = false;
+                                    if file_offset == 0 && file_len > MAX_INITIAL_TAIL_BYTES {
+                                        file_offset = file_len - MAX_INITIAL_TAIL_BYTES;
+                                        skipped_prefix = true;
+                                    }
                                     if file.seek(SeekFrom::Start(file_offset)).is_ok() {
                                         read_buffer.clear();
                                         if let Ok(bytes_read) = file.read_to_end(&mut read_buffer) {
                                             if bytes_read > 0 {
+                                                let start_trim = if skipped_prefix {
+                                                    read_buffer.iter().position(|&b| b == b'\n').map(|p| p + 1).unwrap_or(0)
+                                                } else {
+                                                    0
+                                                };
                                                 // Advance up to the last newline to guarantee zero split lines
                                                 let valid_len = if let Some(pos) = read_buffer.iter().rposition(|&b| b == b'\n') {
                                                     pos + 1
@@ -468,12 +480,15 @@ impl LogMirror {
                                                     0
                                                 };
 
-                                                if valid_len > 0 {
+                                                if valid_len > start_trim {
                                                     file_offset += valid_len as u64;
-                                                    let text = String::from_utf8_lossy(&read_buffer[..valid_len]);
+                                                    let text = String::from_utf8_lossy(&read_buffer[start_trim..valid_len]);
                                                     let mut pushed_any = false;
                                                     if let Ok(mut lock) = entries_ref.write() {
                                                         for line in text.lines() {
+                                                            if !running_flag.load(Ordering::Relaxed) {
+                                                                break;
+                                                            }
                                                             if let Some(entry) = process_log_stream_line(line, &mut in_game_session) {
                                                                 if lock.len() >= max_capacity {
                                                                     lock.pop_front();
