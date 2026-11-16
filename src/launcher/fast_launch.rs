@@ -545,6 +545,9 @@ impl FastLaunchEngine {
                 if let Err(ref e) = flags_res {
                     eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
                 }
+                if config.apply_mods_to_studio {
+                    let _ = AssetModManager::apply_mods(&studio.version_dir, config);
+                }
 
                 let mut warn = flags_res.is_err();
                 if !crate::launcher::gpu_driver::is_test_harness_active() {

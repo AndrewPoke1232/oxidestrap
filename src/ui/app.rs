@@ -237,8 +237,8 @@ struct StartupWarmData {
 }
 
 pub struct MainWindow {
-    config: AppConfig,
-    last_saved_config: AppConfig,
+    pub(in crate::ui) config: AppConfig,
+    pub(in crate::ui) last_saved_config: AppConfig,
     state: AppState,
     state_disk_cache: Option<(SystemTime, u64, AppState)>,
     current_tab: ActiveTab,
@@ -246,7 +246,7 @@ pub struct MainWindow {
     installed_studio_version: Option<String>,
     is_registered: bool,
     is_studio_registered: bool,
-    status_msg: Option<(String, bool, Instant)>, // (message, is_error, timestamp)
+    pub(in crate::ui) status_msg: Option<(String, bool, Instant)>, // (message, is_error, timestamp)
     is_maximized: bool,
     // FastFlags live code editor state
     editing_studio_flags: bool,
@@ -313,7 +313,7 @@ pub struct MainWindow {
     update_prompt: Option<OxideStrapReleaseInfo>,
     update_prompt_seen_tag: Option<String>,
     last_auto_launcher_check: Instant,
-    cached_roblox_running: bool,
+    pub(in crate::ui) cached_roblox_running: bool,
     cached_studio_running: bool,
     cached_discord_pipe_available: bool,
     cached_active_sessions: Vec<crate::launcher::server_tracker::RobloxSession>,
@@ -364,6 +364,18 @@ pub struct MainWindow {
     startup_warm_slot: Option<std::sync::Arc<std::sync::Mutex<Option<StartupWarmData>>>>,
     shortcut_probe_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shortcut_probe_results: std::sync::Arc<std::sync::Mutex<Option<(bool, bool)>>>,
+    // Quick-join, profiles, Bloxstrap migration & modular mod packs state
+    pub(in crate::ui) quick_join_place_input: String,
+    pub(in crate::ui) quick_join_job_input: String,
+    pub(in crate::ui) new_profile_name_input: String,
+    pub(in crate::ui) new_mod_pack_name_input: String,
+    pub(in crate::ui) available_profiles: Vec<String>,
+    pub(in crate::ui) bloxstrap_detected: Option<crate::profiles::BloxstrapDetection>,
+    pub(in crate::ui) mod_packs_cache: (
+        Vec<crate::mods::asset_manager::ModPackInfo>,
+        Vec<crate::mods::asset_manager::ModConflict>,
+        Instant,
+    ),
 }
 
 impl MainWindow {
@@ -833,6 +845,25 @@ impl MainWindow {
             startup_warm_slot: None,
             shortcut_probe_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shortcut_probe_results: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            quick_join_place_input: String::new(),
+            quick_join_job_input: String::new(),
+            new_profile_name_input: String::new(),
+            new_mod_pack_name_input: String::new(),
+            available_profiles: if crate::launcher::gpu_driver::is_test_harness_active() {
+                Vec::new()
+            } else {
+                crate::profiles::ProfileManager::list_profiles()
+            },
+            bloxstrap_detected: if crate::launcher::gpu_driver::is_test_harness_active() {
+                None
+            } else {
+                crate::profiles::ProfileManager::detect_bloxstrap()
+            },
+            mod_packs_cache: (
+                Vec::new(),
+                Vec::new(),
+                Instant::now() - Duration::from_secs(60),
+            ),
         }
     }
 
@@ -1110,7 +1141,43 @@ impl MainWindow {
             let _ = FastFlagManager::apply_engine_xml_boost_profile(self.config.target_fps, active_profile);
             let _ = AssetModManager::apply_font_theme_to_installed(&self.config);
             let _ = AssetModManager::apply_sound_theme_to_installed(&self.config);
+            let _ = AssetModManager::apply_cursor_theme_to_installed(&self.config);
         }
+    }
+
+    pub(in crate::ui) fn refresh_after_config_replace(&mut self) {
+        self.config.roblox_channel = RobloxUpdater::normalize_channel_name(&self.config.roblox_channel);
+        crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
+        let _ = crate::launcher::process::configure_crash_handler_for_installed(
+            self.config.disable_crash_handler,
+        );
+        let _ = self.config.save();
+        self.last_saved_config = self.config.clone();
+
+        if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config) {
+            let _ = FastFlagManager::apply_to_version(path, &self.config);
+        }
+        let (pretty, path_opt) = FastFlagManager::get_live_flags_json(&self.config, None);
+        self.player_flags_stash = Some((pretty.clone(), pretty.clone(), path_opt.clone()));
+        if !self.editing_studio_flags {
+            self.flags_editor_text = pretty;
+            self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+            if path_opt.is_some() {
+                self.flags_disk_path = path_opt;
+            }
+            self.flags_syntax_error = None;
+            self.refresh_flags_disk_timestamp();
+        }
+        let active_profile = self
+            .config
+            .active_network_boost
+            .as_deref()
+            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
+        let _ = FastFlagManager::apply_engine_xml_boost_profile(self.config.target_fps, active_profile);
+        let _ = AssetModManager::apply_font_theme_to_installed(&self.config);
+        let _ = AssetModManager::apply_sound_theme_to_installed(&self.config);
+        let _ = AssetModManager::apply_cursor_theme_to_installed(&self.config);
+        self.mod_packs_cache.2 = Instant::now() - Duration::from_secs(60);
     }
 
     fn flush_pending_autosave_on_exit(&mut self) {
@@ -2326,9 +2393,10 @@ impl MainWindow {
         let pct_arc = self.install_progress_pct.clone();
         let msg_arc = self.install_status_msg.clone();
         let res_arc = self.install_result.clone();
+        let channel = RobloxUpdater::normalize_channel_name(&self.config.roblox_channel);
 
         std::thread::spawn(move || {
-            let res = RobloxUpdater::install_latest(|pct, msg| {
+            let res = RobloxUpdater::install_latest_for_channel(&channel, |pct, msg| {
                 if let Ok(mut p) = pct_arc.lock() {
                     *p = pct;
                 }
@@ -2343,7 +2411,7 @@ impl MainWindow {
         });
     }
 
-    fn start_update_check(&self) {
+    pub(in crate::ui) fn start_update_check(&self) {
         if self.update_check_active.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
@@ -2352,8 +2420,9 @@ impl MainWindow {
         let res_arc = self.update_check_result.clone();
         let auto_alert = self.config.auto_alert_roblox_update;
         let installed = self.installed_version.clone();
+        let channel = RobloxUpdater::normalize_channel_name(&self.config.roblox_channel);
         std::thread::spawn(move || {
-            let res = RobloxUpdater::fetch_latest_version();
+            let res = RobloxUpdater::fetch_latest_version_for_channel(&channel);
             if let Ok(ref remote) = res {
                 let latest_guid = &remote.client_version_upload;
                 let is_newer = match installed {
@@ -4009,7 +4078,7 @@ impl MainWindow {
             let titlebar_id = ui.id().with("main_titlebar");
             let titlebar_rect = ui.available_rect_before_wrap();
             let titlebar_height = 28.0;
-            let bar_rect = crate::ui::titlebar_drag_rect(titlebar_rect, titlebar_height, 285.0);
+            let bar_rect = crate::ui::titlebar_drag_rect(titlebar_rect, titlebar_height, 345.0);
 
             // Drag handling for entire titlebar with OS-native window move
             let response = ui.interact(bar_rect, titlebar_id, egui::Sense::click_and_drag());
@@ -4074,6 +4143,21 @@ impl MainWindow {
 
                     if Self::render_control_button(ui, WindowControl::Minimize).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+
+                    ui.add_space(4.0);
+                    if ui
+                        .small_button("Tray")
+                        .on_hover_text("Start System Tray Companion & minimize OxideStrap")
+                        .clicked()
+                    {
+                        let _ = crate::tray::TrayCompanion::spawn_background_tray();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        self.status_msg = Some((
+                            "System Tray Companion started in notification area.".to_string(),
+                            false,
+                            Instant::now(),
+                        ));
                     }
 
                     ui.add_space(10.0);
@@ -4492,7 +4576,11 @@ impl MainWindow {
                         ui.horizontal(|ui| {
                             ui.add_space(14.0);
                             if let Some(ref ip) = session.server_ip {
-                                ui.label(egui::RichText::new(format!("Server IP: {}", ip)).size(10.5).weak());
+                                let ip_disp = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
+                                    ip,
+                                    self.config.hide_server_ip,
+                                );
+                                ui.label(egui::RichText::new(format!("Server IP: {}", ip_disp)).size(10.5).weak());
                             }
                             if let Some(ref jid) = session.job_id {
                                 ui.label("|");
@@ -4554,7 +4642,11 @@ impl MainWindow {
                             });
                             ui.horizontal(|ui| {
                                 if let Some(ref ip) = server_ip {
-                                    ui.label(egui::RichText::new(format!("Public Server IPv4: {}", ip)).size(11.0).weak());
+                                    let ip_disp = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
+                                        ip,
+                                        self.config.hide_server_ip,
+                                    );
+                                    ui.label(egui::RichText::new(format!("Public Server IPv4: {}", ip_disp)).size(11.0).weak());
                                     ui.add_space(8.0);
                                 }
                                 if let Some(ref jid) = single_session.and_then(|s| s.job_id.clone()).or_else(|| self.state.last_job_id.clone()) {
@@ -4645,6 +4737,8 @@ impl MainWindow {
 
         // Recent Game Servers (Persistent Server History with Game Name, Live Ping, Checkboxes & Auto-Prune)
         ui.add_space(10.0);
+        self.render_quick_join_bar(ui);
+        ui.add_space(8.0);
         ui.group(|ui| {
             let history_len = self.state.server_history.len();
             let all_keys: Vec<String> = self
@@ -4891,8 +4985,12 @@ impl MainWindow {
                                     // Row 2: Left Server IP / Place Metadata + Right Action Buttons (Zero Collision)
                                     ui.horizontal(|ui| {
                                         ui.add_space(22.0);
+                                        let entry_ip_disp = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
+                                            &entry.server_ip,
+                                            self.config.hide_server_ip,
+                                        );
                                         ui.label(
-                                            egui::RichText::new(format!("IP: {}", entry.server_ip))
+                                            egui::RichText::new(format!("IP: {}", entry_ip_disp))
                                                 .monospace()
                                                 .size(10.5)
                                                 .color(egui::Color32::from_rgb(175, 185, 205)),
@@ -4961,15 +5059,15 @@ impl MainWindow {
                                             let hover_info = match (entry.place_id, &entry.job_id) {
                                                 (Some(pid), Some(jid)) => format!(
                                                     "Click to launch Roblox directly into this server:\nExperience: {}\nPlace ID: {}\nJob ID: {}\nIP: {}",
-                                                    game_title, pid, jid, entry.server_ip
+                                                    game_title, pid, jid, entry_ip_disp
                                                 ),
                                                 (Some(pid), None) => format!(
                                                     "Click to launch Roblox into {} (Place ID: {}, Server IP: {})",
-                                                    game_title, pid, entry.server_ip
+                                                    game_title, pid, entry_ip_disp
                                                 ),
                                                 _ => format!(
                                                     "Click to launch Roblox (LastPlaceId fallback for Server IP: {})",
-                                                    entry.server_ip
+                                                    entry_ip_disp
                                                 ),
                                             };
                                             if ui.add(play_btn).on_hover_text(hover_info).clicked() {
@@ -5124,6 +5222,8 @@ impl MainWindow {
                 self.cached_active_sessions.clear();
             }
         });
+
+        self.render_profiles_and_migration_card(ui);
     }
 
     fn render_fastflags(&mut self, ui: &mut egui::Ui) {
@@ -6684,6 +6784,39 @@ impl MainWindow {
                 }
             }
             ui.add_space(4.0);
+
+            let audit = FastFlagManager::audit_flags_allowlist(&self.flags_editor_text, self.editing_studio_flags);
+            if audit.total_flags > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(125, 225, 165),
+                        egui::RichText::new(format!(
+                            "Allowlist Check: {} XML/GPU-backed | {} local",
+                            audit.xml_or_gpu_backed, audit.honored_local
+                        ))
+                        .size(11.0),
+                    );
+                    if !audit.may_be_dropped.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 195, 85),
+                            egui::RichText::new(format!(
+                                "| {} may be ignored by Hyperion Player allowlist",
+                                audit.may_be_dropped.len()
+                            ))
+                            .size(11.0),
+                        )
+                        .on_hover_text(format!(
+                            "Modern Roblox Player builds restrict client overrides for physics/replication flags:\n{}",
+                            audit.may_be_dropped.join(", ")
+                        ));
+                    }
+                    if !audit.unknown_custom.is_empty() {
+                        ui.weak(format!("| {} unverified custom", audit.unknown_custom.len()))
+                            .on_hover_text(audit.unknown_custom.join(", "));
+                    }
+                });
+                ui.add_space(4.0);
+            }
         }
 
         // Persistent Highlight Status & Auto-Scroll Options Bar right above the Live Code Editor
@@ -7897,6 +8030,8 @@ impl MainWindow {
             ui.add_space(8.0);
             ui.label(egui::RichText::new("Note: Custom fonts selected above are automatically managed and restored without manual file copying.").size(11.0).weak());
         });
+
+        self.render_mods_extra_panels(ui);
     }
 
     fn render_integrations(&mut self, ui: &mut egui::Ui) {
@@ -8014,6 +8149,19 @@ impl MainWindow {
                         .size(10.5)
                         .weak(),
                     );
+                    ui.add_space(4.0);
+                    if ui
+                        .checkbox(
+                            &mut self.config.hide_server_ip,
+                            "Streamer / Privacy Mode: Mask Public Server IP Address",
+                        )
+                        .on_hover_text(
+                            "Hides the public server IPv4 in Windows Toast alerts, Fullscreen HUD Overlays, Dashboard, and Recent Game Servers while keeping region and live ping visible.",
+                        )
+                        .changed()
+                    {
+                        notif_changed = true;
+                    }
                 });
 
                 if notif_changed {
@@ -8100,6 +8248,8 @@ impl MainWindow {
             self.last_saved_config = self.config.clone();
         }
         ui.label(egui::RichText::new("Neutralizes RobloxCrashHandler.exe on launch to prevent lingering headless zombie processes in Task Manager, suppress crash dialogs, and block telemetry.").weak());
+
+        self.render_tray_companion_card(ui);
     }
 
     fn render_installation(&mut self, ui: &mut egui::Ui) {
@@ -8531,6 +8681,8 @@ impl MainWindow {
                     self.start_install_specific_version_task(target_hash);
                 }
             });
+
+            self.render_channel_and_pruner_controls(ui);
         });
 
         ui.add_space(16.0);

@@ -136,6 +136,38 @@ impl RobloxUpdater {
     pub const API_URL: &'static str = "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer";
     pub const CDN_BASE: &'static str = "https://setup.rbxcdn.com";
 
+    /// Normalizes a deployment channel slug (`"LIVE"` by default; strips whitespace/unsafe chars).
+    pub fn normalize_channel_name(raw: &str) -> String {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("live") {
+            "LIVE".to_string()
+        } else {
+            cleaned
+        }
+    }
+
+    pub fn version_api_url_for_channel(channel: &str) -> String {
+        let norm = Self::normalize_channel_name(channel);
+        if norm.eq_ignore_ascii_case("LIVE") {
+            Self::API_URL.to_string()
+        } else {
+            format!("{}/channel/{}", Self::API_URL, norm)
+        }
+    }
+
+    pub fn cdn_base_for_channel(channel: &str) -> String {
+        let norm = Self::normalize_channel_name(channel);
+        if norm.eq_ignore_ascii_case("LIVE") {
+            Self::CDN_BASE.to_string()
+        } else {
+            format!("{}/channel/{}", Self::CDN_BASE, norm.to_ascii_lowercase())
+        }
+    }
+
     /// Standard packages that make up the Windows Roblox Client
     pub const PACKAGES: &'static [&'static str] = &[
         "RobloxApp.zip",
@@ -269,24 +301,38 @@ impl RobloxUpdater {
     }
 
     /// Queries Roblox CDN manifest for all required package names for the version
+    #[allow(dead_code)]
     pub fn fetch_package_list(version_hash: &str) -> Vec<String> {
-        let manifest_url = format!("{}/{}-rbxPkgManifest.txt", Self::CDN_BASE, version_hash);
+        Self::fetch_package_list_for_channel(version_hash, "LIVE")
+    }
+
+    pub fn fetch_package_list_for_channel(version_hash: &str, channel: &str) -> Vec<String> {
+        let cdn_primary = Self::cdn_base_for_channel(channel);
+        let candidates = if cdn_primary == Self::CDN_BASE {
+            vec![Self::CDN_BASE.to_string()]
+        } else {
+            vec![cdn_primary, Self::CDN_BASE.to_string()]
+        };
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
-        if let Ok(resp) = agent.get(&manifest_url)
-            .timeout(std::time::Duration::from_secs(6))
-            .call()
-        {
-            if let Ok(text) = resp.into_string() {
-                let mut pkgs = Vec::new();
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.ends_with(".zip") {
-                        pkgs.push(trimmed.to_string());
+        for base in candidates {
+            let manifest_url = format!("{}/{}-rbxPkgManifest.txt", base, version_hash);
+            if let Ok(resp) = agent
+                .get(&manifest_url)
+                .timeout(std::time::Duration::from_secs(6))
+                .call()
+            {
+                if let Ok(text) = resp.into_string() {
+                    let mut pkgs = Vec::new();
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.ends_with(".zip") {
+                            pkgs.push(trimmed.to_string());
+                        }
                     }
-                }
-                if !pkgs.is_empty() {
-                    return pkgs;
+                    if !pkgs.is_empty() {
+                        return pkgs;
+                    }
                 }
             }
         }
@@ -295,13 +341,20 @@ impl RobloxUpdater {
 
     /// Queries Roblox CDN for current client version
     pub fn fetch_latest_version() -> Result<ClientVersionResponse, String> {
+        let cfg = crate::config::AppConfig::load();
+        Self::fetch_latest_version_for_channel(&cfg.roblox_channel)
+    }
+
+    pub fn fetch_latest_version_for_channel(channel: &str) -> Result<ClientVersionResponse, String> {
+        let url = Self::version_api_url_for_channel(channel);
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
-        let resp = agent.get(Self::API_URL)
+        let resp = agent
+            .get(&url)
             .set("User-Agent", "OxideStrap/1.0 (Windows NT 10.0; Win64; x64; RobloxBootstrapper)")
             .timeout(std::time::Duration::from_secs(8))
             .call()
-            .map_err(|e| format!("Network request failed: {}", e))?;
+            .map_err(|e| format!("Network request failed ({}): {}", url, e))?;
 
         let parsed: ClientVersionResponse = resp
             .into_json()
@@ -733,14 +786,27 @@ impl RobloxUpdater {
     }
 
     /// Downloads and installs a specific Roblox version
-    pub fn download_and_install<F>(version_hash: &str, mut progress_cb: F) -> Result<PathBuf, String>
+    pub fn download_and_install<F>(version_hash: &str, progress_cb: F) -> Result<PathBuf, String>
+    where
+        F: FnMut(f32, &str),
+    {
+        let cfg = crate::config::AppConfig::load();
+        Self::download_and_install_for_channel(version_hash, &cfg.roblox_channel, progress_cb)
+    }
+
+    pub fn download_and_install_for_channel<F>(
+        version_hash: &str,
+        channel: &str,
+        mut progress_cb: F,
+    ) -> Result<PathBuf, String>
     where
         F: FnMut(f32, &str),
     {
         let target_dir = Paths::roblox_versions_dir().join(version_hash);
         fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
-        let package_list = Self::fetch_package_list(version_hash);
+        let package_list = Self::fetch_package_list_for_channel(version_hash, channel);
+        let cdn_primary = Self::cdn_base_for_channel(channel);
         let completed_counter = std::sync::atomic::AtomicUsize::new(0);
 
         // Pre-create all destination directories sequentially
@@ -761,13 +827,26 @@ impl RobloxUpdater {
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
         let agent_ref = &agent;
+        let cdn_primary_ref = &cdn_primary;
         let results: Result<(), String> = package_list.par_iter().try_for_each(|pkg_name| {
-            let url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
-            let response = match agent_ref.get(&url)
+            let url = format!("{}/{}-{}", cdn_primary_ref, version_hash, pkg_name);
+            let response = match agent_ref
+                .get(&url)
                 .timeout(std::time::Duration::from_secs(60))
                 .call()
             {
                 Ok(res) => res,
+                Err(_e) if cdn_primary_ref != Self::CDN_BASE => {
+                    let root_url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
+                    match agent_ref
+                        .get(&root_url)
+                        .timeout(std::time::Duration::from_secs(60))
+                        .call()
+                    {
+                        Ok(res) => res,
+                        Err(_) => return Ok(()),
+                    }
+                }
                 Err(_e) => {
                     let fallback_name = if pkg_name == "RobloxApp.zip" {
                         Some("RobloxPlayer.zip")
@@ -782,7 +861,7 @@ impl RobloxUpdater {
                     };
 
                     if let Some(alt) = fallback_name {
-                        let alt_url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, alt);
+                        let alt_url = format!("{}/{}-{}", cdn_primary_ref, version_hash, alt);
                         match agent_ref.get(&alt_url).timeout(std::time::Duration::from_secs(60)).call() {
                             Ok(res) => res,
                             Err(_) => return Ok(()),
@@ -847,19 +926,124 @@ impl RobloxUpdater {
     }
 
     /// Fetches the latest build and installs all packages from setup.rbxcdn.com
-    pub fn install_latest<F>(mut progress_cb: F) -> Result<(String, PathBuf), String>
+    #[allow(dead_code)]
+    pub fn install_latest<F>(progress_cb: F) -> Result<(String, PathBuf), String>
     where
         F: FnMut(f32, &str),
     {
-        progress_cb(0.05, "Connecting to Roblox CDN...");
-        let remote = Self::fetch_latest_version()?;
+        let cfg = crate::config::AppConfig::load();
+        Self::install_latest_for_channel(&cfg.roblox_channel, progress_cb)
+    }
+
+    pub fn install_latest_for_channel<F>(
+        channel: &str,
+        mut progress_cb: F,
+    ) -> Result<(String, PathBuf), String>
+    where
+        F: FnMut(f32, &str),
+    {
+        let norm_channel = Self::normalize_channel_name(channel);
+        progress_cb(
+            0.05,
+            &format!("Connecting to Roblox CDN (channel {})...", norm_channel),
+        );
+        let remote = Self::fetch_latest_version_for_channel(&norm_channel)?;
         let guid = remote.client_version_upload.clone();
-        progress_cb(0.10, &format!("Found latest build {}; preparing packages...", guid));
-        let path = Self::download_and_install(&guid, |pct, msg| {
+        progress_cb(
+            0.10,
+            &format!("Found {} build {}; preparing packages...", norm_channel, guid),
+        );
+        let path = Self::download_and_install_for_channel(&guid, &norm_channel, |pct, msg| {
             let overall = 0.10 + pct * 0.90;
             progress_cb(overall, msg);
         })?;
         Ok((guid, path))
+    }
+
+    pub fn compute_dir_size_bytes(dir: &std::path::Path) -> u64 {
+        let mut total = 0u64;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                } else if path.is_dir() {
+                    total = total.saturating_add(Self::compute_dir_size_bytes(&path));
+                }
+            }
+        }
+        total
+    }
+
+    /// Removes superseded `RobloxPlayerBeta.exe` directories in `versions_root` while strictly
+    /// preserving the newest build, any pinned build, any active `cached_version_guid`, and all Studio directories.
+    pub fn prune_old_player_versions_in(
+        versions_root: &std::path::Path,
+        pinned_version: Option<&str>,
+        cached_latest_guid: Option<&str>,
+    ) -> Result<(usize, u64), String> {
+        if !versions_root.is_dir() {
+            return Ok((0, 0));
+        }
+
+        let mut player_dirs: Vec<(String, PathBuf, std::time::SystemTime)> = Vec::new();
+        let entries = fs::read_dir(versions_root).map_err(|e| e.to_string())?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let player_exe = path.join("RobloxPlayerBeta.exe");
+            let studio_exe = path.join("RobloxStudioBeta.exe");
+            // Strictly skip Roblox Studio directories or empty/unrecognized folders
+            if !player_exe.is_file() || studio_exe.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let modified = player_exe
+                .metadata()
+                .and_then(|m| m.modified())
+                .or_else(|_| entry.metadata().and_then(|m| m.modified()))
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            player_dirs.push((name, path, modified));
+        }
+
+        // Keep at least the newest installed Player build even if cache is empty
+        player_dirs.sort_by(|a, b| b.2.cmp(&a.2));
+        let newest_guid = player_dirs.first().map(|v| v.0.clone());
+
+        let mut removed_count = 0usize;
+        let mut bytes_freed = 0u64;
+        for (guid, path, _) in player_dirs {
+            let is_newest = newest_guid.as_deref().map_or(false, |n| n.eq_ignore_ascii_case(&guid));
+            let is_pinned = pinned_version.map_or(false, |p| !p.trim().is_empty() && p.trim().eq_ignore_ascii_case(&guid));
+            let is_cached = cached_latest_guid.map_or(false, |c| c.eq_ignore_ascii_case(&guid));
+            if is_newest || is_pinned || is_cached {
+                continue;
+            }
+
+            // Refuse to remove any version whose executable is locked / in use
+            let exe_path = path.join("RobloxPlayerBeta.exe");
+            if fs::OpenOptions::new().write(true).open(&exe_path).is_err() {
+                continue;
+            }
+
+            let size = Self::compute_dir_size_bytes(&path);
+            if fs::remove_dir_all(&path).is_ok() {
+                removed_count += 1;
+                bytes_freed = bytes_freed.saturating_add(size);
+            }
+        }
+        Ok((removed_count, bytes_freed))
+    }
+
+    pub fn prune_old_player_versions(pinned_version: Option<&str>) -> Result<(usize, u64), String> {
+        let state = AppState::load_raw();
+        Self::prune_old_player_versions_in(
+            &Paths::roblox_versions_dir(),
+            pinned_version,
+            state.cached_version_guid.as_deref(),
+        )
     }
 }
 
@@ -2236,5 +2420,59 @@ mod tests {
             is_latest_cached: false,
         };
         assert_eq!(unknown.formatted_install_date(), "Unknown");
+    }
+
+    #[test]
+    fn test_channel_url_builder_and_old_version_pruner() {
+        assert_eq!(RobloxUpdater::normalize_channel_name("  live "), "LIVE");
+        assert_eq!(
+            RobloxUpdater::version_api_url_for_channel("LIVE"),
+            "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer"
+        );
+        assert_eq!(
+            RobloxUpdater::version_api_url_for_channel("zcanary!"),
+            "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer/channel/zcanary"
+        );
+        assert_eq!(
+            RobloxUpdater::cdn_base_for_channel("zcanary"),
+            "https://setup.rbxcdn.com/channel/zcanary"
+        );
+
+        let temp_versions = std::env::temp_dir().join(format!(
+            "oxidestrap_prune_versions_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_versions);
+
+        let v_old = temp_versions.join("version-old-001");
+        let v_pinned = temp_versions.join("version-pinned-002");
+        let v_newest = temp_versions.join("version-new-003");
+        let v_studio = temp_versions.join("version-studio-999");
+
+        for dir in [&v_old, &v_pinned, &v_newest, &v_studio] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        fs::write(v_old.join("RobloxPlayerBeta.exe"), vec![1u8; 4096]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(v_pinned.join("RobloxPlayerBeta.exe"), vec![2u8; 2048]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(v_newest.join("RobloxPlayerBeta.exe"), vec![3u8; 2048]).unwrap();
+        fs::write(v_studio.join("RobloxStudioBeta.exe"), vec![4u8; 4096]).unwrap();
+
+        let (removed, freed) = RobloxUpdater::prune_old_player_versions_in(
+            &temp_versions,
+            Some("version-pinned-002"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(freed >= 4096);
+        assert!(!v_old.exists(), "Older unpinned Player build must be pruned");
+        assert!(v_pinned.exists(), "Pinned Player build must be preserved");
+        assert!(v_newest.exists(), "Newest Player build must be preserved");
+        assert!(v_studio.exists(), "Roblox Studio folder must NEVER be touched");
+
+        let _ = fs::remove_dir_all(&temp_versions);
     }
 }

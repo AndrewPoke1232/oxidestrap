@@ -356,6 +356,72 @@ impl LaunchParams {
             Vec::new()
         }
     }
+
+    /// Parses a Dashboard Direct-Join input (`placeId`, `placeId:jobId`, `roblox.com/games/<id>/...`,
+    /// or `roblox://` / `roblox-player:` URI) into a launchable `roblox://` protocol URI.
+    pub fn parse_quick_join_input(target: &str, optional_job_id: Option<&str>) -> Result<String, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a Place ID, roblox.com URL, or roblox:// link.".to_string());
+        }
+        let job_override = optional_job_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        if Self::is_supported_uri_arg(trimmed) {
+            if let Some(ref jid) = job_override {
+                if !trimmed.to_ascii_lowercase().contains("gameinstanceid=")
+                    && trimmed.to_ascii_lowercase().starts_with("roblox://")
+                {
+                    let sep = if trimmed.contains('?') { '&' } else { '?' };
+                    return Ok(format!("{}{}gameInstanceId={}", trimmed, sep, jid));
+                }
+            }
+            return Ok(trimmed.to_string());
+        }
+
+        // Support `123456:job-uuid` shorthand
+        let (left_part, inline_job) = if let Some((id_part, j_part)) = trimmed.split_once(':') {
+            if id_part.trim().chars().all(|c| c.is_ascii_digit()) && !id_part.trim().is_empty() {
+                (
+                    id_part.trim(),
+                    Some(j_part.trim().to_string()).filter(|s| !s.is_empty()),
+                )
+            } else {
+                (trimmed, None)
+            }
+        } else {
+            (trimmed, None)
+        };
+
+        let effective_job = job_override
+            .or(inline_job)
+            .or_else(|| Self::extract_job_id(trimmed));
+
+        let place_id = if left_part.chars().all(|c| c.is_ascii_digit()) {
+            left_part.parse::<u64>().ok().filter(|&id| id > 0)
+        } else if let Some(idx) = left_part.to_ascii_lowercase().find("/games/") {
+            let rest = &left_part[idx + "/games/".len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok().filter(|&id| id > 0)
+        } else {
+            Self::extract_place_id(trimmed).filter(|&id| id > 0)
+        };
+
+        let pid = place_id.ok_or_else(|| {
+            "Could not parse a valid numeric Place ID (try e.g. 286090429 or a roblox.com/games/... URL).".to_string()
+        })?;
+
+        if let Some(jid) = effective_job {
+            Ok(format!(
+                "roblox://experiences/start?placeId={}&gameInstanceId={}",
+                pid, jid
+            ))
+        } else {
+            Ok(format!("roblox://experiences/start?placeId={}", pid))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -515,5 +581,26 @@ mod tests {
         let parsed_dl = LaunchParams::parse(deeplink_arg);
         assert_eq!(parsed_dl.launch_mode.as_deref(), Some("play"));
         assert_eq!(parsed_dl.ticket.as_deref(), Some("DL99"));
+    }
+
+    #[test]
+    fn test_parse_quick_join_input_variants() {
+        assert_eq!(
+            LaunchParams::parse_quick_join_input("286090429", None).unwrap(),
+            "roblox://experiences/start?placeId=286090429"
+        );
+        assert_eq!(
+            LaunchParams::parse_quick_join_input("286090429:abcd-1234", None).unwrap(),
+            "roblox://experiences/start?placeId=286090429&gameInstanceId=abcd-1234"
+        );
+        assert_eq!(
+            LaunchParams::parse_quick_join_input(
+                "https://www.roblox.com/games/10449761463/The-Strongest-Battlegrounds",
+                Some("srv-99")
+            )
+            .unwrap(),
+            "roblox://experiences/start?placeId=10449761463&gameInstanceId=srv-99"
+        );
+        assert!(LaunchParams::parse_quick_join_input("not-a-place", None).is_err());
     }
 }

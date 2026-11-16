@@ -1406,6 +1406,15 @@ impl ServerTracker {
         }
     }
 
+    /// Formats a public server IP for UI, overlays, and toast alerts, masking it when Privacy Mode is enabled.
+    pub fn format_server_ip_display(ip: &str, hide_ip: bool) -> String {
+        if hide_ip {
+            "[Hidden by Privacy Mode]".to_string()
+        } else {
+            ip.to_string()
+        }
+    }
+
     /// Handles detection of a newly joined server: resolves geolocation + ping in parallel and sends OS Toast immediately.
     pub fn on_server_detected(ip: &str, enable_notification: bool, initial_ping: Option<u32>, pid: Option<u32>) {
         let (location_opt, ping) = std::thread::scope(|s| {
@@ -1434,7 +1443,8 @@ impl ServerTracker {
             {
                 let title = "OxideStrap - Connected to Server";
                 let ping_str = ping.map(|p| format!(" ({} ms)", p)).unwrap_or_default();
-                let message = format!("{}\nServer IP: {}{}", summary, ip, ping_str);
+                let ip_display = Self::format_server_ip_display(ip, live_cfg.hide_server_ip);
+                let message = format!("{}\nServer IP: {}{}", summary, ip_display, ping_str);
                 OsNotifier::send_notification_with_options(
                     title,
                     &message,
@@ -2906,5 +2916,14 @@ mod tests {
         crate::config::Paths::set_test_server_state_path(None);
         crate::config::Paths::set_test_oxidestrap_dir(None);
         let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert_eq!(
+            ServerTracker::format_server_ip_display("128.116.2.33", false),
+            "128.116.2.33"
+        );
+        assert_eq!(
+            ServerTracker::format_server_ip_display("128.116.2.33", true),
+            "[Hidden by Privacy Mode]"
+        );
     }
 }

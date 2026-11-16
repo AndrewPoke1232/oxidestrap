@@ -4,6 +4,7 @@ pub mod installer_wizard;
 pub mod multi_cursor;
 pub mod splash;
 pub mod style;
+pub mod tabs;
 
 /// Returns a titlebar drag region trimmed on the right so OS window dragging
 /// never steals pointer events from top-right close/minimize/maximize buttons.

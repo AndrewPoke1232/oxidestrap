@@ -135,6 +135,20 @@ impl Default for SoundTheme {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CursorTheme {
+    Default,
+    Classic2006,
+    Crosshair,
+    Custom,
+}
+
+impl Default for CursorTheme {
+    fn default() -> Self {
+        CursorTheme::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SmartFpsBackup {
     pub target_fps: u32,
     pub rendering_api: RenderingApi,
@@ -214,6 +228,15 @@ pub struct AppConfig {
     // OxideStrap Self-Update Preferences (always asks the user before installing)
     pub auto_check_launcher_updates: bool,
     pub skipped_launcher_version: Option<String>,
+
+    // Deployment Channel, Privacy Mode, Cursor Theme, Mod Packs & Named Profiles
+    pub roblox_channel: String,
+    pub hide_server_ip: bool,
+    pub cursor_theme: CursorTheme,
+    pub custom_cursor_path: Option<String>,
+    pub disabled_mod_packs: Vec<String>,
+    pub apply_mods_to_studio: bool,
+    pub active_profile_name: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -280,6 +303,15 @@ impl Default for AppConfig {
             // OxideStrap Self-Update Preferences
             auto_check_launcher_updates: true,
             skipped_launcher_version: None,
+
+            // Deployment Channel, Privacy Mode, Cursor Theme, Mod Packs & Named Profiles
+            roblox_channel: "LIVE".to_string(),
+            hide_server_ip: false,
+            cursor_theme: CursorTheme::Default,
+            custom_cursor_path: None,
+            disabled_mod_packs: Vec::new(),
+            apply_mods_to_studio: false,
+            active_profile_name: None,
         }
     }
 }
@@ -607,6 +639,14 @@ impl Paths {
         Self::oxidestrap_dir().join("mods")
     }
 
+    pub fn mod_packs_dir() -> PathBuf {
+        Self::mods_dir().join("packs")
+    }
+
+    pub fn profiles_dir() -> PathBuf {
+        Self::oxidestrap_dir().join("profiles")
+    }
+
     pub fn roblox_dir() -> PathBuf {
         Self::local_app_data().join("Roblox")
     }
@@ -712,9 +752,49 @@ impl Paths {
         Self::oxidestrap_dir().join("icon.ico")
     }
 
+    pub fn clean_stale_app_artifacts_in(
+        dir: &std::path::Path,
+        min_tmp_age: std::time::Duration,
+    ) -> usize {
+        let mut cleaned = 0;
+        let now = std::time::SystemTime::now();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let is_old_bin = name.starts_with("OxideStrap.old_")
+                    || name.starts_with("OxideStrap.exe.old.")
+                    || name.ends_with(".old");
+                let is_temp_state = name.contains(".tmp.")
+                    && (name.starts_with("state.tmp.")
+                        || name.starts_with("config.tmp.")
+                        || name.starts_with("studio_flags.tmp.")
+                        || name.starts_with("active_server.tmp."));
+                if !is_old_bin && !is_temp_state {
+                    continue;
+                }
+                let old_enough = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .map_or(false, |age| age >= min_tmp_age);
+                if (is_old_bin || old_enough) && fs::remove_file(&path).is_ok() {
+                    cleaned += 1;
+                }
+            }
+        }
+        cleaned
+    }
+
     pub fn ensure_directories() -> std::io::Result<()> {
         fs::create_dir_all(Self::oxidestrap_dir())?;
+        fs::create_dir_all(Self::profiles_dir())?;
         fs::create_dir_all(Self::mods_dir())?;
+        fs::create_dir_all(Self::mod_packs_dir())?;
         fs::create_dir_all(Self::mods_dir().join("content").join("sounds"))?;
         fs::create_dir_all(Self::mods_dir().join("content").join("textures"))?;
         fs::create_dir_all(Self::mods_dir().join("content").join("fonts"))?;
@@ -730,15 +810,11 @@ impl Paths {
             let _ = fs::write(&ico_path, crate::assets::ICON_ICO);
         }
 
-        // Clean up any stale temporary update artifacts (.old_*)
-        if let Ok(entries) = fs::read_dir(Self::oxidestrap_dir()) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("OxideStrap.old_") || name.ends_with(".old") {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
+        // Clean up any stale temporary update binaries (.old.*, .old_*) and orphaned temp files
+        let _ = Self::clean_stale_app_artifacts_in(
+            &Self::oxidestrap_dir(),
+            std::time::Duration::from_secs(30),
+        );
 
         Ok(())
     }
@@ -1600,6 +1676,41 @@ mod tests {
         assert_eq!(entry_a2.username.as_deref(), Some("AndrewPoke1232lol"));
 
         drop(_guard);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_clean_stale_app_artifacts_removes_old_binaries_and_temps() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_artifact_clean_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let old_exe = temp_dir.join("OxideStrap.exe.old.1794768609010");
+        let old_legacy = temp_dir.join("OxideStrap.old_12345");
+        let old_tmp = temp_dir.join("state.tmp.15412.2");
+        let live_cfg = temp_dir.join("config.json");
+        let live_state = temp_dir.join("state.json");
+
+        fs::write(&old_exe, b"old_bin").unwrap();
+        fs::write(&old_legacy, b"old_legacy").unwrap();
+        fs::write(&old_tmp, b"").unwrap();
+        fs::write(&live_cfg, b"{}").unwrap();
+        fs::write(&live_state, b"{}").unwrap();
+
+        let cleaned = Paths::clean_stale_app_artifacts_in(
+            &temp_dir,
+            std::time::Duration::from_secs(0),
+        );
+        assert_eq!(cleaned, 3);
+        assert!(!old_exe.exists());
+        assert!(!old_legacy.exists());
+        assert!(!old_tmp.exists());
+        assert!(live_cfg.exists());
+        assert!(live_state.exists());
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

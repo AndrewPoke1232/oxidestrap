@@ -2014,6 +2014,43 @@ impl FastFlagManager {
             }
         }
     }
+
+    /// Evaluates edited FastFlags against Hyperion/Roblox Player allowlist heuristics so users see
+    /// which keys remain locally effective vs. likely ignored by Roblox Player clients.
+    pub fn audit_flags_allowlist(raw_json: &str, is_studio: bool) -> AllowlistAuditReport {
+        use crate::fastflags::catalog::{AllowlistStatus, FlagCatalog};
+        let cleaned = Self::strip_json_comments(raw_json);
+        let parsed: serde_json::Map<String, Value> = match serde_json::from_str(&cleaned) {
+            Ok(m) => m,
+            Err(_) => return AllowlistAuditReport::default(),
+        };
+        let mut report = AllowlistAuditReport {
+            total_flags: parsed.len(),
+            ..Default::default()
+        };
+        if is_studio {
+            report.honored_local = parsed.len();
+            return report;
+        }
+        for key in parsed.keys() {
+            match FlagCatalog::classify_allowlist_status(key) {
+                AllowlistStatus::EngineXmlBacked => report.xml_or_gpu_backed += 1,
+                AllowlistStatus::HonoredLocal => report.honored_local += 1,
+                AllowlistStatus::MayBeDroppedByAllowlist => report.may_be_dropped.push(key.clone()),
+                AllowlistStatus::UnknownCustom => report.unknown_custom.push(key.clone()),
+            }
+        }
+        report
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllowlistAuditReport {
+    pub total_flags: usize,
+    pub xml_or_gpu_backed: usize,
+    pub honored_local: usize,
+    pub may_be_dropped: Vec<String>,
+    pub unknown_custom: Vec<String>,
 }
 
 #[cfg(test)]
@@ -2768,7 +2805,7 @@ mod tests {
         let studio_flags_no_fps = FastFlagManager::generate_studio_flags(&config);
         assert!(!studio_flags_no_fps.contains_key("DFIntTaskSchedulerTargetFps"));
 
-        // update_preset_in_json handles comments cleanly when dragging sliders
+        // Validate commented JSON updates work smoothly while dragging sliders
         let commented = "{\n  // Target FPS\n  \"DFIntTaskSchedulerTargetFps\": 9999\n}";
         let updated = FastFlagManager::update_preset_in_json(
             commented,
@@ -2776,6 +2813,25 @@ mod tests {
         )
         .expect("Commented JSON must accept FPS update");
         assert!(updated.contains("\"DFIntTaskSchedulerTargetFps\": 240"));
+    }
+
+    #[test]
+    fn test_audit_flags_allowlist_reports_dropped_and_active_keys() {
+        let raw = r#"{
+            "DFIntTaskSchedulerTargetFps": 240,
+            "FFlagDisablePostFx": "True",
+            "DFIntConnectionMTUSize": 1396,
+            "CustomExperimentalFlag": "True"
+        }"#;
+        let report = FastFlagManager::audit_flags_allowlist(raw, false);
+        assert_eq!(report.total_flags, 4);
+        assert_eq!(report.xml_or_gpu_backed, 1);
+        assert_eq!(report.honored_local, 1);
+        assert_eq!(report.may_be_dropped, vec!["DFIntConnectionMTUSize".to_string()]);
+        assert_eq!(report.unknown_custom, vec!["CustomExperimentalFlag".to_string()]);
+
+        let studio_report = FastFlagManager::audit_flags_allowlist(raw, true);
+        assert_eq!(studio_report.may_be_dropped.len(), 0);
     }
 }
 

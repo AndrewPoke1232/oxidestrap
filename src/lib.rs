@@ -4,5 +4,7 @@ pub mod fastflags;
 pub mod installer;
 pub mod launcher;
 pub mod mods;
+pub mod profiles;
 pub mod rpc;
+pub mod tray;
 pub mod ui;

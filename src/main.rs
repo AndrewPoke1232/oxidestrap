@@ -5,7 +5,9 @@ mod fastflags;
 mod installer;
 mod launcher;
 mod mods;
+mod profiles;
 mod rpc;
+mod tray;
 mod ui;
 pub mod assets;
 
@@ -37,6 +39,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fast-path headless / informational flags before any process scans or AppConfig locks
     if let Some(arg1) = args.get(1).map(|s| s.as_str()) {
         match arg1 {
+            "--tray" => {
+                crate::tray::TrayCompanion::run()?;
+                return Ok(());
+            }
             "--watch" => {
                 if let Some(pid_str) = args.get(2) {
                     if let Ok(pid) = pid_str.parse::<u32>() {
@@ -63,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  --sync-settings           Headlessly synchronize FastFlags, XML FPS cap, and GPU VSync overrides");
                 println!("  --preview-splash-studio   Preview the Roblox Studio Splash HUD without launching Studio");
                 println!("  --preview-splash          Preview the Player Beta Splash HUD without launching Roblox");
+                println!("  --tray                    Run persistent OxideStrap System Tray companion icon & menu");
                 println!("  --menu                    Open the Configuration & Modding GUI");
                 println!("  -h, --help       Print help information");
                 return Ok(());

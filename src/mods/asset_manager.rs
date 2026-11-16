@@ -1,6 +1,23 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use crate::config::{AppConfig, FontTheme, Paths};
+use crate::config::{AppConfig, CursorTheme, FontTheme, Paths};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModPackInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub rel_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModConflict {
+    pub rel_path: String,
+    pub packs: Vec<String>,
+}
 
 pub struct AssetModManager;
 
@@ -480,21 +497,348 @@ impl AssetModManager {
         fs::create_dir_all(mods_content.join("sounds"))?;
         fs::create_dir_all(mods_content.join("textures"))?;
         fs::create_dir_all(mods_content.join("fonts"))?;
+        fs::create_dir_all(Paths::mod_packs_dir())?;
         Self::clean_corrupt_placeholders();
         Ok(())
     }
 
-    /// Returns true if either a custom sound theme or font theme is selected in configuration
+    pub const TARGET_CURSOR_FILES: &'static [&'static str] = &[
+        "ArrowCursor.png",
+        "ArrowFarCursor.png",
+    ];
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD: u32 = 65521;
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in data {
+            s1 = (s1 + b as u32) % MOD;
+            s2 = (s2 + s1) % MOD;
+        }
+        (s2 << 16) | s1
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let mut crc_buf = Vec::with_capacity(4 + payload.len());
+        crc_buf.extend_from_slice(tag);
+        crc_buf.extend_from_slice(payload);
+        out.extend_from_slice(&Self::crc32(&crc_buf).to_be_bytes());
+    }
+
+    fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        let stride = (width * 4) as usize;
+        let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+        for y in 0..height as usize {
+            raw.push(0); // filter type None
+            raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+        }
+
+        // Uncompressed zlib wrapper (max block size 65535; our 32x32 scanlines = ~4.1 KB)
+        let mut zlib = Vec::with_capacity(raw.len() + 16);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let len = raw.len() as u16;
+        zlib.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&Self::adler32(&raw).to_be_bytes());
+
+        let mut png = Vec::with_capacity(zlib.len() + 64);
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // color type RGBA
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+        Self::push_png_chunk(&mut png, b"IHDR", &ihdr);
+        Self::push_png_chunk(&mut png, b"IDAT", &zlib);
+        Self::push_png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn set_rgba_px(buf: &mut [u8], size: usize, x: isize, y: isize, r: u8, g: u8, b: u8, a: u8) {
+        if x >= 0 && y >= 0 && (x as usize) < size && (y as usize) < size {
+            let idx = (y as usize * size + x as usize) * 4;
+            buf[idx] = r;
+            buf[idx + 1] = g;
+            buf[idx + 2] = b;
+            buf[idx + 3] = a;
+        }
+    }
+
+    /// Generates procedural RGBA PNG bytes for built-in cursor presets.
+    pub fn generate_builtin_cursor_png(theme: &CursorTheme) -> Option<Vec<u8>> {
+        const SIZE: usize = 32;
+        let mut buf = vec![0u8; SIZE * SIZE * 4];
+
+        match theme {
+            CursorTheme::Classic2006 => {
+                // Paint crisp diagonal white arrow shape
+                for y in 2..=20isize {
+                    let max_x = if y <= 14 { y } else { 14 - (y - 14) };
+                    for x in 2..=max_x {
+                        Self::set_rgba_px(&mut buf, SIZE, x, y, 255, 255, 255, 255);
+                    }
+                }
+                for t in 13..=23isize {
+                    let cx = 7 + (t - 13) / 2;
+                    Self::set_rgba_px(&mut buf, SIZE, cx, t, 255, 255, 255, 255);
+                    Self::set_rgba_px(&mut buf, SIZE, cx + 1, t, 255, 255, 255, 255);
+                }
+                // Add clean 1px dark outline around filled pixels
+                let snapshot = buf.clone();
+                for y in 0..SIZE as isize {
+                    for x in 0..SIZE as isize {
+                        let idx = (y as usize * SIZE + x as usize) * 4;
+                        if snapshot[idx + 3] == 0 {
+                            let mut adj = false;
+                            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                                let nx = x + dx;
+                                let ny = y + dy;
+                                if nx >= 0 && ny >= 0 && (nx as usize) < SIZE && (ny as usize) < SIZE {
+                                    let nidx = (ny as usize * SIZE + nx as usize) * 4;
+                                    if snapshot[nidx + 3] == 255 {
+                                        adj = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if adj {
+                                Self::set_rgba_px(&mut buf, SIZE, x, y, 18, 20, 26, 255);
+                            }
+                        }
+                    }
+                }
+                Some(Self::encode_rgba_png(SIZE as u32, SIZE as u32, &buf))
+            }
+            CursorTheme::Crosshair => {
+                let c = 15isize;
+                for d in [-8isize, -7, -6, -5, -4, 4, 5, 6, 7, 8] {
+                    for off in -1..=1isize {
+                        Self::set_rgba_px(&mut buf, SIZE, c + d, c + off, 12, 16, 22, 235);
+                        Self::set_rgba_px(&mut buf, SIZE, c + off, c + d, 12, 16, 22, 235);
+                    }
+                }
+                for d in [-7isize, -6, -5, -4, 4, 5, 6, 7] {
+                    Self::set_rgba_px(&mut buf, SIZE, c + d, c, 0, 225, 255, 255);
+                    Self::set_rgba_px(&mut buf, SIZE, c, c + d, 0, 225, 255, 255);
+                }
+                Self::set_rgba_px(&mut buf, SIZE, c, c, 255, 255, 255, 255);
+                Some(Self::encode_rgba_png(SIZE as u32, SIZE as u32, &buf))
+            }
+            CursorTheme::Default | CursorTheme::Custom => None,
+        }
+    }
+
+    pub fn apply_cursor_theme(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
+        let cursors_dir = version_dir
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse");
+        if !cursors_dir.exists() {
+            return Ok(());
+        }
+        let backup_dir = cursors_dir.join(".backup_cursors");
+
+        if config.cursor_theme == CursorTheme::Default {
+            if backup_dir.exists() {
+                for file_name in Self::TARGET_CURSOR_FILES {
+                    let b = backup_dir.join(file_name);
+                    let dst = cursors_dir.join(file_name);
+                    if b.is_file() {
+                        let _ = fs::copy(&b, &dst);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let payload = match config.cursor_theme {
+            CursorTheme::Classic2006 | CursorTheme::Crosshair => {
+                Self::generate_builtin_cursor_png(&config.cursor_theme)
+            }
+            CursorTheme::Custom => config
+                .custom_cursor_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .and_then(|p| fs::read(&p).ok())
+                .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+            CursorTheme::Default => None,
+        };
+
+        if let Some(png_bytes) = payload {
+            if !backup_dir.exists() {
+                let _ = fs::create_dir_all(&backup_dir);
+                for file_name in Self::TARGET_CURSOR_FILES {
+                    let orig = cursors_dir.join(file_name);
+                    let b = backup_dir.join(file_name);
+                    if orig.is_file() && !b.exists() {
+                        let _ = fs::copy(&orig, &b);
+                    }
+                }
+            }
+            for file_name in Self::TARGET_CURSOR_FILES {
+                let dst = cursors_dir.join(file_name);
+                if fs::read(&dst).ok().as_deref() != Some(png_bytes.as_slice()) {
+                    let _ = fs::write(&dst, &png_bytes);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_cursor_theme_to_installed(config: &AppConfig) -> std::io::Result<()> {
+        let dirs = crate::launcher::updater::RobloxUpdater::get_all_installed_version_dirs();
+        if dirs.is_empty() {
+            if let Some((_, version_dir)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
+                Self::apply_cursor_theme(&version_dir, config)?;
+            }
+        } else {
+            for version_dir in dirs {
+                let _ = Self::apply_cursor_theme(&version_dir, config);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scan_mod_packs(config: &AppConfig) -> (Vec<ModPackInfo>, Vec<ModConflict>) {
+        Self::scan_mod_packs_in(&Paths::mod_packs_dir(), config)
+    }
+
+    pub fn scan_mod_packs_in(
+        packs_dir: &Path,
+        config: &AppConfig,
+    ) -> (Vec<ModPackInfo>, Vec<ModConflict>) {
+        let mut packs = Vec::new();
+        let disabled: HashSet<String> = config
+            .disabled_mod_packs
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+
+        if let Ok(entries) = fs::read_dir(packs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let enabled = !disabled.contains(&name.to_ascii_lowercase());
+                let mut rel_paths = Vec::new();
+                let mut total_bytes = 0u64;
+
+                let walk_root = if path.join("content").is_dir() {
+                    path.join("content")
+                } else {
+                    path.clone()
+                };
+                Self::collect_pack_rel_paths(&walk_root, &walk_root, &mut rel_paths, &mut total_bytes);
+                rel_paths.sort();
+
+                packs.push(ModPackInfo {
+                    name,
+                    path,
+                    enabled,
+                    file_count: rel_paths.len(),
+                    total_bytes,
+                    rel_paths,
+                });
+            }
+        }
+
+        packs.sort_by_key(|p| p.name.to_ascii_lowercase());
+
+        // Detect file-path conflicts across enabled packs
+        let mut by_rel: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for p in &packs {
+            if !p.enabled {
+                continue;
+            }
+            for rel in &p.rel_paths {
+                by_rel
+                    .entry(rel.to_ascii_lowercase())
+                    .or_default()
+                    .push(p.name.clone());
+            }
+        }
+        let conflicts = by_rel
+            .into_iter()
+            .filter(|(_, owners)| owners.len() > 1)
+            .map(|(rel_path, packs)| ModConflict { rel_path, packs })
+            .collect();
+
+        (packs, conflicts)
+    }
+
+    fn collect_pack_rel_paths(
+        root: &Path,
+        cur: &Path,
+        out: &mut Vec<String>,
+        total_bytes: &mut u64,
+    ) {
+        if let Ok(entries) = fs::read_dir(cur) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    Self::collect_pack_rel_paths(root, &p, out, total_bytes);
+                } else if p.is_file() && !Self::is_corrupt_placeholder(&p) {
+                    *total_bytes = total_bytes
+                        .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                    if let Ok(rel) = p.strip_prefix(root) {
+                        out.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn create_mod_pack(name: &str) -> Result<PathBuf, String> {
+        let sanitized = crate::profiles::ProfileManager::sanitize_profile_name(name)
+            .ok_or_else(|| "Enter a valid pack name (letters/numbers).".to_string())?;
+        let pack_dir = Paths::mod_packs_dir().join(&sanitized);
+        fs::create_dir_all(pack_dir.join("content").join("textures"))
+            .map_err(|e| format!("Failed to create mod pack folder: {}", e))?;
+        Ok(pack_dir)
+    }
+
+    /// Returns true if either a custom sound, font, or cursor theme is selected in configuration
     #[allow(dead_code)]
     pub fn has_theme_mods(config: &AppConfig) -> bool {
         config.font_theme != FontTheme::Default
             || config.sound_theme != crate::config::SoundTheme::Default
+            || config.cursor_theme != CursorTheme::Default
     }
 
-    /// Returns true if either a custom sound theme, font theme, or loose mod files are active
+    /// Returns true if either theme mods, enabled mod packs, or loose mod files are active
     #[allow(dead_code)]
     pub fn has_active_mods(config: &AppConfig) -> bool {
-        Self::has_theme_mods(config) || Self::has_custom_mod_files()
+        if Self::has_theme_mods(config) || Self::has_custom_mod_files() {
+            return true;
+        }
+        let (packs, _) = Self::scan_mod_packs(config);
+        packs.iter().any(|p| p.enabled && p.file_count > 0)
     }
 
     /// Fast check to see if user has placed any actual mod files
@@ -528,19 +872,37 @@ impl AssetModManager {
         // 1. Purge any corrupt placeholders from mods directory
         Self::clean_corrupt_placeholders();
 
-        // 2. Mirror user asset files from OxideStrap mods directory FIRST
+        let target_content = version_dir.join("content");
+
+        // 2. Apply enabled Mod Packs in alphabetical order first
+        let (packs, _) = Self::scan_mod_packs(config);
+        for pack in packs {
+            if !pack.enabled || pack.file_count == 0 {
+                continue;
+            }
+            let pack_src = if pack.path.join("content").is_dir() {
+                pack.path.join("content")
+            } else {
+                pack.path.clone()
+            };
+            let _ = Self::copy_recursive_parallel(&pack_src, &target_content, config);
+        }
+
+        // 3. Mirror loose user asset files from OxideStrap mods/content directory
         let source_content = Paths::mods_dir().join("content");
         if source_content.exists() && Self::has_custom_mod_files() {
-            let target_content = version_dir.join("content");
             Self::copy_recursive_parallel(&source_content, &target_content, config)?;
         }
 
-        // 3. Apply or restore font theme
+        // 4. Apply or restore font theme
         let _ = Self::apply_font_theme(version_dir, config);
 
-        // 4. Apply or restore sound theme (applied AFTER loose mod copying so explicit sound themes
+        // 5. Apply or restore sound theme (applied AFTER loose mod copying so explicit sound themes
         // like Minecraft or ClassicOof unconditionally overwrite any loose files)
         let _ = Self::apply_sound_theme(version_dir, config);
+
+        // 6. Apply or restore mouse cursor theme
+        let _ = Self::apply_cursor_theme(version_dir, config);
 
         Ok(())
     }
@@ -777,6 +1139,57 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&temp_version);
+    }
+
+    #[test]
+    fn test_mod_packs_conflict_detection_and_cursor_theme_lifecycle() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "oxidestrap_modpack_cursor_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+
+        let packs_dir = temp_root.join("packs");
+        let pack_a_tex = packs_dir.join("AlphaSky").join("content").join("textures");
+        let pack_b_tex = packs_dir.join("BetaSky").join("content").join("textures");
+        fs::create_dir_all(&pack_a_tex).unwrap();
+        fs::create_dir_all(&pack_b_tex).unwrap();
+        fs::write(pack_a_tex.join("sky_up.png"), b"PNG_A").unwrap();
+        fs::write(pack_b_tex.join("sky_up.png"), b"PNG_B").unwrap();
+
+        let mut cfg = AppConfig::default();
+        let (packs, conflicts) = AssetModManager::scan_mod_packs_in(&packs_dir, &cfg);
+        assert_eq!(packs.len(), 2);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].packs, vec!["AlphaSky".to_string(), "BetaSky".to_string()]);
+
+        // Disabling BetaSky resolves the file conflict without deleting pack files
+        cfg.disabled_mod_packs.push("BetaSky".to_string());
+        let (packs2, conflicts2) = AssetModManager::scan_mod_packs_in(&packs_dir, &cfg);
+        assert_eq!(packs2.iter().filter(|p| p.enabled).count(), 1);
+        assert!(conflicts2.is_empty());
+
+        // Procedural cursor theme writes valid PNG + backs up & restores vanilla cursor
+        let cursors_dir = temp_root
+            .join("version")
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse");
+        fs::create_dir_all(&cursors_dir).unwrap();
+        fs::write(cursors_dir.join("ArrowCursor.png"), b"vanilla_arrow").unwrap();
+        fs::write(cursors_dir.join("ArrowFarCursor.png"), b"vanilla_far").unwrap();
+
+        cfg.cursor_theme = CursorTheme::Crosshair;
+        AssetModManager::apply_cursor_theme(&temp_root.join("version"), &cfg).unwrap();
+        let written = fs::read(cursors_dir.join("ArrowCursor.png")).unwrap();
+        assert!(written.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        cfg.cursor_theme = CursorTheme::Default;
+        AssetModManager::apply_cursor_theme(&temp_root.join("version"), &cfg).unwrap();
+        assert_eq!(fs::read(cursors_dir.join("ArrowCursor.png")).unwrap(), b"vanilla_arrow");
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
 

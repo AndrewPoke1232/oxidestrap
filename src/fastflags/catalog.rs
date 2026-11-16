@@ -46,6 +46,26 @@ impl FlagCategory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowlistStatus {
+    EngineXmlBacked,
+    HonoredLocal,
+    MayBeDroppedByAllowlist,
+    UnknownCustom,
+}
+
+impl AllowlistStatus {
+    #[allow(dead_code)]
+    pub fn label(&self) -> &'static str {
+        match self {
+            AllowlistStatus::EngineXmlBacked => "XML / GPU Backed (Always Active)",
+            AllowlistStatus::HonoredLocal => "Locally Honored / Studio",
+            AllowlistStatus::MayBeDroppedByAllowlist => "Likely Dropped by Hyperion Allowlist",
+            AllowlistStatus::UnknownCustom => "Custom / Unverified Flag",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CatalogFlag {
     pub name: &'static str,
@@ -796,6 +816,63 @@ impl FlagCatalog {
             || starts_with_ignore_ascii_case(name, "DFFlag")
             || starts_with_ignore_ascii_case(name, "SFFlag")
             || Self::all_catalog_flags().iter().any(|f| f.name == name && f.flag_type.eq_ignore_ascii_case("bool"))
+    }
+
+    /// Classifies how a FastFlag behaves under modern Roblox Player Hyperion allowlist enforcement.
+    /// Graphics/Debug/Lighting/FPS keys tracked in `GlobalBasicSettings_13.xml` or NVAPI remain active locally,
+    /// whereas gameplay, physics, network, and replication DFFlags/FInts are frequently dropped by Player clients.
+    pub fn classify_allowlist_status(name: &str) -> AllowlistStatus {
+        let lower = name.to_ascii_lowercase();
+        if lower == "dfinttaskschedulertargetfps"
+            || lower.starts_with("fflagtaskschedulerlimittargetfps")
+            || lower == "fflagenablerefreshrateguard"
+            || lower == "fintrendertexturequalityoverride"
+            || lower == "fflagdebuggraphicsdisablevulkan"
+            || lower == "fflagdebuggraphicspreferd3d11"
+            || lower == "fflagdebuggraphicspreferd3d11fl10"
+            || lower == "fflagdebuggraphicsprefervulkan"
+        {
+            return AllowlistStatus::EngineXmlBacked;
+        }
+
+        if lower.starts_with("fflagdebug")
+            || lower.starts_with("dfflagdebugrender")
+            || lower.starts_with("dfintdebugfrm")
+            || lower == "fflagdisablepostfx"
+            || lower == "fflagrendershadowmapbias"
+            || lower == "fintrendershadowintensity"
+            || lower == "fflagusernewcameracontrolsenabled"
+            || lower == "fflagchattranslationenabled"
+            || lower.contains("msaa")
+            || lower.contains("texturequality")
+            || lower.contains("grass")
+            || lower.contains("bubblechat")
+            || lower.contains("facialanimation")
+            || lower.contains("render")
+        {
+            return AllowlistStatus::HonoredLocal;
+        }
+
+        if lower.starts_with("dfintphysics")
+            || lower.starts_with("dfflagphysics")
+            || lower.starts_with("dfflagsim")
+            || lower.starts_with("dfintconnection")
+            || lower.starts_with("fintraknet")
+            || lower.starts_with("dfintnetwork")
+            || lower.starts_with("fflagnetwork")
+            || lower.starts_with("dfintreplication")
+            || lower.starts_with("fintinterpol")
+            || lower.starts_with("sfint")
+            || lower.starts_with("sfflag")
+        {
+            return AllowlistStatus::MayBeDroppedByAllowlist;
+        }
+
+        if Self::ALL_FLAGS.iter().any(|f| f.name.eq_ignore_ascii_case(name)) {
+            AllowlistStatus::HonoredLocal
+        } else {
+            AllowlistStatus::UnknownCustom
+        }
     }
 
     /// Matches query string against curated flags by name, category, or description
@@ -1677,6 +1754,19 @@ mod tests {
         filter.update_if_needed(&flags, "renderer", None, None);
         assert_eq!(filter.matching_indices.len(), 1);
         assert_eq!(flags[filter.matching_indices[0]].name, "FFlagDebugGraphicsPreferVulkan");
+
+        assert_eq!(
+            FlagCatalog::classify_allowlist_status("DFIntTaskSchedulerTargetFps"),
+            AllowlistStatus::EngineXmlBacked
+        );
+        assert_eq!(
+            FlagCatalog::classify_allowlist_status("FFlagDisablePostFx"),
+            AllowlistStatus::HonoredLocal
+        );
+        assert_eq!(
+            FlagCatalog::classify_allowlist_status("DFIntConnectionMTUSize"),
+            AllowlistStatus::MayBeDroppedByAllowlist
+        );
     }
 }
 
