@@ -1,0 +1,1324 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use eframe::egui;
+
+pub const OVERLAY_WINDOW_TITLE: &str = "OxideStrap Notification HUD";
+pub const OVERLAY_WINDOW_CLASS: &str = "OxideStrapEguiHudOverlayWnd";
+pub const OVERLAY_WIDTH: f32 = 432.0;
+pub const OVERLAY_HEIGHT: f32 = 128.0;
+const OVERLAY_MARGIN_RIGHT: f32 = 18.0;
+const OVERLAY_MARGIN_TOP: f32 = 18.0;
+
+const FADE_IN_SECS: f32 = 0.14;
+const HOLD_SECS: f32 = 4.35;
+const FADE_OUT_SECS: f32 = 0.36;
+const MAX_WINDOW_ALPHA: u8 = 255;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayBannerKind {
+    ServerConnected,
+    UpdateAvailable,
+    Generic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedOverlayBanner {
+    pub kind: OverlayBannerKind,
+    pub badge_text: &'static str,
+    pub headline: String,
+    pub detail: String,
+    pub ping_ms: Option<u32>,
+}
+
+impl ParsedOverlayBanner {
+    pub fn parse(title: &str, message: &str) -> Self {
+        let normalized_msg = if !message.contains('\n') && message.contains(" | Server IP:") {
+            message.replacen(" | Server IP:", "\nServer IP:", 1)
+        } else {
+            message.to_string()
+        };
+        let mut lines = normalized_msg
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        let line1 = lines.next().unwrap_or("").to_string();
+        let line2 = lines.next().unwrap_or("").to_string();
+
+        let title_trimmed = title.trim();
+        let title_lower = title_trimmed.to_ascii_lowercase();
+        let is_server = title_lower.contains("connected to server")
+            || line2.starts_with("Server IP:")
+            || line1.starts_with("Server IP:");
+
+        if is_server {
+            let (raw_loc, raw_ip_line) = if line1.starts_with("Server IP:") && line2.is_empty() {
+                ("Connected to Roblox Game Server".to_string(), line1)
+            } else {
+                let loc = if line1.is_empty() {
+                    "Connected to Roblox Game Server".to_string()
+                } else {
+                    line1
+                };
+                (loc, line2)
+            };
+
+            let (ip_display, ping_ms) = Self::extract_ip_and_ping(&raw_ip_line);
+            return Self {
+                kind: OverlayBannerKind::ServerConnected,
+                badge_text: "SERVER CONNECTED",
+                headline: raw_loc,
+                detail: ip_display,
+                ping_ms,
+            };
+        }
+
+        let clean_title = title_trimmed
+            .strip_prefix("OxideStrap - ")
+            .or_else(|| title_trimmed.strip_prefix("OxideStrap: "))
+            .unwrap_or(title_trimmed)
+            .trim();
+
+        let is_update =
+            title_lower.contains("update") || line1.to_ascii_lowercase().contains("update");
+        let (kind, badge_text) = if is_update {
+            (OverlayBannerKind::UpdateAvailable, "UPDATE AVAILABLE")
+        } else {
+            (OverlayBannerKind::Generic, "SYSTEM ALERT")
+        };
+
+        let (headline, detail) = if !line1.is_empty() && !line2.is_empty() {
+            (line1, line2)
+        } else if !line1.is_empty() {
+            let head = if clean_title.is_empty() || clean_title.eq_ignore_ascii_case("OxideStrap") {
+                "OxideStrap Notification".to_string()
+            } else {
+                clean_title.to_string()
+            };
+            (head, line1)
+        } else {
+            let head = if clean_title.is_empty() {
+                "OxideStrap Notification".to_string()
+            } else {
+                clean_title.to_string()
+            };
+            (head, String::new())
+        };
+
+        Self {
+            kind,
+            badge_text,
+            headline,
+            detail,
+            ping_ms: None,
+        }
+    }
+
+    fn extract_ip_and_ping(raw_ip_line: &str) -> (String, Option<u32>) {
+        let trimmed = raw_ip_line.trim();
+        if trimmed.is_empty() {
+            return ("Unavailable".to_string(), None);
+        }
+
+        let without_prefix = trimmed
+            .strip_prefix("Server IP:")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+
+        if let Some(before_ms) = without_prefix.strip_suffix(" ms)") {
+            if let Some(open_idx) = before_ms.rfind('(') {
+                let candidate_num = before_ms[open_idx + 1..].trim();
+                if !candidate_num.is_empty() && candidate_num.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(ms) = candidate_num.parse::<u32>() {
+                        let ip_only = before_ms[..open_idx].trim();
+                        let final_ip = if ip_only.is_empty() {
+                            "Unavailable".to_string()
+                        } else {
+                            ip_only.to_string()
+                        };
+                        return (final_ip, Some(ms));
+                    }
+                }
+            }
+        }
+
+        (without_prefix.to_string(), None)
+    }
+}
+
+fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+pub fn compute_overlay_alpha(elapsed_secs: f32) -> Option<u8> {
+    let total_secs = FADE_IN_SECS + HOLD_SECS + FADE_OUT_SECS;
+    if elapsed_secs >= total_secs {
+        return None;
+    }
+    if elapsed_secs < FADE_IN_SECS {
+        let t = (elapsed_secs / FADE_IN_SECS).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let alpha = (28.0 + (MAX_WINDOW_ALPHA as f32 - 28.0) * eased)
+            .round()
+            .clamp(1.0, MAX_WINDOW_ALPHA as f32) as u8;
+        Some(alpha)
+    } else if elapsed_secs < FADE_IN_SECS + HOLD_SECS {
+        Some(MAX_WINDOW_ALPHA)
+    } else {
+        let fade_elapsed = elapsed_secs - (FADE_IN_SECS + HOLD_SECS);
+        let t = (fade_elapsed / FADE_OUT_SECS).clamp(0.0, 1.0);
+        let remaining = (1.0 - t).powi(2);
+        let alpha = ((MAX_WINDOW_ALPHA as f32) * remaining)
+            .round()
+            .clamp(0.0, MAX_WINDOW_ALPHA as f32) as u8;
+        Some(alpha)
+    }
+}
+
+struct SoftTexture {
+    width: usize,
+    height: usize,
+    pixels: Vec<[f32; 4]>,
+    linear: bool,
+}
+
+impl SoftTexture {
+    #[inline]
+    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 {
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+
+        if !self.linear || (self.width == 1 && self.height == 1) {
+            let x = ((u * self.width as f32).floor() as usize).min(self.width - 1);
+            let y = ((v * self.height as f32).floor() as usize).min(self.height - 1);
+            return self.pixels[y * self.width + x];
+        }
+
+        let fx = u * (self.width as f32) - 0.5;
+        let fy = v * (self.height as f32) - 0.5;
+        let x0_i = fx.floor() as isize;
+        let y0_i = fy.floor() as isize;
+        let tx = fx - (x0_i as f32);
+        let ty = fy - (y0_i as f32);
+
+        let max_x = self.width as isize - 1;
+        let max_y = self.height as isize - 1;
+        let x0 = x0_i.clamp(0, max_x) as usize;
+        let x1 = (x0_i + 1).clamp(0, max_x) as usize;
+        let y0 = y0_i.clamp(0, max_y) as usize;
+        let y1 = (y0_i + 1).clamp(0, max_y) as usize;
+
+        if tx == 0.0 && ty == 0.0 {
+            return self.pixels[y0 * self.width + x0];
+        }
+
+        let c00 = self.pixels[y0 * self.width + x0];
+        let c10 = self.pixels[y0 * self.width + x1];
+        let c01 = self.pixels[y1 * self.width + x0];
+        let c11 = self.pixels[y1 * self.width + x1];
+
+        let inv_tx = 1.0 - tx;
+        let inv_ty = 1.0 - ty;
+        let w00 = inv_tx * inv_ty;
+        let w10 = tx * inv_ty;
+        let w01 = inv_tx * ty;
+        let w11 = tx * ty;
+
+        [
+            c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+            c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+            c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+            c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+        ]
+    }
+}
+
+#[inline]
+fn color32_to_norm(c: egui::Color32) -> [f32; 4] {
+    const INV_255: f32 = 1.0 / 255.0;
+    [
+        c.r() as f32 * INV_255,
+        c.g() as f32 * INV_255,
+        c.b() as f32 * INV_255,
+        c.a() as f32 * INV_255,
+    ]
+}
+
+#[inline]
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+/// Exact premultiplied sRGBA software rasterizer matching `egui_glow` (`fragment.glsl` + `GL_ONE, GL_ONE_MINUS_SRC_ALPHA`),
+/// outputting top-down 32-bpp premultiplied BGRA directly for Win32 `UpdateLayeredWindow`.
+pub struct EguiSoftwareRenderer {
+    textures: HashMap<egui::TextureId, SoftTexture>,
+    accum_fb: Vec<[f32; 4]>,
+}
+
+impl Default for EguiSoftwareRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EguiSoftwareRenderer {
+    pub fn new() -> Self {
+        Self {
+            textures: HashMap::new(),
+            accum_fb: Vec::new(),
+        }
+    }
+
+    fn apply_textures_set(&mut self, set: &[(egui::TextureId, egui::epaint::ImageDelta)]) {
+        for (tex_id, delta) in set {
+            let [dw, dh] = delta.image.size();
+            let linear = matches!(delta.options.magnification, egui::TextureFilter::Linear)
+                || matches!(delta.options.minification, egui::TextureFilter::Linear);
+
+            let patch_pixels: Vec<[f32; 4]> = match &delta.image {
+                egui::ImageData::Color(color_img) => {
+                    color_img.pixels.iter().copied().map(color32_to_norm).collect()
+                }
+                egui::ImageData::Font(font_img) => {
+                    font_img.srgba_pixels(None).map(color32_to_norm).collect()
+                }
+            };
+
+            if let Some([ox, oy]) = delta.pos {
+                if let Some(existing) = self.textures.get_mut(tex_id) {
+                    existing.linear = linear;
+                    for row in 0..dh {
+                        let dst_y = oy + row;
+                        if dst_y >= existing.height {
+                            break;
+                        }
+                        for col in 0..dw {
+                            let dst_x = ox + col;
+                            if dst_x >= existing.width {
+                                break;
+                            }
+                            existing.pixels[dst_y * existing.width + dst_x] =
+                                patch_pixels[row * dw + col];
+                        }
+                    }
+                }
+            } else {
+                self.textures.insert(
+                    *tex_id,
+                    SoftTexture {
+                        width: dw,
+                        height: dh,
+                        pixels: patch_pixels,
+                        linear,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn render_output_to_bgra(
+        &mut self,
+        ctx: &egui::Context,
+        full_output: egui::FullOutput,
+        phys_w: usize,
+        phys_h: usize,
+        bgra_out: &mut Vec<u8>,
+    ) {
+        self.apply_textures_set(&full_output.textures_delta.set);
+        let ppp = full_output.pixels_per_point;
+        let clipped_primitives = ctx.tessellate(full_output.shapes, ppp);
+
+        let pixel_count = phys_w * phys_h;
+        if self.accum_fb.len() != pixel_count {
+            self.accum_fb.resize(pixel_count, [0.0; 4]);
+        } else {
+            self.accum_fb.fill([0.0; 4]);
+        }
+
+        for egui::ClippedPrimitive {
+            clip_rect,
+            primitive,
+        } in clipped_primitives
+        {
+            let egui::epaint::Primitive::Mesh(mesh) = primitive else {
+                continue;
+            };
+            if mesh.indices.len() < 3 || mesh.vertices.is_empty() {
+                continue;
+            }
+
+            let clip_min_x = ((clip_rect.min.x * ppp).floor() as isize).clamp(0, phys_w as isize);
+            let clip_min_y = ((clip_rect.min.y * ppp).floor() as isize).clamp(0, phys_h as isize);
+            let clip_max_x = ((clip_rect.max.x * ppp).ceil() as isize).clamp(0, phys_w as isize);
+            let clip_max_y = ((clip_rect.max.y * ppp).ceil() as isize).clamp(0, phys_h as isize);
+            if clip_min_x >= clip_max_x || clip_min_y >= clip_max_y {
+                continue;
+            }
+
+            let tex = self.textures.get(&mesh.texture_id);
+
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = &mesh.vertices[tri[0] as usize];
+                let v1 = &mesh.vertices[tri[1] as usize];
+                let v2 = &mesh.vertices[tri[2] as usize];
+
+                let p0x = v0.pos.x * ppp;
+                let p0y = v0.pos.y * ppp;
+                let p1x = v1.pos.x * ppp;
+                let p1y = v1.pos.y * ppp;
+                let p2x = v2.pos.x * ppp;
+                let p2y = v2.pos.y * ppp;
+
+                let area = edge_fn(p0x, p0y, p1x, p1y, p2x, p2y);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
+
+                let min_x = ((p0x.min(p1x).min(p2x) - 0.5).floor() as isize)
+                    .max(clip_min_x)
+                    .min(clip_max_x);
+                let max_x = ((p0x.max(p1x).max(p2x) + 0.5).ceil() as isize)
+                    .max(clip_min_x)
+                    .min(clip_max_x);
+                let min_y = ((p0y.min(p1y).min(p2y) - 0.5).floor() as isize)
+                    .max(clip_min_y)
+                    .min(clip_max_y);
+                let max_y = ((p0y.max(p1y).max(p2y) + 0.5).ceil() as isize)
+                    .max(clip_min_y)
+                    .min(clip_max_y);
+
+                if min_x >= max_x || min_y >= max_y {
+                    continue;
+                }
+
+                let c0 = color32_to_norm(v0.color);
+                let c1 = color32_to_norm(v1.color);
+                let c2 = color32_to_norm(v2.color);
+                let uniform_color = v0.color == v1.color && v1.color == v2.color;
+                let uniform_uv = v0.uv == v1.uv && v1.uv == v2.uv;
+                let const_tex = if uniform_uv {
+                    Some(match tex {
+                        Some(t) => t.sample(v0.uv.x, v0.uv.y),
+                        None => [1.0, 1.0, 1.0, 1.0],
+                    })
+                } else {
+                    None
+                };
+
+                for py_i in min_y..max_y {
+                    let py = py_i as f32 + 0.5;
+                    let row_offset = (py_i as usize) * phys_w;
+                    for px_i in min_x..max_x {
+                        let px = px_i as f32 + 0.5;
+                        let w0 = edge_fn(p1x, p1y, p2x, p2y, px, py) * inv_area;
+                        let w1 = edge_fn(p2x, p2y, p0x, p0y, px, py) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+
+                        if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                            continue;
+                        }
+
+                        let vert_rgba = if uniform_color {
+                            c0
+                        } else {
+                            [
+                                (c0[0] * w0 + c1[0] * w1 + c2[0] * w2).clamp(0.0, 1.0),
+                                (c0[1] * w0 + c1[1] * w1 + c2[1] * w2).clamp(0.0, 1.0),
+                                (c0[2] * w0 + c1[2] * w1 + c2[2] * w2).clamp(0.0, 1.0),
+                                (c0[3] * w0 + c1[3] * w1 + c2[3] * w2).clamp(0.0, 1.0),
+                            ]
+                        };
+
+                        let tex_rgba = match const_tex {
+                            Some(ct) => ct,
+                            None => {
+                                let u = v0.uv.x * w0 + v1.uv.x * w1 + v2.uv.x * w2;
+                                let v = v0.uv.y * w0 + v1.uv.y * w1 + v2.uv.y * w2;
+                                match tex {
+                                    Some(t) => t.sample(u, v),
+                                    None => [1.0, 1.0, 1.0, 1.0],
+                                }
+                            }
+                        };
+
+                        let src_a = (vert_rgba[3] * tex_rgba[3]).clamp(0.0, 1.0);
+                        if src_a <= (0.5 / 255.0) {
+                            continue;
+                        }
+                        let src_r = vert_rgba[0] * tex_rgba[0];
+                        let src_g = vert_rgba[1] * tex_rgba[1];
+                        let src_b = vert_rgba[2] * tex_rgba[2];
+
+                        let dst = &mut self.accum_fb[row_offset + (px_i as usize)];
+                        let inv_src_a = 1.0 - src_a;
+                        dst[0] = src_r + dst[0] * inv_src_a;
+                        dst[1] = src_g + dst[1] * inv_src_a;
+                        dst[2] = src_b + dst[2] * inv_src_a;
+                        dst[3] = src_a + dst[3] * inv_src_a;
+                    }
+                }
+            }
+        }
+
+        for id in &full_output.textures_delta.free {
+            self.textures.remove(id);
+        }
+
+        let byte_len = pixel_count * 4;
+        bgra_out.resize(byte_len, 0);
+        for (idx, px) in self.accum_fb.iter().enumerate() {
+            let a = (px[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+            let r = ((px[0] * 255.0).round().clamp(0.0, 255.0) as u8).min(a);
+            let g = ((px[1] * 255.0).round().clamp(0.0, 255.0) as u8).min(a);
+            let b = ((px[2] * 255.0).round().clamp(0.0, 255.0) as u8).min(a);
+            let base = idx * 4;
+            bgra_out[base] = b;
+            bgra_out[base + 1] = g;
+            bgra_out[base + 2] = r;
+            bgra_out[base + 3] = a;
+        }
+    }
+}
+
+fn build_sharp_icon_image(pixels_per_point: f32) -> egui::ColorImage {
+    let target_px = ((19.0 * pixels_per_point).round() as u32).clamp(16, 128);
+    if let Some(src) = image::RgbaImage::from_raw(
+        crate::assets::icon_data::ICON_WIDTH,
+        crate::assets::icon_data::ICON_HEIGHT,
+        crate::assets::icon_data::ICON_RGBA.to_vec(),
+    ) {
+        let resized = image::imageops::resize(
+            &src,
+            target_px,
+            target_px,
+            image::imageops::FilterType::Lanczos3,
+        );
+        return egui::ColorImage::from_rgba_unmultiplied(
+            [target_px as usize, target_px as usize],
+            resized.as_raw(),
+        );
+    }
+    crate::assets::icon_data::get_color_image()
+}
+
+pub struct ServerOverlayApp {
+    banner: ParsedOverlayBanner,
+    icon_tex: Option<egui::TextureHandle>,
+    cached_icon_ppp: f32,
+}
+
+impl ServerOverlayApp {
+    pub fn new(banner: ParsedOverlayBanner) -> Self {
+        Self {
+            banner,
+            icon_tex: None,
+            cached_icon_ppp: 0.0,
+        }
+    }
+
+    pub fn run(title: String, message: String) -> Result<(), String> {
+        let banner = ParsedOverlayBanner::parse(&title, &message);
+        #[cfg(windows)]
+        {
+            run_win32_layered_egui_overlay(banner)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = banner;
+            Ok(())
+        }
+    }
+
+    fn render_menu_blue_pill(ui: &mut egui::Ui, label: &str) {
+        let badge_frame = egui::Frame::none()
+            .fill(egui::Color32::from_rgba_premultiplied(30, 36, 52, 225))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 64, 96)))
+            .rounding(4.0)
+            .inner_margin(egui::Margin::symmetric(6.0, 2.0));
+        badge_frame.show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .size(10.5)
+                    .color(egui::Color32::from_rgb(120, 185, 255))
+                    .strong(),
+            );
+        });
+    }
+
+    fn render_status_pill(ui: &mut egui::Ui, banner: &ParsedOverlayBanner) {
+        let (dot_color, status_label) = match banner.ping_ms {
+            Some(ms) => {
+                let color = if ms < 60 {
+                    egui::Color32::from_rgb(80, 220, 120)
+                } else if ms < 120 {
+                    egui::Color32::from_rgb(255, 215, 0)
+                } else {
+                    egui::Color32::from_rgb(255, 100, 100)
+                };
+                (color, format!("{} ms", ms))
+            }
+            None => match banner.kind {
+                OverlayBannerKind::ServerConnected => (
+                    egui::Color32::from_rgb(80, 220, 120),
+                    "In Game".to_string(),
+                ),
+                OverlayBannerKind::UpdateAvailable => (
+                    egui::Color32::from_rgb(255, 200, 80),
+                    "Update".to_string(),
+                ),
+                OverlayBannerKind::Generic => (
+                    egui::Color32::from_rgb(0, 210, 255),
+                    "Active".to_string(),
+                ),
+            },
+        };
+
+        let pill_frame = egui::Frame::none()
+            .fill(egui::Color32::from_rgba_premultiplied(24, 28, 40, 238))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 48, 68)))
+            .rounding(4.0)
+            .inner_margin(egui::Margin::symmetric(7.0, 2.0));
+
+        pill_frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(
+                    egui::RichText::new(status_label)
+                        .size(11.0)
+                        .color(dot_color)
+                        .strong(),
+                );
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+            });
+        });
+    }
+
+    pub fn render_contents(&mut self, ctx: &egui::Context, remaining_ratio: f32) {
+        let ppp = ctx.pixels_per_point();
+        if self.icon_tex.is_none() || (self.cached_icon_ppp - ppp).abs() > 0.05 {
+            self.cached_icon_ppp = ppp;
+            self.icon_tex = Some(ctx.load_texture(
+                "overlay_hud_app_icon",
+                build_sharp_icon_image(ppp),
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        let icon_id = self.icon_tex.as_ref().unwrap().id();
+
+        // Outer glass panel matching MainWindow & SplashApp 1:1 with 1pt outer margin so
+        // anti-aliased rounded border strokes never clip against the window bounds.
+        let central_frame = egui::Frame::none()
+            .fill(egui::Color32::from_rgba_premultiplied(16, 18, 26, 244))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 48, 68)))
+            .rounding(egui::Rounding::same(10.0))
+            .outer_margin(egui::Margin::same(1.0))
+            .inner_margin(egui::Margin {
+                left: 12.0,
+                right: 12.0,
+                top: 9.0,
+                bottom: 8.0,
+            });
+
+        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(1.0);
+                ui.image((icon_id, egui::vec2(19.0, 19.0)));
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new("OXIDESTRAP")
+                        .font(crate::ui::style::StyleManager::title_font(14.5))
+                        .color(egui::Color32::from_rgb(240, 245, 255)),
+                );
+                Self::render_menu_blue_pill(ui, self.banner.badge_text);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    Self::render_status_pill(ui, &self.banner);
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(5.0);
+
+            let card_frame = egui::Frame::none()
+                .fill(egui::Color32::from_rgba_premultiplied(24, 28, 40, 228))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 48, 68)))
+                .rounding(egui::Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 7.0));
+
+            card_frame.show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                match self.banner.kind {
+                    OverlayBannerKind::ServerConnected => {
+                        let headline_trimmed = truncate_single_line(&self.banner.headline, 44);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_rect.center(),
+                                3.5,
+                                egui::Color32::from_rgb(80, 220, 120),
+                            );
+                            ui.label(
+                                egui::RichText::new("In Game")
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(80, 220, 120))
+                                    .strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new("|")
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(90, 100, 124)),
+                            );
+                            ui.label(
+                                egui::RichText::new(headline_trimmed)
+                                    .size(12.5)
+                                    .color(egui::Color32::from_rgb(0, 210, 255))
+                                    .strong(),
+                            );
+                        });
+
+                        ui.add_space(3.0);
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                egui::RichText::new("Server IP:")
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(155, 165, 188)),
+                            );
+                            let is_hidden = self.banner.detail.contains("Hidden");
+                            let ip_color = if is_hidden {
+                                egui::Color32::from_rgb(150, 165, 192)
+                            } else {
+                                egui::Color32::from_rgb(220, 228, 242)
+                            };
+                            ui.label(
+                                egui::RichText::new(truncate_single_line(&self.banner.detail, 36))
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(ip_color),
+                            );
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Click-Through HUD")
+                                            .size(10.0)
+                                            .color(egui::Color32::from_rgb(108, 118, 142)),
+                                    );
+                                },
+                            );
+                        });
+                    }
+                    OverlayBannerKind::UpdateAvailable | OverlayBannerKind::Generic => {
+                        let accent = if self.banner.kind == OverlayBannerKind::UpdateAvailable {
+                            egui::Color32::from_rgb(255, 200, 80)
+                        } else {
+                            egui::Color32::from_rgb(0, 210, 255)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, accent);
+                            ui.label(
+                                egui::RichText::new(truncate_single_line(&self.banner.headline, 48))
+                                    .size(12.5)
+                                    .color(accent)
+                                    .strong(),
+                            );
+                        });
+
+                        if !self.banner.detail.is_empty() {
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(truncate_single_line(&self.banner.detail, 58))
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(200, 208, 224)),
+                            );
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            let bar_width = ui.available_width().max(1.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(egui::vec2(bar_width, 2.5), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(bar_rect, 1.5, egui::Color32::from_rgb(26, 30, 44));
+            let fill_w = (bar_rect.width() * remaining_ratio.clamp(0.0, 1.0)).max(0.0);
+            if fill_w > 0.5 {
+                let fill_rect =
+                    egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
+                painter.rect_filled(fill_rect, 1.5, egui::Color32::from_rgb(0, 210, 255));
+            }
+        });
+    }
+}
+
+/// Renders the HUD banner into a straight RGBA `image::RgbaImage` at the given `pixels_per_point`
+/// for deterministic visual verification and unit testing.
+#[allow(dead_code)]
+pub fn render_banner_to_rgba_image(
+    title: &str,
+    message: &str,
+    pixels_per_point: f32,
+    remaining_ratio: f32,
+) -> image::RgbaImage {
+    let ppp = pixels_per_point.clamp(1.0, 4.0);
+    let phys_w = (OVERLAY_WIDTH * ppp).round() as usize;
+    let phys_h = (OVERLAY_HEIGHT * ppp).round() as usize;
+
+    let ctx = egui::Context::default();
+    crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+    crate::ui::style::StyleManager::apply_theme(&ctx);
+
+    let mut app = ServerOverlayApp::new(ParsedOverlayBanner::parse(title, message));
+    let mut soft = EguiSoftwareRenderer::new();
+    let mut bgra = Vec::with_capacity(phys_w * phys_h * 4);
+
+    // Pass 0 warm-up ensures right-to-left layout and font atlas settle completely
+    for pass in 0..2 {
+        let mut raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
+            )),
+            ..Default::default()
+        };
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+
+        let out = ctx.run(raw_input, |ctx| {
+            app.render_contents(ctx, remaining_ratio);
+        });
+        if pass == 0 {
+            soft.apply_textures_set(&out.textures_delta.set);
+            for id in &out.textures_delta.free {
+                soft.textures.remove(id);
+            }
+        } else {
+            soft.render_output_to_bgra(&ctx, out, phys_w, phys_h, &mut bgra);
+        }
+    }
+
+    let mut rgba = vec![0u8; phys_w * phys_h * 4];
+    for i in 0..(phys_w * phys_h) {
+        let base = i * 4;
+        let b = bgra[base];
+        let g = bgra[base + 1];
+        let r = bgra[base + 2];
+        let a = bgra[base + 3];
+        if a > 0 {
+            let inv_a = 255.0 / (a as f32);
+            rgba[base] = ((r as f32 * inv_a).round().clamp(0.0, 255.0)) as u8;
+            rgba[base + 1] = ((g as f32 * inv_a).round().clamp(0.0, 255.0)) as u8;
+            rgba[base + 2] = ((b as f32 * inv_a).round().clamp(0.0, 255.0)) as u8;
+            rgba[base + 3] = a;
+        }
+    }
+
+    image::RgbaImage::from_raw(phys_w as u32, phys_h as u32, rgba)
+        .unwrap_or_else(|| image::RgbaImage::new(phys_w as u32, phys_h as u32))
+}
+
+#[cfg(windows)]
+fn detect_primary_monitor_dpi() -> u32 {
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        let user32_name: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(user32_name.as_ptr());
+        if !hmod.is_null() {
+            if let Some(proc_addr) = GetProcAddress(hmod, b"GetDpiForSystem\0".as_ptr()) {
+                let get_dpi_for_system: unsafe extern "system" fn() -> u32 =
+                    std::mem::transmute(proc_addr);
+                let dpi = get_dpi_for_system();
+                if (96..=480).contains(&dpi) {
+                    return dpi;
+                }
+            }
+        }
+
+        let hdc = GetDC(std::ptr::null_mut());
+        if !hdc.is_null() {
+            let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32);
+            ReleaseDC(std::ptr::null_mut(), hdc);
+            if (96..=480).contains(&dpi) {
+                return dpi as u32;
+            }
+        }
+        96
+    }
+}
+
+#[cfg(windows)]
+fn close_existing_overlay_windows() {
+    if crate::launcher::gpu_driver::is_test_harness_active() {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, PostMessageW, ShowWindow,
+            SW_HIDE, WM_CLOSE,
+        };
+
+        unsafe extern "system" fn close_prev_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let self_pid = lparam as u32;
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 && pid != self_pid {
+                let mut buf = [0u16; 64];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    if title == OVERLAY_WINDOW_TITLE {
+                        ShowWindow(hwnd, SW_HIDE);
+                        let _ = PostMessageW(hwnd, WM_CLOSE, 0 as WPARAM, 0 as LPARAM);
+                    }
+                }
+            }
+            1
+        }
+
+        let self_pid = GetCurrentProcessId();
+        EnumWindows(Some(close_prev_proc), self_pid as LPARAM);
+    }
+}
+
+#[cfg(windows)]
+fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), String> {
+    if crate::launcher::gpu_driver::is_test_harness_active() {
+        return Ok(());
+    }
+
+    close_existing_overlay_windows();
+
+    unsafe {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
+            AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+        };
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
+            PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
+            UpdateLayeredWindow, HTTRANSPARENT, HWND_TOPMOST, MSG, PM_REMOVE, SM_CXSCREEN,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA,
+            WM_CLOSE, WM_DESTROY, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            MA_NOACTIVATEANDEAT,
+        };
+
+        static CLOSE_SIGNALED: AtomicBool = AtomicBool::new(false);
+        CLOSE_SIGNALED.store(false, Ordering::SeqCst);
+
+        unsafe extern "system" fn overlay_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+                WM_MOUSEACTIVATE => MA_NOACTIVATEANDEAT as LRESULT,
+                WM_CLOSE | WM_DESTROY => {
+                    CLOSE_SIGNALED.store(true, Ordering::SeqCst);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+
+        let dpi = detect_primary_monitor_dpi();
+        let ppp = (dpi as f32 / 96.0).clamp(1.0, 4.0);
+        let phys_w = (OVERLAY_WIDTH * ppp).round() as i32;
+        let phys_h = (OVERLAY_HEIGHT * ppp).round() as i32;
+
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let margin_right_px = (OVERLAY_MARGIN_RIGHT * ppp).round() as i32;
+        let margin_top_px = (OVERLAY_MARGIN_TOP * ppp).round() as i32;
+        let pos_x = (screen_w - phys_w - margin_right_px).max(12);
+        let pos_y = margin_top_px;
+
+        let class_w: Vec<u16> = format!("{}\0", OVERLAY_WINDOW_CLASS)
+            .encode_utf16()
+            .collect();
+        let title_w: Vec<u16> = format!("{}\0", OVERLAY_WINDOW_TITLE)
+            .encode_utf16()
+            .collect();
+        let hinstance = GetModuleHandleW(std::ptr::null());
+
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(overlay_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_w.as_ptr(),
+        };
+        let _ = RegisterClassW(&wc);
+
+        let ex_style = WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE;
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_POPUP,
+            pos_x,
+            pos_y,
+            phys_w,
+            phys_h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err("Failed to create layered HUD window".to_string());
+        }
+
+        let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
+        if mem_dc.is_null() {
+            DestroyWindow(hwnd);
+            return Err("Failed to create memory DC".to_string());
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: phys_w,
+                biHeight: -phys_h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: (phys_w * phys_h * 4) as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+
+        let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut dib_bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if hbmp.is_null() || dib_bits.is_null() {
+            DeleteDC(mem_dc);
+            DestroyWindow(hwnd);
+            return Err("Failed to allocate 32-bpp DIB section".to_string());
+        }
+        let old_bmp = SelectObject(mem_dc, hbmp as _);
+
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+        crate::ui::style::StyleManager::apply_theme(&ctx);
+
+        let mut app = ServerOverlayApp::new(banner);
+        let mut soft = EguiSoftwareRenderer::new();
+        let mut bgra_buf = Vec::with_capacity((phys_w as usize) * (phys_h as usize) * 4);
+
+        // Warm-up pass 0 so font atlas and right-to-left pill alignment settle before first paint
+        {
+            let mut warm_in = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
+                )),
+                ..Default::default()
+            };
+            warm_in
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ppp);
+            let out = ctx.run(warm_in, |ctx| {
+                app.render_contents(ctx, 1.0);
+            });
+            soft.apply_textures_set(&out.textures_delta.set);
+            for id in &out.textures_delta.free {
+                soft.textures.remove(id);
+            }
+        }
+
+        let dst_pt = POINT { x: pos_x, y: pos_y };
+        let src_pt = POINT { x: 0, y: 0 };
+        let win_size = SIZE {
+            cx: phys_w,
+            cy: phys_h,
+        };
+        let byte_count = (phys_w as usize) * (phys_h as usize) * 4;
+
+        let mut render_and_present = |remaining_ratio: f32, alpha: u8, rerasterize: bool| {
+            if rerasterize {
+                let mut raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
+                    )),
+                    ..Default::default()
+                };
+                raw_input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(ppp);
+
+                let out = ctx.run(raw_input, |ctx| {
+                    app.render_contents(ctx, remaining_ratio);
+                });
+                soft.render_output_to_bgra(
+                    &ctx,
+                    out,
+                    phys_w as usize,
+                    phys_h as usize,
+                    &mut bgra_buf,
+                );
+                std::ptr::copy_nonoverlapping(
+                    bgra_buf.as_ptr(),
+                    dib_bits as *mut u8,
+                    byte_count,
+                );
+            }
+
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                std::ptr::null_mut(),
+                &dst_pt,
+                &win_size,
+                mem_dc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+        };
+
+        render_and_present(1.0, 28, true);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            pos_x,
+            pos_y,
+            phys_w,
+            phys_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+
+        let start = Instant::now();
+        let mut last_topmost_refresh = Instant::now();
+        let mut last_ratio_bucket: i32 = 1000;
+        let total_visible = FADE_IN_SECS + HOLD_SECS;
+        let mut msg: MSG = std::mem::zeroed();
+
+        loop {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_CLOSE {
+                    CLOSE_SIGNALED.store(true, Ordering::SeqCst);
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if CLOSE_SIGNALED.load(Ordering::SeqCst) {
+                break;
+            }
+
+            let elapsed = start.elapsed().as_secs_f32();
+            let Some(alpha) = compute_overlay_alpha(elapsed) else {
+                break;
+            };
+
+            let remaining_ratio = if elapsed <= total_visible {
+                1.0 - (elapsed / total_visible).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            // Only re-rasterize when the bottom progress bar moves by >= ~0.4px
+            let ratio_bucket = (remaining_ratio * 420.0).round() as i32;
+            let need_rerasterize = ratio_bucket != last_ratio_bucket;
+            if need_rerasterize {
+                last_ratio_bucket = ratio_bucket;
+            }
+
+            render_and_present(remaining_ratio, alpha, need_rerasterize);
+
+            if last_topmost_refresh.elapsed() >= Duration::from_millis(400) {
+                last_topmost_refresh = Instant::now();
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+
+            let sleep_ms = if elapsed < FADE_IN_SECS || elapsed >= total_visible {
+                16
+            } else {
+                28
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        }
+
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(hbmp as _);
+        DeleteDC(mem_dc);
+        DestroyWindow(hwnd);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_server_connected_with_ping() {
+        let parsed = ParsedOverlayBanner::parse(
+            "OxideStrap - Connected to Server",
+            "United States, Los Angeles, California\nServer IP: 128.116.63.1 (22 ms)",
+        );
+        assert_eq!(parsed.kind, OverlayBannerKind::ServerConnected);
+        assert_eq!(parsed.badge_text, "SERVER CONNECTED");
+        assert_eq!(parsed.headline, "United States, Los Angeles, California");
+        assert_eq!(parsed.detail, "128.116.63.1");
+        assert_eq!(parsed.ping_ms, Some(22));
+    }
+
+    #[test]
+    fn test_parse_server_connected_privacy_mode_and_no_ping() {
+        let with_ping = ParsedOverlayBanner::parse(
+            "OxideStrap - Connected to Server",
+            "Ashburn, Virginia, United States\nServer IP: [Hidden by Privacy Mode] (48 ms)",
+        );
+        assert_eq!(with_ping.kind, OverlayBannerKind::ServerConnected);
+        assert_eq!(with_ping.detail, "[Hidden by Privacy Mode]");
+        assert_eq!(with_ping.ping_ms, Some(48));
+
+        let no_ping = ParsedOverlayBanner::parse(
+            "OxideStrap - Connected to Server",
+            "Tokyo, Japan\nServer IP: [Hidden by Privacy Mode]",
+        );
+        assert_eq!(no_ping.kind, OverlayBannerKind::ServerConnected);
+        assert_eq!(no_ping.detail, "[Hidden by Privacy Mode]");
+        assert_eq!(no_ping.ping_ms, None);
+    }
+
+    #[test]
+    fn test_parse_update_and_generic_notifications() {
+        let upd = ParsedOverlayBanner::parse(
+            "OxideStrap - Roblox Update Available",
+            "New client build version-abc123def456 is live.",
+        );
+        assert_eq!(upd.kind, OverlayBannerKind::UpdateAvailable);
+        assert_eq!(upd.badge_text, "UPDATE AVAILABLE");
+        assert_eq!(upd.headline, "Roblox Update Available");
+        assert_eq!(upd.detail, "New client build version-abc123def456 is live.");
+        assert_eq!(upd.ping_ms, None);
+    }
+
+    #[test]
+    fn test_overlay_alpha_envelope_lifecycle() {
+        assert!(compute_overlay_alpha(0.0).unwrap() >= 28);
+        assert_eq!(compute_overlay_alpha(1.0), Some(MAX_WINDOW_ALPHA));
+        let fading = compute_overlay_alpha(FADE_IN_SECS + HOLD_SECS + 0.18).unwrap();
+        assert!(fading < MAX_WINDOW_ALPHA && fading > 0);
+        assert_eq!(
+            compute_overlay_alpha(FADE_IN_SECS + HOLD_SECS + FADE_OUT_SECS + 0.05),
+            None
+        );
+    }
+
+    #[test]
+    fn test_software_rasterizer_renders_antialiased_rounded_hud_card() {
+        let img = render_banner_to_rgba_image(
+            "OxideStrap - Connected to Server",
+            "United States, Los Angeles, California\nServer IP: 128.116.63.1 (22 ms)",
+            1.25,
+            0.78,
+        );
+        assert_eq!(img.width(), (OVERLAY_WIDTH * 1.25).round() as u32);
+        assert_eq!(img.height(), (OVERLAY_HEIGHT * 1.25).round() as u32);
+
+        // All 4 exterior corners outside the 10pt radius must be 100% transparent (never clipped)
+        assert_eq!(img.get_pixel(0, 0)[3], 0);
+        assert_eq!(img.get_pixel(img.width() - 1, 0)[3], 0);
+        assert_eq!(img.get_pixel(0, img.height() - 1)[3], 0);
+        assert_eq!(img.get_pixel(img.width() - 1, img.height() - 1)[3], 0);
+
+        // Interior pixels must carry the dark-glass OxideStrap background and crisp bright glyphs
+        let mut bright_glyph_pixels = 0usize;
+        let mut cyan_accent_pixels = 0usize;
+        for px in img.pixels() {
+            if px[3] > 200 && px[0] > 210 && px[1] > 215 && px[2] > 225 {
+                bright_glyph_pixels += 1;
+            }
+            if px[3] > 200 && px[0] < 40 && px[1] > 180 && px[2] > 220 {
+                cyan_accent_pixels += 1;
+            }
+        }
+        assert!(
+            bright_glyph_pixels > 150,
+            "Expected crisp white/silver title and IP glyphs, got {}",
+            bright_glyph_pixels
+        );
+        assert!(
+            cyan_accent_pixels > 200,
+            "Expected OxideStrap cyan region text and progress bar pixels, got {}",
+            cyan_accent_pixels
+        );
+    }
+}

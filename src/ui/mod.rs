@@ -2,6 +2,7 @@ pub mod app;
 pub mod highlighter;
 pub mod installer_wizard;
 pub mod multi_cursor;
+pub mod overlay_hud;
 pub mod splash;
 pub mod style;
 pub mod tabs;

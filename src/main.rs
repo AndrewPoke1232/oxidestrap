@@ -39,6 +39,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fast-path headless / informational flags before any process scans or AppConfig locks
     if let Some(arg1) = args.get(1).map(|s| s.as_str()) {
         match arg1 {
+            "--notify-overlay" => {
+                let title = args
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| "OxideStrap - Connected to Server".to_string());
+                let message = args.get(3).cloned().unwrap_or_default();
+                crate::ui::overlay_hud::ServerOverlayApp::run(title, message)?;
+                return Ok(());
+            }
             "--tray" => {
                 crate::tray::TrayCompanion::run()?;
                 return Ok(());
@@ -69,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  --sync-settings           Headlessly synchronize FastFlags, XML FPS cap, and GPU VSync overrides");
                 println!("  --preview-splash-studio   Preview the Roblox Studio Splash HUD without launching Studio");
                 println!("  --preview-splash          Preview the Player Beta Splash HUD without launching Roblox");
+                println!("  --notify-overlay <T> <M>  Display native GPU Top-Right Notification HUD banner");
                 println!("  --tray                    Run persistent OxideStrap System Tray companion icon & menu");
                 println!("  --menu                    Open the Configuration & Modding GUI");
                 println!("  -h, --help       Print help information");

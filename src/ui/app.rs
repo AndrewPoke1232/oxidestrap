@@ -8176,6 +8176,15 @@ impl MainWindow {
 
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
+                    let sample_ip = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
+                        "128.116.63.1",
+                        self.config.hide_server_ip,
+                    );
+                    let preview_message = format!(
+                        "United States, Los Angeles, California\nServer IP: {} (22 ms)",
+                        sample_ip
+                    );
+
                     if ui
                         .button("[Preview] Test Selected Notification(s)")
                         .on_hover_text("Fires a sample server notification using whichever option(s) are checked above")
@@ -8193,7 +8202,7 @@ impl MainWindow {
                         } else {
                             crate::launcher::notification::OsNotifier::send_notification_with_options(
                                 "OxideStrap - Connected to Server",
-                                "United States, Los Angeles, California\nServer IP: 128.116.63.1 (22 ms)",
+                                &preview_message,
                                 self.config.server_notify_windows_toast,
                                 self.config.server_notify_top_right_overlay,
                             );
@@ -8208,7 +8217,7 @@ impl MainWindow {
                     if ui.button("Test Windows Toast Only").clicked() {
                         crate::launcher::notification::OsNotifier::send_notification_with_options(
                             "OxideStrap - Connected to Server",
-                            "United States, Los Angeles, California\nServer IP: 128.116.63.1 (22 ms)",
+                            &preview_message,
                             true,
                             false,
                         );
@@ -8217,7 +8226,7 @@ impl MainWindow {
                     if ui.button("Test Top-Right Overlay Only").clicked() {
                         crate::launcher::notification::OsNotifier::send_notification_with_options(
                             "OxideStrap - Connected to Server",
-                            "United States, Los Angeles, California\nServer IP: 128.116.63.1 (22 ms)",
+                            &preview_message,
                             false,
                             true,
                         );
