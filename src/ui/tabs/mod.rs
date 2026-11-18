@@ -46,6 +46,8 @@ pub(in crate::ui) struct QolUiState {
     pub cached_cleaner_report: Option<CleanerReport>,
     pub cached_studio_info: (Option<RobloxStudioInfo>, Instant),
     pub cached_player_versions: (Vec<InstalledPlayerVersion>, Instant),
+    // Window-wide non-interactive drag tracking
+    pub window_drag_armed: bool,
 }
 
 impl Default for QolUiState {
@@ -76,6 +78,7 @@ impl Default for QolUiState {
             cached_cleaner_report: None,
             cached_studio_info: (None, expired),
             cached_player_versions: (Vec::new(), expired),
+            window_drag_armed: false,
         }
     }
 }

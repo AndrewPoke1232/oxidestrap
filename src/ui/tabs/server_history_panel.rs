@@ -326,6 +326,7 @@ impl MainWindow {
                     .id_salt("server_history_scroll")
                     .max_height(245.0)
                     .auto_shrink([false, false])
+                    .drag_to_scroll(false)
                     .show(ui, |ui| {
                         if visible_entries.is_empty() {
                             ui.weak("No servers match your current search filter.");
@@ -496,14 +497,15 @@ impl MainWindow {
 
                                     ui.add_space(3.0);
 
-                                    // Row 2: Metadata left + Actions right
+                                    let entry_ip_disp =
+                                        ServerTracker::format_server_ip_display(
+                                            &entry.server_ip,
+                                            self.config.hide_server_ip,
+                                        );
+
+                                    // Row 2: Metadata left
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add_space(22.0);
-                                        let entry_ip_disp =
-                                            ServerTracker::format_server_ip_display(
-                                                &entry.server_ip,
-                                                self.config.hide_server_ip,
-                                            );
                                         ui.label(
                                             egui::RichText::new(format!("IP: {}", entry_ip_disp))
                                                 .monospace()
@@ -528,123 +530,114 @@ impl MainWindow {
                                             )
                                             .on_hover_text(format!("Full Server Instance Job ID: {}", jid));
                                         }
+                                    });
 
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let remove_btn = egui::Button::new(
-                                                    egui::RichText::new("[X] Remove")
-                                                        .size(11.0)
-                                                        .color(egui::Color32::from_rgb(255, 115, 115)),
-                                                );
-                                                if ui
-                                                    .add(remove_btn)
-                                                    .on_hover_text("Remove this server from Recent Game Servers")
-                                                    .clicked()
-                                                {
-                                                    remove_single_key = Some(key.clone());
-                                                }
+                                    ui.add_space(3.0);
 
-                                                ui.add_space(4.0);
+                                    // Row 3: Clean Action Buttons (non-overlapping with metadata row above)
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_space(22.0);
 
-                                                if ui
-                                                    .button(egui::RichText::new("Note").size(11.0))
-                                                    .on_hover_text("Add or edit a personal label for this server")
-                                                    .clicked()
-                                                {
-                                                    self.qol.editing_note_key = Some(stable.clone());
-                                                    self.qol.editing_note_buf =
-                                                        note_text.clone().unwrap_or_default();
-                                                }
-
-                                                ui.add_space(4.0);
-
-                                                if !self.config.hide_server_ip
-                                                    && ui
-                                                        .button(egui::RichText::new("Copy IP").size(11.0))
-                                                        .on_hover_text("Copy server IP address to clipboard")
-                                                        .clicked()
-                                                {
-                                                    copy_ip_action = Some(entry.server_ip.clone());
-                                                }
-
-                                                if let Some(pid) = entry.place_id {
-                                                    ui.add_space(4.0);
-                                                    if ui
-                                                        .button(egui::RichText::new("Web Page").size(11.0))
-                                                        .on_hover_text("Open experience page on roblox.com in browser")
-                                                        .clicked()
-                                                    {
-                                                        web_place_action = Some(pid);
-                                                    }
-                                                }
-
-                                                if let Some(pid) =
-                                                    entry.place_id.or(self.state.last_place_id)
-                                                {
-                                                    ui.add_space(4.0);
-                                                    let link = if let Some(ref jid) = entry.job_id {
-                                                        format!(
-                                                            "roblox://experiences/start?placeId={}&gameInstanceId={}",
-                                                            pid, jid
-                                                        )
-                                                    } else {
-                                                        format!(
-                                                            "roblox://experiences/start?placeId={}",
-                                                            pid
-                                                        )
-                                                    };
-                                                    if ui
-                                                        .button(egui::RichText::new("Copy Link").size(11.0))
-                                                        .on_hover_text(
-                                                            "Copy direct roblox:// server join link to clipboard",
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        copy_link_action = Some(link);
-                                                    }
-                                                }
-
-                                                ui.add_space(4.0);
-
-                                                let play_btn = egui::Button::new(
-                                                    egui::RichText::new("[>] Join")
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(egui::Color32::from_rgb(90, 235, 155)),
-                                                );
-                                                let hover_info = match (entry.place_id, &entry.job_id) {
-                                                    (Some(pid), Some(jid)) => format!(
-                                                        "Launch Roblox directly into this server:\nExperience: {}\nPlace ID: {}\nJob ID: {}\nIP: {}",
-                                                        game_title, pid, jid, entry_ip_disp
-                                                    ),
-                                                    (Some(pid), None) => format!(
-                                                        "Launch Roblox into {} (Place ID: {}, Server IP: {})",
-                                                        game_title, pid, entry_ip_disp
-                                                    ),
-                                                    _ => format!(
-                                                        "Launch Roblox (LastPlaceId fallback for Server IP: {})",
-                                                        entry_ip_disp
-                                                    ),
-                                                };
-                                                if ui
-                                                    .add(play_btn)
-                                                    .on_hover_text(hover_info)
-                                                    .clicked()
-                                                {
-                                                    join_action = Some((
-                                                        entry.place_id.or(self.state.last_place_id),
-                                                        entry
-                                                            .job_id
-                                                            .clone()
-                                                            .or_else(|| self.state.last_job_id.clone()),
-                                                        entry.location.clone(),
-                                                        key.clone(),
-                                                        entry.timestamp,
-                                                    ));
-                                                }
-                                            },
+                                        let play_btn = egui::Button::new(
+                                            egui::RichText::new("[>] Join")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(90, 235, 155)),
                                         );
+                                        let hover_info = match (entry.place_id, &entry.job_id) {
+                                            (Some(pid), Some(jid)) => format!(
+                                                "Launch Roblox directly into this server:\nExperience: {}\nPlace ID: {}\nJob ID: {}\nIP: {}",
+                                                game_title, pid, jid, entry_ip_disp
+                                            ),
+                                            (Some(pid), None) => format!(
+                                                "Launch Roblox into {} (Place ID: {}, Server IP: {})",
+                                                game_title, pid, entry_ip_disp
+                                            ),
+                                            _ => format!(
+                                                "Launch Roblox (LastPlaceId fallback for Server IP: {})",
+                                                entry_ip_disp
+                                            ),
+                                        };
+                                        if ui
+                                            .add(play_btn)
+                                            .on_hover_text(hover_info)
+                                            .clicked()
+                                        {
+                                            join_action = Some((
+                                                entry.place_id.or(self.state.last_place_id),
+                                                entry
+                                                    .job_id
+                                                    .clone()
+                                                    .or_else(|| self.state.last_job_id.clone()),
+                                                entry.location.clone(),
+                                                key.clone(),
+                                                entry.timestamp,
+                                            ));
+                                        }
+
+                                        if let Some(pid) =
+                                            entry.place_id.or(self.state.last_place_id)
+                                        {
+                                            let link = if let Some(ref jid) = entry.job_id {
+                                                format!(
+                                                    "roblox://experiences/start?placeId={}&gameInstanceId={}",
+                                                    pid, jid
+                                                )
+                                            } else {
+                                                format!("roblox://experiences/start?placeId={}", pid)
+                                            };
+                                            if ui
+                                                .button(egui::RichText::new("Copy Link").size(11.0))
+                                                .on_hover_text(
+                                                    "Copy direct roblox:// server join link to clipboard",
+                                                )
+                                                .clicked()
+                                            {
+                                                copy_link_action = Some(link);
+                                            }
+                                        }
+
+                                        if let Some(pid) = entry.place_id {
+                                            if ui
+                                                .button(egui::RichText::new("Web Page").size(11.0))
+                                                .on_hover_text("Open experience page on roblox.com in browser")
+                                                .clicked()
+                                            {
+                                                web_place_action = Some(pid);
+                                            }
+                                        }
+
+                                        if !self.config.hide_server_ip
+                                            && ui
+                                                .button(egui::RichText::new("Copy IP").size(11.0))
+                                                .on_hover_text("Copy server IP address to clipboard")
+                                                .clicked()
+                                        {
+                                            copy_ip_action = Some(entry.server_ip.clone());
+                                        }
+
+                                        if ui
+                                            .button(egui::RichText::new("Note").size(11.0))
+                                            .on_hover_text("Add or edit a personal label for this server")
+                                            .clicked()
+                                        {
+                                            self.qol.editing_note_key = Some(stable.clone());
+                                            self.qol.editing_note_buf =
+                                                note_text.clone().unwrap_or_default();
+                                        }
+
+                                        let remove_btn = egui::Button::new(
+                                            egui::RichText::new("[X] Remove")
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(255, 115, 115)),
+                                        );
+                                        if ui
+                                            .add(remove_btn)
+                                            .on_hover_text("Remove this server from Recent Game Servers")
+                                            .clicked()
+                                        {
+                                            remove_single_key = Some(key.clone());
+                                        }
                                     });
                                 });
                         }

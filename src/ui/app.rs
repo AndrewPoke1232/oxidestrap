@@ -2216,6 +2216,7 @@ impl MainWindow {
                         // Candidate List Dock
                         egui::ScrollArea::vertical()
                             .max_height(list_height)
+                            .drag_to_scroll(false)
                             .show(ui, |ui| {
                                 for (i, flag) in matches.iter().enumerate() {
                                     let is_cur_sel = i == selected_idx;
@@ -3220,6 +3221,9 @@ impl MainWindow {
             self.begin_fast_close(ctx);
             return;
         }
+        if let Some(os_max) = ctx.input(|i| i.viewport().maximized) {
+            self.is_maximized = os_max;
+        }
         self.poll_startup_warm_and_shortcuts();
         self.handle_global_shortcuts(ctx);
 
@@ -4076,22 +4080,7 @@ impl MainWindow {
             });
 
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
-            // --- Custom Title Bar (Draggable + Vector Controls; trimmed right so dragging never steals X/Min/Max clicks) ---
-            let titlebar_id = ui.id().with("main_titlebar");
-            let titlebar_rect = ui.available_rect_before_wrap();
-            let titlebar_height = 28.0;
-            let bar_rect = crate::ui::titlebar_drag_rect(titlebar_rect, titlebar_height, 490.0);
-
-            // Drag handling for entire titlebar with OS-native window move
-            let response = ui.interact(bar_rect, titlebar_id, egui::Sense::click_and_drag());
-            if response.drag_started_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Primary) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if response.double_clicked() {
-                self.is_maximized = !self.is_maximized;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
-            }
-
+            // --- Custom Title Bar (Window-wide dragging handled after widget pass via handle_anywhere_window_drag) ---
             ui.horizontal(|ui| {
                 ui.add_space(2.0);
                 let icon_tex = self.icon_tex.get_or_insert_with(|| {
@@ -4230,6 +4219,7 @@ impl MainWindow {
             // Main scrollable content fills remaining CentralPanel space cleanly
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .drag_to_scroll(false)
                 .show(ui, |ui| {
                     let max_w = (ui.available_width() - 8.0).max(160.0);
                     ui.set_max_width(max_w);
@@ -4264,6 +4254,18 @@ impl MainWindow {
         }
 
         self.render_command_palette_and_shortcuts_modals(ctx);
+
+        let modal_blocking = self.qol.command_palette_open
+            || self.qol.shortcuts_modal_open
+            || self.pending_shortcut_prompt.is_some()
+            || self.show_os_warning_modal
+            || self.update_prompt.is_some();
+        crate::ui::handle_anywhere_window_drag(
+            ctx,
+            &mut self.qol.window_drag_armed,
+            &mut self.is_maximized,
+            modal_blocking,
+        );
 
         // Trigger autosave if enabled and modifications occurred
         self.check_autosave();
@@ -6096,6 +6098,7 @@ impl MainWindow {
                     egui::ScrollArea::vertical()
                         .max_height(240.0)
                         .auto_shrink([false; 2])
+                        .drag_to_scroll(false)
                         .show_rows(ui, row_height, total_matches, |ui, row_range| {
                             for row_idx in row_range {
                                 if let Some(&flag_idx) = self.flags_filter_state.matching_indices.get(row_idx) {
@@ -7463,7 +7466,8 @@ impl MainWindow {
                 let scroll = egui::ScrollArea::vertical()
                     .stick_to_bottom(self.dev_console_auto_scroll)
                     .max_height(ui.available_height().max(200.0))
-                    .auto_shrink([false, false]);
+                    .auto_shrink([false, false])
+                    .drag_to_scroll(false);
 
                 let total_rows = self.dev_console_cached_entries.len();
                 let wrap_lines = self.qol.wrap_log_lines;

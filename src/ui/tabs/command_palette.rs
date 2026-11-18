@@ -602,6 +602,7 @@ impl MainWindow {
                     egui::ScrollArea::vertical()
                         .max_height(255.0)
                         .auto_shrink([false, false])
+                        .drag_to_scroll(false)
                         .show(ui, |ui| {
                             if matches.is_empty() {
                                 ui.weak("No matching OxideStrap actions or settings found.");

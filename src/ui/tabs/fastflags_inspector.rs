@@ -70,6 +70,7 @@ impl MainWindow {
                 .id_salt("fastflags_active_inspector_scroll")
                 .max_height(170.0)
                 .auto_shrink([false, false])
+                .drag_to_scroll(false)
                 .show(ui, |ui| {
                     if rows.is_empty() {
                         ui.weak("No matching active FastFlags found.");

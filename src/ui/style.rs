@@ -261,6 +261,12 @@ impl StyleManager {
         visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(80, 150, 240));
 
         ctx.set_visuals(visuals);
+        ctx.style_mut(|style| {
+            // Keep static labels/headings/weak descriptions inert (Sense::hover) so dragging
+            // anywhere across text, headings, cards, or empty space moves the window cleanly,
+            // while TextEdit boxes and explicit Sense::click() copy labels remain interactive.
+            style.interaction.selectable_labels = false;
+        });
     }
 
     pub fn title_font(size: f32) -> FontId {
