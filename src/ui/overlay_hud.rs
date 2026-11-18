@@ -618,19 +618,16 @@ impl ServerOverlayApp {
         }
         let icon_id = self.icon_tex.as_ref().unwrap().id();
 
-        // Outer glass panel matching MainWindow & SplashApp 1:1 with 1pt outer margin so
-        // anti-aliased rounded border strokes never clip against the window bounds.
-        let central_frame = egui::Frame::none()
-            .fill(egui::Color32::from_rgba_premultiplied(16, 18, 26, 244))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 48, 68)))
-            .rounding(egui::Rounding::same(10.0))
-            .outer_margin(egui::Margin::same(1.0))
-            .inner_margin(egui::Margin {
-                left: 12.0,
-                right: 12.0,
-                top: 9.0,
-                bottom: 8.0,
-            });
+        // Paint the exact same unified outer dark-glass background & 4-edge foreground border
+        // used by MainWindow and SplashApp.
+        crate::ui::style::StyleManager::paint_window_outer_frame(ctx, false);
+
+        let central_frame = egui::Frame::none().inner_margin(egui::Margin {
+            left: 13.0,
+            right: 13.0,
+            top: 10.0,
+            bottom: 9.0,
+        });
 
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1298,6 +1295,23 @@ mod tests {
         assert_eq!(img.get_pixel(img.width() - 1, 0)[3], 0);
         assert_eq!(img.get_pixel(0, img.height() - 1)[3], 0);
         assert_eq!(img.get_pixel(img.width() - 1, img.height() - 1)[3], 0);
+
+        // All 4 straight perimeter edges (top, bottom, left, right midpoints) must show the border stroke
+        let mid_x = img.width() / 2;
+        let mid_y = img.height() / 2;
+        for (edge_name, px) in [
+            ("top", img.get_pixel(mid_x, 0)),
+            ("bottom", img.get_pixel(mid_x, img.height() - 1)),
+            ("left", img.get_pixel(0, mid_y)),
+            ("right", img.get_pixel(img.width() - 1, mid_y)),
+        ] {
+            assert!(
+                px[3] >= 180 && px[2] >= 55,
+                "Expected visible border stroke on {} edge, got {:?}",
+                edge_name,
+                px
+            );
+        }
 
         // Interior pixels must carry the dark-glass OxideStrap background and crisp bright glyphs
         let mut bright_glyph_pixels = 0usize;

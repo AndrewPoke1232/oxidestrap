@@ -45,6 +45,62 @@ pub struct StyleManager;
 
 impl StyleManager {
     pub const PREVIEW_FONT_NAME: &'static str = "ActiveFontTheme";
+    pub const WINDOW_BG_FILL: Color32 = Color32::from_rgba_premultiplied(16, 18, 26, 230);
+    pub const WINDOW_BORDER_COLOR: Color32 = Color32::from_rgb(42, 48, 68);
+    pub const WINDOW_ROUNDING: f32 = 10.0;
+    pub const WINDOW_BORDER_INSET: f32 = 0.5;
+
+    /// Builds the unified OxideStrap outer window shape.
+    /// Shrinking `window_rect` by `1.0` when windowed keeps `epaint`'s `1.0px` outside stroke
+    /// (`[0.0..1.0]` and `[W-1.0..W]`) completely inside the viewport on all four straight edges
+    /// as well as all four rounded corners.
+    #[allow(dead_code)]
+    pub fn build_window_outer_shape(window_rect: egui::Rect, is_maximized: bool) -> egui::Shape {
+        if is_maximized {
+            egui::Frame::none()
+                .fill(Self::WINDOW_BG_FILL)
+                .rounding(Rounding::ZERO)
+                .paint(window_rect)
+        } else {
+            let inset_rect = window_rect.shrink(Self::WINDOW_BORDER_INSET);
+            egui::Frame::none()
+                .fill(Self::WINDOW_BG_FILL)
+                .stroke(Stroke::new(1.0_f32, Self::WINDOW_BORDER_COLOR))
+                .rounding(Rounding::same(Self::WINDOW_ROUNDING))
+                .paint(inset_rect)
+        }
+    }
+
+    pub fn paint_window_outer_frame(ctx: &egui::Context, is_maximized: bool) {
+        let window_rect = ctx.screen_rect();
+        if window_rect.width() <= 2.0 || window_rect.height() <= 2.0 {
+            return;
+        }
+        if is_maximized {
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                window_rect,
+                Rounding::ZERO,
+                Self::WINDOW_BG_FILL,
+            );
+        } else {
+            let inset_rect = window_rect.shrink(Self::WINDOW_BORDER_INSET);
+            let rounding = Rounding::same(Self::WINDOW_ROUNDING);
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                inset_rect,
+                rounding,
+                Self::WINDOW_BG_FILL,
+            );
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("oxide_window_outer_border"),
+            ))
+            .rect_stroke(
+                inset_rect,
+                rounding,
+                Stroke::new(1.0_f32, Self::WINDOW_BORDER_COLOR),
+            );
+        }
+    }
 
     /// Pre-loads Windows emoji/symbol fallback font buffers in parallel before GUI initialization.
     pub fn prewarm_system_fonts() {
@@ -170,9 +226,9 @@ impl StyleManager {
         let mut visuals = Visuals::dark();
 
         // Slightly transparent dark-glass palette (compatible with Windows 7 - Windows 11)
-        let bg_glass = Color32::from_rgba_premultiplied(16, 18, 26, 230); // ~90% opacity
+        let bg_glass = Self::WINDOW_BG_FILL; // ~90% opacity
         let container_glass = Color32::from_rgba_premultiplied(24, 28, 40, 220);
-        let border_subtle = Color32::from_rgba_premultiplied(42, 48, 68, 255);
+        let border_subtle = Self::WINDOW_BORDER_COLOR;
 
         visuals.override_text_color = Some(Color32::from_rgb(230, 235, 245));
         visuals.panel_fill = bg_glass;
@@ -262,6 +318,30 @@ mod tests {
         if std::path::Path::new(r"C:\Windows\Fonts\seguiemj.ttf").is_file() {
             assert!(cached_emoji_font_bytes().is_some());
         }
+    }
+
+    #[test]
+    fn test_window_outer_shape_border_never_clips_viewport_edges() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(780.0, 580.0));
+        let windowed_shape = StyleManager::build_window_outer_shape(screen, false);
+        let bounds = windowed_shape.visual_bounding_rect();
+        assert!(
+            bounds.min.x >= 0.0 && bounds.min.y >= 0.0,
+            "Top/left border stroke clipped outside viewport: {:?}",
+            bounds
+        );
+        assert!(
+            bounds.max.x <= 780.0 && bounds.max.y <= 580.0,
+            "Bottom/right border stroke clipped outside viewport: {:?}",
+            bounds
+        );
+        assert!((bounds.min.x - 0.0).abs() < 1e-4);
+        assert!((bounds.max.x - 780.0).abs() < 1e-4);
+        assert!((bounds.min.y - 0.0).abs() < 1e-4);
+        assert!((bounds.max.y - 580.0).abs() < 1e-4);
+
+        let maximized_shape = StyleManager::build_window_outer_shape(screen, true);
+        assert_eq!(maximized_shape.visual_bounding_rect(), screen);
     }
 }
 

@@ -3957,22 +3957,8 @@ impl MainWindow {
             }
 
         // --- Custom Framed Window Rendering ---
-        // Paint the outer window background and border with matching smooth rounding across all corners.
-        let window_rect = ctx.screen_rect();
-        let win_rounding = if self.is_maximized {
-            egui::Rounding::ZERO
-        } else {
-            egui::Rounding::same(10.0)
-        };
-
-        if window_rect.width() > 0.0 && window_rect.height() > 0.0 {
-            let outer_frame = egui::Frame::none()
-                .fill(egui::Color32::from_rgba_premultiplied(16, 18, 26, 230))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 42, 54)))
-                .rounding(win_rounding);
-            let outer_shape = outer_frame.paint(window_rect);
-            ctx.layer_painter(egui::LayerId::background()).add(outer_shape);
-        }
+        // Paint the outer window background and unclipped 1px border across all four edges and corners.
+        crate::ui::style::StyleManager::paint_window_outer_frame(ctx, self.is_maximized);
 
         // --- Docked Bottom Status Bar Panel ---
         // Pinned to the bottom of the window using TopBottomPanel::bottom.

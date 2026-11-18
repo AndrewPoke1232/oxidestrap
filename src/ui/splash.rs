@@ -482,17 +482,9 @@ impl SplashApp {
         self.rendered_frames = self.rendered_frames.saturating_add(1);
     }
 
-    /// Unified OxideStrap outer frame matching both the main menu and Player Beta splash.
+    /// Unified OxideStrap outer frame matching both the main menu and HUD notification overlay.
     fn paint_outer_frame(&self, ctx: &egui::Context) {
-        let window_rect = ctx.screen_rect();
-        if window_rect.width() > 0.0 && window_rect.height() > 0.0 {
-            let outer_frame = egui::Frame::none()
-                .fill(egui::Color32::from_rgba_premultiplied(16, 18, 26, 230))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 42, 54)))
-                .rounding(egui::Rounding::same(10.0));
-            let outer_shape = outer_frame.paint(window_rect);
-            ctx.layer_painter(egui::LayerId::background()).add(outer_shape);
-        }
+        crate::ui::style::StyleManager::paint_window_outer_frame(ctx, false);
     }
 
     /// Unified bottom status bar shared between Player Beta and Roblox Studio splash modes.
