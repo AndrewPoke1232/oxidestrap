@@ -216,9 +216,8 @@ impl OsNotifier {
         std::env::current_exe().ok().filter(|p| p.is_file())
     }
 
-    /// Renders a hardware-accelerated, Per-Monitor v2 DPI-aware, non-focus-stealing, click-through
-    /// topmost HUD notification banner in the top-right corner of the primary display styled 1:1
-    /// identically to OxideStrap's main window (`OxideStrap.exe --notify-overlay <title> <message>`).
+    /// Renders a hardware-accelerated, Per-Monitor v2 DPI-aware, non-focus-stealing, click-to-dismiss
+    /// topmost HUD notification banner styled 1:1 to OxideStrap's main window (`OxideStrap.exe --notify-overlay`).
     pub fn show_topmost_overlay_banner(title: &str, message: &str) {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return;
@@ -227,11 +226,17 @@ impl OsNotifier {
         {
             use std::process::{Command, Stdio};
 
+            let cfg = crate::config::AppConfig::load();
+            let duration_arg = format!("{:.2}", cfg.overlay_duration_secs.clamp(1.5, 15.0));
+            let pos_arg = cfg.overlay_position.as_cli_arg();
+
             if let Some(exe_path) = Self::resolve_overlay_exe_path() {
                 let _ = Command::new(exe_path)
                     .arg("--notify-overlay")
                     .arg(title)
                     .arg(message)
+                    .arg(duration_arg)
+                    .arg(pos_arg)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

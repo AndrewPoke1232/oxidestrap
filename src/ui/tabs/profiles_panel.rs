@@ -48,31 +48,52 @@ impl MainWindow {
                         .clicked()
                         || enter_submitted
                     {
-                        match crate::launcher::protocol::LaunchParams::parse_quick_join_input(
-                            &self.quick_join_place_input,
-                            Some(&self.quick_join_job_input),
-                        ) {
-                            Ok(uri) => {
-                                let _ = self.config.save();
-                                let exe = std::env::current_exe()
-                                    .unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
-                                if std::process::Command::new(exe).arg(&uri).spawn().is_err() {
-                                    let _ = open::that(&uri);
-                                }
-                                self.cached_roblox_running = true;
-                                self.status_msg = Some((
-                                    format!("Launching quick-join target ({})...", uri),
-                                    false,
-                                    Instant::now(),
-                                ));
+                        self.launch_quick_join_from_inputs();
+                    }
+
+                    if ui
+                        .small_button("Paste & Join")
+                        .on_hover_text("Paste Place ID, roblox.com URL, or roblox:// link from clipboard and join immediately")
+                        .clicked()
+                    {
+                        if let Some(clip) = super::read_clipboard_text() {
+                            let trimmed = clip.trim().to_string();
+                            if !trimmed.is_empty() {
+                                self.quick_join_place_input = trimmed;
+                                self.launch_quick_join_from_inputs();
+                            } else {
+                                self.status_msg = Some(("Clipboard is empty.".to_string(), true, Instant::now()));
                             }
-                            Err(err) => {
-                                self.status_msg = Some((err, true, Instant::now()));
-                            }
+                        } else {
+                            self.status_msg = Some(("No text found in clipboard.".to_string(), true, Instant::now()));
                         }
                     }
                 });
             });
+    }
+
+    fn launch_quick_join_from_inputs(&mut self) {
+        match crate::launcher::protocol::LaunchParams::parse_quick_join_input(
+            &self.quick_join_place_input,
+            Some(&self.quick_join_job_input),
+        ) {
+            Ok(uri) => {
+                let _ = self.config.save();
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
+                if std::process::Command::new(exe).arg(&uri).spawn().is_err() {
+                    let _ = open::that(&uri);
+                }
+                self.cached_roblox_running = true;
+                self.status_msg = Some((
+                    format!("Launching quick-join target ({})...", uri),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            Err(err) => {
+                self.status_msg = Some((err, true, Instant::now()));
+            }
+        }
     }
 
     pub(in crate::ui) fn render_profiles_and_migration_card(&mut self, ui: &mut egui::Ui) {

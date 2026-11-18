@@ -38,13 +38,26 @@ pub struct RepairReport {
 pub struct CrashDoctor;
 
 impl CrashDoctor {
-    /// Scans flags and recent logs for known crash patterns and configuration conflicts
+    /// Scans flags and recent logs for known crash patterns and configuration conflicts.
+    #[allow(dead_code)]
     pub fn diagnose(config: &AppConfig, live_flags_text: Option<&str>) -> DiagnosticReport {
+        let log_crash = Self::inspect_recent_logs_for_crashes(None);
+        Self::diagnose_with_cached_log_crash(config, live_flags_text, log_crash)
+    }
+
+    /// Scans flags using a caller-supplied cached log crash string so UI frames never block on disk log scans.
+    pub fn diagnose_with_cached_log_crash(
+        config: &AppConfig,
+        live_flags_text: Option<&str>,
+        cached_log_crash: Option<String>,
+    ) -> DiagnosticReport {
         let mut report = DiagnosticReport::default();
 
-        // 1. Parse current flags map from text or config
+        // 1. Parse current flags map from text (stripping // comments) or config
         let flags: HashMap<String, Value> = if let Some(text) = live_flags_text {
-            serde_json::from_str(text).unwrap_or_else(|_| crate::fastflags::manager::FastFlagManager::generate_flags(config))
+            let stripped = crate::fastflags::manager::FastFlagManager::strip_json_comments(text);
+            serde_json::from_str(&stripped)
+                .unwrap_or_else(|_| crate::fastflags::manager::FastFlagManager::generate_flags(config))
         } else {
             crate::fastflags::manager::FastFlagManager::generate_flags(config)
         };
@@ -58,8 +71,8 @@ impl CrashDoctor {
         // 4. Check for invalid or dangerous task scheduler values
         Self::check_task_scheduler(&flags, &mut report.issues);
 
-        // 5. Inspect recent Roblox log files for crash exit codes
-        if let Some(log_crash) = Self::inspect_recent_logs_for_crashes(None) {
+        // 5. Attach cached recent Roblox log crash indicator
+        if let Some(log_crash) = cached_log_crash {
             report.detected_log_crash = Some(log_crash.clone());
             report.issues.push(DiagnosticIssue {
                 severity: DiagnosticSeverity::CriticalCrashRisk,

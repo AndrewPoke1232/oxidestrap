@@ -7,6 +7,65 @@ pub mod splash;
 pub mod style;
 pub mod tabs;
 
+/// Focuses and restores an already-running OxideStrap main window (if one exists in another PID)
+/// so clicking a shortcut or Tray icon never opens duplicate menu windows.
+pub fn focus_existing_main_window() -> bool {
+    if crate::launcher::gpu_driver::is_test_harness_active() {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
+            ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+
+        struct FocusSearch {
+            self_pid: u32,
+            found: HWND,
+        }
+
+        unsafe extern "system" fn find_main_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let st = &mut *(lparam as *mut FocusSearch);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 && pid != st.self_pid {
+                let mut buf = [0u16; 128];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    if title.starts_with("OxideStrap - Early Testing") {
+                        st.found = hwnd;
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+
+        let mut search = FocusSearch {
+            self_pid: GetCurrentProcessId(),
+            found: std::ptr::null_mut(),
+        };
+        EnumWindows(
+            Some(find_main_proc),
+            &mut search as *mut FocusSearch as LPARAM,
+        );
+        if !search.found.is_null() {
+            if IsIconic(search.found) != 0 {
+                ShowWindow(search.found, SW_RESTORE);
+            } else {
+                ShowWindow(search.found, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(search.found);
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns a titlebar drag region trimmed on the right so OS window dragging
 /// never steals pointer events from top-right close/minimize/maximize buttons.
 pub fn titlebar_drag_rect(

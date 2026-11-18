@@ -45,7 +45,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .cloned()
                     .unwrap_or_else(|| "OxideStrap - Connected to Server".to_string());
                 let message = args.get(3).cloned().unwrap_or_default();
-                crate::ui::overlay_hud::ServerOverlayApp::run(title, message)?;
+                let options = if args.len() > 4 {
+                    let cfg = AppConfig::load();
+                    let duration_secs = args
+                        .get(4)
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(cfg.overlay_duration_secs);
+                    let position = args
+                        .get(5)
+                        .map(|s| crate::config::OverlayPosition::from_cli_arg(s))
+                        .unwrap_or(cfg.overlay_position);
+                    crate::ui::overlay_hud::OverlayOptions {
+                        duration_secs,
+                        position,
+                    }
+                } else {
+                    let cfg = AppConfig::load();
+                    crate::ui::overlay_hud::OverlayOptions {
+                        duration_secs: cfg.overlay_duration_secs,
+                        position: cfg.overlay_position,
+                    }
+                };
+                crate::ui::overlay_hud::ServerOverlayApp::run_with_options(title, message, options)?;
                 return Ok(());
             }
             "--tray" => {
@@ -207,6 +228,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         let aumid: Vec<u16> = "OxideStrap\0".encode_utf16().collect();
         let _ = windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(aumid.as_ptr());
+    }
+
+    // Single-instance Main Window reuse: bring any existing OxideStrap GUI to front cleanly
+    if crate::ui::focus_existing_main_window() {
+        return Ok(());
     }
 
     // Default action / --menu: Open Configuration Dashboard with pre-loaded config

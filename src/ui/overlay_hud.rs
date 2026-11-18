@@ -6,13 +6,157 @@ pub const OVERLAY_WINDOW_TITLE: &str = "OxideStrap Notification HUD";
 pub const OVERLAY_WINDOW_CLASS: &str = "OxideStrapEguiHudOverlayWnd";
 pub const OVERLAY_WIDTH: f32 = 432.0;
 pub const OVERLAY_HEIGHT: f32 = 128.0;
-const OVERLAY_MARGIN_RIGHT: f32 = 18.0;
-const OVERLAY_MARGIN_TOP: f32 = 18.0;
+const OVERLAY_MARGIN_X: f32 = 18.0;
+const OVERLAY_MARGIN_Y: f32 = 18.0;
 
 const FADE_IN_SECS: f32 = 0.14;
 const HOLD_SECS: f32 = 4.35;
 const FADE_OUT_SECS: f32 = 0.36;
+const CLICK_FADE_OUT_SECS: f32 = 0.22;
 const MAX_WINDOW_ALPHA: u8 = 255;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayOptions {
+    pub duration_secs: f32,
+    pub position: crate::config::OverlayPosition,
+}
+
+impl Default for OverlayOptions {
+    fn default() -> Self {
+        Self {
+            duration_secs: HOLD_SECS,
+            position: crate::config::OverlayPosition::TopRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OverlayLifecycle {
+    hold_duration_secs: f32,
+    active_elapsed_secs: f32,
+    dismiss_fade: Option<(u8, f32)>,
+}
+
+impl OverlayLifecycle {
+    pub fn new(hold_duration_secs: f32) -> Self {
+        Self {
+            hold_duration_secs: hold_duration_secs.clamp(1.5, 15.0),
+            active_elapsed_secs: 0.0,
+            dismiss_fade: None,
+        }
+    }
+
+    pub fn is_dismissing(&self) -> bool {
+        self.dismiss_fade.is_some()
+    }
+
+    pub fn current_alpha(&self) -> u8 {
+        if let Some((start_a, d_el)) = self.dismiss_fade {
+            let t = (d_el / CLICK_FADE_OUT_SECS).clamp(0.0, 1.0);
+            let rem = (1.0 - t).powi(3);
+            return ((start_a as f32) * rem).round().clamp(0.0, 255.0) as u8;
+        }
+        Self::alpha_for_active_elapsed(self.active_elapsed_secs, self.hold_duration_secs)
+            .unwrap_or(0)
+    }
+
+    pub fn remaining_ratio(&self) -> f32 {
+        let total_visible = FADE_IN_SECS + self.hold_duration_secs;
+        if self.active_elapsed_secs <= total_visible {
+            1.0 - (self.active_elapsed_secs / total_visible).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn trigger_click_dismiss(&mut self) {
+        if self.dismiss_fade.is_none() {
+            let start_alpha = self.current_alpha().max(28);
+            self.dismiss_fade = Some((start_alpha, 0.0));
+        }
+    }
+
+    /// Advances the overlay animation timeline by `dt_secs` and returns `(alpha, remaining_ratio)`.
+    /// Hovering pauses countdown during the hold window; clicking eases alpha out smoothly to zero.
+    pub fn step(&mut self, dt_secs: f32, is_hovered: bool) -> Option<(u8, f32)> {
+        let dt = dt_secs.max(0.0);
+        if let Some((start_a, ref mut d_el)) = self.dismiss_fade {
+            *d_el += dt;
+            if *d_el >= CLICK_FADE_OUT_SECS {
+                return None;
+            }
+            let t = (*d_el / CLICK_FADE_OUT_SECS).clamp(0.0, 1.0);
+            let rem = (1.0 - t).powi(3);
+            let alpha = ((start_a as f32) * rem).round().clamp(0.0, 255.0) as u8;
+            return Some((alpha, self.remaining_ratio()));
+        }
+
+        if self.active_elapsed_secs < FADE_IN_SECS {
+            self.active_elapsed_secs += dt;
+        } else if self.active_elapsed_secs < FADE_IN_SECS + self.hold_duration_secs {
+            if !is_hovered {
+                self.active_elapsed_secs =
+                    (self.active_elapsed_secs + dt).min(FADE_IN_SECS + self.hold_duration_secs);
+            }
+        } else {
+            self.active_elapsed_secs += dt;
+        }
+
+        let alpha =
+            Self::alpha_for_active_elapsed(self.active_elapsed_secs, self.hold_duration_secs)?;
+        Some((alpha, self.remaining_ratio()))
+    }
+
+    fn alpha_for_active_elapsed(elapsed_secs: f32, hold_secs: f32) -> Option<u8> {
+        let total_secs = FADE_IN_SECS + hold_secs + FADE_OUT_SECS;
+        if elapsed_secs >= total_secs {
+            return None;
+        }
+        if elapsed_secs < FADE_IN_SECS {
+            let t = (elapsed_secs / FADE_IN_SECS).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let alpha = (28.0 + (MAX_WINDOW_ALPHA as f32 - 28.0) * eased)
+                .round()
+                .clamp(1.0, MAX_WINDOW_ALPHA as f32) as u8;
+            Some(alpha)
+        } else if elapsed_secs < FADE_IN_SECS + hold_secs {
+            Some(MAX_WINDOW_ALPHA)
+        } else {
+            let fade_elapsed = elapsed_secs - (FADE_IN_SECS + hold_secs);
+            let t = (fade_elapsed / FADE_OUT_SECS).clamp(0.0, 1.0);
+            let remaining = (1.0 - t).powi(2);
+            let alpha = ((MAX_WINDOW_ALPHA as f32) * remaining)
+                .round()
+                .clamp(0.0, MAX_WINDOW_ALPHA as f32) as u8;
+            Some(alpha)
+        }
+    }
+}
+
+pub fn compute_overlay_workarea_origin(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    phys_w: i32,
+    phys_h: i32,
+    ppp: f32,
+    position: crate::config::OverlayPosition,
+) -> (i32, i32) {
+    let mx = (OVERLAY_MARGIN_X * ppp).round() as i32;
+    let my = (OVERLAY_MARGIN_Y * ppp).round() as i32;
+    let min_x = work_left + mx;
+    let max_x = (work_right - phys_w - mx).max(min_x);
+    let min_y = work_top + my;
+    let max_y = (work_bottom - phys_h - my).max(min_y);
+
+    match position {
+        crate::config::OverlayPosition::TopRight => (max_x, min_y),
+        crate::config::OverlayPosition::TopLeft => (min_x, min_y),
+        crate::config::OverlayPosition::BottomRight => (max_x, max_y),
+        crate::config::OverlayPosition::BottomLeft => (min_x, max_y),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayBannerKind {
@@ -156,6 +300,7 @@ fn truncate_single_line(text: &str, max_chars: usize) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub fn compute_overlay_alpha(elapsed_secs: f32) -> Option<u8> {
     let total_secs = FADE_IN_SECS + HOLD_SECS + FADE_OUT_SECS;
     if elapsed_secs >= total_secs {
@@ -527,15 +672,32 @@ impl ServerOverlayApp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn run(title: String, message: String) -> Result<(), String> {
+        let cfg = crate::config::AppConfig::load();
+        Self::run_with_options(
+            title,
+            message,
+            OverlayOptions {
+                duration_secs: cfg.overlay_duration_secs,
+                position: cfg.overlay_position,
+            },
+        )
+    }
+
+    pub fn run_with_options(
+        title: String,
+        message: String,
+        options: OverlayOptions,
+    ) -> Result<(), String> {
         let banner = ParsedOverlayBanner::parse(&title, &message);
         #[cfg(windows)]
         {
-            run_win32_layered_egui_overlay(banner)
+            run_win32_layered_egui_overlay(banner, options)
         }
         #[cfg(not(windows))]
         {
-            let _ = banner;
+            let _ = (banner, options);
             Ok(())
         }
     }
@@ -606,7 +768,7 @@ impl ServerOverlayApp {
         });
     }
 
-    pub fn render_contents(&mut self, ctx: &egui::Context, remaining_ratio: f32) {
+    pub fn render_contents(&mut self, ctx: &egui::Context, remaining_ratio: f32, is_hovered: bool) {
         let ppp = ctx.pixels_per_point();
         if self.icon_tex.is_none() || (self.cached_icon_ppp - ppp).abs() > 0.05 {
             self.cached_icon_ppp = ppp;
@@ -619,8 +781,20 @@ impl ServerOverlayApp {
         let icon_id = self.icon_tex.as_ref().unwrap().id();
 
         // Paint the exact same unified outer dark-glass background & 4-edge foreground border
-        // used by MainWindow and SplashApp.
+        // used by MainWindow and SplashApp (with a subtle cyan hover accent when cursor is over HUD).
         crate::ui::style::StyleManager::paint_window_outer_frame(ctx, false);
+        if is_hovered {
+            let hover_rect = ctx.screen_rect().shrink(crate::ui::style::StyleManager::WINDOW_BORDER_INSET);
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("oxide_hud_hover_border"),
+            ))
+            .rect_stroke(
+                hover_rect,
+                egui::Rounding::same(crate::ui::style::StyleManager::WINDOW_ROUNDING),
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(72, 145, 235)),
+            );
+        }
 
         let central_frame = egui::Frame::none().inner_margin(egui::Margin {
             left: 13.0,
@@ -642,6 +816,25 @@ impl ServerOverlayApp {
                 Self::render_menu_blue_pill(ui, self.banner.badge_text);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let dismiss_bg = if is_hovered {
+                        egui::Color32::from_rgba_premultiplied(180, 48, 60, 220)
+                    } else {
+                        egui::Color32::from_rgba_premultiplied(28, 34, 48, 220)
+                    };
+                    let dismiss_fg = if is_hovered {
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(165, 175, 198)
+                    };
+                    egui::Frame::none()
+                        .fill(dismiss_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 64, 96)))
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("x").size(10.5).color(dismiss_fg).strong());
+                        });
+                    ui.add_space(4.0);
                     Self::render_status_pill(ui, &self.banner);
                 });
             });
@@ -713,10 +906,15 @@ impl ServerOverlayApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    let (hint_text, hint_color) = if is_hovered {
+                                        ("Click to Dismiss", egui::Color32::from_rgb(0, 215, 255))
+                                    } else {
+                                        ("Click HUD to Dismiss", egui::Color32::from_rgb(112, 124, 148))
+                                    };
                                     ui.label(
-                                        egui::RichText::new("Click-Through HUD")
+                                        egui::RichText::new(hint_text)
                                             .size(10.0)
-                                            .color(egui::Color32::from_rgb(108, 118, 142)),
+                                            .color(hint_color),
                                     );
                                 },
                             );
@@ -743,11 +941,24 @@ impl ServerOverlayApp {
 
                         if !self.banner.detail.is_empty() {
                             ui.add_space(3.0);
-                            ui.label(
-                                egui::RichText::new(truncate_single_line(&self.banner.detail, 58))
-                                    .size(11.5)
-                                    .color(egui::Color32::from_rgb(200, 208, 224)),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(truncate_single_line(&self.banner.detail, 46))
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(200, 208, 224)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (hint_text, hint_color) = if is_hovered {
+                                            ("Click to Dismiss", egui::Color32::from_rgb(0, 215, 255))
+                                        } else {
+                                            ("Click HUD to Dismiss", egui::Color32::from_rgb(112, 124, 148))
+                                        };
+                                        ui.label(egui::RichText::new(hint_text).size(10.0).color(hint_color));
+                                    },
+                                );
+                            });
                         }
                     }
                 }
@@ -807,7 +1018,7 @@ pub fn render_banner_to_rgba_image(
             .native_pixels_per_point = Some(ppp);
 
         let out = ctx.run(raw_input, |ctx| {
-            app.render_contents(ctx, remaining_ratio);
+            app.render_contents(ctx, remaining_ratio, false);
         });
         if pass == 0 {
             soft.apply_textures_set(&out.textures_delta.set);
@@ -907,7 +1118,10 @@ fn close_existing_overlay_windows() {
 }
 
 #[cfg(windows)]
-fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), String> {
+fn run_win32_layered_egui_overlay(
+    banner: ParsedOverlayBanner,
+    options: OverlayOptions,
+) -> Result<(), String> {
     if crate::launcher::gpu_driver::is_test_harness_active() {
         return Ok(());
     }
@@ -916,24 +1130,27 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
 
     unsafe {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
         use windows_sys::Win32::Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
             AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
         };
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
-            PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
-            UpdateLayeredWindow, HTTRANSPARENT, HWND_TOPMOST, MSG, PM_REMOVE, SM_CXSCREEN,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA,
-            WM_CLOSE, WM_DESTROY, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-            MA_NOACTIVATEANDEAT,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+            GetSystemMetrics, LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetWindowPos,
+            ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, HTCLIENT,
+            HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+            SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+            WM_MOUSEACTIVATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         };
 
         static CLOSE_SIGNALED: AtomicBool = AtomicBool::new(false);
+        static DISMISS_CLICKED: AtomicBool = AtomicBool::new(false);
         CLOSE_SIGNALED.store(false, Ordering::SeqCst);
+        DISMISS_CLICKED.store(false, Ordering::SeqCst);
 
         unsafe extern "system" fn overlay_wndproc(
             hwnd: HWND,
@@ -942,8 +1159,19 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
             lparam: LPARAM,
         ) -> LRESULT {
             match msg {
-                WM_NCHITTEST => HTTRANSPARENT as LRESULT,
-                WM_MOUSEACTIVATE => MA_NOACTIVATEANDEAT as LRESULT,
+                WM_NCHITTEST => HTCLIENT as LRESULT,
+                WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+                WM_SETCURSOR => {
+                    let hand = LoadCursorW(std::ptr::null_mut(), IDC_HAND);
+                    if !hand.is_null() {
+                        SetCursor(hand);
+                    }
+                    1
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                    DISMISS_CLICKED.store(true, Ordering::SeqCst);
+                    0
+                }
                 WM_CLOSE | WM_DESTROY => {
                     CLOSE_SIGNALED.store(true, Ordering::SeqCst);
                     0
@@ -957,11 +1185,28 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
         let phys_w = (OVERLAY_WIDTH * ppp).round() as i32;
         let phys_h = (OVERLAY_HEIGHT * ppp).round() as i32;
 
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let margin_right_px = (OVERLAY_MARGIN_RIGHT * ppp).round() as i32;
-        let margin_top_px = (OVERLAY_MARGIN_TOP * ppp).round() as i32;
-        let pos_x = (screen_w - phys_w - margin_right_px).max(12);
-        let pos_y = margin_top_px;
+        let mut work_rc = RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        };
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut work_rc as *mut RECT as *mut core::ffi::c_void,
+            0,
+        );
+        let (pos_x, pos_y) = compute_overlay_workarea_origin(
+            work_rc.left,
+            work_rc.top,
+            work_rc.right,
+            work_rc.bottom,
+            phys_w,
+            phys_h,
+            ppp,
+            options.position,
+        );
 
         let class_w: Vec<u16> = format!("{}\0", OVERLAY_WINDOW_CLASS)
             .encode_utf16()
@@ -978,18 +1223,17 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
             cbWndExtra: 0,
             hInstance: hinstance,
             hIcon: std::ptr::null_mut(),
-            hCursor: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_HAND),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_w.as_ptr(),
         };
         let _ = RegisterClassW(&wc);
 
-        let ex_style = WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE;
+        // No WS_EX_TRANSPARENT so clicks inside the opaque/semi-transparent HUD card are delivered
+        // to overlay_wndproc for click-to-dismiss while transparent corners pass through naturally.
+        let ex_style =
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
         let hwnd = CreateWindowExW(
             ex_style,
@@ -1071,7 +1315,7 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
                 .or_default()
                 .native_pixels_per_point = Some(ppp);
             let out = ctx.run(warm_in, |ctx| {
-                app.render_contents(ctx, 1.0);
+                app.render_contents(ctx, 1.0, false);
             });
             soft.apply_textures_set(&out.textures_delta.set);
             for id in &out.textures_delta.free {
@@ -1087,58 +1331,59 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
         };
         let byte_count = (phys_w as usize) * (phys_h as usize) * 4;
 
-        let mut render_and_present = |remaining_ratio: f32, alpha: u8, rerasterize: bool| {
-            if rerasterize {
-                let mut raw_input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
-                    )),
-                    ..Default::default()
+        let mut render_and_present =
+            |remaining_ratio: f32, alpha: u8, is_hovered: bool, rerasterize: bool| {
+                if rerasterize {
+                    let mut raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
+                        )),
+                        ..Default::default()
+                    };
+                    raw_input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .native_pixels_per_point = Some(ppp);
+
+                    let out = ctx.run(raw_input, |ctx| {
+                        app.render_contents(ctx, remaining_ratio, is_hovered);
+                    });
+                    soft.render_output_to_bgra(
+                        &ctx,
+                        out,
+                        phys_w as usize,
+                        phys_h as usize,
+                        &mut bgra_buf,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        bgra_buf.as_ptr(),
+                        dib_bits as *mut u8,
+                        byte_count,
+                    );
+                }
+
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: alpha,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
                 };
-                raw_input
-                    .viewports
-                    .entry(egui::ViewportId::ROOT)
-                    .or_default()
-                    .native_pixels_per_point = Some(ppp);
-
-                let out = ctx.run(raw_input, |ctx| {
-                    app.render_contents(ctx, remaining_ratio);
-                });
-                soft.render_output_to_bgra(
-                    &ctx,
-                    out,
-                    phys_w as usize,
-                    phys_h as usize,
-                    &mut bgra_buf,
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    &dst_pt,
+                    &win_size,
+                    mem_dc,
+                    &src_pt,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
                 );
-                std::ptr::copy_nonoverlapping(
-                    bgra_buf.as_ptr(),
-                    dib_bits as *mut u8,
-                    byte_count,
-                );
-            }
-
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: alpha,
-                AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                std::ptr::null_mut(),
-                &dst_pt,
-                &win_size,
-                mem_dc,
-                &src_pt,
-                0,
-                &blend,
-                ULW_ALPHA,
-            );
-        };
 
-        render_and_present(1.0, 28, true);
+        render_and_present(1.0, 28, false, true);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
@@ -1150,10 +1395,11 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
 
-        let start = Instant::now();
+        let mut lifecycle = OverlayLifecycle::new(options.duration_secs);
+        let mut last_tick = Instant::now();
         let mut last_topmost_refresh = Instant::now();
         let mut last_ratio_bucket: i32 = 1000;
-        let total_visible = FADE_IN_SECS + HOLD_SECS;
+        let mut prev_hovered = false;
         let mut msg: MSG = std::mem::zeroed();
 
         loop {
@@ -1169,27 +1415,39 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
                 break;
             }
 
-            let elapsed = start.elapsed().as_secs_f32();
-            let Some(alpha) = compute_overlay_alpha(elapsed) else {
+            if DISMISS_CLICKED.swap(false, Ordering::SeqCst) {
+                lifecycle.trigger_click_dismiss();
+            }
+
+            let mut cursor_pt = POINT { x: -1, y: -1 };
+            let is_hovered = if GetCursorPos(&mut cursor_pt) != 0 {
+                cursor_pt.x >= pos_x
+                    && cursor_pt.x < pos_x + phys_w
+                    && cursor_pt.y >= pos_y
+                    && cursor_pt.y < pos_y + phys_h
+            } else {
+                false
+            };
+
+            let now = Instant::now();
+            let dt = now.duration_since(last_tick).as_secs_f32();
+            last_tick = now;
+
+            let Some((alpha, remaining_ratio)) = lifecycle.step(dt, is_hovered) else {
                 break;
             };
 
-            let remaining_ratio = if elapsed <= total_visible {
-                1.0 - (elapsed / total_visible).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-
-            // Only re-rasterize when the bottom progress bar moves by >= ~0.4px
             let ratio_bucket = (remaining_ratio * 420.0).round() as i32;
-            let need_rerasterize = ratio_bucket != last_ratio_bucket;
+            let need_rerasterize =
+                ratio_bucket != last_ratio_bucket || is_hovered != prev_hovered;
             if need_rerasterize {
                 last_ratio_bucket = ratio_bucket;
+                prev_hovered = is_hovered;
             }
 
-            render_and_present(remaining_ratio, alpha, need_rerasterize);
+            render_and_present(remaining_ratio, alpha, is_hovered, need_rerasterize);
 
-            if last_topmost_refresh.elapsed() >= Duration::from_millis(400) {
+            if !lifecycle.is_dismissing() && last_topmost_refresh.elapsed() >= Duration::from_millis(400) {
                 last_topmost_refresh = Instant::now();
                 let _ = SetWindowPos(
                     hwnd,
@@ -1202,10 +1460,10 @@ fn run_win32_layered_egui_overlay(banner: ParsedOverlayBanner) -> Result<(), Str
                 );
             }
 
-            let sleep_ms = if elapsed < FADE_IN_SECS || elapsed >= total_visible {
-                16
+            let sleep_ms = if lifecycle.is_dismissing() || alpha < MAX_WINDOW_ALPHA {
+                10
             } else {
-                28
+                24
             };
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
@@ -1334,5 +1592,43 @@ mod tests {
             "Expected OxideStrap cyan region text and progress bar pixels, got {}",
             cyan_accent_pixels
         );
+    }
+
+    #[test]
+    fn test_overlay_click_dismiss_smooth_fade_and_hover_pause() {
+        let mut lc = OverlayLifecycle::new(4.5);
+        assert_eq!(lc.step(0.15, false).unwrap().0, MAX_WINDOW_ALPHA);
+
+        // Hovering pauses the hold timer
+        let (_, ratio_before_hover) = lc.step(0.20, true).unwrap();
+        let (_, ratio_during_hover) = lc.step(2.00, true).unwrap();
+        assert!((ratio_before_hover - ratio_during_hover).abs() < 1e-5);
+
+        // Clicking triggers smooth monotonic fade-out to zero and exit
+        lc.trigger_click_dismiss();
+        assert!(lc.is_dismissing());
+        let mut prev_a = MAX_WINDOW_ALPHA;
+        for _ in 0..4 {
+            let (a, _) = lc.step(0.04, false).expect("still fading out");
+            assert!(a < prev_a, "Alpha must decrease monotonically: {} vs {}", a, prev_a);
+            prev_a = a;
+        }
+        assert!(lc.step(0.15, false).is_none(), "Dismiss fade must finish cleanly");
+    }
+
+    #[test]
+    fn test_overlay_workarea_corner_positions() {
+        let w = (OVERLAY_WIDTH * 1.0) as i32;
+        let h = (OVERLAY_HEIGHT * 1.0) as i32;
+        let (tr_x, tr_y) = compute_overlay_workarea_origin(0, 0, 1920, 1040, w, h, 1.0, crate::config::OverlayPosition::TopRight);
+        let (tl_x, tl_y) = compute_overlay_workarea_origin(0, 0, 1920, 1040, w, h, 1.0, crate::config::OverlayPosition::TopLeft);
+        let (br_x, br_y) = compute_overlay_workarea_origin(0, 0, 1920, 1040, w, h, 1.0, crate::config::OverlayPosition::BottomRight);
+        let (bl_x, bl_y) = compute_overlay_workarea_origin(0, 0, 1920, 1040, w, h, 1.0, crate::config::OverlayPosition::BottomLeft);
+
+        assert_eq!((tl_x, tl_y), (18, 18));
+        assert_eq!(tr_x, 1920 - w - 18);
+        assert_eq!(tr_y, 18);
+        assert_eq!((br_x, br_y), (1920 - w - 18, 1040 - h - 18));
+        assert_eq!((bl_x, bl_y), (18, 1040 - h - 18));
     }
 }

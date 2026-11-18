@@ -68,6 +68,7 @@ impl MainWindow {
                     self.config.pinned_player_version.as_deref(),
                 ) {
                     Ok((removed, freed)) => {
+                        self.invalidate_version_and_pack_caches();
                         if removed > 0 {
                             self.status_msg = Some((
                                 format!(
@@ -142,7 +143,31 @@ impl MainWindow {
                         }
                     }
                 }
+                if tray_active && ui.button("Stop Tray Companion").clicked() {
+                    if TrayCompanion::stop_background_tray() {
+                        self.status_msg = Some((
+                            "Stopped OxideStrap System Tray Companion.".to_string(),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
             });
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut self.config.close_to_tray,
+                    "Keep System Tray Companion Running When Closing Window (X)",
+                )
+                .on_hover_text(
+                    "When checked, clicking X automatically keeps the lightweight Tray Companion active in the Windows notification area.",
+                )
+                .changed()
+                && self.config.autosave_enabled
+            {
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+            }
         });
     }
 }

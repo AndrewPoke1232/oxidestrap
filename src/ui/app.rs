@@ -173,8 +173,8 @@ pub fn pick_place_file() -> Option<PathBuf> {
     None
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ActiveTab {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum ActiveTab {
     Dashboard,
     FastFlags,
     DeveloperConsole,
@@ -239,11 +239,11 @@ pub(in crate::ui) struct StartupWarmData {
 pub struct MainWindow {
     pub(in crate::ui) config: AppConfig,
     pub(in crate::ui) last_saved_config: AppConfig,
-    state: AppState,
-    state_disk_cache: Option<(SystemTime, u64, AppState)>,
-    current_tab: ActiveTab,
-    installed_version: Option<String>,
-    installed_studio_version: Option<String>,
+    pub(in crate::ui) state: AppState,
+    pub(in crate::ui) state_disk_cache: Option<(SystemTime, u64, AppState)>,
+    pub(in crate::ui) current_tab: ActiveTab,
+    pub(in crate::ui) installed_version: Option<String>,
+    pub(in crate::ui) installed_studio_version: Option<String>,
     is_registered: bool,
     is_studio_registered: bool,
     pub(in crate::ui) status_msg: Option<(String, bool, Instant)>, // (message, is_error, timestamp)
@@ -252,10 +252,10 @@ pub struct MainWindow {
     editing_studio_flags: bool,
     player_flags_stash: Option<(String, String, Option<PathBuf>)>,
     studio_flags_stash: Option<(String, String, Option<PathBuf>)>,
-    flags_editor_text: String,
-    flags_editor_last_clean_text: String,
+    pub(in crate::ui) flags_editor_text: String,
+    pub(in crate::ui) flags_editor_last_clean_text: String,
     flags_disk_path: Option<PathBuf>,
-    flags_syntax_error: Option<String>,
+    pub(in crate::ui) flags_syntax_error: Option<String>,
     flags_editor_search: String,
     flags_selected_category: Option<crate::fastflags::catalog::FlagCategory>,
     flags_selected_scope: Option<crate::fastflags::catalog::FlagScope>,
@@ -300,7 +300,7 @@ pub struct MainWindow {
     cached_desktop_shortcut_exists: bool,
     cached_taskbar_shortcut_exists: bool,
     last_shortcut_poll: Instant,
-    pending_shortcut_prompt: Option<PendingShortcutPrompt>,
+    pub(in crate::ui) pending_shortcut_prompt: Option<PendingShortcutPrompt>,
     // Detected PC components for 1-Click Smart Maximize FPS
     cached_hw_specs: HardwareFpsSpecs,
     launcher_update_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -309,24 +309,24 @@ pub struct MainWindow {
     launcher_update_status_time: Option<Instant>,
     self_update_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     self_update_result: std::sync::Arc<std::sync::Mutex<Option<Result<std::path::PathBuf, String>>>>,
-    launcher_check_manual: bool,
-    update_prompt: Option<OxideStrapReleaseInfo>,
+    pub(in crate::ui) launcher_check_manual: bool,
+    pub(in crate::ui) update_prompt: Option<OxideStrapReleaseInfo>,
     update_prompt_seen_tag: Option<String>,
     last_auto_launcher_check: Instant,
     pub(in crate::ui) cached_roblox_running: bool,
     cached_studio_running: bool,
     cached_discord_pipe_available: bool,
-    cached_active_sessions: Vec<crate::launcher::server_tracker::RobloxSession>,
+    pub(in crate::ui) cached_active_sessions: Vec<crate::launcher::server_tracker::RobloxSession>,
     custom_version_hash_input: String,
     // Compatibility advisory dialog
-    show_os_warning_modal: bool,
+    pub(in crate::ui) show_os_warning_modal: bool,
     icon_tex: Option<egui::TextureHandle>,
-    cached_monitors: Vec<crate::launcher::display::MonitorInfo>,
+    pub(in crate::ui) cached_monitors: Vec<crate::launcher::display::MonitorInfo>,
     last_monitor_scan: Instant,
     os_info: crate::launcher::os_compat::OsInfo,
-    active_preview_theme: Option<crate::config::FontTheme>,
-    active_preview_custom_path: Option<String>,
-    flags_editor_id: Option<egui::Id>,
+    pub(in crate::ui) active_preview_theme: Option<crate::config::FontTheme>,
+    pub(in crate::ui) active_preview_custom_path: Option<String>,
+    pub(in crate::ui) flags_editor_id: Option<egui::Id>,
     online_flags: std::sync::Arc<std::sync::RwLock<Vec<crate::fastflags::catalog::OnlineFlagItem>>>,
     is_syncing_online_flags: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Developer console state
@@ -341,19 +341,19 @@ pub struct MainWindow {
     dev_console_cached_channel: Option<String>,
     dev_console_cached_entries: Vec<crate::launcher::log_watcher::LogEntry>,
     // Recent Game Servers selection, live ping probe & closed-server auto-removal state
-    selected_server_history: std::collections::HashSet<String>,
+    pub(in crate::ui) selected_server_history: std::collections::HashSet<String>,
     last_history_ping_poll: Instant,
-    history_probe_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(in crate::ui) history_probe_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     history_probe_results: std::sync::Arc<std::sync::Mutex<Option<Vec<(String, Option<u32>, Option<String>, bool)>>>>,
-    removed_closed_servers_log: Vec<(String, Instant)>,
-    dismissed_closed_server_notices: std::collections::HashSet<String>,
+    pub(in crate::ui) removed_closed_servers_log: Vec<(String, Instant)>,
+    pub(in crate::ui) dismissed_closed_server_notices: std::collections::HashSet<String>,
     // FastFlags smooth scroll, visual line highlight & section navigation state
     flags_highlighted_keys: Vec<String>,
     flags_highlight_start: Option<Instant>,
     flags_pending_scroll_to_editor: bool,
     flags_pending_section_scroll: Option<u8>,
     flags_collapse_visual_presets: bool,
-    flags_cached_hash: u64,
+    pub(in crate::ui) flags_cached_hash: u64,
     flags_cached_len: usize,
     flags_cached_section_counts: Vec<(crate::fastflags::manager::FlagSection, usize, String)>,
     flags_cached_line_meta: Vec<(usize, usize, Option<String>, bool)>,
@@ -380,6 +380,7 @@ pub struct MainWindow {
         String,
         Result<(u32, u32, String, [f32; 2], egui::TextureHandle), String>,
     )>,
+    pub(in crate::ui) qol: crate::ui::tabs::QolUiState,
 }
 
 impl MainWindow {
@@ -869,6 +870,7 @@ impl MainWindow {
                 Instant::now() - Duration::from_secs(60),
             ),
             cursor_preview_cache: None,
+            qol: crate::ui::tabs::QolUiState::default(),
         }
     }
 
@@ -1034,7 +1036,7 @@ impl MainWindow {
         self.flags_disk_last_poll = Instant::now();
     }
 
-    fn switch_fastflags_profile_target(&mut self, to_studio: bool) {
+    pub(in crate::ui) fn switch_fastflags_profile_target(&mut self, to_studio: bool) {
         if self.editing_studio_flags == to_studio {
             return;
         }
@@ -1100,7 +1102,7 @@ impl MainWindow {
         }
     }
 
-    fn save_settings(&mut self) {
+    pub(in crate::ui) fn save_settings(&mut self) {
         let prev_saved = self.last_saved_config.clone();
         crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
         let _ = crate::launcher::process::configure_crash_handler_for_installed(self.config.disable_crash_handler);
@@ -1368,7 +1370,7 @@ impl MainWindow {
         });
     }
 
-    fn trigger_flags_highlight(&mut self, keys: Vec<String>, scroll_for_engine_boost: bool) {
+    pub(in crate::ui) fn trigger_flags_highlight(&mut self, keys: Vec<String>, scroll_for_engine_boost: bool) {
         if keys.is_empty() {
             return;
         }
@@ -1415,7 +1417,7 @@ impl MainWindow {
         }
     }
 
-    fn sync_and_autosave_live_editor(&mut self) {
+    pub(in crate::ui) fn sync_and_autosave_live_editor(&mut self) {
         let stripped = FastFlagManager::strip_json_comments(&self.flags_editor_text);
         match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&stripped) {
             Ok(map) => {
@@ -2856,7 +2858,7 @@ impl MainWindow {
         }
     }
 
-    fn start_launcher_update_check(&self) {
+    pub(in crate::ui) fn start_launcher_update_check(&self) {
         if self.launcher_update_active.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
@@ -2937,7 +2939,7 @@ impl MainWindow {
         });
     }
 
-    fn spawn_server_history_probe(&self) {
+    pub(in crate::ui) fn spawn_server_history_probe(&self) {
         if self.state.server_history.is_empty() {
             return;
         }
@@ -3009,7 +3011,7 @@ impl MainWindow {
         });
     }
 
-    fn launch_roblox(&mut self) {
+    pub(in crate::ui) fn launch_roblox(&mut self) {
         let os_info = crate::launcher::os_compat::OsInfo::detect();
         if !os_info.is_roblox_supported() {
             self.show_os_warning_modal = true;
@@ -3024,7 +3026,7 @@ impl MainWindow {
         self.last_state_refresh = Instant::now() - Duration::from_secs(10);
     }
 
-    fn launch_roblox_studio(&mut self, place: Option<&std::path::Path>) {
+    pub(in crate::ui) fn launch_roblox_studio(&mut self, place: Option<&std::path::Path>) {
         let _ = self.config.save();
         if self.config.autosave_enabled {
             let _ = self.save_active_editor_flags();
@@ -3053,7 +3055,7 @@ impl MainWindow {
         }
     }
 
-    fn ensure_flags_metadata_cache(&mut self) {
+    pub(in crate::ui) fn ensure_flags_metadata_cache(&mut self) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.flags_editor_text.hash(&mut h);
@@ -3212,10 +3214,14 @@ impl MainWindow {
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.config.close_to_tray && !self.qol.force_quit_requested {
+                let _ = crate::tray::TrayCompanion::spawn_background_tray();
+            }
             self.begin_fast_close(ctx);
             return;
         }
         self.poll_startup_warm_and_shortcuts();
+        self.handle_global_shortcuts(ctx);
 
         // Keep dynamic font preview in sync with active theme configuration
         if self.active_preview_theme.as_ref() != Some(&self.config.font_theme)
@@ -3235,34 +3241,34 @@ impl MainWindow {
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if let Ok(mut res_guard) = self.studio_install_result.lock() {
-            if let Some(res) = res_guard.take() {
-                match res {
-                    Ok(guid) => {
-                        self.installed_studio_version = Some(guid.clone());
-                        let mut state = AppState::load();
-                        state.last_notified_studio_version = None;
-                        let _ = state.save();
-                        self.state = state;
-                        if let Some(studio_info) = RobloxUpdater::find_local_studio() {
-                            let _ = FastFlagManager::apply_to_studio_version(
-                                &studio_info.version_dir,
-                                &self.config,
-                            );
-                        }
-                        self.status_msg = Some((
-                            format!("Roblox Studio {} installed successfully!", guid),
-                            false,
-                            Instant::now(),
-                        ));
+        let studio_res = self.studio_install_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = studio_res {
+            match res {
+                Ok(guid) => {
+                    self.installed_studio_version = Some(guid.clone());
+                    let mut state = AppState::load();
+                    state.last_notified_studio_version = None;
+                    let _ = state.save();
+                    self.state = state;
+                    self.invalidate_version_and_pack_caches();
+                    if let Some(studio_info) = RobloxUpdater::find_local_studio() {
+                        let _ = FastFlagManager::apply_to_studio_version(
+                            &studio_info.version_dir,
+                            &self.config,
+                        );
                     }
-                    Err(e) => {
-                        self.status_msg = Some((
-                            format!("Roblox Studio installation failed: {}", e),
-                            true,
-                            Instant::now(),
-                        ));
-                    }
+                    self.status_msg = Some((
+                        format!("Roblox Studio {} installed successfully!", guid),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+                Err(e) => {
+                    self.status_msg = Some((
+                        format!("Roblox Studio installation failed: {}", e),
+                        true,
+                        Instant::now(),
+                    ));
                 }
             }
         }
@@ -3309,23 +3315,23 @@ impl MainWindow {
                 self.studio_update_checked_time = Some(Instant::now());
             }
         }
-        if let Ok(mut res_guard) = self.install_result.lock() {
-            if let Some(res) = res_guard.take() {
-                match res {
-                    Ok(guid) => {
-                        self.installed_version = Some(guid.clone());
-                        let mut state = AppState::load();
-                        state.last_notified_roblox_version = None;
-                        let _ = state.save();
-                        self.state = state;
-                        if let Some((_, ref path)) = RobloxUpdater::get_installed_version_fast() {
-                            let _ = FastFlagManager::apply_to_version(path, &self.config);
-                        }
-                        self.status_msg = Some((format!("Roblox {} installed successfully!", guid), false, Instant::now()));
+        let player_res = self.install_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = player_res {
+            match res {
+                Ok(guid) => {
+                    self.installed_version = Some(guid.clone());
+                    let mut state = AppState::load();
+                    state.last_notified_roblox_version = None;
+                    let _ = state.save();
+                    self.state = state;
+                    self.invalidate_version_and_pack_caches();
+                    if let Some((_, ref path)) = RobloxUpdater::get_installed_version_fast() {
+                        let _ = FastFlagManager::apply_to_version(path, &self.config);
                     }
-                    Err(e) => {
-                        self.status_msg = Some((format!("Installation failed: {}", e), true, Instant::now()));
-                    }
+                    self.status_msg = Some((format!("Roblox {} installed successfully!", guid), false, Instant::now()));
+                }
+                Err(e) => {
+                    self.status_msg = Some((format!("Installation failed: {}", e), true, Instant::now()));
                 }
             }
         }
@@ -4029,10 +4035,15 @@ impl MainWindow {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_width(left_w);
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&left_text).color(left_color)).truncate(),
+                            let status_resp = ui.add(
+                                egui::Label::new(egui::RichText::new(&left_text).color(left_color))
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
                             )
-                            .on_hover_text(&left_text);
+                            .on_hover_text(format!("{}\nClick to copy status message", left_text));
+                            if status_resp.clicked() {
+                                ui.output_mut(|o| o.copied_text = left_text.clone());
+                            }
                         },
                     );
 
@@ -4069,7 +4080,7 @@ impl MainWindow {
             let titlebar_id = ui.id().with("main_titlebar");
             let titlebar_rect = ui.available_rect_before_wrap();
             let titlebar_height = 28.0;
-            let bar_rect = crate::ui::titlebar_drag_rect(titlebar_rect, titlebar_height, 345.0);
+            let bar_rect = crate::ui::titlebar_drag_rect(titlebar_rect, titlebar_height, 490.0);
 
             // Drag handling for entire titlebar with OS-native window move
             let response = ui.interact(bar_rect, titlebar_id, egui::Sense::click_and_drag());
@@ -4123,6 +4134,9 @@ impl MainWindow {
                 // Right-aligned custom window controls + Save / Auto-Save buttons
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Self::render_control_button(ui, WindowControl::Close).clicked() {
+                        if self.config.close_to_tray && !self.qol.force_quit_requested {
+                            let _ = crate::tray::TrayCompanion::spawn_background_tray();
+                        }
                         self.begin_fast_close(ctx);
                         return;
                     }
@@ -4152,7 +4166,8 @@ impl MainWindow {
                     }
 
                     ui.add_space(10.0);
-                    let has_unsaved = self.config != self.last_saved_config;
+                    let has_unsaved = self.config != self.last_saved_config
+                        || self.flags_editor_text != self.flags_editor_last_clean_text;
                     let save_label = if has_unsaved && !self.config.autosave_enabled {
                         egui::RichText::new("Save Settings *").color(egui::Color32::from_rgb(255, 195, 75))
                     } else {
@@ -4161,10 +4176,31 @@ impl MainWindow {
                     if ui.button(save_label).clicked() {
                         self.save_settings();
                     }
+                    if has_unsaved && !self.config.autosave_enabled {
+                        if ui
+                            .small_button("Revert")
+                            .on_hover_text("Discard unsaved UI and FastFlag changes back to last saved state")
+                            .clicked()
+                        {
+                            self.revert_unsaved_changes(ctx);
+                        }
+                    }
 
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.config.autosave_enabled, "Auto-Save")
                         .on_hover_text("Automatically save settings when modifying options, sliders, or buttons");
+
+                    ui.add_space(6.0);
+                    if ui
+                        .small_button("Ctrl+K Search")
+                        .on_hover_text("Open Quick Command & Settings Palette (Ctrl+K) | Shortcuts: F1")
+                        .clicked()
+                    {
+                        self.qol.command_palette_open = true;
+                        self.qol.command_palette_query.clear();
+                        self.qol.command_palette_sel = 0;
+                        self.qol.command_palette_just_opened = true;
+                    }
                 });
             });
 
@@ -4192,17 +4228,21 @@ impl MainWindow {
             }
 
             // Main scrollable content fills remaining CentralPanel space cleanly
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                match self.current_tab {
-                    ActiveTab::Dashboard => self.render_dashboard(ui),
-                    ActiveTab::FastFlags => self.render_fastflags(ui),
-                    ActiveTab::DeveloperConsole => self.render_developer_console(ui),
-                    ActiveTab::Mods => self.render_mods(ui),
-                    ActiveTab::Integrations => self.render_integrations(ui),
-                    ActiveTab::Installation => self.render_installation(ui),
-                    ActiveTab::AboutDonate => self.render_about_donate(ui),
-                }
-            });
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let max_w = (ui.available_width() - 8.0).max(160.0);
+                    ui.set_max_width(max_w);
+                    match self.current_tab {
+                        ActiveTab::Dashboard => self.render_dashboard(ui),
+                        ActiveTab::FastFlags => self.render_fastflags(ui),
+                        ActiveTab::DeveloperConsole => self.render_developer_console(ui),
+                        ActiveTab::Mods => self.render_mods(ui),
+                        ActiveTab::Integrations => self.render_integrations(ui),
+                        ActiveTab::Installation => self.render_installation(ui),
+                        ActiveTab::AboutDonate => self.render_about_donate(ui),
+                    }
+                });
         });
 
         if self.is_closing {
@@ -4223,6 +4263,8 @@ impl MainWindow {
             }
         }
 
+        self.render_command_palette_and_shortcuts_modals(ctx);
+
         // Trigger autosave if enabled and modifications occurred
         self.check_autosave();
     }
@@ -4236,7 +4278,11 @@ impl MainWindow {
         self.render_smart_fps_card(ui);
         ui.add_space(10.0);
 
-        egui::Grid::new("dash_grid").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
+        egui::Grid::new("dash_grid")
+            .num_columns(2)
+            .min_col_width(180.0)
+            .spacing([20.0, 10.0])
+            .show(ui, |ui| {
             ui.label("Default Protocol Handler:");
             if self.is_registered {
                 ui.colored_label(egui::Color32::GREEN, "OxideStrap Active");
@@ -4253,6 +4299,11 @@ impl MainWindow {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(ref ver) = self.installed_version {
                         ui.label(egui::RichText::new(ver).monospace());
+                        if ui.small_button("Copy").on_hover_text("Copy Roblox Player build version GUID").clicked() {
+                            let copied = ver.clone();
+                            ui.output_mut(|o| o.copied_text = copied.clone());
+                            self.status_msg = Some((format!("Copied Player build ID: {}", copied), false, Instant::now()));
+                        }
                     } else {
                         ui.colored_label(egui::Color32::GRAY, "No local version detected");
                         let btn = egui::Button::new(egui::RichText::new("Install Roblox").size(11.5));
@@ -4333,7 +4384,7 @@ impl MainWindow {
             ui.vertical(|ui| {
                 let is_installing_studio = self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst);
                 let is_checking_studio = self.studio_update_check_active.load(std::sync::atomic::Ordering::SeqCst);
-                let studio_info_opt = crate::launcher::updater::RobloxUpdater::find_local_studio();
+                let studio_info_opt = self.cached_local_studio_info();
                 if let Some(ref info) = studio_info_opt {
                     self.installed_studio_version = Some(info.version_name.clone());
                 }
@@ -4349,6 +4400,11 @@ impl MainWindow {
                             egui::Color32::from_rgb(80, 220, 120),
                             studio_state,
                         );
+                        if ui.small_button("Copy").on_hover_text("Copy Roblox Studio build version GUID").clicked() {
+                            let copied = studio_info.version_name.clone();
+                            ui.output_mut(|o| o.copied_text = copied.clone());
+                            self.status_msg = Some((format!("Copied Studio build ID: {}", copied), false, Instant::now()));
+                        }
                     } else {
                         ui.colored_label(
                             egui::Color32::from_rgb(140, 145, 160),
@@ -4488,7 +4544,7 @@ impl MainWindow {
 
         // Show Active / Last Detected Game Server Information
         let roblox_running = self.cached_roblox_running;
-        let active_sessions = &self.cached_active_sessions;
+        let active_sessions = self.cached_active_sessions.clone();
 
         ui.add_space(10.0);
         if !roblox_running || (active_sessions.is_empty() && self.state.server_status == crate::config::ServerStatus::NotRunning) {
@@ -4577,6 +4633,13 @@ impl MainWindow {
                                 ui.label("|");
                                 ui.label(egui::RichText::new(format!("Job ID: {}", jid)).size(10.5).weak());
                             }
+                            if let Some(uptime_txt) = self.cached_session_uptime_text(session.pid) {
+                                ui.label("|");
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(130, 210, 255),
+                                    egui::RichText::new(format!("Uptime: {}", uptime_txt)).size(10.5),
+                                );
+                            }
                         });
                     }
                 }
@@ -4586,6 +4649,10 @@ impl MainWindow {
             let single_session = active_sessions.first();
             let status = single_session.map(|s| s.status).unwrap_or(self.state.server_status);
             let username = single_session.and_then(|s| s.username.clone());
+            let session_uptime = single_session.and_then(|s| self.cached_session_uptime_text(s.pid));
+            let active_place_id = single_session
+                .and_then(|s| s.place_id)
+                .or(self.state.last_place_id);
             let (location, server_ip, ping_ms) = if self.cached_roblox_running && status == crate::config::ServerStatus::InGame {
                 let loc = single_session.and_then(|s| s.server_location.clone()).or_else(|| self.state.last_server_location.clone());
                 let ip = single_session.and_then(|s| s.server_ip.clone()).or_else(|| self.state.last_server_ip.clone());
@@ -4631,18 +4698,41 @@ impl MainWindow {
                                     ui.colored_label(egui::Color32::from_rgb(180, 190, 210), format!("@{}", name));
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if let Some(ref ip) = server_ip {
                                     let ip_disp = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
                                         ip,
                                         self.config.hide_server_ip,
                                     );
                                     ui.label(egui::RichText::new(format!("Public Server IPv4: {}", ip_disp)).size(11.0).weak());
-                                    ui.add_space(8.0);
+                                    if !self.config.hide_server_ip
+                                        && ui.small_button("Copy IP").on_hover_text("Copy active server IPv4 address").clicked()
+                                    {
+                                        ui.output_mut(|o| o.copied_text = ip.clone());
+                                        self.status_msg = Some(("Copied server IPv4 to clipboard.".to_string(), false, Instant::now()));
+                                    }
+                                    ui.add_space(6.0);
                                 }
                                 if let Some(ref jid) = single_session.and_then(|s| s.job_id.clone()).or_else(|| self.state.last_job_id.clone()) {
                                     ui.label(egui::RichText::new(format!("Job ID: {}", jid)).size(10.5).weak());
-                                    ui.add_space(8.0);
+                                    ui.add_space(6.0);
+                                }
+                                if let Some(ref uptime_txt) = session_uptime {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(130, 210, 255),
+                                        egui::RichText::new(format!("Uptime: {}", uptime_txt)).size(10.5),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                if let Some(pid) = active_place_id {
+                                    if ui
+                                        .small_button("Web Page")
+                                        .on_hover_text("Open this experience's page on roblox.com")
+                                        .clicked()
+                                    {
+                                        let _ = open::that(format!("https://www.roblox.com/games/{}", pid));
+                                    }
+                                    ui.add_space(6.0);
                                 }
                                 if let Some(ping) = ping_ms {
                                     let ping_color = if ping < 60 {
@@ -4726,432 +4816,11 @@ impl MainWindow {
             });
         }
 
-        // Recent Game Servers (Persistent Server History with Game Name, Live Ping, Checkboxes & Auto-Prune)
+        // Recent Game Servers (Favorites, Notes, Live Ping, Search/Sort & Closed-Server Auto-Remove)
         ui.add_space(10.0);
         self.render_quick_join_bar(ui);
         ui.add_space(8.0);
-        ui.group(|ui| {
-            let history_len = self.state.server_history.len();
-            let all_keys: Vec<String> = self
-                .state
-                .server_history
-                .iter()
-                .map(|e| e.entry_key())
-                .collect();
-            self.selected_server_history
-                .retain(|k| all_keys.contains(k));
-            let selected_count = self.selected_server_history.len();
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Recent Game Servers (Server History: {})",
-                        history_len
-                    ))
-                    .strong()
-                    .size(13.0),
-                );
-                ui.colored_label(
-                    egui::Color32::from_rgb(95, 210, 255),
-                    egui::RichText::new("| Live Ping & Closed-Server Auto-Remove Active").size(11.0),
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.state.server_history.is_empty() {
-                        if ui
-                            .small_button("Clear All")
-                            .on_hover_text("Remove all recorded servers from history")
-                            .clicked()
-                        {
-                            self.state.clear_server_history();
-                            self.selected_server_history.clear();
-                            self.status_msg = Some(("Game server history cleared.".to_string(), false, Instant::now()));
-                        }
-
-                        if selected_count > 0 {
-                            let del_sel_btn = egui::Button::new(
-                                egui::RichText::new(format!("[X] Delete Selected ({})", selected_count))
-                                    .size(11.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(255, 110, 110)),
-                            );
-                            if ui
-                                .add(del_sel_btn)
-                                .on_hover_text("Delete all checked game servers from history")
-                                .clicked()
-                            {
-                                let keys_to_remove = self.selected_server_history.clone();
-                                let removed_n = self.state.remove_selected_server_history(&keys_to_remove);
-                                self.selected_server_history.clear();
-                                self.status_msg = Some((
-                                    format!("Deleted {} selected game server(s) from history.", removed_n),
-                                    false,
-                                    Instant::now(),
-                                ));
-                            }
-
-                            if ui.small_button("Deselect").clicked() {
-                                self.selected_server_history.clear();
-                            }
-                        }
-
-                        if selected_count < history_len && ui.small_button("Select All").clicked() {
-                            for k in &all_keys {
-                                self.selected_server_history.insert(k.clone());
-                            }
-                        }
-
-                        let probing = self.history_probe_active.load(std::sync::atomic::Ordering::SeqCst);
-                        let probe_label = if probing { "Probing..." } else { "Refresh Ping" };
-                        if ui
-                            .add_enabled(!probing, egui::Button::new(egui::RichText::new(probe_label).size(11.0)))
-                            .on_hover_text("Probe all recent servers now for live ping (ms) and remove any closed servers")
-                            .clicked()
-                        {
-                            self.spawn_server_history_probe();
-                        }
-                    }
-                });
-            });
-
-            // Closed-Server Auto-Removal Notification Banner
-            if !self.removed_closed_servers_log.is_empty() {
-                ui.add_space(4.0);
-                let mut clear_notices = false;
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(44, 26, 20))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 95, 55)))
-                    .rounding(5.0)
-                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new("[Auto-Removed Closed Server]")
-                                    .strong()
-                                    .size(11.0)
-                                    .color(egui::Color32::from_rgb(255, 185, 95)),
-                            );
-                            if let Some((latest_msg, _)) = self.removed_closed_servers_log.last() {
-                                ui.label(
-                                    egui::RichText::new(latest_msg)
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(240, 215, 195)),
-                                );
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Dismiss").clicked() {
-                                    clear_notices = true;
-                                }
-                            });
-                        });
-                    });
-                if clear_notices {
-                    for (msg, _) in self.removed_closed_servers_log.drain(..) {
-                        self.dismissed_closed_server_notices.insert(msg);
-                    }
-                    self.state.dismiss_auto_removed_server_notice();
-                    self.state_disk_cache = None;
-                }
-            }
-
-            ui.add_space(6.0);
-
-            if self.state.server_history.is_empty() {
-                ui.colored_label(
-                    egui::Color32::from_rgb(140, 145, 165),
-                    "No active recent servers recorded. Join any Roblox experience and OxideStrap will automatically track its Experience Name, Location, Live Ping (ms), IP, and Instance ID here, and auto-remove servers once they close.",
-                );
-            } else {
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let mut join_action: Option<(Option<u64>, Option<String>, String, String, u64)> = None;
-                let mut copy_link_action: Option<String> = None;
-                let mut remove_single_key: Option<String> = None;
-
-                egui::ScrollArea::vertical()
-                    .id_salt("server_history_scroll")
-                    .max_height(215.0)
-                    .show(ui, |ui| {
-                        for (idx, entry) in self.state.server_history.iter().take(15).enumerate() {
-                            if idx > 0 {
-                                ui.add_space(4.0);
-                            }
-                            let key = entry.entry_key();
-                            let mut is_checked = self.selected_server_history.contains(&key);
-                            let game_title = entry.display_game_name();
-
-                            let age_secs = now_secs.saturating_sub(entry.timestamp);
-                            let age_str = if age_secs < 60 {
-                                "just now".to_string()
-                            } else if age_secs < 3600 {
-                                format!("{}m ago", age_secs / 60)
-                            } else if age_secs < 86400 {
-                                format!("{}h ago", age_secs / 3600)
-                            } else {
-                                format!("{}d ago", age_secs / 86400)
-                            };
-
-                            let card_bg = if is_checked {
-                                egui::Color32::from_rgb(24, 34, 52)
-                            } else {
-                                egui::Color32::from_rgb(18, 21, 30)
-                            };
-                            let card_stroke = if is_checked {
-                                egui::Color32::from_rgb(0, 185, 245)
-                            } else {
-                                egui::Color32::from_rgb(38, 44, 58)
-                            };
-
-                            egui::Frame::none()
-                                .fill(card_bg)
-                                .stroke(egui::Stroke::new(1.0_f32, card_stroke))
-                                .rounding(6.0)
-                                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                                .show(ui, |ui| {
-                                    // Row 1: Checkbox + Experience Name + Region Location + Live Ping (ms) + Age
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .checkbox(&mut is_checked, "")
-                                            .on_hover_text("Select this server entry for batch deletion")
-                                            .changed()
-                                        {
-                                            if is_checked {
-                                                self.selected_server_history.insert(key.clone());
-                                            } else {
-                                                self.selected_server_history.remove(&key);
-                                            }
-                                        }
-
-                                        ui.label(
-                                            egui::RichText::new(&game_title)
-                                                .strong()
-                                                .size(12.5)
-                                                .color(egui::Color32::from_rgb(240, 245, 255)),
-                                        );
-                                        ui.label("|");
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(0, 210, 255),
-                                            egui::RichText::new(&entry.location).strong().size(12.0),
-                                        );
-                                        ui.label("|");
-
-                                        if let Some(ping) = entry.ping_ms {
-                                            let ping_color = if ping < 60 {
-                                                egui::Color32::from_rgb(80, 225, 125)
-                                            } else if ping < 120 {
-                                                egui::Color32::from_rgb(255, 215, 0)
-                                            } else {
-                                                egui::Color32::from_rgb(255, 100, 100)
-                                            };
-                                            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
-                                            ui.painter().circle_filled(dot_rect.center(), 3.2, ping_color);
-                                            ui.colored_label(
-                                                ping_color,
-                                                egui::RichText::new(format!("{} ms", ping)).size(11.5).strong(),
-                                            );
-                                        } else {
-                                            ui.colored_label(
-                                                egui::Color32::from_rgb(140, 150, 170),
-                                                egui::RichText::new("Ping: Probing...").size(11.0),
-                                            );
-                                        }
-
-                                        ui.label("|");
-                                        ui.weak(age_str);
-                                        if let Some(ref user) = entry.username {
-                                            ui.label("|");
-                                            ui.colored_label(
-                                                egui::Color32::from_rgb(165, 220, 255),
-                                                egui::RichText::new(format!("User: {}", user))
-                                                    .size(11.0)
-                                                    .strong(),
-                                            );
-                                        }
-                                    });
-
-                                    ui.add_space(3.0);
-
-                                    // Row 2: Left Server IP / Place Metadata + Right Action Buttons (Zero Collision)
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(22.0);
-                                        let entry_ip_disp = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
-                                            &entry.server_ip,
-                                            self.config.hide_server_ip,
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(format!("IP: {}", entry_ip_disp))
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(egui::Color32::from_rgb(175, 185, 205)),
-                                        );
-                                        if let Some(pid) = entry.place_id {
-                                            ui.label("|");
-                                            ui.weak(format!("Place ID: {}", pid));
-                                        }
-                                        if let Some(ref jid) = entry.job_id {
-                                            let short_jid = if jid.len() > 12 {
-                                                format!("{}...", &jid[..12])
-                                            } else {
-                                                jid.clone()
-                                            };
-                                            ui.label("|");
-                                            ui.label(
-                                                egui::RichText::new(format!("Job: {}", short_jid))
-                                                    .size(10.0)
-                                                    .weak(),
-                                            )
-                                            .on_hover_text(format!("Full Server Instance Job ID: {}", jid));
-                                        }
-
-                                        // Right-aligned buttons with explicit spacing so they never collide
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            let remove_btn = egui::Button::new(
-                                                egui::RichText::new("[X] Remove")
-                                                    .size(11.0)
-                                                    .color(egui::Color32::from_rgb(255, 115, 115)),
-                                            );
-                                            if ui
-                                                .add(remove_btn)
-                                                .on_hover_text("Remove this server from Recent Game Servers")
-                                                .clicked()
-                                            {
-                                                remove_single_key = Some(key.clone());
-                                            }
-
-                                            ui.add_space(6.0);
-
-                                            if let Some(pid) = entry.place_id.or(self.state.last_place_id) {
-                                                let link = if let Some(ref jid) = entry.job_id {
-                                                    format!(
-                                                        "roblox://experiences/start?placeId={}&gameInstanceId={}",
-                                                        pid, jid
-                                                    )
-                                                } else {
-                                                    format!("roblox://experiences/start?placeId={}", pid)
-                                                };
-                                                if ui
-                                                    .button(egui::RichText::new("Copy Link").size(11.0))
-                                                    .on_hover_text("Copy direct roblox:// server join link to clipboard")
-                                                    .clicked()
-                                                {
-                                                    copy_link_action = Some(link);
-                                                }
-                                                ui.add_space(6.0);
-                                            }
-
-                                            let play_btn = egui::Button::new(
-                                                egui::RichText::new("[>] Play / Join Server")
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(egui::Color32::from_rgb(90, 235, 155)),
-                                            );
-                                            let hover_info = match (entry.place_id, &entry.job_id) {
-                                                (Some(pid), Some(jid)) => format!(
-                                                    "Click to launch Roblox directly into this server:\nExperience: {}\nPlace ID: {}\nJob ID: {}\nIP: {}",
-                                                    game_title, pid, jid, entry_ip_disp
-                                                ),
-                                                (Some(pid), None) => format!(
-                                                    "Click to launch Roblox into {} (Place ID: {}, Server IP: {})",
-                                                    game_title, pid, entry_ip_disp
-                                                ),
-                                                _ => format!(
-                                                    "Click to launch Roblox (LastPlaceId fallback for Server IP: {})",
-                                                    entry_ip_disp
-                                                ),
-                                            };
-                                            if ui.add(play_btn).on_hover_text(hover_info).clicked() {
-                                                join_action = Some((
-                                                    entry.place_id.or(self.state.last_place_id),
-                                                    entry.job_id.clone().or_else(|| self.state.last_job_id.clone()),
-                                                    entry.location.clone(),
-                                                    key.clone(),
-                                                    entry.timestamp,
-                                                ));
-                                            }
-                                        });
-                                    });
-                                });
-                        }
-                    });
-
-                if let Some(rem_key) = remove_single_key {
-                    self.selected_server_history.remove(&rem_key);
-                    if let Some(removed_entry) = self.state.remove_server_history_by_key(&rem_key) {
-                        self.status_msg = Some((
-                            format!(
-                                "Removed server {} ({}) from history.",
-                                removed_entry.display_game_name(),
-                                removed_entry.server_ip
-                            ),
-                            false,
-                            Instant::now(),
-                        ));
-                    }
-                }
-
-                if let Some(link) = copy_link_action {
-                    ui.output_mut(|o| o.copied_text = link);
-                    self.status_msg = Some(("Server join link copied to clipboard!".to_string(), false, Instant::now()));
-                }
-
-                if let Some((place_opt, job_opt, loc, entry_key, entry_ts)) = join_action {
-                    let mut server_is_closed = false;
-                    if let (Some(pid), Some(ref jid)) = (place_opt, &job_opt) {
-                        if pid > 0 && !jid.is_empty() {
-                            let api_closed = crate::launcher::server_tracker::ServerTracker::is_job_closed_on_roblox_api(
-                                pid,
-                                jid,
-                                entry_ts,
-                            );
-                            if api_closed == Some(true)
-                                || (now_secs.saturating_sub(entry_ts) >= 12 * 3600 && api_closed != Some(false))
-                            {
-                                server_is_closed = true;
-                            }
-                        }
-                    }
-
-                    if server_is_closed {
-                        self.selected_server_history.remove(&entry_key);
-                        if let Some(removed_entry) = self.state.remove_server_history_by_key(&entry_key) {
-                            let desc = format!(
-                                "{} ({} - {})",
-                                removed_entry.display_game_name(),
-                                removed_entry.server_ip,
-                                removed_entry.location
-                            );
-                            let now = Instant::now();
-                            self.removed_closed_servers_log.push((
-                                format!("Closed server automatically removed: {}", desc),
-                                now,
-                            ));
-                            self.status_msg = Some((
-                                format!("Server in {} has ended and was automatically removed.", loc),
-                                true,
-                                now,
-                            ));
-                        }
-                    } else if let Some(pid) = place_opt {
-                        let direct_link = if let Some(jid) = job_opt {
-                            format!("roblox://experiences/start?placeId={}&gameInstanceId={}", pid, jid)
-                        } else {
-                            format!("roblox://experiences/start?placeId={}", pid)
-                        };
-                        let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
-                        if std::process::Command::new(current_exe).arg(&direct_link).spawn().is_err() {
-                            let _ = open::that(&direct_link);
-                        }
-                        self.cached_roblox_running = true;
-                        self.status_msg = Some((format!("Joining server in {}...", loc), false, Instant::now()));
-                    } else {
-                        self.launch_roblox();
-                        self.status_msg = Some((format!("Launching Roblox Client (Server {})...", loc), false, Instant::now()));
-                    }
-                }
-            }
-        });
+        self.render_recent_servers_panel(ui);
 
         ui.add_space(16.0);
         ui.separator();
@@ -5181,8 +4850,22 @@ impl MainWindow {
             let clean_btn = egui::Button::new(egui::RichText::new("Clean Roblox Cache & Logs").size(action_font));
             if ui.add_sized(action_btn_size, clean_btn).on_hover_text("Safely purge stale logs (>24h), texture/HTTP cache, and crash dumps without affecting settings or credentials").clicked() {
                 let res = crate::launcher::cleaner::RobloxCleaner::clean(None);
+                self.qol.cached_cleaner_report = Some(crate::launcher::cleaner::RobloxCleaner::analyze_cache(None));
                 self.status_msg = Some((
                     format!("Cleaned {} across {} temporary cache and log files.", crate::launcher::cleaner::RobloxCleaner::format_bytes(res.bytes_freed), res.files_deleted),
+                    false,
+                    Instant::now(),
+                ));
+            }
+
+            let analyze_btn = egui::Button::new(egui::RichText::new("Analyze Cache Space").size(action_font));
+            if ui.add_sized(action_btn_size, analyze_btn).on_hover_text("Measure reclaimable Roblox logs, HTTP texture cache, and crash dumps without deleting anything").clicked() {
+                let report = crate::launcher::cleaner::RobloxCleaner::analyze_cache(None);
+                let total = crate::launcher::cleaner::RobloxCleaner::format_bytes(report.total_bytes);
+                let files = report.total_files;
+                self.qol.cached_cleaner_report = Some(report);
+                self.status_msg = Some((
+                    format!("Reclaimable space: {} across {} files", total, files),
                     false,
                     Instant::now(),
                 ));
@@ -5454,6 +5137,28 @@ impl MainWindow {
                     if ui.button("+ Wireframe Viewport").clicked() {
                         self.insert_flag_preset("FFlagDebugRenderingSetWireframe", serde_json::json!("True"));
                     }
+                    if ui.button("Sync Player FPS & Renderer -> Studio").on_hover_text("Copy your current Roblox Player FPS limit and graphics engine setting into Studio").clicked() {
+                        let fps_val = self.config.target_fps;
+                        self.insert_flag_preset("DFIntTaskSchedulerTargetFps", serde_json::json!(fps_val));
+                        if fps_val > 240 {
+                            self.insert_flag_preset("FFlagTaskSchedulerLimitTargetFpsTo2402", serde_json::json!("False"));
+                        }
+                        match self.config.rendering_api {
+                            crate::config::RenderingApi::Direct3D11 => {
+                                self.insert_flag_preset("FFlagDebugGraphicsPreferD3D11", serde_json::json!("True"));
+                                self.insert_flag_preset("FFlagDebugGraphicsPreferVulkan", serde_json::json!("False"));
+                            }
+                            crate::config::RenderingApi::Vulkan => {
+                                self.insert_flag_preset("FFlagDebugGraphicsPreferVulkan", serde_json::json!("True"));
+                                self.insert_flag_preset("FFlagDebugGraphicsPreferD3D11", serde_json::json!("False"));
+                            }
+                            crate::config::RenderingApi::Direct3D10 => {
+                                self.insert_flag_preset("FFlagDebugGraphicsPreferD3D11FL10", serde_json::json!("True"));
+                                self.insert_flag_preset("FFlagDebugGraphicsPreferVulkan", serde_json::json!("False"));
+                            }
+                            crate::config::RenderingApi::Automatic => {}
+                        }
+                    }
                     if ui.button("Clear Studio Overrides").clicked() {
                         self.reset_to_presets();
                         self.status_msg = Some(("Cleared custom Roblox Studio FastFlag overrides.".to_string(), false, Instant::now()));
@@ -5499,6 +5204,14 @@ impl MainWindow {
                     );
                     if ui.add(btn).clicked() {
                         monitor_click = Some((m.refresh_rate, m.label.clone()));
+                    }
+                    let doubled = (m.refresh_rate * 2).min(crate::config::UNLIMITED_FPS);
+                    if ui
+                        .small_button(format!("[2x = {} FPS]", doubled))
+                        .on_hover_text(format!("Set Target FPS to 2x monitor refresh ({} FPS)", doubled))
+                        .clicked()
+                    {
+                        monitor_click = Some((doubled, format!("{} (2x)", m.label)));
                     }
                 }
             });
@@ -5955,7 +5668,7 @@ impl MainWindow {
             self.flags_pending_section_scroll = None;
         }
         ui.label(
-            egui::RichText::new("Directly inspects and modifies ClientAppSettings.json.Format JSON automatically groups your flags into FPS, Network, Graphics, Lighting, Interface, and Custom sections while keeping 100% valid JSON for Roblox.")
+            egui::RichText::new("Directly inspects and modifies ClientAppSettings.json. Format JSON automatically groups your flags into FPS, Network, Graphics, Lighting, Interface, and Custom sections while keeping 100% valid JSON for Roblox.")
                 .weak()
                 .size(11.5),
         );
@@ -5986,12 +5699,14 @@ impl MainWindow {
 
         ui.add_space(6.0);
 
-        // Validation & Syntax Status Banner
+        // Validation & Syntax Status Banner (strips // comments before validating)
         let is_modified = self.flags_editor_text != self.flags_editor_last_clean_text;
-        let validation_result = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&self.flags_editor_text);
+        let stripped_json = FastFlagManager::strip_json_comments(&self.flags_editor_text);
+        let validation_result = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&stripped_json);
 
         match &validation_result {
             Ok(map) => {
+                self.flags_syntax_error = None;
                 let badge_text = if is_modified {
                     format!("* Valid JSON ({} flags active) | Unsaved modifications", map.len())
                 } else {
@@ -6005,6 +5720,7 @@ impl MainWindow {
                 ui.colored_label(badge_color, badge_text);
             }
             Err(e) => {
+                self.flags_syntax_error = Some(e.to_string());
                 ui.colored_label(
                     egui::Color32::from_rgb(255, 80, 80),
                     format!("JSON Syntax Error: {}", e),
@@ -6014,13 +5730,18 @@ impl MainWindow {
 
         ui.add_space(6.0);
 
-        // Crash Doctor Diagnostic Analyzer
-        let diag = crate::launcher::crash_doctor::CrashDoctor::diagnose(&self.config, Some(&self.flags_editor_text));
+        // Crash Doctor Diagnostic Analyzer (cached across frames)
+        let diag = self.cached_crash_doctor_report();
         if !diag.is_healthy {
             ui.group(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("[!] Crash Doctor Alert:").strong().color(egui::Color32::from_rgb(255, 90, 90)));
                     ui.colored_label(egui::Color32::from_rgb(255, 175, 75), format!("{} issue(s) detected that may cause Roblox crashes", diag.issues.len()));
+                    if ui.small_button("Copy Diagnostic Report").on_hover_text("Copy sanitized environment & Crash Doctor diagnostics to clipboard").clicked() {
+                        let report = self.build_sanitized_diagnostic_report();
+                        ui.output_mut(|o| o.copied_text = report);
+                        self.status_msg = Some(("Sanitized diagnostic report copied to clipboard!".to_string(), false, Instant::now()));
+                    }
                 });
                 for issue in &diag.issues {
                     ui.label(
@@ -6147,8 +5868,36 @@ impl MainWindow {
                 self.reset_to_presets();
                 self.status_msg = Some(("Reset editor to current UI presets.".to_string(), false, Instant::now()));
             }
+
+            if ui.button("Copy JSON").on_hover_text("Copy stripped clean JSON (no // comments) to clipboard").clicked() {
+                let clean = FastFlagManager::strip_json_comments(&self.flags_editor_text);
+                ui.output_mut(|o| o.copied_text = clean);
+                self.status_msg = Some(("Clean FastFlag JSON copied to clipboard!".to_string(), false, Instant::now()));
+            }
+
+            if ui.button("Export JSON...").on_hover_text("Export current FastFlags JSON to an external file").clicked() {
+                if let Some(dest) = crate::ui::tabs::pick_file_dialog_with_default(
+                    "Export ClientAppSettings.json",
+                    "JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0",
+                    true,
+                    "ClientAppSettings.json",
+                    "json",
+                ) {
+                    let clean = FastFlagManager::strip_json_comments(&self.flags_editor_text);
+                    match std::fs::write(&dest, clean) {
+                        Ok(_) => {
+                            self.status_msg = Some((format!("Exported FastFlags JSON to {}", dest.display()), false, Instant::now()));
+                        }
+                        Err(e) => {
+                            self.status_msg = Some((format!("Export failed: {}", e), true, Instant::now()));
+                        }
+                    }
+                }
+            }
         });
 
+        ui.add_space(6.0);
+        self.render_active_overrides_inspector(ui);
         ui.add_space(6.0);
 
         // Alt Multi-Line Selection Action Bar
@@ -6241,11 +5990,15 @@ impl MainWindow {
         // FastFlag Library & Autocompletion Section
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("FastFlag Library & Autocomplete:").strong().size(11.5));
-            ui.add(
+            let search_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.flags_editor_search)
                     .hint_text("Search all available flags (e.g. Vulkan, FPS, Texture, Bloom)...")
                     .desired_width(260.0),
             );
+            if self.qol.focus_tab_search_requested {
+                self.qol.focus_tab_search_requested = false;
+                search_resp.request_focus();
+            }
             if !self.flags_editor_search.is_empty() && ui.small_button("Clear").clicked() {
                 self.flags_editor_search.clear();
             }
@@ -7556,7 +7309,8 @@ impl MainWindow {
             ui.label(egui::RichText::new("Filter:").strong());
 
             let is_all_level = self.dev_console_level_filter.is_none() && self.dev_console_channel_filter.is_none();
-            if ui.selectable_label(is_all_level, "All").clicked() {
+            let all_label = format!("All ({})", self.log_mirror.len());
+            if ui.selectable_label(is_all_level, all_label).clicked() {
                 self.dev_console_level_filter = None;
                 self.dev_console_channel_filter = None;
             }
@@ -7610,18 +7364,32 @@ impl MainWindow {
 
             ui.separator();
 
-            ui.add(
+            let dev_search_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.dev_console_search)
                     .hint_text("Search messages or channels...")
                     .desired_width(170.0),
             );
+            if self.qol.focus_tab_search_requested {
+                self.qol.focus_tab_search_requested = false;
+                dev_search_resp.request_focus();
+            }
             if !self.dev_console_search.is_empty() && ui.small_button("Clear").clicked() {
                 self.dev_console_search.clear();
             }
 
             ui.separator();
 
+            ui.checkbox(&mut self.qol.wrap_log_lines, "Wrap Lines")
+                .on_hover_text("Wrap long log lines onto multiple lines instead of truncating at right edge");
             ui.checkbox(&mut self.dev_console_auto_scroll, "Auto-Scroll");
+            if !self.dev_console_auto_scroll
+                && ui
+                    .small_button("Jump to Latest")
+                    .on_hover_text("Re-enable Auto-Scroll and jump to the newest captured log entries")
+                    .clicked()
+            {
+                self.dev_console_auto_scroll = true;
+            }
 
             if is_paused {
                 if ui.button("[>] Resume").on_hover_text("Resume live log stream").clicked() {
@@ -7663,6 +7431,21 @@ impl MainWindow {
                 self.status_msg = Some((format!("Copied {} log entries to clipboard!", count), false, Instant::now()));
             }
 
+            if ui.button("Save Log...").on_hover_text("Export currently filtered log lines to a .log or .txt file").clicked() {
+                if let Some(save_path) = crate::ui::tabs::pick_log_save_file() {
+                    let text: String = self.dev_console_cached_entries.iter().map(|e| e.format_display()).collect::<Vec<_>>().join("\n");
+                    let count = self.dev_console_cached_entries.len();
+                    match std::fs::write(&save_path, text) {
+                        Ok(_) => {
+                            self.status_msg = Some((format!("Saved {} log entries to {}", count, save_path.display()), false, Instant::now()));
+                        }
+                        Err(e) => {
+                            self.status_msg = Some((format!("Failed to save log: {}", e), true, Instant::now()));
+                        }
+                    }
+                }
+            }
+
             if ui.button("Open Logs Folder").on_hover_text("Open %LocalAppData%\\Roblox\\logs in File Explorer").clicked() {
                 let _ = open::that(crate::config::Paths::roblox_logs_dir());
             }
@@ -7683,6 +7466,73 @@ impl MainWindow {
                     .auto_shrink([false, false]);
 
                 let total_rows = self.dev_console_cached_entries.len();
+                let wrap_lines = self.qol.wrap_log_lines;
+                let mut copied_row_text: Option<String> = None;
+
+                let render_log_entry_row = |ui: &mut egui::Ui,
+                                            entry: &crate::launcher::log_watcher::LogEntry,
+                                            fixed_height: Option<f32>,
+                                            copied_out: &mut Option<String>| {
+                    let row_resp = ui.horizontal(|ui| {
+                        if let Some(h) = fixed_height {
+                            ui.set_height(h);
+                        }
+                        if !entry.timestamp.is_empty() {
+                            let time_display = if entry.timestamp.len() >= 19 && entry.timestamp.contains('T') {
+                                &entry.timestamp[11..19]
+                            } else {
+                                &entry.timestamp
+                            };
+                            ui.colored_label(
+                                egui::Color32::from_rgb(110, 120, 140),
+                                egui::RichText::new(time_display).size(10.5).monospace(),
+                            );
+                        }
+
+                        let chan_color = if entry.channel == "[Output]" {
+                            egui::Color32::from_rgb(0, 210, 255)
+                        } else {
+                            egui::Color32::from_rgb(160, 175, 195)
+                        };
+                        ui.colored_label(chan_color, egui::RichText::new(&entry.channel).size(10.5).monospace());
+
+                        let (level_tag, level_color) = match entry.level {
+                            crate::launcher::log_watcher::LogLevel::Error => ("[ERROR]", egui::Color32::from_rgb(255, 90, 90)),
+                            crate::launcher::log_watcher::LogLevel::Warning => ("[WARN]", egui::Color32::from_rgb(255, 205, 75)),
+                            crate::launcher::log_watcher::LogLevel::Info => ("[INFO]", egui::Color32::from_rgb(140, 150, 170)),
+                        };
+                        ui.colored_label(level_color, egui::RichText::new(level_tag).size(10.0).monospace());
+
+                        let msg_color = match entry.level {
+                            crate::launcher::log_watcher::LogLevel::Error => egui::Color32::from_rgb(255, 110, 110),
+                            crate::launcher::log_watcher::LogLevel::Warning => egui::Color32::from_rgb(255, 215, 100),
+                            crate::launcher::log_watcher::LogLevel::Info => {
+                                if entry.channel == "[Output]" {
+                                    egui::Color32::from_rgb(230, 240, 255)
+                                } else {
+                                    egui::Color32::from_rgb(195, 202, 215)
+                                }
+                            }
+                        };
+                        let msg_lbl = egui::Label::new(egui::RichText::new(&entry.message).color(msg_color).monospace())
+                            .sense(egui::Sense::click());
+                        let msg_lbl = if fixed_height.is_some() {
+                            msg_lbl.truncate()
+                        } else {
+                            msg_lbl.wrap()
+                        };
+                        let click_resp = ui
+                            .add(msg_lbl)
+                            .on_hover_text(format!("{}\n\nClick line to copy to clipboard", entry.raw));
+                        if click_resp.clicked() {
+                            *copied_out = Some(entry.format_display());
+                        }
+                    });
+                    if row_resp.response.interact(egui::Sense::click()).clicked() && copied_out.is_none() {
+                        *copied_out = Some(entry.format_display());
+                    }
+                };
+
                 if total_rows == 0 {
                     scroll.show(ui, |ui| {
                         ui.add_space(20.0);
@@ -7698,59 +7548,26 @@ impl MainWindow {
                         });
                         ui.add_space(20.0);
                     });
+                } else if wrap_lines {
+                    scroll.show(ui, |ui| {
+                        for entry in &self.dev_console_cached_entries {
+                            render_log_entry_row(ui, entry, None, &mut copied_row_text);
+                        }
+                    });
                 } else {
                     let row_height = 18.0_f32;
                     scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
                         for row_idx in row_range {
                             if let Some(entry) = self.dev_console_cached_entries.get(row_idx) {
-                                ui.horizontal(|ui| {
-                                    ui.set_height(row_height);
-                                    if !entry.timestamp.is_empty() {
-                                        let time_display = if entry.timestamp.len() >= 19 && entry.timestamp.contains('T') {
-                                            &entry.timestamp[11..19]
-                                        } else {
-                                            &entry.timestamp
-                                        };
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(110, 120, 140),
-                                            egui::RichText::new(time_display).size(10.5).monospace(),
-                                        );
-                                    }
-
-                                    let chan_color = if entry.channel == "[Output]" {
-                                        egui::Color32::from_rgb(0, 210, 255)
-                                    } else {
-                                        egui::Color32::from_rgb(160, 175, 195)
-                                    };
-                                    ui.colored_label(chan_color, egui::RichText::new(&entry.channel).size(10.5).monospace());
-
-                                    let (level_tag, level_color) = match entry.level {
-                                        crate::launcher::log_watcher::LogLevel::Error => ("[ERROR]", egui::Color32::from_rgb(255, 90, 90)),
-                                        crate::launcher::log_watcher::LogLevel::Warning => ("[WARN]", egui::Color32::from_rgb(255, 205, 75)),
-                                        crate::launcher::log_watcher::LogLevel::Info => ("[INFO]", egui::Color32::from_rgb(140, 150, 170)),
-                                    };
-                                    ui.colored_label(level_color, egui::RichText::new(level_tag).size(10.0).monospace());
-
-                                    let msg_color = match entry.level {
-                                        crate::launcher::log_watcher::LogLevel::Error => egui::Color32::from_rgb(255, 110, 110),
-                                        crate::launcher::log_watcher::LogLevel::Warning => egui::Color32::from_rgb(255, 215, 100),
-                                        crate::launcher::log_watcher::LogLevel::Info => {
-                                            if entry.channel == "[Output]" {
-                                                egui::Color32::from_rgb(230, 240, 255)
-                                            } else {
-                                                egui::Color32::from_rgb(195, 202, 215)
-                                            }
-                                        }
-                                    };
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(&entry.message).color(msg_color).monospace())
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(&entry.raw);
-                                });
+                                render_log_entry_row(ui, entry, Some(row_height), &mut copied_row_text);
                             }
                         }
                     });
+                }
+
+                if let Some(line) = copied_row_text {
+                    ui.output_mut(|o| o.copied_text = line);
+                    self.status_msg = Some(("Copied log line to clipboard!".to_string(), false, Instant::now()));
                 }
             });
     }
@@ -7848,7 +7665,7 @@ impl MainWindow {
 
             ui.add_space(4.0);
             ui.group(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Sample Preview:").size(11.5).weak());
                     let font_name = match self.config.font_theme {
                         FontTheme::Default => "Builder Sans (Roblox Default)",
@@ -7865,11 +7682,28 @@ impl MainWindow {
                     };
                     ui.label(egui::RichText::new(format!("[{}]", font_name)).size(11.0).color(egui::Color32::from_rgb(0, 210, 255)));
                 });
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new("The quick brown fox jumps over the lazy dog (1234567890)")
-                        .font(crate::ui::style::StyleManager::preview_font(13.5))
-                        .color(egui::Color32::from_rgb(230, 235, 245)),
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Sample Text:").size(10.5).weak());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.qol.custom_font_sample)
+                            .desired_width(240.0)
+                            .hint_text("Type custom preview text..."),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.qol.custom_font_size, 10.0..=24.0)
+                            .suffix(" pt")
+                            .fixed_decimals(0),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.qol.custom_font_sample)
+                            .font(crate::ui::style::StyleManager::preview_font(self.qol.custom_font_size))
+                            .color(egui::Color32::from_rgb(230, 235, 245)),
+                    )
+                    .wrap(),
                 );
             });
         });
@@ -8135,11 +7969,43 @@ impl MainWindow {
                     }
                     ui.label(
                         egui::RichText::new(
-                            "Renders OxideStrap's click-through, non-focus-stealing banner in the top-right corner of your screen (works over Fullscreen Roblox & Focus Assist).",
+                            "Renders OxideStrap's click-to-dismiss, non-focus-stealing banner (hover to pause, click to fade out; works over Fullscreen Roblox & Focus Assist).",
                         )
                         .size(10.5)
                         .weak(),
                     );
+                    if self.config.server_notify_top_right_overlay {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(egui::RichText::new("HUD Corner:").size(11.0).weak());
+                            for pos in crate::config::OverlayPosition::all() {
+                                if ui
+                                    .selectable_label(self.config.overlay_position == *pos, pos.label())
+                                    .clicked()
+                                {
+                                    self.config.overlay_position = *pos;
+                                    notif_changed = true;
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(egui::RichText::new("HUD Duration:").size(11.0).weak());
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.config.overlay_duration_secs, 2.0..=12.0)
+                                        .step_by(0.5)
+                                        .suffix(" s")
+                                        .fixed_decimals(1),
+                                )
+                                .on_hover_text("How long the server notification stays visible before fading smoothly (hover pauses countdown)")
+                                .changed()
+                            {
+                                notif_changed = true;
+                            }
+                        });
+                    }
                     ui.add_space(4.0);
                     if ui
                         .checkbox(
@@ -8209,7 +8075,7 @@ impl MainWindow {
                         );
                     }
 
-                    if ui.button("Test Top-Right Overlay Only").clicked() {
+                    if ui.button("Test HUD Overlay Only").clicked() {
                         crate::launcher::notification::OsNotifier::send_notification_with_options(
                             "OxideStrap - Connected to Server",
                             &preview_message,
@@ -8474,7 +8340,7 @@ impl MainWindow {
 
         let is_installing_studio = self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst);
         let is_checking_studio = self.studio_update_check_active.load(std::sync::atomic::Ordering::SeqCst);
-        let local_studio_opt = crate::launcher::updater::RobloxUpdater::find_local_studio();
+        let local_studio_opt = self.cached_local_studio_info();
         if let Some(ref s_info) = local_studio_opt {
             self.installed_studio_version = Some(s_info.version_name.clone());
         }
@@ -8586,7 +8452,7 @@ impl MainWindow {
         ui.add_space(8.0);
 
         ui.group(|ui| {
-            let installed_versions = RobloxUpdater::list_installed_player_versions();
+            let installed_versions = self.cached_installed_player_versions();
             let is_latest_mode = self.config.pinned_player_version.as_ref().map_or(true, |v| v.trim().is_empty());
             let current_pinned = self.config.pinned_player_version.clone();
 
@@ -8693,14 +8559,52 @@ impl MainWindow {
         ui.add_space(4.0);
         ui.label("Purge stale Roblox logs (>24h), HTTP texture caches, and crash dumps while strictly preserving ClientAppSettings.json and credentials.");
         ui.add_space(8.0);
-        let clean_inst_btn = egui::Button::new(egui::RichText::new("Clean Roblox Cache & Logs").size(13.5));
-        if ui.add(clean_inst_btn).clicked() {
-            let res = crate::launcher::cleaner::RobloxCleaner::clean(None);
-            self.status_msg = Some((
-                format!("Cleaned {} across {} temporary cache and log files.", crate::launcher::cleaner::RobloxCleaner::format_bytes(res.bytes_freed), res.files_deleted),
-                false,
-                Instant::now(),
-            ));
+        ui.horizontal_wrapped(|ui| {
+            let clean_inst_btn = egui::Button::new(egui::RichText::new("Clean Roblox Cache & Logs").size(13.5));
+            if ui.add(clean_inst_btn).clicked() {
+                let res = crate::launcher::cleaner::RobloxCleaner::clean(None);
+                self.qol.cached_cleaner_report = Some(crate::launcher::cleaner::RobloxCleaner::analyze_cache(None));
+                self.status_msg = Some((
+                    format!("Cleaned {} across {} temporary cache and log files.", crate::launcher::cleaner::RobloxCleaner::format_bytes(res.bytes_freed), res.files_deleted),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            let analyze_inst_btn = egui::Button::new(egui::RichText::new("Analyze Reclaimable Space").size(13.0));
+            if ui.add(analyze_inst_btn).on_hover_text("Scan Roblox logs, HTTP texture cache, and crash dumps without deleting any files").clicked() {
+                let report = crate::launcher::cleaner::RobloxCleaner::analyze_cache(None);
+                let total_str = crate::launcher::cleaner::RobloxCleaner::format_bytes(report.total_bytes);
+                let total_files = report.total_files;
+                self.qol.cached_cleaner_report = Some(report);
+                self.status_msg = Some((
+                    format!("Reclaimable space: {} across {} files", total_str, total_files),
+                    false,
+                    Instant::now(),
+                ));
+            }
+        });
+        if let Some(ref rep) = self.qol.cached_cleaner_report {
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Reclaimable Total: {} ({} files)",
+                        crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.total_bytes),
+                        rep.total_files,
+                    ))
+                    .strong()
+                    .color(egui::Color32::from_rgb(0, 210, 255)),
+                );
+                ui.weak(format!(
+                    "Stale Logs (>24h): {} ({} files) | HTTP Texture Cache: {} ({} files) | Crash Dumps: {} ({} files)",
+                    crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.stale_log_bytes),
+                    rep.stale_log_count,
+                    crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.http_cache_bytes),
+                    rep.http_cache_count,
+                    crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.crash_dump_bytes),
+                    rep.crash_dump_count,
+                ));
+            });
         }
 
         ui.add_space(16.0);
@@ -8893,6 +8797,16 @@ impl MainWindow {
             ui.label(format!("Hardware Extensions: {}", cpu_features.summary()));
             ui.add_space(2.0);
             ui.label(egui::RichText::new("OxideStrap is compiled against universal baselines to guarantee 100% stability without 0xC000001D illegal instruction crashes.").weak());
+            ui.add_space(8.0);
+            if ui
+                .button("Copy Diagnostic Report")
+                .on_hover_text("Copies a sanitized Markdown summary (build IDs, OS, CPU, FPS cap, Crash Doctor, FastFlag count; never copies usernames or private paths)")
+                .clicked()
+            {
+                let report = self.build_sanitized_diagnostic_report();
+                ui.output_mut(|o| o.copied_text = report);
+                self.status_msg = Some(("Sanitized diagnostic report copied to clipboard!".to_string(), false, Instant::now()));
+            }
         });
     }
 }

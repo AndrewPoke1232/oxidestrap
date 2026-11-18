@@ -226,17 +226,59 @@ impl MainWindow {
             }
 
             ui.add_space(6.0);
-            if ui
-                .checkbox(
-                    &mut self.config.apply_mods_to_studio,
-                    "Also apply enabled mods to Roblox Studio on launch",
-                )
-                .changed()
-                && self.config.autosave_enabled
-            {
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.config.apply_mods_to_studio,
+                        "Also apply enabled mods to Roblox Studio on launch",
+                    )
+                    .changed()
+                    && self.config.autosave_enabled
+                {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+
+                ui.separator();
+
+                if ui
+                    .button("Reset All Mods to Vanilla")
+                    .on_hover_text(
+                        "Restores default Roblox font, default death sound, vanilla cursor, and disables toggleable mod packs",
+                    )
+                    .clicked()
+                {
+                    self.config.font_theme = crate::config::FontTheme::Default;
+                    self.config.custom_font_path = None;
+                    self.config.sound_theme = crate::config::SoundTheme::Default;
+                    self.config.custom_sound_path = None;
+                    self.config.cursor_theme = CursorTheme::Default;
+                    self.config.custom_cursor_path = None;
+                    for pack in &self.mod_packs_cache.0 {
+                        if !self
+                            .config
+                            .disabled_mod_packs
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(&pack.name))
+                        {
+                            self.config.disabled_mod_packs.push(pack.name.clone());
+                        }
+                    }
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                    crate::ui::style::StyleManager::apply_preview_font(ui.ctx(), &self.config);
+                    let _ = AssetModManager::apply_font_theme_to_installed(&self.config);
+                    let _ = AssetModManager::apply_sound_theme_to_installed(&self.config);
+                    let _ = AssetModManager::apply_cursor_theme_to_installed(&self.config);
+                    let (packs, conflicts) = AssetModManager::scan_mod_packs(&self.config);
+                    self.mod_packs_cache = (packs, conflicts, Instant::now());
+                    self.status_msg = Some((
+                        "Restored vanilla Roblox font, sound, cursor, and disabled active mod packs.".to_string(),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+            });
         });
     }
 

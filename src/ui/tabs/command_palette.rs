@@ -1,0 +1,752 @@
+use std::time::Instant;
+
+use eframe::egui;
+
+use crate::config::UNLIMITED_FPS;
+use crate::launcher::cleaner::RobloxCleaner;
+use crate::launcher::cpu_features::CpuFeatures;
+use crate::launcher::crash_doctor::{CrashDoctor, DiagnosticReport};
+use crate::launcher::updater::RobloxUpdater;
+use crate::profiles::BuiltInPreset;
+use crate::ui::app::{ActiveTab, MainWindow};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum PaletteAction {
+    SwitchTab(ActiveTab),
+    SaveSettings,
+    RevertUnsaved,
+    LaunchPlayer,
+    LaunchStudio,
+    CleanCache,
+    KillRoblox,
+    ApplyPreset(BuiltInPreset),
+    TogglePrivacyMode,
+    SwitchFastFlagsTarget(bool),
+    CopyDiagReport,
+    OpenShortcutsHelp,
+    CheckLauncherUpdates,
+    ToggleTray,
+}
+
+pub(in crate::ui) struct PaletteItem {
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub keywords: &'static str,
+    pub action: PaletteAction,
+}
+
+const PALETTE_ITEMS: &[PaletteItem] = &[
+    PaletteItem {
+        title: "Tab: Dashboard & Overview",
+        subtitle: "System status, Quick-Join, Active Server, Recent Game Servers, Profiles",
+        keywords: "dashboard home server rejoin history profiles quick join",
+        action: PaletteAction::SwitchTab(ActiveTab::Dashboard),
+    },
+    PaletteItem {
+        title: "Tab: FastFlags & Graphics Tuning",
+        subtitle: "Target FPS, monitor refresh rates, D3D11/Vulkan, live JSON editor",
+        keywords: "fastflags fps vulkan d3d11 graphics lighting json editor",
+        action: PaletteAction::SwitchTab(ActiveTab::FastFlags),
+    },
+    PaletteItem {
+        title: "Tab: Developer Console",
+        subtitle: "Live Roblox Player / Studio log stream, filter, search, export logs",
+        keywords: "console logs luau output error warning stream",
+        action: PaletteAction::SwitchTab(ActiveTab::DeveloperConsole),
+    },
+    PaletteItem {
+        title: "Tab: Mods & Asset Customization",
+        subtitle: "In-game cursor live preview, fonts, sounds, modular mod packs",
+        keywords: "mods cursor font sound oof pack custom",
+        action: PaletteAction::SwitchTab(ActiveTab::Mods),
+    },
+    PaletteItem {
+        title: "Tab: Integrations & HUD Notifications",
+        subtitle: "Discord RPC, Notification HUD duration/corner, Streamer Privacy, Priority",
+        keywords: "integrations discord notification hud corner duration priority crash handler",
+        action: PaletteAction::SwitchTab(ActiveTab::Integrations),
+    },
+    PaletteItem {
+        title: "Tab: Installation & Protocol Registration",
+        subtitle: "Default launcher, Desktop/Taskbar shortcuts, Player/Studio versions, CDN channel",
+        keywords: "installation protocol shortcuts version pin channel prune clean",
+        action: PaletteAction::SwitchTab(ActiveTab::Installation),
+    },
+    PaletteItem {
+        title: "Tab: Support & Donate / About",
+        subtitle: "OxideStrap updates, hardware diagnostics, donation link",
+        keywords: "about donate update hardware github diagnostic",
+        action: PaletteAction::SwitchTab(ActiveTab::AboutDonate),
+    },
+    PaletteItem {
+        title: "Action: Launch Roblox Client",
+        subtitle: "Open Splash HUD and start Roblox Player Beta",
+        keywords: "launch play start roblox player",
+        action: PaletteAction::LaunchPlayer,
+    },
+    PaletteItem {
+        title: "Action: Launch Roblox Studio",
+        subtitle: "Open Studio Splash HUD with isolated Studio FastFlags",
+        keywords: "launch open roblox studio edit",
+        action: PaletteAction::LaunchStudio,
+    },
+    PaletteItem {
+        title: "Action: Save Settings Now (Ctrl+S)",
+        subtitle: "Persist configuration, FastFlags, XML FPS cap, and mod themes",
+        keywords: "save write settings json",
+        action: PaletteAction::SaveSettings,
+    },
+    PaletteItem {
+        title: "Action: Revert Unsaved Changes",
+        subtitle: "Restore last saved config and discard pending FastFlags edits",
+        keywords: "revert undo discard changes",
+        action: PaletteAction::RevertUnsaved,
+    },
+    PaletteItem {
+        title: "Action: Clean Roblox Cache & Logs",
+        subtitle: "Free disk space by clearing stale logs, HTTP cache, and crash dumps",
+        keywords: "clean purge cache logs disk storage",
+        action: PaletteAction::CleanCache,
+    },
+    PaletteItem {
+        title: "Action: Kill All Roblox Processes",
+        subtitle: "Terminate active or stuck RobloxPlayerBeta and CrashHandler processes",
+        keywords: "kill close stop force terminate roblox",
+        action: PaletteAction::KillRoblox,
+    },
+    PaletteItem {
+        title: "Preset: Apply Balanced Default (240 FPS, D3D11)",
+        subtitle: "Standard visuals with responsive 240 FPS target",
+        keywords: "preset balanced 240",
+        action: PaletteAction::ApplyPreset(BuiltInPreset::BalancedDefault),
+    },
+    PaletteItem {
+        title: "Preset: Apply Competitive FPS (Uncapped)",
+        subtitle: "Uncapped FPS, Voxel, Low textures, No PostFX/Grass, 60Hz network",
+        keywords: "preset competitive fps boost uncapped pvp",
+        action: PaletteAction::ApplyPreset(BuiltInPreset::CompetitiveFps),
+    },
+    PaletteItem {
+        title: "Preset: Apply Max Graphics (Future Is Bright, 4x MSAA)",
+        subtitle: "Maximum visual fidelity at 144 FPS",
+        keywords: "preset max graphics quality msaa lighting",
+        action: PaletteAction::ApplyPreset(BuiltInPreset::MaxGraphics),
+    },
+    PaletteItem {
+        title: "Preset: Apply AFK / Low Power (30 FPS)",
+        subtitle: "Minimum GPU/CPU power draw while idling",
+        keywords: "preset afk low power 30 fps",
+        action: PaletteAction::ApplyPreset(BuiltInPreset::AfkLowPower),
+    },
+    PaletteItem {
+        title: "Toggle: Streamer / Privacy Mode (Hide Public Server IP)",
+        subtitle: "Mask public IPv4 across Dashboard, History, Toasts, and HUD overlay",
+        keywords: "privacy streamer hide ip mask",
+        action: PaletteAction::TogglePrivacyMode,
+    },
+    PaletteItem {
+        title: "FastFlags: Edit Roblox Player Flags",
+        subtitle: "Switch live editor to RobloxPlayerBeta.exe flags",
+        keywords: "player fastflags edit",
+        action: PaletteAction::SwitchFastFlagsTarget(false),
+    },
+    PaletteItem {
+        title: "FastFlags: Edit Roblox Studio Flags",
+        subtitle: "Switch live editor to isolated RobloxStudioBeta.exe flags",
+        keywords: "studio fastflags edit",
+        action: PaletteAction::SwitchFastFlagsTarget(true),
+    },
+    PaletteItem {
+        title: "Tool: Copy Sanitized Diagnostic Report",
+        subtitle: "Copy hardware, build versions, FPS, and Crash Doctor summary (IP-safe)",
+        keywords: "diagnostic report copy support debug crash",
+        action: PaletteAction::CopyDiagReport,
+    },
+    PaletteItem {
+        title: "System: Start / Focus System Tray Companion",
+        subtitle: "Keep lightweight tray icon in notification area",
+        keywords: "tray notification background toggle companion",
+        action: PaletteAction::ToggleTray,
+    },
+    PaletteItem {
+        title: "Help: View Keyboard Shortcuts (F1)",
+        subtitle: "Show all OxideStrap global & editor hotkeys",
+        keywords: "help shortcuts hotkeys keys f1",
+        action: PaletteAction::OpenShortcutsHelp,
+    },
+    PaletteItem {
+        title: "Updater: Check for OxideStrap Updates",
+        subtitle: "Query GitHub Releases for newer OxideStrap builds",
+        keywords: "update github release check",
+        action: PaletteAction::CheckLauncherUpdates,
+    },
+];
+
+pub fn filter_palette_indices(query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return (0..PALETTE_ITEMS.len()).collect();
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    PALETTE_ITEMS
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            let hay = format!(
+                "{} {} {}",
+                item.title.to_ascii_lowercase(),
+                item.subtitle.to_ascii_lowercase(),
+                item.keywords.to_ascii_lowercase()
+            );
+            terms.iter().all(|t| hay.contains(t))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub fn format_diagnostic_report_markdown(
+    config: &crate::config::AppConfig,
+    installed_player: Option<&str>,
+    installed_studio: Option<&str>,
+    monitors: &[crate::launcher::display::MonitorInfo],
+    diag_healthy: bool,
+    diag_issue_count: usize,
+) -> String {
+    let cpu = CpuFeatures::detect();
+    let fps_str = if config.target_fps >= UNLIMITED_FPS {
+        format!("Uncapped ({})", config.target_fps)
+    } else {
+        format!("{} FPS", config.target_fps)
+    };
+    let mon_summary = if monitors.is_empty() {
+        "Unknown".to_string()
+    } else {
+        monitors
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} ({} Hz{})",
+                    m.label,
+                    m.refresh_rate,
+                    if m.is_primary { ", Primary" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    format!(
+        "### OxideStrap Diagnostic Report\n\
+        - **OxideStrap Version:** {} ({})\n\
+        - **Architecture:** {} ({}-bit)\n\
+        - **CPU Features:** {}\n\
+        - **Monitors:** {}\n\
+        - **Roblox Player Build:** {}\n\
+        - **Roblox Studio Build:** {}\n\
+        - **Deployment Channel:** {}\n\
+        - **Active Profile:** {}\n\
+        - **Target FPS / Renderer:** {} / {:?}\n\
+        - **Custom FastFlags:** Player={} | Studio={}\n\
+        - **Privacy Mode (Mask IP):** {}\n\
+        - **Crash Doctor:** {}",
+        env!("CARGO_PKG_VERSION"),
+        crate::launcher::updater::OxideStrapUpdater::CURRENT_VERSION,
+        std::env::consts::ARCH,
+        std::mem::size_of::<usize>() * 8,
+        cpu.summary(),
+        mon_summary,
+        installed_player.unwrap_or("Not Installed"),
+        installed_studio.unwrap_or("Not Installed"),
+        config.roblox_channel,
+        config.active_profile_name.as_deref().unwrap_or("Default"),
+        fps_str,
+        config.rendering_api,
+        config.custom_flags.len(),
+        config.studio_custom_flags.len(),
+        if config.hide_server_ip { "Enabled (IP Masked)" } else { "Off" },
+        if diag_healthy {
+            "Healthy (0 issues)".to_string()
+        } else {
+            format!("{} issue(s) detected", diag_issue_count)
+        }
+    )
+}
+
+impl MainWindow {
+    pub(in crate::ui) fn build_sanitized_diagnostic_report(&self) -> String {
+        let diag = CrashDoctor::diagnose_with_cached_log_crash(
+            &self.config,
+            Some(&self.flags_editor_text),
+            self.qol.cached_log_crash.0.clone(),
+        );
+        format_diagnostic_report_markdown(
+            &self.config,
+            self.installed_version.as_deref(),
+            self.installed_studio_version.as_deref(),
+            &self.cached_monitors,
+            diag.is_healthy,
+            diag.issues.len(),
+        )
+    }
+
+    pub(in crate::ui) fn revert_unsaved_changes(&mut self, ctx: &egui::Context) {
+        self.config = self.last_saved_config.clone();
+        self.flags_editor_text = self.flags_editor_last_clean_text.clone();
+        self.flags_syntax_error = None;
+        crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
+        crate::ui::style::StyleManager::apply_preview_font(ctx, &self.config);
+        self.active_preview_theme = Some(self.config.font_theme.clone());
+        self.active_preview_custom_path = self.config.custom_font_path.clone();
+        self.status_msg = Some((
+            "Reverted all unsaved settings and FastFlags changes.".to_string(),
+            false,
+            Instant::now(),
+        ));
+    }
+
+    pub(in crate::ui) fn invalidate_version_and_pack_caches(&mut self) {
+        let expired = Instant::now() - std::time::Duration::from_secs(60);
+        self.qol.cached_studio_info.1 = expired;
+        self.qol.cached_player_versions.1 = expired;
+        self.mod_packs_cache.2 = expired;
+    }
+
+    pub(in crate::ui) fn cached_local_studio_info(
+        &mut self,
+    ) -> Option<crate::launcher::updater::RobloxStudioInfo> {
+        if self.qol.cached_studio_info.1.elapsed() >= std::time::Duration::from_secs(3) {
+            let info = RobloxUpdater::find_local_studio();
+            if let Some(ref s) = info {
+                self.installed_studio_version = Some(s.version_name.clone());
+            }
+            self.qol.cached_studio_info = (info, Instant::now());
+        }
+        self.qol.cached_studio_info.0.clone()
+    }
+
+    pub(in crate::ui) fn cached_installed_player_versions(
+        &mut self,
+    ) -> Vec<crate::launcher::updater::InstalledPlayerVersion> {
+        if self.qol.cached_player_versions.1.elapsed() >= std::time::Duration::from_secs(3) {
+            let list = RobloxUpdater::list_installed_player_versions();
+            self.qol.cached_player_versions = (list, Instant::now());
+        }
+        self.qol.cached_player_versions.0.clone()
+    }
+
+    pub(in crate::ui) fn cached_crash_doctor_report(&mut self) -> DiagnosticReport {
+        if !crate::launcher::gpu_driver::is_test_harness_active()
+            && self.qol.cached_log_crash.1.elapsed() >= std::time::Duration::from_secs(12)
+        {
+            self.qol.cached_log_crash = (
+                CrashDoctor::inspect_recent_logs_for_crashes(None),
+                Instant::now(),
+            );
+        }
+        self.ensure_flags_metadata_cache();
+        if self.qol.cached_diag_hash != self.flags_cached_hash {
+            self.qol.cached_diag_report = CrashDoctor::diagnose_with_cached_log_crash(
+                &self.config,
+                Some(&self.flags_editor_text),
+                self.qol.cached_log_crash.0.clone(),
+            );
+            self.qol.cached_diag_hash = self.flags_cached_hash;
+        }
+        self.qol.cached_diag_report.clone()
+    }
+
+    pub(in crate::ui) fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let mut toggle_palette = false;
+        let mut save_now = false;
+        let mut switch_tab: Option<ActiveTab> = None;
+        let mut focus_search = false;
+        let mut toggle_help = false;
+        let mut refresh_now = false;
+        let mut dismiss_escape = false;
+
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                dismiss_escape = true;
+            }
+            if i.key_pressed(egui::Key::F1) {
+                toggle_help = true;
+            }
+            if i.key_pressed(egui::Key::F5) {
+                refresh_now = true;
+            }
+            if i.modifiers.ctrl && !i.modifiers.alt {
+                if i.key_pressed(egui::Key::K) {
+                    toggle_palette = true;
+                }
+                if i.key_pressed(egui::Key::S) {
+                    save_now = true;
+                }
+                if i.key_pressed(egui::Key::F) && !self.flags_editor_has_focus(ctx) {
+                    focus_search = true;
+                }
+                if i.key_pressed(egui::Key::Num1) {
+                    switch_tab = Some(ActiveTab::Dashboard);
+                } else if i.key_pressed(egui::Key::Num2) {
+                    switch_tab = Some(ActiveTab::FastFlags);
+                } else if i.key_pressed(egui::Key::Num3) {
+                    switch_tab = Some(ActiveTab::DeveloperConsole);
+                } else if i.key_pressed(egui::Key::Num4) {
+                    switch_tab = Some(ActiveTab::Mods);
+                } else if i.key_pressed(egui::Key::Num5) {
+                    switch_tab = Some(ActiveTab::Integrations);
+                } else if i.key_pressed(egui::Key::Num6) {
+                    switch_tab = Some(ActiveTab::Installation);
+                } else if i.key_pressed(egui::Key::Num7) {
+                    switch_tab = Some(ActiveTab::AboutDonate);
+                }
+            }
+        });
+
+        if dismiss_escape {
+            if self.qol.command_palette_open {
+                self.qol.command_palette_open = false;
+            } else if self.qol.shortcuts_modal_open {
+                self.qol.shortcuts_modal_open = false;
+            } else if self.pending_shortcut_prompt.is_some() {
+                self.pending_shortcut_prompt = None;
+            } else if self.show_os_warning_modal {
+                self.show_os_warning_modal = false;
+            } else if self.update_prompt.is_some() {
+                self.update_prompt = None;
+            }
+        }
+
+        if toggle_palette {
+            self.qol.command_palette_open = !self.qol.command_palette_open;
+            if self.qol.command_palette_open {
+                self.qol.command_palette_query.clear();
+                self.qol.command_palette_sel = 0;
+                self.qol.command_palette_just_opened = true;
+            }
+        }
+        if toggle_help {
+            self.qol.shortcuts_modal_open = !self.qol.shortcuts_modal_open;
+        }
+        if let Some(tab) = switch_tab {
+            self.current_tab = tab;
+        }
+        if save_now {
+            self.save_settings();
+        }
+        if focus_search {
+            self.qol.focus_tab_search_requested = true;
+            if !matches!(
+                self.current_tab,
+                ActiveTab::Dashboard | ActiveTab::FastFlags | ActiveTab::DeveloperConsole
+            ) {
+                self.qol.command_palette_open = true;
+                self.qol.command_palette_query.clear();
+                self.qol.command_palette_sel = 0;
+                self.qol.command_palette_just_opened = true;
+            }
+        }
+        if refresh_now {
+            self.invalidate_version_and_pack_caches();
+            self.spawn_server_history_probe();
+            self.status_msg = Some((
+                "Refreshed live server ping, version cache, and mod packs.".to_string(),
+                false,
+                Instant::now(),
+            ));
+        }
+    }
+
+    fn flags_editor_has_focus(&self, ctx: &egui::Context) -> bool {
+        let editor_id = self
+            .flags_editor_id
+            .unwrap_or_else(|| egui::Id::new("flags_main_code_editor"));
+        ctx.memory(|m| m.has_focus(editor_id))
+    }
+
+    fn execute_palette_action(&mut self, ctx: &egui::Context, action: PaletteAction) {
+        match action {
+            PaletteAction::SwitchTab(tab) => {
+                self.current_tab = tab;
+            }
+            PaletteAction::SaveSettings => {
+                self.save_settings();
+            }
+            PaletteAction::RevertUnsaved => {
+                self.revert_unsaved_changes(ctx);
+            }
+            PaletteAction::LaunchPlayer => {
+                self.launch_roblox();
+            }
+            PaletteAction::LaunchStudio => {
+                self.launch_roblox_studio(None);
+            }
+            PaletteAction::CleanCache => {
+                let res = RobloxCleaner::clean(None);
+                self.qol.cached_cleaner_report = Some(RobloxCleaner::analyze_cache(None));
+                self.status_msg = Some((
+                    format!(
+                        "Cleaned {} across {} temporary cache and log files.",
+                        RobloxCleaner::format_bytes(res.bytes_freed),
+                        res.files_deleted
+                    ),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            PaletteAction::KillRoblox => {
+                let killed = crate::launcher::process::kill_roblox_processes();
+                self.cached_roblox_running = false;
+                self.cached_active_sessions.clear();
+                self.status_msg = Some((
+                    format!("Terminated {} Roblox process(es).", killed),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            PaletteAction::ApplyPreset(preset) => {
+                let msg = preset.apply_to_config(&mut self.config);
+                self.refresh_after_config_replace();
+                self.status_msg = Some((msg.to_string(), false, Instant::now()));
+            }
+            PaletteAction::TogglePrivacyMode => {
+                self.config.hide_server_ip = !self.config.hide_server_ip;
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+                let label = if self.config.hide_server_ip {
+                    "Enabled Streamer / Privacy Mode (Public Server IPs masked)."
+                } else {
+                    "Disabled Streamer / Privacy Mode."
+                };
+                self.status_msg = Some((label.to_string(), false, Instant::now()));
+            }
+            PaletteAction::SwitchFastFlagsTarget(to_studio) => {
+                self.current_tab = ActiveTab::FastFlags;
+                self.switch_fastflags_profile_target(to_studio);
+            }
+            PaletteAction::CopyDiagReport => {
+                let report = self.build_sanitized_diagnostic_report();
+                ctx.output_mut(|o| o.copied_text = report);
+                self.status_msg = Some((
+                    "Copied sanitized OxideStrap diagnostic report to clipboard!".to_string(),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            PaletteAction::OpenShortcutsHelp => {
+                self.qol.shortcuts_modal_open = true;
+            }
+            PaletteAction::CheckLauncherUpdates => {
+                self.current_tab = ActiveTab::AboutDonate;
+                self.launcher_check_manual = true;
+                self.start_launcher_update_check();
+            }
+            PaletteAction::ToggleTray => {
+                let _ = crate::tray::TrayCompanion::spawn_background_tray();
+                self.status_msg = Some((
+                    "System Tray Companion is active in notification area.".to_string(),
+                    false,
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
+    pub(in crate::ui) fn render_command_palette_and_shortcuts_modals(&mut self, ctx: &egui::Context) {
+        if self.qol.command_palette_open {
+            let matches = filter_palette_indices(&self.qol.command_palette_query);
+            if !matches.is_empty() && self.qol.command_palette_sel >= matches.len() {
+                self.qol.command_palette_sel = 0;
+            }
+
+            let mut commit_action: Option<PaletteAction> = None;
+            ctx.input(|i| {
+                if !matches.is_empty() {
+                    if i.key_pressed(egui::Key::ArrowDown) {
+                        self.qol.command_palette_sel =
+                            (self.qol.command_palette_sel + 1) % matches.len();
+                    }
+                    if i.key_pressed(egui::Key::ArrowUp) {
+                        self.qol.command_palette_sel =
+                            (self.qol.command_palette_sel + matches.len() - 1) % matches.len();
+                    }
+                    if i.key_pressed(egui::Key::Enter) {
+                        if let Some(&idx) = matches.get(self.qol.command_palette_sel) {
+                            commit_action = Some(PALETTE_ITEMS[idx].action);
+                        }
+                    }
+                }
+            });
+
+            let mut open = self.qol.command_palette_open;
+            egui::Window::new("Quick Command & Settings Palette (Ctrl+K)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                .fixed_size(egui::vec2(540.0, 340.0))
+                .show(ctx, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.qol.command_palette_query)
+                            .hint_text("Type a tab, setting, preset, or action...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.qol.command_palette_just_opened {
+                        resp.request_focus();
+                        self.qol.command_palette_just_opened = false;
+                    }
+                    if resp.changed() {
+                        self.qol.command_palette_sel = 0;
+                    }
+                    ui.add_space(6.0);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(255.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if matches.is_empty() {
+                                ui.weak("No matching OxideStrap actions or settings found.");
+                            } else {
+                                for (row_i, &item_idx) in matches.iter().enumerate() {
+                                    let item = &PALETTE_ITEMS[item_idx];
+                                    let selected = row_i == self.qol.command_palette_sel;
+                                    let fill = if selected {
+                                        egui::Color32::from_rgb(30, 62, 112)
+                                    } else {
+                                        egui::Color32::from_rgb(22, 26, 38)
+                                    };
+                                    let stroke_c = if selected {
+                                        egui::Color32::from_rgb(0, 210, 255)
+                                    } else {
+                                        egui::Color32::from_rgb(40, 48, 66)
+                                    };
+                                    let frame_resp = egui::Frame::none()
+                                        .fill(fill)
+                                        .stroke(egui::Stroke::new(1.0_f32, stroke_c))
+                                        .rounding(5.0)
+                                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.label(
+                                                egui::RichText::new(item.title)
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(egui::Color32::from_rgb(235, 242, 255)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(item.subtitle)
+                                                    .size(10.5)
+                                                    .weak(),
+                                            );
+                                        });
+                                    if frame_resp.response.interact(egui::Sense::click()).clicked() {
+                                        commit_action = Some(item.action);
+                                    }
+                                    ui.add_space(3.0);
+                                }
+                            }
+                        });
+                });
+            self.qol.command_palette_open = open;
+
+            if let Some(act) = commit_action {
+                self.qol.command_palette_open = false;
+                self.execute_palette_action(ctx, act);
+            }
+        }
+
+        if self.qol.shortcuts_modal_open {
+            let mut open = self.qol.shortcuts_modal_open;
+            egui::Window::new("Keyboard Shortcuts & Tips (F1)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(470.0);
+                    egui::Grid::new("shortcuts_help_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 6.0])
+                        .show(ui, |ui| {
+                            for (key_combo, desc) in [
+                                ("Ctrl + K", "Open Quick Command & Settings Palette"),
+                                ("Ctrl + S", "Save Settings & Sync FastFlags Now"),
+                                ("Ctrl + 1 .. 7", "Switch directly between tabs 1..7"),
+                                ("Ctrl + F", "Focus search box on active tab"),
+                                ("F5", "Refresh Live Ping, Version Cache & Mod Packs"),
+                                ("F1", "Toggle this Keyboard Shortcuts Help window"),
+                                ("Esc", "Close active popup / dismiss modal / exit multi-cursor"),
+                                ("Ctrl + Space", "Trigger Roblox FastFlags Autocomplete inside editor"),
+                                ("Shift + Alt + Up/Down", "Add multiple synchronized cursors in JSON editor"),
+                            ] {
+                                ui.monospace(
+                                    egui::RichText::new(key_combo)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(0, 215, 255)),
+                                );
+                                ui.label(desc);
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Close (Esc)").clicked() {
+                            self.qol.shortcuts_modal_open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.qol.shortcuts_modal_open = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::launcher::display::MonitorInfo;
+
+    #[test]
+    fn test_filter_palette_indices_multi_term_and_empty() {
+        let all = filter_palette_indices("");
+        assert_eq!(all.len(), PALETTE_ITEMS.len());
+
+        let tray = filter_palette_indices("tray toggle");
+        assert!(!tray.is_empty());
+        assert!(tray
+            .iter()
+            .all(|&idx| PALETTE_ITEMS[idx].action == PaletteAction::ToggleTray));
+
+        let none = filter_palette_indices("nonexistent_xyz_token_123");
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn test_format_diagnostic_report_markdown_sanitized() {
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 144;
+        cfg.hide_server_ip = true;
+        let mons = vec![MonitorInfo {
+            index: 1,
+            name: "\\\\.\\DISPLAY1".to_string(),
+            label: "Primary Display".to_string(),
+            refresh_rate: 144,
+            is_primary: true,
+        }];
+        let md = format_diagnostic_report_markdown(
+            &cfg,
+            Some("version-player-abc"),
+            Some("version-studio-xyz"),
+            &mons,
+            true,
+            0,
+        );
+        assert!(md.contains("OxideStrap Diagnostic Report"));
+        assert!(md.contains("version-player-abc"));
+        assert!(md.contains("version-studio-xyz"));
+        assert!(md.contains("144 FPS"));
+        assert!(md.contains("Enabled (IP Masked)"));
+        assert!(md.contains("Healthy (0 issues)"));
+    }
+}

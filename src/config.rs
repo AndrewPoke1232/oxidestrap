@@ -148,6 +148,81 @@ impl Default for CursorTheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OverlayPosition {
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
+impl Default for OverlayPosition {
+    fn default() -> Self {
+        OverlayPosition::TopRight
+    }
+}
+
+impl OverlayPosition {
+    pub fn as_cli_arg(&self) -> &'static str {
+        match self {
+            OverlayPosition::TopRight => "top-right",
+            OverlayPosition::TopLeft => "top-left",
+            OverlayPosition::BottomRight => "bottom-right",
+            OverlayPosition::BottomLeft => "bottom-left",
+        }
+    }
+
+    pub fn from_cli_arg(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top-left" | "topleft" => OverlayPosition::TopLeft,
+            "bottom-right" | "bottomright" => OverlayPosition::BottomRight,
+            "bottom-left" | "bottomleft" => OverlayPosition::BottomLeft,
+            _ => OverlayPosition::TopRight,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            OverlayPosition::TopRight => "Top-Right",
+            OverlayPosition::TopLeft => "Top-Left",
+            OverlayPosition::BottomRight => "Bottom-Right",
+            OverlayPosition::BottomLeft => "Bottom-Left",
+        }
+    }
+
+    pub fn all() -> &'static [OverlayPosition] {
+        &[
+            OverlayPosition::TopRight,
+            OverlayPosition::TopLeft,
+            OverlayPosition::BottomRight,
+            OverlayPosition::BottomLeft,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerHistorySort {
+    FavoritesFirst,
+    Newest,
+    LowestPing,
+}
+
+impl Default for ServerHistorySort {
+    fn default() -> Self {
+        ServerHistorySort::FavoritesFirst
+    }
+}
+
+impl ServerHistorySort {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ServerHistorySort::FavoritesFirst => "Favorites First",
+            ServerHistorySort::Newest => "Newest",
+            ServerHistorySort::LowestPing => "Lowest Ping",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SmartFpsBackup {
     pub target_fps: u32,
@@ -237,6 +312,11 @@ pub struct AppConfig {
     pub disabled_mod_packs: Vec<String>,
     pub apply_mods_to_studio: bool,
     pub active_profile_name: Option<String>,
+
+    // Notification HUD Timing & Corner + Tray Window Close Behavior
+    pub overlay_duration_secs: f32,
+    pub overlay_position: OverlayPosition,
+    pub close_to_tray: bool,
 }
 
 impl Default for AppConfig {
@@ -312,6 +392,11 @@ impl Default for AppConfig {
             disabled_mod_packs: Vec::new(),
             apply_mods_to_studio: false,
             active_profile_name: None,
+
+            // Notification HUD Timing & Corner + Tray Window Close Behavior
+            overlay_duration_secs: 4.5,
+            overlay_position: OverlayPosition::TopRight,
+            close_to_tray: false,
         }
     }
 }
@@ -351,6 +436,19 @@ impl ServerHistoryEntry {
             self.server_ip,
             self.job_id.as_deref().unwrap_or("")
         )
+    }
+
+    pub fn stable_id(&self) -> String {
+        if let Some(jid) = self
+            .job_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!("job:{}", jid.to_ascii_lowercase())
+        } else {
+            format!("ip:{}|{}", self.place_id.unwrap_or(0), self.server_ip)
+        }
     }
 
     /// Returns true when `self` represents the same game server instance as `(server_ip, place_id, job_id)`.
@@ -421,6 +519,10 @@ pub struct AppState {
     pub cached_gpu_sync_at: u64,
     #[serde(default)]
     pub server_history: Vec<ServerHistoryEntry>,
+    #[serde(default)]
+    pub favorite_servers: std::collections::HashSet<String>,
+    #[serde(default)]
+    pub server_notes: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub last_auto_removed_server_notice: Option<(String, u64)>,
     #[serde(skip)]
@@ -1195,8 +1297,16 @@ impl AppState {
                     },
                 );
 
-                if state.server_history.len() > Self::MAX_SERVER_HISTORY {
-                    state.server_history.truncate(Self::MAX_SERVER_HISTORY);
+                while state.server_history.len() > Self::MAX_SERVER_HISTORY {
+                    if let Some(drop_idx) = state
+                        .server_history
+                        .iter()
+                        .rposition(|e| !state.favorite_servers.contains(&e.stable_id()))
+                    {
+                        state.server_history.remove(drop_idx);
+                    } else {
+                        state.server_history.pop();
+                    }
                 }
             }
 
@@ -1299,6 +1409,69 @@ impl AppState {
             return Some(removed);
         }
         None
+    }
+
+    pub fn is_server_favorite(&self, entry: &ServerHistoryEntry) -> bool {
+        self.favorite_servers.contains(&entry.stable_id())
+    }
+
+    pub fn toggle_server_favorite(&mut self, entry: &ServerHistoryEntry) -> bool {
+        let id = entry.stable_id();
+        let now_fav = if self.favorite_servers.contains(&id) {
+            self.favorite_servers.remove(&id);
+            false
+        } else {
+            self.favorite_servers.insert(id.clone());
+            true
+        };
+        let _lock = ConfigFileLock::acquire();
+        let mut disk = Self::load_raw();
+        if now_fav {
+            disk.favorite_servers.insert(id);
+        } else {
+            disk.favorite_servers.remove(&id);
+        }
+        let _ = disk.save();
+        now_fav
+    }
+
+    pub fn get_server_note(&self, entry: &ServerHistoryEntry) -> Option<&str> {
+        self.server_notes
+            .get(&entry.stable_id())
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_server_note(&mut self, entry: &ServerHistoryEntry, note: &str) {
+        let id = entry.stable_id();
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            self.server_notes.remove(&id);
+        } else {
+            self.server_notes.insert(id.clone(), trimmed.to_string());
+        }
+        let _lock = ConfigFileLock::acquire();
+        let mut disk = Self::load_raw();
+        if trimmed.is_empty() {
+            disk.server_notes.remove(&id);
+        } else {
+            disk.server_notes.insert(id, trimmed.to_string());
+        }
+        let _ = disk.save();
+    }
+
+    pub fn clear_unstarred_server_history(&mut self) -> usize {
+        let _lock = ConfigFileLock::acquire();
+        let before = self.server_history.len();
+        let favs = self.favorite_servers.clone();
+        self.server_history
+            .retain(|e| favs.contains(&e.stable_id()));
+        let removed = before.saturating_sub(self.server_history.len());
+        let mut disk = Self::load_raw();
+        disk.server_history
+            .retain(|e| disk.favorite_servers.contains(&e.stable_id()));
+        let _ = disk.save();
+        removed
     }
 
     /// Removes all server history entries whose `entry_key()` is in `selected_keys`
@@ -1711,6 +1884,95 @@ mod tests {
         assert!(live_cfg.exists());
         assert!(live_state.exists());
 
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_overlay_position_roundtrip_and_favorites_notes_persistence() {
+        for pos in [
+            OverlayPosition::TopRight,
+            OverlayPosition::TopLeft,
+            OverlayPosition::BottomRight,
+            OverlayPosition::BottomLeft,
+        ] {
+            assert_eq!(OverlayPosition::from_cli_arg(pos.as_cli_arg()), pos);
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_fav_notes_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        struct DirGuard;
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                Paths::set_test_server_state_path(None);
+            }
+        }
+
+        let _guard = DirGuard;
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+
+        let fav_entry = ServerHistoryEntry {
+            place_id: Some(111),
+            job_id: Some("job-fav-01".to_string()),
+            game_name: Some("Fav Game".to_string()),
+            username: Some("dj".to_string()),
+            server_ip: "128.116.10.1".to_string(),
+            location: "Los Angeles, US".to_string(),
+            ping_ms: Some(18),
+            timestamp: 100,
+        };
+        let other_entry = ServerHistoryEntry {
+            place_id: Some(222),
+            job_id: Some("job-other-02".to_string()),
+            game_name: Some("Other Game".to_string()),
+            username: None,
+            server_ip: "128.116.10.2".to_string(),
+            location: "Dallas, US".to_string(),
+            ping_ms: Some(40),
+            timestamp: 200,
+        };
+
+        let mut state = AppState::default();
+        state.server_history = vec![other_entry.clone(), fav_entry.clone()];
+        let _ = state.save();
+
+        assert!(state.toggle_server_favorite(&fav_entry));
+        assert!(state.is_server_favorite(&fav_entry));
+        state.set_server_note(&fav_entry, "Low Ping Scrim Server");
+        assert_eq!(state.get_server_note(&fav_entry), Some("Low Ping Scrim Server"));
+
+        let removed = state.clear_unstarred_server_history();
+        assert_eq!(removed, 1);
+        assert_eq!(state.server_history.len(), 1);
+        assert_eq!(state.server_history[0].stable_id(), fav_entry.stable_id());
+
+        // Starred entry survives rollover even when MAX_SERVER_HISTORY + 2 new servers are recorded
+        for i in 0..=AppState::MAX_SERVER_HISTORY {
+            AppState::record_server_history_with_user(
+                &format!("128.116.50.{}", (i % 200) + 1),
+                "Tokyo, JP",
+                Some(35),
+                Some(5000 + i as u64),
+                Some(format!("job-roll-{}", i)),
+                None,
+            );
+        }
+        let reloaded = AppState::load_raw();
+        assert!(
+            reloaded
+                .server_history
+                .iter()
+                .any(|e| e.stable_id() == fav_entry.stable_id()),
+            "Starred server must be protected from history rollover"
+        );
+        assert_eq!(reloaded.get_server_note(&fav_entry), Some("Low Ping Scrim Server"));
+
+        drop(_guard);
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

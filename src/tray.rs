@@ -10,6 +10,29 @@ impl TrayCompanion {
     pub const CMD_COPY_LINK: usize = 1005;
     pub const CMD_KILL_ROBLOX: usize = 1006;
     pub const CMD_QUIT_TRAY: usize = 1007;
+    pub const CMD_FPS_60: usize = 1008;
+    pub const CMD_FPS_144: usize = 1009;
+    pub const CMD_FPS_240: usize = 1010;
+    pub const CMD_FPS_UNCAPPED: usize = 1011;
+    pub const CMD_TOGGLE_PRIVACY: usize = 1012;
+
+    pub fn stop_background_tray() -> bool {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::WPARAM;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, PostMessageW, WM_CLOSE,
+            };
+            let class_w: Vec<u16> = "OxideStrapTrayClass\0".encode_utf16().collect();
+            let title_w: Vec<u16> = "OxideStrap Tray\0".encode_utf16().collect();
+            let hwnd = FindWindowW(class_w.as_ptr(), title_w.as_ptr());
+            if !hwnd.is_null() {
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0 as WPARAM, 0);
+                return true;
+            }
+        }
+        false
+    }
 
     /// Builds a direct `roblox://` rejoin link from active sessions or persisted server history.
     pub fn latest_rejoin_uri() -> Option<String> {
@@ -137,9 +160,10 @@ impl TrayCompanion {
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
             DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
             PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-            CW_USEDEFAULT, HICON, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-            TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-            WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+            CW_USEDEFAULT, HICON, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+            MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+            WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+            WNDCLASSW, WS_OVERLAPPED,
         };
 
         const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
@@ -177,7 +201,7 @@ impl TrayCompanion {
             match msg {
                 WM_TRAY_CALLBACK => {
                     let event = (lparam as u32) & 0xFFFF;
-                    if event == WM_LBUTTONDBLCLK {
+                    if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                         spawn_self_with_args(&[]);
                     } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                         let mut pt: POINT = std::mem::zeroed();
@@ -186,12 +210,25 @@ impl TrayCompanion {
                         if !hmenu.is_null() {
                             let is_running = crate::launcher::process::is_roblox_running();
                             let rejoin_opt = TrayCompanion::latest_rejoin_uri();
-
-                            let status_lbl: Vec<u16> = if is_running {
-                                "OxideStrap | Roblox Active\0".encode_utf16().collect()
+                            let cfg = crate::config::AppConfig::load();
+                            let active_sessions = if is_running {
+                                crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
                             } else {
-                                "OxideStrap | Ready\0".encode_utf16().collect()
+                                Vec::new()
                             };
+
+                            let status_line = if let Some(s) = active_sessions.iter().find(|s| s.status == crate::config::ServerStatus::InGame) {
+                                let loc = s.server_location.as_deref().unwrap_or("In Game");
+                                match s.ping_ms {
+                                    Some(ms) => format!("OxideStrap | {} ({} ms)", loc, ms),
+                                    None => format!("OxideStrap | {}", loc),
+                                }
+                            } else if is_running {
+                                "OxideStrap | Roblox Active".to_string()
+                            } else {
+                                "OxideStrap | Ready".to_string()
+                            };
+                            let status_lbl: Vec<u16> = format!("{}\0", status_line).encode_utf16().collect();
                             AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, status_lbl.as_ptr());
                             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
@@ -203,6 +240,23 @@ impl TrayCompanion {
 
                             let studio_lbl: Vec<u16> = "Launch Roblox Studio\0".encode_utf16().collect();
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_LAUNCH_STUDIO, studio_lbl.as_ptr());
+
+                            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+
+                            for (cmd_id, fps_val, lbl) in [
+                                (TrayCompanion::CMD_FPS_60, 60u32, "Target FPS: 60\0"),
+                                (TrayCompanion::CMD_FPS_144, 144u32, "Target FPS: 144\0"),
+                                (TrayCompanion::CMD_FPS_240, 240u32, "Target FPS: 240\0"),
+                                (TrayCompanion::CMD_FPS_UNCAPPED, crate::config::UNLIMITED_FPS, "Target FPS: Uncapped\0"),
+                            ] {
+                                let checked = if cfg.target_fps == fps_val { MF_CHECKED } else { MF_UNCHECKED };
+                                let w: Vec<u16> = lbl.encode_utf16().collect();
+                                AppendMenuW(hmenu, MF_STRING | checked, cmd_id, w.as_ptr());
+                            }
+
+                            let priv_checked = if cfg.hide_server_ip { MF_CHECKED } else { MF_UNCHECKED };
+                            let priv_lbl: Vec<u16> = "Streamer Privacy Mode (Hide Server IP)\0".encode_utf16().collect();
+                            AppendMenuW(hmenu, MF_STRING | priv_checked, TrayCompanion::CMD_TOGGLE_PRIVACY, priv_lbl.as_ptr());
 
                             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
@@ -251,6 +305,26 @@ impl TrayCompanion {
                         }
                         TrayCompanion::CMD_LAUNCH_STUDIO => {
                             spawn_self_with_args(&["--splash-studio"]);
+                        }
+                        TrayCompanion::CMD_FPS_60
+                        | TrayCompanion::CMD_FPS_144
+                        | TrayCompanion::CMD_FPS_240
+                        | TrayCompanion::CMD_FPS_UNCAPPED => {
+                            let new_fps = match cmd {
+                                TrayCompanion::CMD_FPS_60 => 60,
+                                TrayCompanion::CMD_FPS_144 => 144,
+                                TrayCompanion::CMD_FPS_240 => 240,
+                                _ => crate::config::UNLIMITED_FPS,
+                            };
+                            let mut cfg = crate::config::AppConfig::load();
+                            cfg.target_fps = new_fps;
+                            let _ = cfg.save();
+                            spawn_self_with_args(&["--sync-settings"]);
+                        }
+                        TrayCompanion::CMD_TOGGLE_PRIVACY => {
+                            let mut cfg = crate::config::AppConfig::load();
+                            cfg.hide_server_ip = !cfg.hide_server_ip;
+                            let _ = cfg.save();
                         }
                         TrayCompanion::CMD_REJOIN_LAST => {
                             if let Some(uri) = TrayCompanion::latest_rejoin_uri() {
@@ -393,6 +467,11 @@ mod tests {
             TrayCompanion::CMD_COPY_LINK,
             TrayCompanion::CMD_KILL_ROBLOX,
             TrayCompanion::CMD_QUIT_TRAY,
+            TrayCompanion::CMD_FPS_60,
+            TrayCompanion::CMD_FPS_144,
+            TrayCompanion::CMD_FPS_240,
+            TrayCompanion::CMD_FPS_UNCAPPED,
+            TrayCompanion::CMD_TOGGLE_PRIVACY,
         ];
         let unique: std::collections::HashSet<usize> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len());
