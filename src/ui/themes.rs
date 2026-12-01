@@ -52,12 +52,14 @@ fn scaled_alpha(base: u8, mult: f32) -> u8 {
 fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
-    // Color32 stores premultiplied RGBA bytes; linear channel lerp preserves premultiplied invariants.
+    // egui Color32 stores sRGB-gamma-encoded premultiplied RGBA where RGB bytes legitimately
+    // exceed alpha; linear channel interpolation matches egui_glow's hardware vertex shader
+    // without crushing clipped vertices toward black.
     let r = (a.r() as f32 * inv + b.r() as f32 * t).round().clamp(0.0, 255.0) as u8;
     let g = (a.g() as f32 * inv + b.g() as f32 * t).round().clamp(0.0, 255.0) as u8;
     let bl = (a.b() as f32 * inv + b.b() as f32 * t).round().clamp(0.0, 255.0) as u8;
     let al = (a.a() as f32 * inv + b.a() as f32 * t).round().clamp(0.0, 255.0) as u8;
-    Color32::from_rgba_premultiplied(r.min(al), g.min(al), bl.min(al), al)
+    Color32::from_rgba_premultiplied(r, g, bl, al)
 }
 
 impl ThemePalette {
@@ -706,21 +708,26 @@ impl RoundedClipCanvas {
             return;
         }
 
-        let c_mid = alpha_c(rgb, ((center_alpha as f32) * 0.36).round() as u8);
-        let r_mid = radius * 0.48;
+        let c_r1 = alpha_c(rgb, ((center_alpha as f32) * 0.52).round() as u8);
+        let c_r2 = alpha_c(rgb, ((center_alpha as f32) * 0.16).round() as u8);
+        let r1 = radius * 0.35;
+        let r2 = radius * 0.68;
 
         for i in 0..segs {
             let a0 = (i as f32 / segs as f32) * TAU;
             let a1 = ((i + 1) as f32 / segs as f32) * TAU;
             let d0 = Vec2::new(a0.cos(), a0.sin());
             let d1 = Vec2::new(a1.cos(), a1.sin());
-            let m0 = center + d0 * r_mid;
-            let m1 = center + d1 * r_mid;
+            let p10 = center + d0 * r1;
+            let p11 = center + d1 * r1;
+            let p20 = center + d0 * r2;
+            let p21 = center + d1 * r2;
             let o0 = center + d0 * radius;
             let o1 = center + d1 * radius;
 
-            self.push_triangle(center, c_core, m0, c_mid, m1, c_mid);
-            self.push_quad(m0, c_mid, o0, c_zero, o1, c_zero, m1, c_mid);
+            self.push_triangle(center, c_core, p10, c_r1, p11, c_r1);
+            self.push_quad(p10, c_r1, p20, c_r2, p21, c_r2, p11, c_r1);
+            self.push_quad(p20, c_r2, o0, c_zero, o1, c_zero, p21, c_r2);
         }
     }
 
@@ -1743,10 +1750,11 @@ fn paint_nordic_aurora_backdrop(
     let mut col_y_skirt = [0.0_f32; 40];
     let mut col_y_rim = [0.0_f32; 40];
     let mut col_y_mid = [0.0_f32; 40];
+    let mut col_y_upper = [0.0_f32; 40];
     let mut col_y_top = [0.0_f32; 40];
     let mut col_c_rim = [Color32::TRANSPARENT; 40];
     let mut col_c_mid = [Color32::TRANSPARENT; 40];
-    let mut col_c_top = [Color32::TRANSPARENT; 40];
+    let mut col_c_upper = [Color32::TRANSPARENT; 40];
 
     for spec in &curtains {
         for i in 0..=cols {
@@ -1762,33 +1770,34 @@ fn paint_nordic_aurora_backdrop(
             // Strictly monotonic horizontal sampling prevents self-crossing curtain seams
             let u = spec.u_start + (spec.u_end - spec.u_start) * f;
             let v_wave = w1 * 0.055 + w2 * 0.026 + w3 * 0.010;
-            let v_rim = (spec.v_base + spec.v_slope * f + v_wave).clamp(0.16, 0.96);
+            let v_rim = (spec.v_base + spec.v_slope * f + v_wave).clamp(0.18, 0.96);
 
             // Dancing vertical ionization pillars: brightness & height ripple along traveling waves
             let pillar_wave =
                 0.55 + 0.45 * (f * 19.0 - t * (spec.speed * 2.1) + spec.phase).sin();
             let fold_boost = 0.72 + 0.28 * (w2 * 0.6 + w3 * 0.4).abs();
-            let ray_h = rect.height() * spec.ray_h_frac * (0.72 + 0.36 * pillar_wave);
+            let ray_h = rect.height() * spec.ray_h_frac * (0.76 + 0.32 * pillar_wave);
 
             let x = rect.left() + rect.width() * u;
             let y_rim = rect.top() + rect.height() * v_rim;
-            let fade_h = (rect.height() * 0.08).clamp(4.0, 32.0);
-            let max_ray_h = (y_rim - (rect.top() + fade_h + 2.0)).max(4.0);
-            let clamped_ray_h = ray_h.min(max_ray_h);
+            // Smooth proportional vertical headroom scaling avoids any flat horizontal ceiling crease
+            let avail_headroom = (y_rim - rect.top()).max(12.0);
+            let smooth_ray_h = ray_h.min(avail_headroom * 0.96);
 
             let energy = end_fade * spec.alpha_scale * fold_boost * (0.58 + 0.42 * pillar_wave);
-            let a_rim = ((54.0 * intensity * energy).round()).clamp(0.0, 160.0) as u8;
-            let a_mid = ((30.0 * intensity * energy).round()).clamp(0.0, 110.0) as u8;
-            let a_top = ((14.0 * intensity * energy).round()).clamp(0.0, 64.0) as u8;
+            let a_rim = ((52.0 * intensity * energy).round()).clamp(0.0, 155.0) as u8;
+            let a_mid = ((26.0 * intensity * energy).round()).clamp(0.0, 96.0) as u8;
+            let a_upper = ((10.0 * intensity * energy).round()).clamp(0.0, 44.0) as u8;
 
             col_x[i] = x;
             col_y_skirt[i] = y_rim + skirt_px;
             col_y_rim[i] = y_rim;
-            col_y_mid[i] = y_rim - clamped_ray_h * 0.46;
-            col_y_top[i] = y_rim - clamped_ray_h;
+            col_y_mid[i] = y_rim - smooth_ray_h * 0.42;
+            col_y_upper[i] = y_rim - smooth_ray_h * 0.74;
+            col_y_top[i] = y_rim - smooth_ray_h;
             col_c_rim[i] = alpha_c(spec.col_rim, a_rim);
             col_c_mid[i] = alpha_c(spec.col_mid, a_mid);
-            col_c_top[i] = alpha_c(spec.col_top, a_top);
+            col_c_upper[i] = alpha_c(spec.col_top, a_upper);
         }
 
         for i in 0..cols {
@@ -1822,21 +1831,20 @@ fn paint_nordic_aurora_backdrop(
                 col_c_mid[i],
                 Pos2::new(x1, col_y_mid[i + 1]),
                 col_c_mid[i + 1],
-                Pos2::new(x1, col_y_top[i + 1]),
-                col_c_top[i + 1],
-                Pos2::new(x0, col_y_top[i]),
-                col_c_top[i],
+                Pos2::new(x1, col_y_upper[i + 1]),
+                col_c_upper[i + 1],
+                Pos2::new(x0, col_y_upper[i]),
+                col_c_upper[i],
             );
-            // Band 3: Upper Veil -> Seamless Transparent Sky Fade
-            let fade_h = (rect.height() * 0.08).clamp(4.0, 32.0);
+            // Band 3: Upper Veil -> Seamless Transparent Arctic Sky Fade
             canvas.push_quad(
-                Pos2::new(x0, col_y_top[i]),
-                col_c_top[i],
+                Pos2::new(x0, col_y_upper[i]),
+                col_c_upper[i],
+                Pos2::new(x1, col_y_upper[i + 1]),
+                col_c_upper[i + 1],
                 Pos2::new(x1, col_y_top[i + 1]),
-                col_c_top[i + 1],
-                Pos2::new(x1, col_y_top[i + 1] - fade_h),
                 Color32::TRANSPARENT,
-                Pos2::new(x0, col_y_top[i] - fade_h),
+                Pos2::new(x0, col_y_top[i]),
                 Color32::TRANSPARENT,
             );
         }
@@ -2379,6 +2387,37 @@ mod tests {
                 "Theme {:?} did not animate between t=0.2s and t=1.7s",
                 theme
             );
+        }
+    }
+
+    #[test]
+    fn test_lerp_color32_preserves_egui_gamma_premultiplied_channels_when_clipped() {
+        let cobalt_glow = alpha_c(Color32::from_rgb(60, 130, 225), 38);
+        assert!(
+            cobalt_glow.b() > cobalt_glow.a() * 2,
+            "egui gamma-encoded premultiplied blue should exceed alpha"
+        );
+        let mid = lerp_color32(cobalt_glow, Color32::TRANSPARENT, 0.5);
+        assert_eq!(mid.a(), 19);
+        assert!(
+            mid.b() >= 45,
+            "Clipped vertex blue channel was crushed to black: {:?}",
+            mid
+        );
+
+        // Clipping a radial glow across the top edge must never darken its upper clipped vertices
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 580.0));
+        let mut c = RoundedClipCanvas::new(rect, Rounding::same(10.0));
+        c.push_radial_glow(Pos2::new(660.0, 40.0), 180.0, Color32::from_rgb(60, 130, 225), 38, 20);
+        for v in &c.mesh.vertices {
+            if v.color.a() >= 10 {
+                assert!(
+                    v.color.b() > v.color.a(),
+                    "Clipped cobalt glow vertex lost gamma blue intensity: pos={:?} color={:?}",
+                    v.pos,
+                    v.color
+                );
+            }
         }
     }
 }
