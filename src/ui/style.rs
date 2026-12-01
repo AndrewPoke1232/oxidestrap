@@ -101,6 +101,7 @@ impl StyleManager {
                 crate::ui::themes::paint_theme_backdrop(
                     &bg_painter,
                     window_rect,
+                    Rounding::ZERO,
                     theme,
                     crate::ui::themes::BackdropMode::WindowAmbient,
                     time_secs,
@@ -111,9 +112,12 @@ impl StyleManager {
             let rounding = Rounding::same(Self::WINDOW_ROUNDING);
             bg_painter.rect_filled(inset_rect, rounding, palette.window_bg);
             if ambient_effects {
+                let inner_rect = inset_rect.shrink(0.5);
+                let inner_rounding = Rounding::same((Self::WINDOW_ROUNDING - 0.5).max(0.0));
                 crate::ui::themes::paint_theme_backdrop(
                     &bg_painter,
-                    inset_rect,
+                    inner_rect,
+                    inner_rounding,
                     theme,
                     crate::ui::themes::BackdropMode::WindowAmbient,
                     time_secs,

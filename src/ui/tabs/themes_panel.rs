@@ -64,8 +64,14 @@ fn render_theme_card(
         painter.rect_filled(banner_rect, banner_rounding, p.window_bg);
 
         if ambient_effects {
-            let preview_t = if is_active { time_secs } else { 1.6 };
-            paint_theme_backdrop(painter, banner_rect, theme, BackdropMode::PreviewCard, preview_t);
+            paint_theme_backdrop(
+                painter,
+                banner_rect,
+                banner_rounding,
+                theme,
+                BackdropMode::PreviewCard,
+                time_secs,
+            );
         }
 
         // Mini simulated OxideStrap titlebar inside the preview banner (left-aligned so right artwork shines)
@@ -225,7 +231,8 @@ impl MainWindow {
             if self.config.theme_ambient_effects {
                 paint_theme_backdrop(
                     painter,
-                    hero_rect,
+                    hero_rect.shrink(0.5),
+                    Rounding::same(8.5),
                     active_theme,
                     BackdropMode::PreviewCard,
                     time_secs,
@@ -295,10 +302,10 @@ impl MainWindow {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(
                 &mut self.config.theme_ambient_effects,
-                "Ambient Theme Artwork & Animated Sakura Petals",
+                "Animated Theme Artwork & Ambient Effects",
             )
             .on_hover_text(
-                "Displays each theme's subtle procedural vector artwork (such as the Japanese Sakura Tree and drifting petals) behind translucent glass panels",
+                "Displays each theme's lightweight animated procedural artwork (simulated Northern Lights, Japanese Sakura Tree & petals, bamboo breeze, cyber grid, and more) clipped cleanly inside rounded glass panels",
             );
 
             ui.separator();
@@ -393,12 +400,12 @@ mod tests {
     use crate::ui::overlay_hud::{render_banner_to_rgba_image_themed, EguiSoftwareRenderer};
     use crate::ui::style::StyleManager;
 
-    fn render_main_window_png(
+    fn render_main_window_bgra_and_png(
         theme: UiTheme,
         tab: ActiveTab,
         width: usize,
         height: usize,
-    ) -> image::RgbaImage {
+    ) -> (Vec<u8>, image::RgbaImage) {
         let ctx = egui::Context::default();
         StyleManager::setup_fonts(&ctx);
         StyleManager::apply_theme_variant(&ctx, theme);
@@ -441,13 +448,48 @@ mod tests {
             rgba[base + 2] = (b + 18.0 * inv).round().clamp(0.0, 255.0) as u8;
             rgba[base + 3] = 255;
         }
-        image::RgbaImage::from_raw(width as u32, height as u32, rgba).unwrap()
+        (bgra, image::RgbaImage::from_raw(width as u32, height as u32, rgba).unwrap())
     }
 
     #[test]
     fn test_themes_gallery_and_sakura_dashboard_render_cleanly() {
-        let gallery_img = render_main_window_png(UiTheme::JapaneseSakura, ActiveTab::Themes, 780, 580);
-        let dash_img = render_main_window_png(UiTheme::JapaneseSakura, ActiveTab::Dashboard, 780, 580);
+        let (oxide_bgra, oxide_img) =
+            render_main_window_bgra_and_png(UiTheme::OxideMidnight, ActiveTab::Themes, 780, 580);
+        let (sakura_gal_bgra, gallery_img) =
+            render_main_window_bgra_and_png(UiTheme::JapaneseSakura, ActiveTab::Themes, 780, 580);
+        let (_, dash_img) =
+            render_main_window_bgra_and_png(UiTheme::JapaneseSakura, ActiveTab::Dashboard, 780, 580);
+        let (aurora_bgra, aurora_dash) =
+            render_main_window_bgra_and_png(UiTheme::NordicAurora, ActiveTab::Dashboard, 780, 580);
+
+        // Verify ALL 4 outer corner pixels outside the 10px rounded border arc stay 100% transparent (alpha == 0)
+        for (name, buf) in [
+            ("OxideMidnight", &oxide_bgra),
+            ("JapaneseSakura", &sakura_gal_bgra),
+            ("NordicAurora", &aurora_bgra),
+        ] {
+            for &(x, y) in &[
+                (0usize, 0usize),
+                (1, 0),
+                (0, 1),
+                (779, 0),
+                (778, 0),
+                (779, 1),
+                (0, 579),
+                (1, 579),
+                (0, 578),
+                (779, 579),
+                (778, 579),
+                (779, 578),
+            ] {
+                let alpha = buf[(y * 780 + x) * 4 + 3];
+                assert_eq!(
+                    alpha, 0,
+                    "{} bled non-transparent pixel (a={}) outside rounded corner at ({}, {})",
+                    name, alpha, x, y
+                );
+            }
+        }
 
         // Verify visible sakura-pink accent/blossom pixels in both Themes Gallery and Dashboard
         let count_sakura_pink = |img: &image::RgbaImage| -> usize {
@@ -461,19 +503,22 @@ mod tests {
         if let Ok(dump_dir) = std::env::var("OXIDESTRAP_DUMP_THEME_PREVIEWS") {
             let dir = std::path::PathBuf::from(dump_dir);
             let _ = std::fs::create_dir_all(&dir);
-            let _ = gallery_img.save(dir.join("preview_sakura_gallery.png"));
-            let _ = dash_img.save(dir.join("preview_sakura_dashboard.png"));
+            let _ = gallery_img.save(dir.join("preview_sakura_gallery_v2.png"));
+            let _ = dash_img.save(dir.join("preview_sakura_dashboard_v2.png"));
+            let _ = oxide_img.save(dir.join("preview_oxide_midnight_corners_v2.png"));
+            let _ = aurora_dash.save(dir.join("preview_aurora_dashboard_v2.png"));
+            let (_, aurora_gal) =
+                render_main_window_bgra_and_png(UiTheme::NordicAurora, ActiveTab::Themes, 780, 1080);
+            let _ = aurora_gal.save(dir.join("preview_aurora_all10_v2.png"));
             let hud_img = render_banner_to_rgba_image_themed(
                 "OxideStrap - Connected to Server",
-                "Server Location: Tokyo, Japan\nServer IP: 128.116.30.33 | Ping: 24 ms",
+                "Server Location: Oslo, Norway\nServer IP: 128.116.30.33 | Ping: 24 ms",
                 1.5,
                 0.82,
-                UiTheme::JapaneseSakura,
+                UiTheme::NordicAurora,
                 true,
             );
-            let _ = hud_img.save(dir.join("preview_sakura_hud.png"));
-            let torii_img = render_main_window_png(UiTheme::ObsidianGold, ActiveTab::Themes, 780, 1080);
-            let _ = torii_img.save(dir.join("preview_all10_full_gallery.png"));
+            let _ = hud_img.save(dir.join("preview_aurora_hud_v2.png"));
         }
     }
 }

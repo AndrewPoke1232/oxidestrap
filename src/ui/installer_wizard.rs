@@ -301,10 +301,14 @@ impl eframe::App for InstallerWizardApp {
             crate::ui::themes::paint_theme_backdrop(
                 &bg_painter,
                 screen,
+                egui::Rounding::ZERO,
                 self.ui_theme,
                 crate::ui::themes::BackdropMode::WindowAmbient,
                 elapsed as f64,
             );
+            if !crate::launcher::gpu_driver::is_test_harness_active() {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
         }
 
         egui::CentralPanel::default()

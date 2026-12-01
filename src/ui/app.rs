@@ -3995,7 +3995,7 @@ impl MainWindow {
             && !crate::launcher::gpu_driver::is_test_harness_active()
             && crate::ui::themes::ThemePalette::is_animated(self.config.ui_theme)
         {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         // --- Custom Framed Window Rendering ---
