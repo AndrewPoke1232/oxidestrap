@@ -19,6 +19,8 @@ const MAX_WINDOW_ALPHA: u8 = 255;
 pub struct OverlayOptions {
     pub duration_secs: f32,
     pub position: crate::config::OverlayPosition,
+    pub ui_theme: crate::config::UiTheme,
+    pub theme_ambient_effects: bool,
 }
 
 impl Default for OverlayOptions {
@@ -26,6 +28,8 @@ impl Default for OverlayOptions {
         Self {
             duration_secs: HOLD_SECS,
             position: crate::config::OverlayPosition::TopRight,
+            ui_theme: crate::config::UiTheme::OxideMidnight,
+            theme_ambient_effects: true,
         }
     }
 }
@@ -661,14 +665,27 @@ pub struct ServerOverlayApp {
     banner: ParsedOverlayBanner,
     icon_tex: Option<egui::TextureHandle>,
     cached_icon_ppp: f32,
+    ui_theme: crate::config::UiTheme,
+    theme_ambient_effects: bool,
 }
 
 impl ServerOverlayApp {
+    #[allow(dead_code)]
     pub fn new(banner: ParsedOverlayBanner) -> Self {
+        Self::new_themed(banner, crate::config::UiTheme::OxideMidnight, true)
+    }
+
+    pub fn new_themed(
+        banner: ParsedOverlayBanner,
+        ui_theme: crate::config::UiTheme,
+        theme_ambient_effects: bool,
+    ) -> Self {
         Self {
             banner,
             icon_tex: None,
             cached_icon_ppp: 0.0,
+            ui_theme,
+            theme_ambient_effects,
         }
     }
 
@@ -681,6 +698,8 @@ impl ServerOverlayApp {
             OverlayOptions {
                 duration_secs: cfg.overlay_duration_secs,
                 position: cfg.overlay_position,
+                ui_theme: cfg.ui_theme,
+                theme_ambient_effects: cfg.theme_ambient_effects,
             },
         )
     }
@@ -702,23 +721,31 @@ impl ServerOverlayApp {
         }
     }
 
-    fn render_menu_blue_pill(ui: &mut egui::Ui, label: &str) {
+    fn render_menu_blue_pill(
+        ui: &mut egui::Ui,
+        label: &str,
+        palette: &crate::ui::themes::ThemePalette,
+    ) {
         let badge_frame = egui::Frame::none()
-            .fill(egui::Color32::from_rgba_premultiplied(30, 36, 52, 225))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 64, 96)))
+            .fill(palette.pill_bg)
+            .stroke(egui::Stroke::new(1.0_f32, palette.pill_border))
             .rounding(4.0)
             .inner_margin(egui::Margin::symmetric(6.0, 2.0));
         badge_frame.show(ui, |ui| {
             ui.label(
                 egui::RichText::new(label)
                     .size(10.5)
-                    .color(egui::Color32::from_rgb(120, 185, 255))
+                    .color(palette.pill_text)
                     .strong(),
             );
         });
     }
 
-    fn render_status_pill(ui: &mut egui::Ui, banner: &ParsedOverlayBanner) {
+    fn render_status_pill(
+        ui: &mut egui::Ui,
+        banner: &ParsedOverlayBanner,
+        palette: &crate::ui::themes::ThemePalette,
+    ) {
         let (dot_color, status_label) = match banner.ping_ms {
             Some(ms) => {
                 let color = if ms < 60 {
@@ -740,15 +767,15 @@ impl ServerOverlayApp {
                     "Update".to_string(),
                 ),
                 OverlayBannerKind::Generic => (
-                    egui::Color32::from_rgb(0, 210, 255),
+                    palette.accent_primary,
                     "Active".to_string(),
                 ),
             },
         };
 
         let pill_frame = egui::Frame::none()
-            .fill(egui::Color32::from_rgba_premultiplied(24, 28, 40, 238))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 48, 68)))
+            .fill(palette.card_bg)
+            .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
             .rounding(4.0)
             .inner_margin(egui::Margin::symmetric(7.0, 2.0));
 
@@ -769,6 +796,7 @@ impl ServerOverlayApp {
     }
 
     pub fn render_contents(&mut self, ctx: &egui::Context, remaining_ratio: f32, is_hovered: bool) {
+        let palette = crate::ui::themes::ThemePalette::for_theme(self.ui_theme);
         let ppp = ctx.pixels_per_point();
         if self.icon_tex.is_none() || (self.cached_icon_ppp - ppp).abs() > 0.05 {
             self.cached_icon_ppp = ppp;
@@ -780,9 +808,16 @@ impl ServerOverlayApp {
         }
         let icon_id = self.icon_tex.as_ref().unwrap().id();
 
-        // Paint the exact same unified outer dark-glass background & 4-edge foreground border
-        // used by MainWindow and SplashApp (with a subtle cyan hover accent when cursor is over HUD).
-        crate::ui::style::StyleManager::paint_window_outer_frame(ctx, false);
+        // Paint the exact same unified outer dark-glass background, active theme motif, & 4-edge
+        // foreground border used by MainWindow and SplashApp (with themed hover accent on cursor hover).
+        let petal_phase = ((1.0 - remaining_ratio.clamp(0.0, 1.0)) * 3.0) as f64 + 0.6;
+        crate::ui::style::StyleManager::paint_window_outer_frame_themed(
+            ctx,
+            false,
+            self.ui_theme,
+            self.theme_ambient_effects,
+            petal_phase,
+        );
         if is_hovered {
             let hover_rect = ctx.screen_rect().shrink(crate::ui::style::StyleManager::WINDOW_BORDER_INSET);
             ctx.layer_painter(egui::LayerId::new(
@@ -792,7 +827,7 @@ impl ServerOverlayApp {
             .rect_stroke(
                 hover_rect,
                 egui::Rounding::same(crate::ui::style::StyleManager::WINDOW_ROUNDING),
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(72, 145, 235)),
+                egui::Stroke::new(1.0_f32, palette.accent_primary),
             );
         }
 
@@ -811,31 +846,31 @@ impl ServerOverlayApp {
                 ui.label(
                     egui::RichText::new("OXIDESTRAP")
                         .font(crate::ui::style::StyleManager::title_font(14.5))
-                        .color(egui::Color32::from_rgb(240, 245, 255)),
+                        .color(palette.title_color),
                 );
-                Self::render_menu_blue_pill(ui, self.banner.badge_text);
+                Self::render_menu_blue_pill(ui, self.banner.badge_text, &palette);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let dismiss_bg = if is_hovered {
                         egui::Color32::from_rgba_premultiplied(180, 48, 60, 220)
                     } else {
-                        egui::Color32::from_rgba_premultiplied(28, 34, 48, 220)
+                        palette.button_fill
                     };
                     let dismiss_fg = if is_hovered {
                         egui::Color32::WHITE
                     } else {
-                        egui::Color32::from_rgb(165, 175, 198)
+                        palette.text_muted
                     };
                     egui::Frame::none()
                         .fill(dismiss_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 64, 96)))
+                        .stroke(egui::Stroke::new(1.0_f32, palette.pill_border))
                         .rounding(4.0)
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new("x").size(10.5).color(dismiss_fg).strong());
                         });
                     ui.add_space(4.0);
-                    Self::render_status_pill(ui, &self.banner);
+                    Self::render_status_pill(ui, &self.banner, &palette);
                 });
             });
 
@@ -844,8 +879,8 @@ impl ServerOverlayApp {
             ui.add_space(5.0);
 
             let card_frame = egui::Frame::none()
-                .fill(egui::Color32::from_rgba_premultiplied(24, 28, 40, 228))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 48, 68)))
+                .fill(palette.card_bg)
+                .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
                 .rounding(egui::Rounding::same(6.0))
                 .inner_margin(egui::Margin::symmetric(10.0, 7.0));
 
@@ -872,12 +907,12 @@ impl ServerOverlayApp {
                             ui.label(
                                 egui::RichText::new("|")
                                     .size(12.0)
-                                    .color(egui::Color32::from_rgb(90, 100, 124)),
+                                    .color(palette.text_muted),
                             );
                             ui.label(
                                 egui::RichText::new(headline_trimmed)
                                     .size(12.5)
-                                    .color(egui::Color32::from_rgb(0, 210, 255))
+                                    .color(palette.accent_primary)
                                     .strong(),
                             );
                         });
@@ -889,13 +924,13 @@ impl ServerOverlayApp {
                             ui.label(
                                 egui::RichText::new("Server IP:")
                                     .size(11.0)
-                                    .color(egui::Color32::from_rgb(155, 165, 188)),
+                                    .color(palette.text_muted),
                             );
                             let is_hidden = self.banner.detail.contains("Hidden");
                             let ip_color = if is_hidden {
-                                egui::Color32::from_rgb(150, 165, 192)
+                                palette.text_muted
                             } else {
-                                egui::Color32::from_rgb(220, 228, 242)
+                                palette.text_primary
                             };
                             ui.label(
                                 egui::RichText::new(truncate_single_line(&self.banner.detail, 36))
@@ -907,9 +942,9 @@ impl ServerOverlayApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let (hint_text, hint_color) = if is_hovered {
-                                        ("Click to Dismiss", egui::Color32::from_rgb(0, 215, 255))
+                                        ("Click to Dismiss", palette.accent_primary)
                                     } else {
-                                        ("Click HUD to Dismiss", egui::Color32::from_rgb(112, 124, 148))
+                                        ("Click HUD to Dismiss", palette.text_muted)
                                     };
                                     ui.label(
                                         egui::RichText::new(hint_text)
@@ -924,7 +959,7 @@ impl ServerOverlayApp {
                         let accent = if self.banner.kind == OverlayBannerKind::UpdateAvailable {
                             egui::Color32::from_rgb(255, 200, 80)
                         } else {
-                            egui::Color32::from_rgb(0, 210, 255)
+                            palette.accent_primary
                         };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -945,15 +980,15 @@ impl ServerOverlayApp {
                                 ui.label(
                                     egui::RichText::new(truncate_single_line(&self.banner.detail, 46))
                                         .size(11.5)
-                                        .color(egui::Color32::from_rgb(200, 208, 224)),
+                                        .color(palette.text_primary),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let (hint_text, hint_color) = if is_hovered {
-                                            ("Click to Dismiss", egui::Color32::from_rgb(0, 215, 255))
+                                            ("Click to Dismiss", palette.accent_primary)
                                         } else {
-                                            ("Click HUD to Dismiss", egui::Color32::from_rgb(112, 124, 148))
+                                            ("Click HUD to Dismiss", palette.text_muted)
                                         };
                                         ui.label(egui::RichText::new(hint_text).size(10.0).color(hint_color));
                                     },
@@ -970,12 +1005,12 @@ impl ServerOverlayApp {
             let (bar_rect, _) =
                 ui.allocate_exact_size(egui::vec2(bar_width, 2.5), egui::Sense::hover());
             let painter = ui.painter();
-            painter.rect_filled(bar_rect, 1.5, egui::Color32::from_rgb(26, 30, 44));
+            painter.rect_filled(bar_rect, 1.5, palette.input_bg);
             let fill_w = (bar_rect.width() * remaining_ratio.clamp(0.0, 1.0)).max(0.0);
             if fill_w > 0.5 {
                 let fill_rect =
                     egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
-                painter.rect_filled(fill_rect, 1.5, egui::Color32::from_rgb(0, 210, 255));
+                painter.rect_filled(fill_rect, 1.5, palette.accent_primary);
             }
         });
     }
@@ -990,15 +1025,38 @@ pub fn render_banner_to_rgba_image(
     pixels_per_point: f32,
     remaining_ratio: f32,
 ) -> image::RgbaImage {
+    render_banner_to_rgba_image_themed(
+        title,
+        message,
+        pixels_per_point,
+        remaining_ratio,
+        crate::config::UiTheme::OxideMidnight,
+        true,
+    )
+}
+
+#[allow(dead_code)]
+pub fn render_banner_to_rgba_image_themed(
+    title: &str,
+    message: &str,
+    pixels_per_point: f32,
+    remaining_ratio: f32,
+    theme: crate::config::UiTheme,
+    ambient_effects: bool,
+) -> image::RgbaImage {
     let ppp = pixels_per_point.clamp(1.0, 4.0);
     let phys_w = (OVERLAY_WIDTH * ppp).round() as usize;
     let phys_h = (OVERLAY_HEIGHT * ppp).round() as usize;
 
     let ctx = egui::Context::default();
     crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
-    crate::ui::style::StyleManager::apply_theme(&ctx);
+    crate::ui::style::StyleManager::apply_theme_variant(&ctx, theme);
 
-    let mut app = ServerOverlayApp::new(ParsedOverlayBanner::parse(title, message));
+    let mut app = ServerOverlayApp::new_themed(
+        ParsedOverlayBanner::parse(title, message),
+        theme,
+        ambient_effects,
+    );
     let mut soft = EguiSoftwareRenderer::new();
     let mut bgra = Vec::with_capacity(phys_w * phys_h * 4);
 
@@ -1294,9 +1352,13 @@ fn run_win32_layered_egui_overlay(
 
         let ctx = egui::Context::default();
         crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
-        crate::ui::style::StyleManager::apply_theme(&ctx);
+        crate::ui::style::StyleManager::apply_theme_variant(&ctx, options.ui_theme);
 
-        let mut app = ServerOverlayApp::new(banner);
+        let mut app = ServerOverlayApp::new_themed(
+            banner,
+            options.ui_theme,
+            options.theme_ambient_effects,
+        );
         let mut soft = EguiSoftwareRenderer::new();
         let mut bgra_buf = Vec::with_capacity((phys_w as usize) * (phys_h as usize) * 4);
 
@@ -1630,5 +1692,29 @@ mod tests {
         assert_eq!(tr_y, 18);
         assert_eq!((br_x, br_y), (1920 - w - 18, 1040 - h - 18));
         assert_eq!((bl_x, bl_y), (18, 1040 - h - 18));
+    }
+
+    #[test]
+    fn test_overlay_sakura_theme_renders_sakura_pink_accents_cleanly() {
+        let img = render_banner_to_rgba_image_themed(
+            "OxideStrap - Connected to Server",
+            "Server Location: Tokyo, Japan\nServer IP: 128.116.30.33 | Ping: 24 ms",
+            1.0,
+            0.85,
+            crate::config::UiTheme::JapaneseSakura,
+            true,
+        );
+        let mut sakura_pink_pixels = 0usize;
+        for px in img.pixels() {
+            // Sakura accent pink & cherry blossom petals (high R, lower G, high B)
+            if px[3] > 180 && px[0] > 200 && px[2] > 150 && px[0] > px[1].saturating_add(25) {
+                sakura_pink_pixels += 1;
+            }
+        }
+        assert!(
+            sakura_pink_pixels > 250,
+            "Expected visible Japanese Sakura pink accents & blossoms in HUD, got {}",
+            sakura_pink_pixels
+        );
     }
 }

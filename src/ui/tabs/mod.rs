@@ -4,6 +4,7 @@ pub mod installation_panel;
 pub mod mods_panel;
 pub mod profiles_panel;
 pub mod server_history_panel;
+pub mod themes_panel;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

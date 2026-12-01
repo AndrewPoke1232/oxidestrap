@@ -71,25 +71,54 @@ impl StyleManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn paint_window_outer_frame(ctx: &egui::Context, is_maximized: bool) {
+        Self::paint_window_outer_frame_themed(
+            ctx,
+            is_maximized,
+            crate::config::UiTheme::OxideMidnight,
+            false,
+            0.0,
+        );
+    }
+
+    pub fn paint_window_outer_frame_themed(
+        ctx: &egui::Context,
+        is_maximized: bool,
+        theme: crate::config::UiTheme,
+        ambient_effects: bool,
+        time_secs: f64,
+    ) {
         let window_rect = ctx.screen_rect();
         if window_rect.width() <= 2.0 || window_rect.height() <= 2.0 {
             return;
         }
+        let palette = crate::ui::themes::ThemePalette::for_theme(theme);
+        let bg_painter = ctx.layer_painter(egui::LayerId::background());
         if is_maximized {
-            ctx.layer_painter(egui::LayerId::background()).rect_filled(
-                window_rect,
-                Rounding::ZERO,
-                Self::WINDOW_BG_FILL,
-            );
+            bg_painter.rect_filled(window_rect, Rounding::ZERO, palette.window_bg);
+            if ambient_effects {
+                crate::ui::themes::paint_theme_backdrop(
+                    &bg_painter,
+                    window_rect,
+                    theme,
+                    crate::ui::themes::BackdropMode::WindowAmbient,
+                    time_secs,
+                );
+            }
         } else {
             let inset_rect = window_rect.shrink(Self::WINDOW_BORDER_INSET);
             let rounding = Rounding::same(Self::WINDOW_ROUNDING);
-            ctx.layer_painter(egui::LayerId::background()).rect_filled(
-                inset_rect,
-                rounding,
-                Self::WINDOW_BG_FILL,
-            );
+            bg_painter.rect_filled(inset_rect, rounding, palette.window_bg);
+            if ambient_effects {
+                crate::ui::themes::paint_theme_backdrop(
+                    &bg_painter,
+                    inset_rect,
+                    theme,
+                    crate::ui::themes::BackdropMode::WindowAmbient,
+                    time_secs,
+                );
+            }
             ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("oxide_window_outer_border"),
@@ -97,7 +126,7 @@ impl StyleManager {
             .rect_stroke(
                 inset_rect,
                 rounding,
-                Stroke::new(1.0_f32, Self::WINDOW_BORDER_COLOR),
+                Stroke::new(1.0_f32, palette.window_border),
             );
         }
     }
@@ -222,19 +251,23 @@ impl StyleManager {
         FontId::new(size, FontFamily::Name(Self::PREVIEW_FONT_NAME.into()))
     }
 
+    #[allow(dead_code)]
     pub fn apply_theme(ctx: &egui::Context) {
+        Self::apply_theme_variant(ctx, crate::config::UiTheme::OxideMidnight);
+    }
+
+    pub fn apply_theme_variant(ctx: &egui::Context, theme: crate::config::UiTheme) {
         let mut visuals = Visuals::dark();
+        let p = crate::ui::themes::ThemePalette::for_theme(theme);
 
-        // Slightly transparent dark-glass palette (compatible with Windows 7 - Windows 11)
-        let bg_glass = Self::WINDOW_BG_FILL; // ~90% opacity
-        let container_glass = Color32::from_rgba_premultiplied(24, 28, 40, 220);
-        let border_subtle = Self::WINDOW_BORDER_COLOR;
-
-        visuals.override_text_color = Some(Color32::from_rgb(230, 235, 245));
-        visuals.panel_fill = bg_glass;
-        visuals.window_fill = bg_glass;
-        visuals.faint_bg_color = container_glass;
-        visuals.extreme_bg_color = Color32::from_rgba_premultiplied(12, 14, 20, 240);
+        // Translucent dark-glass palette (compatible with Windows 7 - Windows 11)
+        visuals.override_text_color = Some(p.text_primary);
+        visuals.panel_fill = p.window_bg;
+        visuals.window_fill = p.window_bg;
+        visuals.window_stroke = Stroke::new(1.0_f32, p.window_border);
+        visuals.faint_bg_color = p.card_bg;
+        visuals.extreme_bg_color = p.input_bg;
+        visuals.hyperlink_color = p.accent_primary;
 
         // Window and dialog rounding for consistent aesthetic curves
         visuals.window_rounding = Rounding::same(10.0);
@@ -246,19 +279,28 @@ impl StyleManager {
         visuals.widgets.hovered.rounding = Rounding::same(6.0);
         visuals.widgets.active.rounding = Rounding::same(6.0);
 
+        // Group cards, separators, and muted labels harmonize with the active theme
+        visuals.widgets.noninteractive.bg_fill = p.card_bg;
+        visuals.widgets.noninteractive.weak_bg_fill = p.card_bg;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.card_border);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_muted);
+
         // Refined button and interactive widget styling
-        visuals.widgets.inactive.bg_fill = Color32::from_rgba_premultiplied(28, 34, 48, 220);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border_subtle);
+        visuals.widgets.inactive.bg_fill = p.button_fill;
+        visuals.widgets.inactive.weak_bg_fill = p.button_fill;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.button_stroke);
 
-        visuals.widgets.hovered.bg_fill = Color32::from_rgba_premultiplied(42, 52, 76, 240);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(60, 130, 225));
+        visuals.widgets.hovered.bg_fill = p.button_hover_fill;
+        visuals.widgets.hovered.weak_bg_fill = p.button_hover_fill;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.button_hover_stroke);
 
-        visuals.widgets.active.bg_fill = Color32::from_rgba_premultiplied(32, 70, 135, 255);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(90, 160, 255));
+        visuals.widgets.active.bg_fill = p.button_active_fill;
+        visuals.widgets.active.weak_bg_fill = p.button_active_fill;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.button_active_stroke);
 
-        // Accents & Sliders
-        visuals.selection.bg_fill = Color32::from_rgb(30, 85, 165);
-        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(80, 150, 240));
+        // Accents, tabs, sliders & checkboxes
+        visuals.selection.bg_fill = p.selection_fill;
+        visuals.selection.stroke = Stroke::new(1.0_f32, p.selection_stroke);
 
         ctx.set_visuals(visuals);
         ctx.style_mut(|style| {
@@ -348,6 +390,24 @@ mod tests {
 
         let maximized_shape = StyleManager::build_window_outer_shape(screen, true);
         assert_eq!(maximized_shape.visual_bounding_rect(), screen);
+    }
+
+    #[test]
+    fn test_apply_theme_variant_preserves_window_drag_and_sets_distinct_visuals() {
+        let ctx = egui::Context::default();
+        for &theme in crate::config::UiTheme::all() {
+            StyleManager::apply_theme_variant(&ctx, theme);
+            let p = crate::ui::themes::ThemePalette::for_theme(theme);
+            let selectable = ctx.style().interaction.selectable_labels;
+            assert!(
+                !selectable,
+                "Theme {:?} must keep selectable_labels=false for window-wide dragging",
+                theme
+            );
+            assert_eq!(ctx.style().visuals.panel_fill, p.window_bg);
+            assert_eq!(ctx.style().visuals.selection.bg_fill, p.selection_fill);
+            assert_eq!(ctx.style().visuals.hyperlink_color, p.accent_primary);
+        }
     }
 }
 

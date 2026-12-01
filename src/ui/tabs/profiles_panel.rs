@@ -8,9 +8,10 @@ use crate::ui::app::MainWindow;
 
 impl MainWindow {
     pub(in crate::ui) fn render_quick_join_bar(&mut self, ui: &mut egui::Ui) {
+        let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
         egui::Frame::none()
-            .fill(egui::Color32::from_rgb(18, 24, 36))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 62, 92)))
+            .fill(palette.card_bg)
+            .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
             .rounding(6.0)
             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
             .show(ui, |ui| {
@@ -19,7 +20,7 @@ impl MainWindow {
                         egui::RichText::new("Direct Quick-Join (Place ID / URL / Job ID):")
                             .strong()
                             .size(12.0)
-                            .color(egui::Color32::from_rgb(130, 215, 255)),
+                            .color(palette.accent_secondary),
                     );
 
                     let place_resp = ui.add(

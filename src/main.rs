@@ -45,8 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .cloned()
                     .unwrap_or_else(|| "OxideStrap - Connected to Server".to_string());
                 let message = args.get(3).cloned().unwrap_or_default();
+                let cfg = AppConfig::load();
                 let options = if args.len() > 4 {
-                    let cfg = AppConfig::load();
                     let duration_secs = args
                         .get(4)
                         .and_then(|s| s.parse::<f32>().ok())
@@ -58,12 +58,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     crate::ui::overlay_hud::OverlayOptions {
                         duration_secs,
                         position,
+                        ui_theme: cfg.ui_theme,
+                        theme_ambient_effects: cfg.theme_ambient_effects,
                     }
                 } else {
-                    let cfg = AppConfig::load();
                     crate::ui::overlay_hud::OverlayOptions {
                         duration_secs: cfg.overlay_duration_secs,
                         position: cfg.overlay_position,
+                        ui_theme: cfg.ui_theme,
+                        theme_ambient_effects: cfg.theme_ambient_effects,
                     }
                 };
                 crate::ui::overlay_hud::ServerOverlayApp::run_with_options(title, message, options)?;

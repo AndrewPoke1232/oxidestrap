@@ -2,17 +2,19 @@ use std::time::Instant;
 
 use eframe::egui;
 
-use crate::config::UNLIMITED_FPS;
+use crate::config::{UiTheme, UNLIMITED_FPS};
 use crate::launcher::cleaner::RobloxCleaner;
 use crate::launcher::cpu_features::CpuFeatures;
 use crate::launcher::crash_doctor::{CrashDoctor, DiagnosticReport};
 use crate::launcher::updater::RobloxUpdater;
 use crate::profiles::BuiltInPreset;
 use crate::ui::app::{ActiveTab, MainWindow};
+use crate::ui::themes::ThemePalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum PaletteAction {
     SwitchTab(ActiveTab),
+    SetUiTheme(UiTheme),
     SaveSettings,
     RevertUnsaved,
     LaunchPlayer,
@@ -59,6 +61,72 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         subtitle: "In-game cursor live preview, fonts, sounds, modular mod packs",
         keywords: "mods cursor font sound oof pack custom",
         action: PaletteAction::SwitchTab(ActiveTab::Mods),
+    },
+    PaletteItem {
+        title: "Tab: Themes & Visual Appearance (10 Aesthetic Themes)",
+        subtitle: "Switch UI theme live: Japanese Sakura Tree, Kyoto Matcha, Crimson Torii, Neon & more",
+        keywords: "themes appearance skin color sakura japan tree aesthetic dark glass",
+        action: PaletteAction::SwitchTab(ActiveTab::Themes),
+    },
+    PaletteItem {
+        title: "Theme: Oxide Midnight (Default)",
+        subtitle: "Signature deep navy-slate glass with electric cyan & cobalt accents",
+        keywords: "theme oxide midnight default blue cyan dark glass",
+        action: PaletteAction::SetUiTheme(UiTheme::OxideMidnight),
+    },
+    PaletteItem {
+        title: "Theme: Japanese Sakura Tree (Japan Edition)",
+        subtitle: "Twilight Kyoto plum glass with illustrated cherry-blossom tree & drifting petals",
+        keywords: "theme sakura cherry blossom japan japanese tree pink petals kyoto anime",
+        action: PaletteAction::SetUiTheme(UiTheme::JapaneseSakura),
+    },
+    PaletteItem {
+        title: "Theme: Kyoto Matcha Zen (Japan Zen)",
+        subtitle: "Calm forest-jade charcoal glass with ceremonial matcha sage & bamboo stalks",
+        keywords: "theme matcha kyoto zen japan green bamboo forest tea",
+        action: PaletteAction::SetUiTheme(UiTheme::KyotoMatcha),
+    },
+    PaletteItem {
+        title: "Theme: Crimson Torii (Japan Lacquer)",
+        subtitle: "Sumi-ink lacquer glass with vermilion torii red & subtle rising sun halo",
+        keywords: "theme crimson torii red japan samurai ronin lacquer shrine",
+        action: PaletteAction::SetUiTheme(UiTheme::CrimsonTorii),
+    },
+    PaletteItem {
+        title: "Theme: Neo-Tokyo Cyber (Cyberpunk)",
+        subtitle: "Electric midnight violet glass with synthwave cyan & hot magenta neon",
+        keywords: "theme neo tokyo cyber cyberpunk neon magenta purple synthwave",
+        action: PaletteAction::SetUiTheme(UiTheme::NeoTokyoNeon),
+    },
+    PaletteItem {
+        title: "Theme: Nordic Aurora (Northern Lights)",
+        subtitle: "Polar slate-blue glass with glacial emerald & aurora ribbons",
+        keywords: "theme nordic aurora northern lights emerald mint frost ice",
+        action: PaletteAction::SetUiTheme(UiTheme::NordicAurora),
+    },
+    PaletteItem {
+        title: "Theme: Sunset Vaporwave (Retrowave)",
+        subtitle: "Warm twilight violet glass with coral-peach & amber sunset stripes",
+        keywords: "theme sunset vaporwave retrowave peach coral orange amber dusk",
+        action: PaletteAction::SetUiTheme(UiTheme::SunsetVapor),
+    },
+    PaletteItem {
+        title: "Theme: Obsidian & Gold (Luxury)",
+        subtitle: "Matte carbon-black glass accented with brushed champagne gold & filigree",
+        keywords: "theme obsidian gold black luxury champagne deco carbon",
+        action: PaletteAction::SetUiTheme(UiTheme::ObsidianGold),
+    },
+    PaletteItem {
+        title: "Theme: Abyssal Deep Sea (Bioluminescent)",
+        subtitle: "Deep ocean trench teal-navy glass with bioluminescent aqua currents",
+        keywords: "theme abyssal ocean deep sea aqua teal water wave",
+        action: PaletteAction::SetUiTheme(UiTheme::AbyssalOcean),
+    },
+    PaletteItem {
+        title: "Theme: Amethyst Velvet (Celestial)",
+        subtitle: "Royal plum-charcoal glass with luminous lavender mist & stardust",
+        keywords: "theme amethyst velvet purple lavender orchid violet stars celestial",
+        action: PaletteAction::SetUiTheme(UiTheme::AmethystVelvet),
     },
     PaletteItem {
         title: "Tab: Integrations & HUD Notifications",
@@ -295,6 +363,8 @@ impl MainWindow {
         self.flags_syntax_error = None;
         crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
         crate::ui::style::StyleManager::apply_preview_font(ctx, &self.config);
+        crate::ui::style::StyleManager::apply_theme_variant(ctx, self.config.ui_theme);
+        self.active_ui_theme = self.config.ui_theme;
         self.active_preview_theme = Some(self.config.font_theme.clone());
         self.active_preview_custom_path = self.config.custom_font_path.clone();
         self.status_msg = Some((
@@ -393,10 +463,12 @@ impl MainWindow {
                 } else if i.key_pressed(egui::Key::Num4) {
                     switch_tab = Some(ActiveTab::Mods);
                 } else if i.key_pressed(egui::Key::Num5) {
-                    switch_tab = Some(ActiveTab::Integrations);
+                    switch_tab = Some(ActiveTab::Themes);
                 } else if i.key_pressed(egui::Key::Num6) {
-                    switch_tab = Some(ActiveTab::Installation);
+                    switch_tab = Some(ActiveTab::Integrations);
                 } else if i.key_pressed(egui::Key::Num7) {
+                    switch_tab = Some(ActiveTab::Installation);
+                } else if i.key_pressed(egui::Key::Num8) {
                     switch_tab = Some(ActiveTab::AboutDonate);
                 }
             }
@@ -467,6 +539,9 @@ impl MainWindow {
         match action {
             PaletteAction::SwitchTab(tab) => {
                 self.current_tab = tab;
+            }
+            PaletteAction::SetUiTheme(theme) => {
+                self.apply_ui_theme_selection(ctx, theme);
             }
             PaletteAction::SaveSettings => {
                 self.save_settings();
@@ -607,18 +682,19 @@ impl MainWindow {
                             if matches.is_empty() {
                                 ui.weak("No matching OxideStrap actions or settings found.");
                             } else {
+                                let palette = ThemePalette::for_theme(self.config.ui_theme);
                                 for (row_i, &item_idx) in matches.iter().enumerate() {
                                     let item = &PALETTE_ITEMS[item_idx];
                                     let selected = row_i == self.qol.command_palette_sel;
                                     let fill = if selected {
-                                        egui::Color32::from_rgb(30, 62, 112)
+                                        palette.selection_fill
                                     } else {
-                                        egui::Color32::from_rgb(22, 26, 38)
+                                        palette.card_bg
                                     };
                                     let stroke_c = if selected {
-                                        egui::Color32::from_rgb(0, 210, 255)
+                                        palette.accent_primary
                                     } else {
-                                        egui::Color32::from_rgb(40, 48, 66)
+                                        palette.card_border
                                     };
                                     let frame_resp = egui::Frame::none()
                                         .fill(fill)
@@ -631,12 +707,12 @@ impl MainWindow {
                                                 egui::RichText::new(item.title)
                                                     .strong()
                                                     .size(12.0)
-                                                    .color(egui::Color32::from_rgb(235, 242, 255)),
+                                                    .color(palette.title_color),
                                             );
                                             ui.label(
                                                 egui::RichText::new(item.subtitle)
                                                     .size(10.5)
-                                                    .weak(),
+                                                    .color(palette.text_muted),
                                             );
                                         });
                                     if frame_resp.response.interact(egui::Sense::click()).clicked() {
@@ -668,10 +744,11 @@ impl MainWindow {
                         .num_columns(2)
                         .spacing([18.0, 6.0])
                         .show(ui, |ui| {
+                            let palette = ThemePalette::for_theme(self.config.ui_theme);
                             for (key_combo, desc) in [
-                                ("Ctrl + K", "Open Quick Command & Settings Palette"),
+                                ("Ctrl + K", "Open Quick Command & Settings Palette (including 10 UI Themes)"),
                                 ("Ctrl + S", "Save Settings & Sync FastFlags Now"),
-                                ("Ctrl + 1 .. 7", "Switch directly between tabs 1..7"),
+                                ("Ctrl + 1 .. 8", "Switch directly between tabs 1..8"),
                                 ("Ctrl + F", "Focus search box on active tab"),
                                 ("F5", "Refresh Live Ping, Version Cache & Mod Packs"),
                                 ("F1", "Toggle this Keyboard Shortcuts Help window"),
@@ -682,7 +759,7 @@ impl MainWindow {
                                 ui.monospace(
                                     egui::RichText::new(key_combo)
                                         .strong()
-                                        .color(egui::Color32::from_rgb(0, 215, 255)),
+                                        .color(palette.accent_primary),
                                 );
                                 ui.label(desc);
                                 ui.end_row();
@@ -721,6 +798,23 @@ mod tests {
 
         let none = filter_palette_indices("nonexistent_xyz_token_123");
         assert!(none.is_empty());
+
+        let sakura = filter_palette_indices("sakura");
+        assert!(
+            sakura
+                .iter()
+                .any(|&idx| PALETTE_ITEMS[idx].action == PaletteAction::SetUiTheme(UiTheme::JapaneseSakura)),
+            "Ctrl+K search for 'sakura' must surface Japanese Sakura Tree theme"
+        );
+        for &theme in UiTheme::all() {
+            assert!(
+                PALETTE_ITEMS
+                    .iter()
+                    .any(|it| it.action == PaletteAction::SetUiTheme(theme)),
+                "Missing Ctrl+K entry for theme {:?}",
+                theme
+            );
+        }
     }
 
     #[test]

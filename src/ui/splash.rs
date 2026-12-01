@@ -268,7 +268,7 @@ impl SplashApp {
             options,
             Box::new(move |cc| {
                 crate::ui::style::StyleManager::setup_splash_fonts(&cc.egui_ctx);
-                crate::ui::style::StyleManager::apply_theme(&cc.egui_ctx);
+                crate::ui::style::StyleManager::apply_theme_variant(&cc.egui_ctx, config.ui_theme);
                 if let Ok(mut guard) = egui_ctx_slot.lock() {
                     *guard = Some(cc.egui_ctx.clone());
                 }
@@ -303,7 +303,7 @@ impl SplashApp {
 
         if is_hovered {
             let bg = if is_minimize {
-                egui::Color32::from_rgb(45, 50, 68)
+                ui.visuals().widgets.hovered.bg_fill
             } else {
                 egui::Color32::from_rgb(220, 50, 50)
             };
@@ -313,7 +313,7 @@ impl SplashApp {
         let stroke_color = if is_hovered && !is_minimize {
             egui::Color32::WHITE
         } else {
-            egui::Color32::from_rgb(200, 205, 220)
+            ui.visuals().text_color()
         };
         let stroke = egui::Stroke::new(1.3_f32, stroke_color);
         let center = rect.center();
@@ -484,7 +484,13 @@ impl SplashApp {
 
     /// Unified OxideStrap outer frame matching both the main menu and HUD notification overlay.
     fn paint_outer_frame(&self, ctx: &egui::Context) {
-        crate::ui::style::StyleManager::paint_window_outer_frame(ctx, false);
+        crate::ui::style::StyleManager::paint_window_outer_frame_themed(
+            ctx,
+            false,
+            self.config.ui_theme,
+            self.config.theme_ambient_effects,
+            self.start_time.elapsed().as_secs_f64(),
+        );
     }
 
     /// Unified bottom status bar shared between Player Beta and Roblox Studio splash modes.
@@ -521,9 +527,10 @@ impl SplashApp {
                         crate::config::RenderingApi::Direct3D10 => "Direct3D 10",
                         crate::config::RenderingApi::Automatic => "Automatic",
                     };
+                    let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
                     let profile_prefix = if self.is_studio { "Studio Profile" } else { "Profile" };
                     ui.colored_label(
-                        egui::Color32::from_rgb(0, 210, 255),
+                        palette.accent_primary,
                         egui::RichText::new(format!("{}: {} | {}", profile_prefix, fps_text, api_str)).size(11.5),
                     );
 
@@ -532,7 +539,7 @@ impl SplashApp {
                             .button(
                                 egui::RichText::new("Cancel")
                                     .size(11.5)
-                                    .color(egui::Color32::from_rgb(200, 205, 220)),
+                                    .color(palette.text_primary),
                             )
                             .clicked()
                         {
@@ -552,18 +559,22 @@ impl SplashApp {
             });
     }
 
-    /// Unified menu-blue pill badge ("EARLY TESTING v0.1.0 | <arch>" or mode tag).
-    fn render_menu_blue_pill(ui: &mut egui::Ui, label: &str) {
+    /// Unified themed pill badge ("EARLY TESTING v0.1.0 | <arch>" or mode tag).
+    fn render_menu_blue_pill(
+        ui: &mut egui::Ui,
+        label: &str,
+        palette: &crate::ui::themes::ThemePalette,
+    ) {
         let badge_frame = egui::Frame::none()
-            .fill(egui::Color32::from_rgba_premultiplied(30, 36, 52, 220))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 64, 96)))
+            .fill(palette.pill_bg)
+            .stroke(egui::Stroke::new(1.0_f32, palette.pill_border))
             .rounding(4.0)
             .inner_margin(egui::Margin::symmetric(6.0, 2.0));
         badge_frame.show(ui, |ui| {
             ui.label(
                 egui::RichText::new(label)
                     .size(10.5)
-                    .color(egui::Color32::from_rgb(120, 185, 255))
+                    .color(palette.pill_text)
                     .strong(),
             );
         });
@@ -616,6 +627,8 @@ impl SplashApp {
                 })
                 .id();
 
+            let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+
             ui.horizontal(|ui| {
                 ui.add_space(2.0);
                 ui.image((icon_id, egui::vec2(19.0, 19.0)));
@@ -623,7 +636,7 @@ impl SplashApp {
                 ui.label(
                     egui::RichText::new("OXIDESTRAP")
                         .font(crate::ui::style::StyleManager::title_font(14.5))
-                        .color(egui::Color32::from_rgb(240, 245, 255)),
+                        .color(palette.title_color),
                 );
 
                 let arch_label = match std::env::consts::ARCH {
@@ -636,6 +649,7 @@ impl SplashApp {
                 Self::render_menu_blue_pill(
                     ui,
                     &format!("EARLY TESTING v{} | {}", env!("CARGO_PKG_VERSION"), arch_label),
+                    &palette,
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -683,16 +697,16 @@ impl SplashApp {
                                     egui::RichText::new(heading)
                                         .size(15.0)
                                         .strong()
-                                        .color(egui::Color32::from_rgb(230, 235, 245)),
+                                        .color(palette.title_color),
                                 );
                                 if self.is_studio {
-                                    Self::render_menu_blue_pill(ui, "ROBLOX STUDIO");
+                                    Self::render_menu_blue_pill(ui, "ROBLOX STUDIO", &palette);
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let status_color = if finished {
                                         egui::Color32::from_rgb(80, 220, 120)
                                     } else {
-                                        egui::Color32::from_rgb(0, 210, 255)
+                                        palette.accent_primary
                                     };
                                     let badge_text = if finished {
                                         match elapsed_ms {
@@ -714,20 +728,20 @@ impl SplashApp {
                             ui.label(
                                 egui::RichText::new(status)
                                     .size(12.0)
-                                    .color(egui::Color32::from_rgb(170, 185, 210)),
+                                    .color(palette.text_muted),
                             );
                             ui.add_space(1.0);
                             ui.label(
                                 egui::RichText::new(handshake_info)
                                     .size(11.0)
-                                    .color(egui::Color32::from_rgb(115, 195, 240)),
+                                    .color(palette.accent_secondary),
                             );
                             if self.is_studio {
                                 ui.add_space(1.0);
                                 ui.label(
                                     egui::RichText::new("Environment: Roblox Studio | Isolated Studio FastFlags")
                                         .size(10.5)
-                                        .color(egui::Color32::from_rgb(120, 185, 255)),
+                                        .color(palette.pill_text),
                                 );
                             }
                         });
@@ -764,8 +778,8 @@ impl SplashApp {
                                 "Completed",
                             ),
                             StageState::Active => (
-                                egui::Color32::from_rgb(0, 210, 255),
-                                egui::Color32::from_rgb(230, 235, 245),
+                                palette.accent_primary,
+                                palette.text_primary,
                                 "Running...",
                             ),
                             StageState::Warned => (

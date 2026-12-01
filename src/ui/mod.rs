@@ -6,6 +6,7 @@ pub mod overlay_hud;
 pub mod splash;
 pub mod style;
 pub mod tabs;
+pub mod themes;
 
 /// Focuses and restores an already-running OxideStrap main window (if one exists in another PID)
 /// so clicking a shortcut or Tray icon never opens duplicate menu windows.

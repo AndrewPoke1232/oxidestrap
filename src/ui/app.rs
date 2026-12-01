@@ -179,6 +179,7 @@ pub(in crate::ui) enum ActiveTab {
     FastFlags,
     DeveloperConsole,
     Mods,
+    Themes,
     Integrations,
     Installation,
     AboutDonate,
@@ -326,6 +327,7 @@ pub struct MainWindow {
     os_info: crate::launcher::os_compat::OsInfo,
     pub(in crate::ui) active_preview_theme: Option<crate::config::FontTheme>,
     pub(in crate::ui) active_preview_custom_path: Option<String>,
+    pub(in crate::ui) active_ui_theme: crate::config::UiTheme,
     pub(in crate::ui) flags_editor_id: Option<egui::Id>,
     online_flags: std::sync::Arc<std::sync::RwLock<Vec<crate::fastflags::catalog::OnlineFlagItem>>>,
     is_syncing_online_flags: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -718,6 +720,7 @@ impl MainWindow {
         pending_startup_update_checks: bool,
     ) -> Self {
         let custom_version_hash_input = config.pinned_player_version.clone().unwrap_or_default();
+        let initial_ui_theme = config.ui_theme;
         Self {
             config,
             last_saved_config,
@@ -810,6 +813,7 @@ impl MainWindow {
             os_info,
             active_preview_theme,
             active_preview_custom_path,
+            active_ui_theme: initial_ui_theme,
             flags_editor_id: None,
             online_flags,
             is_syncing_online_flags,
@@ -1002,7 +1006,7 @@ impl MainWindow {
                     *guard = Some(cc.egui_ctx.clone());
                 }
                 crate::ui::style::StyleManager::setup_fonts_for_config(&cc.egui_ctx, &config_for_creator);
-                crate::ui::style::StyleManager::apply_theme(&cc.egui_ctx);
+                crate::ui::style::StyleManager::apply_theme_variant(&cc.egui_ctx, config_for_creator.ui_theme);
                 Ok(Box::new(MainWindow::new_fast_with_config(
                     config_for_creator,
                     warm_for_creator,
@@ -2133,17 +2137,18 @@ impl MainWindow {
                 matches.len(),
             );
 
-        // OxideStrap menu palette from StyleManager::apply_theme
-        let menu_bg = egui::Color32::from_rgba_unmultiplied(16, 18, 26, 246);
-        let container_bg = egui::Color32::from_rgb(24, 28, 40);
-        let border_subtle = egui::Color32::from_rgb(42, 48, 68);
-        let accent_blue = egui::Color32::from_rgb(60, 130, 225);
-        let accent_cyan = egui::Color32::from_rgb(0, 210, 255);
-        let hover_fill = egui::Color32::from_rgb(42, 52, 76);
-        let select_fill = egui::Color32::from_rgb(30, 85, 165);
-        let select_stroke = egui::Color32::from_rgb(80, 150, 240);
-        let text_primary = egui::Color32::from_rgb(230, 235, 245);
-        let text_muted = egui::Color32::from_rgb(155, 165, 185);
+        // Active OxideStrap UI theme palette
+        let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+        let menu_bg = palette.window_bg;
+        let container_bg = palette.card_bg;
+        let border_subtle = palette.card_border;
+        let accent_blue = palette.button_hover_stroke;
+        let accent_cyan = palette.accent_primary;
+        let hover_fill = palette.button_hover_fill;
+        let select_fill = palette.selection_fill;
+        let select_stroke = palette.selection_stroke;
+        let text_primary = palette.text_primary;
+        let text_muted = palette.text_muted;
 
         let item_height = 23.0_f32;
         let selected_idx = self.autocomplete_selected_index.min(matches.len().saturating_sub(1));
@@ -2717,10 +2722,21 @@ impl MainWindow {
     fn render_smart_fps_card(&mut self, ui: &mut egui::Ui) {
         let mut do_maximize = false;
         let mut do_restore = false;
+        let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+        let headline_color = if self.config.ui_theme == crate::config::UiTheme::OxideMidnight {
+            egui::Color32::from_rgb(80, 245, 190)
+        } else {
+            palette.accent_primary
+        };
+        let cta_fill = if self.config.ui_theme == crate::config::UiTheme::OxideMidnight {
+            egui::Color32::from_rgb(75, 238, 155)
+        } else {
+            palette.accent_primary
+        };
 
         egui::Frame::none()
-            .fill(egui::Color32::from_rgb(15, 28, 36))
-            .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(0, 200, 175)))
+            .fill(palette.hero_card_bg)
+            .stroke(egui::Stroke::new(1.2_f32, palette.hero_card_border))
             .rounding(7.0)
             .inner_margin(egui::Margin::symmetric(12.0, 9.0))
             .show(ui, |ui| {
@@ -2729,11 +2745,11 @@ impl MainWindow {
                         egui::RichText::new("1-Click Smart FPS Maximizer & Unlocker (Easy Auto-Tune for Your PC)")
                             .strong()
                             .size(13.0)
-                            .color(egui::Color32::from_rgb(80, 245, 190)),
+                            .color(headline_color),
                     );
                     if self.config.smart_fps_backup.is_some() {
                         ui.colored_label(
-                            egui::Color32::from_rgb(0, 220, 255),
+                            palette.accent_secondary,
                             egui::RichText::new("[ACTIVE - TUNED FOR YOUR HARDWARE]")
                                 .size(11.0)
                                 .strong(),
@@ -2747,7 +2763,7 @@ impl MainWindow {
                         "Not sure how to unlock or boost FPS? Click Maximize FPS below -- OxideStrap reads your CPU, RAM, Graphics Card, and Monitor Hz to unlock FPS safely without overheating weak laptops or locking your in-game Roblox Graphics slider.",
                     )
                     .size(11.0)
-                    .color(egui::Color32::from_rgb(190, 205, 220)),
+                    .color(palette.text_muted),
                 );
 
                 ui.add_space(4.0);
@@ -2758,7 +2774,7 @@ impl MainWindow {
                     ))
                     .size(10.5)
                     .monospace()
-                    .color(egui::Color32::from_rgb(135, 210, 250)),
+                    .color(palette.accent_secondary),
                 );
 
                 ui.add_space(6.0);
@@ -2767,9 +2783,9 @@ impl MainWindow {
                         egui::RichText::new("[Maximize FPS] Smart Unlock & Optimize for My PC")
                             .size(12.5)
                             .strong()
-                            .color(egui::Color32::BLACK),
+                            .color(egui::Color32::from_rgb(16, 16, 22)),
                     )
-                    .fill(egui::Color32::from_rgb(75, 238, 155))
+                    .fill(cta_fill)
                     .min_size(egui::vec2(310.0, 30.0));
 
                     if ui
@@ -2841,12 +2857,13 @@ impl MainWindow {
                 req = Some((false, true));
             }
 
+            let sc_palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
             if ui
                 .button(
                     egui::RichText::new("Send to Both (Desktop & Taskbar)")
                         .size(11.5)
                         .strong()
-                        .color(egui::Color32::from_rgb(95, 215, 255)),
+                        .color(sc_palette.accent_primary),
                 )
                 .on_hover_text("Place OxideStrap on both your Desktop and Windows Taskbar (prompts if either is already there)")
                 .clicked()
@@ -3152,7 +3169,7 @@ impl MainWindow {
         if is_hovered {
             let bg = match control {
                 WindowControl::Close => egui::Color32::from_rgb(220, 50, 50),
-                _ => egui::Color32::from_rgb(45, 50, 68),
+                _ => ui.visuals().widgets.hovered.bg_fill,
             };
             painter.rect_filled(rect, 4.0, bg);
         }
@@ -3160,7 +3177,7 @@ impl MainWindow {
         let stroke_color = if is_hovered && matches!(control, WindowControl::Close) {
             egui::Color32::WHITE
         } else {
-            egui::Color32::from_rgb(200, 205, 220)
+            ui.visuals().text_color()
         };
         let stroke = egui::Stroke::new(1.3_f32, stroke_color);
         let center = rect.center();
@@ -3966,9 +3983,30 @@ impl MainWindow {
                 self.spawn_server_history_probe();
             }
 
+        // Sync egui visuals immediately whenever the active UI theme changes (live switching, profile load, or revert)
+        if self.active_ui_theme != self.config.ui_theme {
+            self.active_ui_theme = self.config.ui_theme;
+            crate::ui::style::StyleManager::apply_theme_variant(ctx, self.active_ui_theme);
+        }
+        let theme_palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+        let ui_time_secs = ctx.input(|i| i.time);
+        if !is_minimized
+            && self.config.theme_ambient_effects
+            && !crate::launcher::gpu_driver::is_test_harness_active()
+            && crate::ui::themes::ThemePalette::is_animated(self.config.ui_theme)
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+
         // --- Custom Framed Window Rendering ---
-        // Paint the outer window background and unclipped 1px border across all four edges and corners.
-        crate::ui::style::StyleManager::paint_window_outer_frame(ctx, self.is_maximized);
+        // Paint the outer window background, active theme ambient artwork, and unclipped 1px border across all four edges and corners.
+        crate::ui::style::StyleManager::paint_window_outer_frame_themed(
+            ctx,
+            self.is_maximized,
+            self.config.ui_theme,
+            self.config.theme_ambient_effects,
+            ui_time_secs,
+        );
 
         // --- Docked Bottom Status Bar Panel ---
         // Pinned to the bottom of the window using TopBottomPanel::bottom.
@@ -4095,13 +4133,13 @@ impl MainWindow {
                 ui.label(
                     egui::RichText::new("OXIDESTRAP")
                         .font(crate::ui::style::StyleManager::title_font(14.5))
-                        .color(egui::Color32::from_rgb(240, 245, 255)),
+                        .color(theme_palette.title_color),
                 );
 
                 // Dynamic CPU Architecture & Version badge
                 let badge_frame = egui::Frame::none()
-                    .fill(egui::Color32::from_rgba_premultiplied(30, 36, 52, 220))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 64, 96)))
+                    .fill(theme_palette.pill_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, theme_palette.pill_border))
                     .rounding(4.0)
                     .inner_margin(egui::Margin::symmetric(6.0, 2.0));
                 let arch_label = match std::env::consts::ARCH {
@@ -4115,7 +4153,7 @@ impl MainWindow {
                     ui.label(
                         egui::RichText::new(format!("EARLY TESTING v{} | {}", env!("CARGO_PKG_VERSION"), arch_label))
                             .size(10.5)
-                            .color(egui::Color32::from_rgb(120, 185, 255))
+                            .color(theme_palette.pill_text)
                             .strong(),
                     );
                 });
@@ -4198,14 +4236,15 @@ impl MainWindow {
             ui.add_space(6.0);
 
             // Tab bar
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.current_tab, ActiveTab::Dashboard, "Dashboard");
                 ui.selectable_value(&mut self.current_tab, ActiveTab::FastFlags, "FastFlags & FPS");
                 ui.selectable_value(&mut self.current_tab, ActiveTab::DeveloperConsole, "Developer Console");
                 ui.selectable_value(&mut self.current_tab, ActiveTab::Mods, "Mods");
+                ui.selectable_value(&mut self.current_tab, ActiveTab::Themes, "Themes");
                 ui.selectable_value(&mut self.current_tab, ActiveTab::Integrations, "Integrations");
                 ui.selectable_value(&mut self.current_tab, ActiveTab::Installation, "Installation");
-                ui.selectable_value(&mut self.current_tab, ActiveTab::AboutDonate, "Support & Donate / About");
+                ui.selectable_value(&mut self.current_tab, ActiveTab::AboutDonate, "About / Donate");
             });
 
             ui.add_space(6.0);
@@ -4228,6 +4267,7 @@ impl MainWindow {
                         ActiveTab::FastFlags => self.render_fastflags(ui),
                         ActiveTab::DeveloperConsole => self.render_developer_console(ui),
                         ActiveTab::Mods => self.render_mods(ui),
+                        ActiveTab::Themes => self.render_themes(ui),
                         ActiveTab::Integrations => self.render_integrations(ui),
                         ActiveTab::Installation => self.render_installation(ui),
                         ActiveTab::AboutDonate => self.render_about_donate(ui),
@@ -4371,7 +4411,8 @@ impl MainWindow {
                 "aarch64" => "ARM64 (Snapdragon / Surface ARM)",
                 other => other,
             };
-            ui.colored_label(egui::Color32::from_rgb(0, 210, 255), format!("{}", arch_detail));
+            let dash_palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+            ui.colored_label(dash_palette.accent_primary, format!("{}", arch_detail));
             ui.end_row();
 
             ui.label("Operating System:");

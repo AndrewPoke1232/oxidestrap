@@ -148,6 +148,110 @@ impl Default for CursorTheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum UiTheme {
+    OxideMidnight,
+    JapaneseSakura,
+    KyotoMatcha,
+    CrimsonTorii,
+    NeoTokyoNeon,
+    NordicAurora,
+    SunsetVapor,
+    ObsidianGold,
+    AbyssalOcean,
+    AmethystVelvet,
+}
+
+impl Default for UiTheme {
+    fn default() -> Self {
+        UiTheme::OxideMidnight
+    }
+}
+
+impl UiTheme {
+    pub const ALL: [UiTheme; 10] = [
+        UiTheme::OxideMidnight,
+        UiTheme::JapaneseSakura,
+        UiTheme::KyotoMatcha,
+        UiTheme::CrimsonTorii,
+        UiTheme::NeoTokyoNeon,
+        UiTheme::NordicAurora,
+        UiTheme::SunsetVapor,
+        UiTheme::ObsidianGold,
+        UiTheme::AbyssalOcean,
+        UiTheme::AmethystVelvet,
+    ];
+
+    pub fn all() -> &'static [UiTheme] {
+        &Self::ALL
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            UiTheme::OxideMidnight => "Oxide Midnight",
+            UiTheme::JapaneseSakura => "Japanese Sakura Tree",
+            UiTheme::KyotoMatcha => "Kyoto Matcha Zen",
+            UiTheme::CrimsonTorii => "Crimson Torii",
+            UiTheme::NeoTokyoNeon => "Neo-Tokyo Cyber",
+            UiTheme::NordicAurora => "Nordic Aurora",
+            UiTheme::SunsetVapor => "Sunset Vaporwave",
+            UiTheme::ObsidianGold => "Obsidian & Gold",
+            UiTheme::AbyssalOcean => "Abyssal Deep Sea",
+            UiTheme::AmethystVelvet => "Amethyst Velvet",
+        }
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            UiTheme::OxideMidnight => "DEFAULT",
+            UiTheme::JapaneseSakura => "JAPAN EDITION",
+            UiTheme::KyotoMatcha => "JAPAN ZEN",
+            UiTheme::CrimsonTorii => "JAPAN LACQUER",
+            UiTheme::NeoTokyoNeon => "CYBERPUNK",
+            UiTheme::NordicAurora => "AURORA",
+            UiTheme::SunsetVapor => "RETROWAVE",
+            UiTheme::ObsidianGold => "LUXURY",
+            UiTheme::AbyssalOcean => "BIOLUMINESCENT",
+            UiTheme::AmethystVelvet => "CELESTIAL",
+        }
+    }
+
+    pub fn tagline(&self) -> &'static str {
+        match self {
+            UiTheme::OxideMidnight => {
+                "Signature deep navy-slate glass with crisp electric cyan & cobalt accents."
+            }
+            UiTheme::JapaneseSakura => {
+                "Twilight Kyoto plum glass with an illustrated cherry-blossom tree & drifting petals."
+            }
+            UiTheme::KyotoMatcha => {
+                "Serene cedar-charcoal glass with ceremonial matcha sage, bamboo stalks & soft gold."
+            }
+            UiTheme::CrimsonTorii => {
+                "Sumi-ink lacquer glass framed by vermilion torii accents & a subtle rising sun halo."
+            }
+            UiTheme::NeoTokyoNeon => {
+                "Electric midnight violet glass with synthwave cyan-magenta neon & cyber grid sheen."
+            }
+            UiTheme::NordicAurora => {
+                "Polar night slate-blue glass illuminated by glacial emerald & northern-lights ribbons."
+            }
+            UiTheme::SunsetVapor => {
+                "Warm twilight violet glass with coral-peach horizons, golden amber & retro sun stripes."
+            }
+            UiTheme::ObsidianGold => {
+                "Matte carbon-black glass accented with brushed champagne gold & Art-Deco filigree."
+            }
+            UiTheme::AbyssalOcean => {
+                "Deep ocean trench teal-navy glass with bioluminescent aqua currents & seafoam mist."
+            }
+            UiTheme::AmethystVelvet => {
+                "Plush royal plum-charcoal glass with luminous lavender mist & celestial stardust."
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum OverlayPosition {
     TopRight,
@@ -317,6 +421,10 @@ pub struct AppConfig {
     pub overlay_duration_secs: f32,
     pub overlay_position: OverlayPosition,
     pub close_to_tray: bool,
+
+    // UI Visual Theme & Ambient Artwork Effects
+    pub ui_theme: UiTheme,
+    pub theme_ambient_effects: bool,
 }
 
 impl Default for AppConfig {
@@ -397,6 +505,10 @@ impl Default for AppConfig {
             overlay_duration_secs: 4.5,
             overlay_position: OverlayPosition::TopRight,
             close_to_tray: false,
+
+            // UI Visual Theme & Ambient Artwork Effects
+            ui_theme: UiTheme::OxideMidnight,
+            theme_ambient_effects: true,
         }
     }
 }
@@ -1974,5 +2086,31 @@ mod tests {
 
         drop(_guard);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_ui_theme_serialization_and_legacy_config_defaults() {
+        assert_eq!(UiTheme::all().len(), 10);
+        assert!(UiTheme::all().contains(&UiTheme::JapaneseSakura));
+
+        // Legacy config JSON without ui_theme / theme_ambient_effects must cleanly default
+        let legacy: AppConfig = serde_json::from_str(r#"{"target_fps": 144}"#).unwrap();
+        assert_eq!(legacy.ui_theme, UiTheme::OxideMidnight);
+        assert!(legacy.theme_ambient_effects);
+        assert_eq!(legacy.target_fps, 144);
+
+        // Round-trip every one of the 10 themes cleanly through AppConfig JSON
+        for &theme in UiTheme::all() {
+            assert!(!theme.label().is_empty());
+            assert!(!theme.badge().is_empty());
+            assert!(!theme.tagline().is_empty());
+            let mut cfg = AppConfig::default();
+            cfg.ui_theme = theme;
+            cfg.theme_ambient_effects = theme == UiTheme::JapaneseSakura;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.ui_theme, theme);
+            assert_eq!(parsed.theme_ambient_effects, theme == UiTheme::JapaneseSakura);
+        }
     }
 }

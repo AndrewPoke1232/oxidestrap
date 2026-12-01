@@ -354,19 +354,20 @@ impl MainWindow {
                                 format!("{}d ago", age_secs / 86400)
                             };
 
+                            let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
                             let card_bg = if is_checked {
-                                egui::Color32::from_rgb(24, 34, 52)
+                                palette.button_hover_fill
                             } else if is_fav {
-                                egui::Color32::from_rgb(24, 27, 40)
+                                palette.hero_card_bg
                             } else {
-                                egui::Color32::from_rgb(18, 21, 30)
+                                palette.card_bg
                             };
                             let card_stroke = if is_checked {
-                                egui::Color32::from_rgb(0, 185, 245)
+                                palette.accent_primary
                             } else if is_fav {
                                 egui::Color32::from_rgb(225, 180, 65)
                             } else {
-                                egui::Color32::from_rgb(38, 44, 58)
+                                palette.card_border
                             };
 
                             egui::Frame::none()

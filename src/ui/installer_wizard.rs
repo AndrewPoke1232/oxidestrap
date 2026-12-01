@@ -36,6 +36,8 @@ pub struct InstallerWizardApp {
     desktop_already_exists: bool,
     taskbar_already_exists: bool,
     pending_shortcut_confirm_launch: Option<bool>,
+    ui_theme: crate::config::UiTheme,
+    theme_ambient_effects: bool,
 }
 
 impl InstallerWizardApp {
@@ -71,12 +73,16 @@ impl InstallerWizardApp {
             ..Default::default()
         };
 
+        let cfg = crate::config::AppConfig::load();
+        let ui_theme = cfg.ui_theme;
+        let theme_ambient_effects = cfg.theme_ambient_effects;
+
         eframe::run_native(
             "OxideStrap Windows Installer",
             options,
             Box::new(move |cc| {
                 style::StyleManager::setup_fonts(&cc.egui_ctx);
-                style::StyleManager::apply_theme(&cc.egui_ctx);
+                style::StyleManager::apply_theme_variant(&cc.egui_ctx, ui_theme);
                 Ok(Box::new(Self {
                     report,
                     selected_binary,
@@ -91,6 +97,8 @@ impl InstallerWizardApp {
                     desktop_already_exists,
                     taskbar_already_exists,
                     pending_shortcut_confirm_launch: None,
+                    ui_theme,
+                    theme_ambient_effects,
                 }))
             }),
         )
@@ -285,17 +293,35 @@ impl eframe::App for InstallerWizardApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
+        let palette = crate::ui::themes::ThemePalette::for_theme(self.ui_theme);
+        if self.theme_ambient_effects {
+            let screen = ctx.screen_rect();
+            let bg_painter = ctx.layer_painter(egui::LayerId::background());
+            bg_painter.rect_filled(screen, egui::Rounding::ZERO, palette.window_bg);
+            crate::ui::themes::paint_theme_backdrop(
+                &bg_painter,
+                screen,
+                self.ui_theme,
+                crate::ui::themes::BackdropMode::WindowAmbient,
+                elapsed as f64,
+            );
+        }
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(13, 16, 23))
+                    .fill(if self.theme_ambient_effects {
+                        egui::Color32::TRANSPARENT
+                    } else {
+                        palette.window_bg
+                    })
                     .inner_margin(egui::Margin::symmetric(18.0, 14.0)),
             )
             .show(ctx, |ui| {
                 // Top Header Banner
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(19, 24, 35))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 58, 82)))
+                    .fill(palette.card_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
                     .rounding(egui::Rounding::same(8.0))
                     .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
@@ -314,10 +340,10 @@ impl eframe::App for InstallerWizardApp {
                                         egui::RichText::new("OXIDESTRAP WINDOWS INSTALLER")
                                             .size(17.0)
                                             .strong()
-                                            .color(egui::Color32::from_rgb(240, 246, 255)),
+                                            .color(palette.title_color),
                                     );
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(0, 210, 255),
+                                        palette.accent_primary,
                                         egui::RichText::new(format!("[EARLY TESTING v{} | WINDOWS x32 / x64 PROBE]", env!("CARGO_PKG_VERSION")))
                                             .size(11.0)
                                             .strong(),
@@ -328,7 +354,7 @@ impl eframe::App for InstallerWizardApp {
                                         "Automatically detects whether your Windows OS is x32 (32-bit) or x64 (64-bit), verifies CPU instruction set compatibility, and selects the right OxideStrap executable.",
                                     )
                                     .size(11.5)
-                                    .color(egui::Color32::from_rgb(165, 178, 200)),
+                                    .color(palette.text_muted),
                                 );
                             });
 
