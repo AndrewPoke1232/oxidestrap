@@ -1004,6 +1004,12 @@ impl Paths {
         cleaned
     }
 
+    fn sync_embedded_asset(path: &std::path::Path, expected: &[u8]) {
+        if fs::read(path).map_or(true, |b| b.as_slice() != expected) {
+            let _ = fs::write(path, expected);
+        }
+    }
+
     pub fn ensure_directories() -> std::io::Result<()> {
         fs::create_dir_all(Self::oxidestrap_dir())?;
         fs::create_dir_all(Self::profiles_dir())?;
@@ -1014,15 +1020,9 @@ impl Paths {
         fs::create_dir_all(Self::mods_dir().join("content").join("fonts"))?;
         fs::create_dir_all(Self::mods_dir().join("ClientSettings"))?;
 
-        // Ensure persistent icon assets exist in the application directory
-        let png_path = Self::icon_png_file();
-        if !png_path.is_file() || png_path.metadata().map_or(true, |m| m.len() == 0) {
-            let _ = fs::write(&png_path, crate::assets::ICON_PNG);
-        }
-        let ico_path = Self::icon_ico_file();
-        if !ico_path.is_file() || ico_path.metadata().map_or(true, |m| m.len() == 0) {
-            let _ = fs::write(&ico_path, crate::assets::ICON_ICO);
-        }
+        // Keep persistent icon assets synced with the embedded binary assets on upgrade
+        Self::sync_embedded_asset(&Self::icon_png_file(), crate::assets::ICON_PNG);
+        Self::sync_embedded_asset(&Self::icon_ico_file(), crate::assets::ICON_ICO);
 
         // Clean up any stale temporary update binaries (.old.*, .old_*) and orphaned temp files
         let _ = Self::clean_stale_app_artifacts_in(
@@ -2112,5 +2112,46 @@ mod tests {
             assert_eq!(parsed.ui_theme, theme);
             assert_eq!(parsed.theme_ambient_effects, theme == UiTheme::JapaneseSakura);
         }
+    }
+
+    #[test]
+    fn test_icon_assets_valid_and_sync_refreshes_stale_files() {
+        use crate::assets::{icon_data, ICON_ICO, ICON_PNG};
+
+        assert_eq!(
+            icon_data::ICON_RGBA.len(),
+            (icon_data::ICON_WIDTH * icon_data::ICON_HEIGHT * 4) as usize
+        );
+        assert_eq!(icon_data::ICON_RGBA[3], 0, "top-left corner must be transparent");
+        let center_idx = (((icon_data::ICON_HEIGHT / 2) * icon_data::ICON_WIDTH
+            + (icon_data::ICON_WIDTH / 2))
+            * 4) as usize;
+        assert_eq!(
+            icon_data::ICON_RGBA[center_idx + 3],
+            255,
+            "icon center must be fully opaque"
+        );
+        assert!(ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(ICON_ICO.starts_with(&[0, 0, 1, 0]));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_icon_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let png_path = temp_dir.join("icon.png");
+        let ico_path = temp_dir.join("icon.ico");
+        fs::write(&png_path, b"stale-old-png").unwrap();
+        fs::write(&ico_path, b"stale-old-ico").unwrap();
+
+        Paths::sync_embedded_asset(&png_path, ICON_PNG);
+        Paths::sync_embedded_asset(&ico_path, ICON_ICO);
+
+        assert_eq!(fs::read(&png_path).unwrap(), ICON_PNG);
+        assert_eq!(fs::read(&ico_path).unwrap(), ICON_ICO);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
