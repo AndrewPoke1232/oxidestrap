@@ -18,6 +18,7 @@ pub(in crate::ui) enum PaletteAction {
     SaveSettings,
     RevertUnsaved,
     LaunchPlayer,
+    LaunchSafeMode,
     LaunchStudio,
     CleanCache,
     KillRoblox,
@@ -28,6 +29,7 @@ pub(in crate::ui) enum PaletteAction {
     OpenShortcutsHelp,
     CheckLauncherUpdates,
     ToggleTray,
+    ShowActiveServerHud,
 }
 
 pub(in crate::ui) struct PaletteItem {
@@ -147,10 +149,16 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::SwitchTab(ActiveTab::AboutDonate),
     },
     PaletteItem {
-        title: "Action: Launch Roblox Client",
+        title: "Action: Launch Roblox Client (Ctrl+Shift+L)",
         subtitle: "Open Splash HUD and start Roblox Player Beta",
-        keywords: "launch play start roblox player",
+        keywords: "launch play start roblox player hotkey",
         action: PaletteAction::LaunchPlayer,
+    },
+    PaletteItem {
+        title: "Action: Launch Roblox in Safe Mode",
+        subtitle: "Launch Roblox with zero custom FastFlags and no asset mods (non-destructive)",
+        keywords: "safe mode launch clean zero fastflags no mods vanilla",
+        action: PaletteAction::LaunchSafeMode,
     },
     PaletteItem {
         title: "Action: Launch Roblox Studio",
@@ -235,6 +243,12 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         subtitle: "Keep lightweight tray icon in notification area",
         keywords: "tray notification background toggle companion",
         action: PaletteAction::ToggleTray,
+    },
+    PaletteItem {
+        title: "HUD: Show Active Server HUD Overlay (Ctrl+Shift+H)",
+        subtitle: "Re-display the active Roblox game server location, IP, and ping HUD",
+        keywords: "hud overlay server ping show reshow active",
+        action: PaletteAction::ShowActiveServerHud,
     },
     PaletteItem {
         title: "Help: View Keyboard Shortcuts (F1)",
@@ -359,12 +373,20 @@ impl MainWindow {
 
     pub(in crate::ui) fn revert_unsaved_changes(&mut self, ctx: &egui::Context) {
         self.config = self.last_saved_config.clone();
-        self.flags_editor_text = self.flags_editor_last_clean_text.clone();
+        let reverted_text = self.flags_editor_last_clean_text.clone();
+        self.record_active_flags_mutation(reverted_text);
         self.flags_syntax_error = None;
         crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
         crate::ui::style::StyleManager::apply_preview_font(ctx, &self.config);
         crate::ui::style::StyleManager::apply_theme_variant(ctx, self.config.ui_theme);
+        crate::ui::style::StyleManager::apply_ui_scale_and_density(
+            ctx,
+            self.config.ui_scale,
+            self.config.compact_density,
+        );
         self.active_ui_theme = self.config.ui_theme;
+        self.active_ui_scale = crate::config::sanitize_ui_scale(self.config.ui_scale);
+        self.active_compact_density = self.config.compact_density;
         self.active_preview_theme = Some(self.config.font_theme.clone());
         self.active_preview_custom_path = self.config.custom_font_path.clone();
         self.status_msg = Some((
@@ -433,6 +455,11 @@ impl MainWindow {
         let mut toggle_help = false;
         let mut refresh_now = false;
         let mut dismiss_escape = false;
+        let mut launch_roblox_now = false;
+        let mut show_server_hud = false;
+
+        // Evaluate focus BEFORE acquiring ctx.input(...) lock to avoid re-entrant egui::Context RwLock deadlock.
+        let flags_editor_focused = self.flags_editor_has_focus(ctx);
 
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape) {
@@ -445,31 +472,40 @@ impl MainWindow {
                 refresh_now = true;
             }
             if i.modifiers.ctrl && !i.modifiers.alt {
-                if i.key_pressed(egui::Key::K) {
-                    toggle_palette = true;
-                }
-                if i.key_pressed(egui::Key::S) {
-                    save_now = true;
-                }
-                if i.key_pressed(egui::Key::F) && !self.flags_editor_has_focus(ctx) {
-                    focus_search = true;
-                }
-                if i.key_pressed(egui::Key::Num1) {
-                    switch_tab = Some(ActiveTab::Dashboard);
-                } else if i.key_pressed(egui::Key::Num2) {
-                    switch_tab = Some(ActiveTab::FastFlags);
-                } else if i.key_pressed(egui::Key::Num3) {
-                    switch_tab = Some(ActiveTab::DeveloperConsole);
-                } else if i.key_pressed(egui::Key::Num4) {
-                    switch_tab = Some(ActiveTab::Mods);
-                } else if i.key_pressed(egui::Key::Num5) {
-                    switch_tab = Some(ActiveTab::Themes);
-                } else if i.key_pressed(egui::Key::Num6) {
-                    switch_tab = Some(ActiveTab::Integrations);
-                } else if i.key_pressed(egui::Key::Num7) {
-                    switch_tab = Some(ActiveTab::Installation);
-                } else if i.key_pressed(egui::Key::Num8) {
-                    switch_tab = Some(ActiveTab::AboutDonate);
+                if i.modifiers.shift {
+                    if i.key_pressed(egui::Key::L) {
+                        launch_roblox_now = true;
+                    }
+                    if i.key_pressed(egui::Key::H) {
+                        show_server_hud = true;
+                    }
+                } else {
+                    if i.key_pressed(egui::Key::K) {
+                        toggle_palette = true;
+                    }
+                    if i.key_pressed(egui::Key::S) {
+                        save_now = true;
+                    }
+                    if i.key_pressed(egui::Key::F) && !flags_editor_focused {
+                        focus_search = true;
+                    }
+                    if i.key_pressed(egui::Key::Num1) {
+                        switch_tab = Some(ActiveTab::Dashboard);
+                    } else if i.key_pressed(egui::Key::Num2) {
+                        switch_tab = Some(ActiveTab::FastFlags);
+                    } else if i.key_pressed(egui::Key::Num3) {
+                        switch_tab = Some(ActiveTab::DeveloperConsole);
+                    } else if i.key_pressed(egui::Key::Num4) {
+                        switch_tab = Some(ActiveTab::Mods);
+                    } else if i.key_pressed(egui::Key::Num5) {
+                        switch_tab = Some(ActiveTab::Themes);
+                    } else if i.key_pressed(egui::Key::Num6) {
+                        switch_tab = Some(ActiveTab::Integrations);
+                    } else if i.key_pressed(egui::Key::Num7) {
+                        switch_tab = Some(ActiveTab::Installation);
+                    } else if i.key_pressed(egui::Key::Num8) {
+                        switch_tab = Some(ActiveTab::AboutDonate);
+                    }
                 }
             }
         });
@@ -483,6 +519,10 @@ impl MainWindow {
                 self.pending_shortcut_prompt = None;
             } else if self.show_os_warning_modal {
                 self.show_os_warning_modal = false;
+            } else if self.crash_doctor_guard_issues.is_some() {
+                self.crash_doctor_guard_issues = None;
+            } else if self.pending_import_diff.is_some() {
+                self.pending_import_diff = None;
             } else if self.update_prompt.is_some() {
                 self.update_prompt = None;
             }
@@ -506,16 +546,35 @@ impl MainWindow {
             self.save_settings();
         }
         if focus_search {
-            self.qol.focus_tab_search_requested = true;
-            if !matches!(
-                self.current_tab,
-                ActiveTab::Dashboard | ActiveTab::FastFlags | ActiveTab::DeveloperConsole
-            ) {
+            let has_visible_tab_search = match self.current_tab {
+                ActiveTab::Dashboard => !self.state.server_history.is_empty(),
+                ActiveTab::FastFlags | ActiveTab::DeveloperConsole => true,
+                _ => false,
+            };
+            if has_visible_tab_search {
+                self.qol.focus_tab_search_requested = true;
+            } else {
+                self.qol.focus_tab_search_requested = false;
                 self.qol.command_palette_open = true;
                 self.qol.command_palette_query.clear();
                 self.qol.command_palette_sel = 0;
                 self.qol.command_palette_just_opened = true;
             }
+        }
+        if launch_roblox_now {
+            let blocking_modal = self.crash_doctor_guard_issues.is_some()
+                || self.show_os_warning_modal
+                || self.pending_shortcut_prompt.is_some()
+                || self.pending_import_diff.is_some()
+                || self.update_prompt.is_some();
+            if !blocking_modal {
+                self.qol.command_palette_open = false;
+                self.qol.shortcuts_modal_open = false;
+                self.launch_roblox();
+            }
+        }
+        if show_server_hud {
+            self.show_active_server_hud();
         }
         if refresh_now {
             self.invalidate_version_and_pack_caches();
@@ -552,12 +611,16 @@ impl MainWindow {
             PaletteAction::LaunchPlayer => {
                 self.launch_roblox();
             }
+            PaletteAction::LaunchSafeMode => {
+                self.launch_roblox_safe_mode();
+            }
             PaletteAction::LaunchStudio => {
                 self.launch_roblox_studio(None);
             }
             PaletteAction::CleanCache => {
-                let res = RobloxCleaner::clean(None);
-                self.qol.cached_cleaner_report = Some(RobloxCleaner::analyze_cache(None));
+                let res = RobloxCleaner::clean_with_config(None, &self.config);
+                self.qol.cached_cleaner_report =
+                    Some(RobloxCleaner::analyze_cache_with_config(None, &self.config));
                 self.status_msg = Some((
                     format!(
                         "Cleaned {} across {} temporary cache and log files.",
@@ -622,6 +685,9 @@ impl MainWindow {
                     false,
                     Instant::now(),
                 ));
+            }
+            PaletteAction::ShowActiveServerHud => {
+                self.show_active_server_hud();
             }
         }
     }
@@ -750,6 +816,8 @@ impl MainWindow {
                                 ("Ctrl + S", "Save Settings & Sync FastFlags Now"),
                                 ("Ctrl + 1 .. 8", "Switch directly between tabs 1..8"),
                                 ("Ctrl + F", "Focus search box on active tab"),
+                                ("Ctrl + Shift + L", "Launch Roblox Player from anywhere in OxideStrap"),
+                                ("Ctrl + Shift + H", "Re-show Active Server HUD overlay on demand"),
                                 ("F5", "Refresh Live Ping, Version Cache & Mod Packs"),
                                 ("F1", "Toggle this Keyboard Shortcuts Help window"),
                                 ("Esc", "Close active popup / dismiss modal / exit multi-cursor"),
@@ -843,5 +911,149 @@ mod tests {
         assert!(md.contains("144 FPS"));
         assert!(md.contains("Enabled (IP Masked)"));
         assert!(md.contains("Healthy (0 issues)"));
+    }
+
+    #[test]
+    fn test_filter_palette_matches_safe_mode() {
+        let hits = filter_palette_indices("safe mode");
+        assert!(!hits.is_empty());
+        assert!(hits
+            .iter()
+            .any(|&idx| PALETTE_ITEMS[idx].action == PaletteAction::LaunchSafeMode));
+    }
+
+    #[test]
+    fn test_global_hotkeys_ctrl_f_no_deadlock_ctrl_1_to_8_and_ctrl_shift_l() {
+        struct Sandbox {
+            _proc: crate::launcher::process::ProcessTestGuard,
+            root: std::path::PathBuf,
+        }
+        impl Drop for Sandbox {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_roblox_studio_dir(None);
+                crate::config::Paths::set_test_roblox_versions_dir(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+        let _proc = crate::launcher::process::ProcessTestGuard::acquire_with_safety_guard();
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_cmd_palette_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        crate::config::Paths::set_test_oxidestrap_dir(Some(root.clone()));
+        crate::config::Paths::set_test_roblox_versions_dir(Some(root.join("Versions")));
+        crate::config::Paths::set_test_roblox_studio_dir(Some(root.join("Studio")));
+        let _sb = Sandbox { _proc, root };
+
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_fonts(&ctx);
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut win = MainWindow::new_fast_with_config(AppConfig::default(), warm_slot);
+
+        let key_event = |key: egui::Key, shift: bool| {
+            let mods = egui::Modifiers {
+                ctrl: true,
+                shift,
+                ..Default::default()
+            };
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(780.0, 580.0),
+                )),
+                modifiers: mods,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                }],
+                ..Default::default()
+            }
+        };
+
+        // Ctrl+1..8 switches all 8 tabs
+        let expected_tabs = [
+            (egui::Key::Num2, ActiveTab::FastFlags),
+            (egui::Key::Num3, ActiveTab::DeveloperConsole),
+            (egui::Key::Num4, ActiveTab::Mods),
+            (egui::Key::Num5, ActiveTab::Themes),
+            (egui::Key::Num6, ActiveTab::Integrations),
+            (egui::Key::Num7, ActiveTab::Installation),
+            (egui::Key::Num8, ActiveTab::AboutDonate),
+            (egui::Key::Num1, ActiveTab::Dashboard),
+        ];
+        for (key, tab) in expected_tabs {
+            let _ = ctx.run(key_event(key, false), |ctx| {
+                win.update_ui(ctx);
+            });
+            assert_eq!(win.current_tab, tab);
+        }
+
+        // Ctrl+Shift+2 must NOT switch tab due to !i.modifiers.shift guard
+        win.current_tab = ActiveTab::Dashboard;
+        let _ = ctx.run(key_event(egui::Key::Num2, true), |ctx| {
+            win.update_ui(ctx);
+        });
+        assert_eq!(win.current_tab, ActiveTab::Dashboard);
+
+        // Ctrl+F on Dashboard with empty server_history opens Command Palette fallback without deadlock
+        win.state.server_history.clear();
+        let _ = ctx.run(key_event(egui::Key::F, false), |ctx| {
+            win.update_ui(ctx);
+        });
+        assert!(win.qol.command_palette_open);
+        assert!(!win.qol.focus_tab_search_requested);
+        win.qol.command_palette_open = false;
+
+        // Ctrl+F on FastFlags (unfocused AND focused editor) completes without RwLock deadlock
+        win.current_tab = ActiveTab::FastFlags;
+        let _ = ctx.run(key_event(egui::Key::F, false), |ctx| {
+            win.update_ui(ctx);
+        });
+        if let Some(id) = win.flags_editor_id {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        let _ = ctx.run(key_event(egui::Key::F, false), |ctx| {
+            win.update_ui(ctx);
+        });
+
+        // Ctrl+Shift+L triggers launch_roblox() from any tab (e.g., Themes)
+        win.current_tab = ActiveTab::Themes;
+        win.editing_studio_flags = false;
+        win.flags_editor_text = r#"{
+            "FFlagDebugGraphicsPreferVulkan": "True",
+            "FFlagDebugGraphicsPreferD3D11": "True"
+        }"#
+        .to_string();
+        let _ = ctx.run(key_event(egui::Key::L, true), |ctx| {
+            win.update_ui(ctx);
+        });
+        assert!(
+            win.crash_doctor_guard_issues.is_some(),
+            "Ctrl+Shift+L must invoke launch_roblox() from any tab"
+        );
+
+        // Command palette matches ShowActiveServerHud and Ctrl+Shift+H invokes it without deadlock
+        let hud_matches = filter_palette_indices("hud");
+        assert!(
+            hud_matches
+                .iter()
+                .any(|&idx| PALETTE_ITEMS[idx].action == PaletteAction::ShowActiveServerHud),
+            "Palette query 'hud' must match ShowActiveServerHud"
+        );
+        let _ = ctx.run(key_event(egui::Key::H, true), |ctx| {
+            win.update_ui(ctx);
+        });
+        assert!(
+            win.status_msg
+                .as_ref()
+                .map_or(false, |(m, _, _)| m.contains("HUD")),
+            "Ctrl+Shift+H must execute show_active_server_hud"
+        );
     }
 }

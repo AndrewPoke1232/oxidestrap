@@ -200,18 +200,187 @@ impl DiscordRpc {
     /// Spawns a background worker process to monitor Roblox,
     /// manage Discord RPC, and continuously lock FPS without keeping any GUI window alive.
     pub fn spawn_background_watcher(child_pid: u32) -> std::io::Result<()> {
+        Self::spawn_background_watcher_with_mode(child_pid, false)
+    }
+
+    pub fn spawn_background_watcher_with_mode(child_pid: u32, safe_mode: bool) -> std::io::Result<()> {
+        if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+            return Ok(());
+        }
         let current_exe = std::env::current_exe()?;
         let start_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
-        std::process::Command::new(current_exe)
-            .arg("--watch")
+        let mut cmd = std::process::Command::new(current_exe);
+        cmd.arg("--watch")
             .arg(child_pid.to_string())
-            .arg(start_time.to_string())
-            .spawn()?;
+            .arg(start_time.to_string());
+        if safe_mode {
+            cmd.arg("--safe-mode");
+        }
+        cmd.spawn()?;
         Ok(())
+    }
+
+    /// Spawns a read-only background worker process to provide Discord Rich Presence for Roblox Studio.
+    /// Never terminates Studio or touches Player session/orphan state.
+    pub fn spawn_studio_background_watcher(studio_pid: u32) -> std::io::Result<()> {
+        if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+            return Ok(());
+        }
+        let current_exe = std::env::current_exe()?;
+        let start_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut cmd = std::process::Command::new(current_exe);
+        cmd.arg("--watch")
+            .arg(studio_pid.to_string())
+            .arg(start_time.to_string())
+            .arg("--studio");
+        cmd.spawn()?;
+        Ok(())
+    }
+
+    /// Returns the Discord-safe Studio activity `details` string, defaulting to
+    /// `"Editing in Roblox Studio"` when `config.discord_studio_detail` is empty or whitespace.
+    pub fn effective_studio_detail(config: &AppConfig) -> String {
+        let trimmed = config.discord_studio_detail.trim();
+        if trimmed.is_empty() {
+            "Editing in Roblox Studio".to_string()
+        } else {
+            trimmed.chars().take(128).collect()
+        }
+    }
+
+    /// Builds the Discord `SET_ACTIVITY` JSON payload for a Roblox Player session,
+    /// enforcing `discord_hide_experience_name` and `discord_hide_join_button`.
+    pub fn build_player_activity_payload(
+        pid: u32,
+        place_id: Option<u64>,
+        experience_name: Option<&str>,
+        start_time: u64,
+        config: &AppConfig,
+    ) -> serde_json::Value {
+        let (details, state, buttons) = match place_id {
+            None => ("Playing Roblox".to_string(), "Launched via OxideStrap", None),
+            Some(id) => {
+                let details = if config.discord_hide_experience_name {
+                    "Playing Roblox".to_string()
+                } else if let Some(name) = experience_name.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    format!("Playing {}", name).chars().take(128).collect()
+                } else {
+                    format!("Playing Roblox (Place {})", id)
+                };
+                let buttons = if config.discord_hide_join_button {
+                    None
+                } else {
+                    Some(json!([
+                        {
+                            "label": "View Place",
+                            "url": format!("https://www.roblox.com/games/{}", id)
+                        }
+                    ]))
+                };
+                (details, "In Experience", buttons)
+            }
+        };
+
+        let mut activity = json!({
+            "details": details,
+            "state": state,
+            "timestamps": {
+                "start": start_time
+            },
+            "assets": {
+                "large_image": "https://raw.githubusercontent.com/AndrewPoke1232/oxidestrap/main/assets/icon.png",
+                "large_text": "OxideStrap - Next-Gen Roblox Bootstrapper",
+                "small_image": "roblox_logo",
+                "small_text": "Roblox Client"
+            }
+        });
+
+        if let Some(btns) = buttons {
+            if let Some(obj) = activity.as_object_mut() {
+                obj.insert("buttons".to_string(), btns);
+            }
+        }
+
+        json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {
+                "pid": pid,
+                "activity": activity
+            },
+            "nonce": if place_id.is_some() { "2" } else { "1" }
+        })
+    }
+
+    /// Builds the Discord `SET_ACTIVITY` JSON payload for a Roblox Studio session.
+    pub fn build_studio_activity_payload(
+        pid: u32,
+        start_time: u64,
+        config: &AppConfig,
+    ) -> serde_json::Value {
+        let details = Self::effective_studio_detail(config);
+        json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {
+                "pid": pid,
+                "activity": {
+                    "details": details,
+                    "state": "Roblox Studio",
+                    "timestamps": {
+                        "start": start_time
+                    },
+                    "assets": {
+                        "large_image": "https://raw.githubusercontent.com/AndrewPoke1232/oxidestrap/main/assets/icon.png",
+                        "large_text": "OxideStrap - Next-Gen Roblox Bootstrapper",
+                        "small_image": "roblox_logo",
+                        "small_text": "Roblox Studio"
+                    }
+                }
+            },
+            "nonce": "4"
+        })
+    }
+
+    fn resolve_experience_name_cached_or_async(
+        place_id: Option<u64>,
+        hide_experience_name: bool,
+        async_slot: &Arc<Mutex<Option<(u64, String)>>>,
+        async_requested_for: &mut Option<u64>,
+    ) -> Option<String> {
+        if hide_experience_name {
+            return None;
+        }
+        let pid = place_id?;
+        if let Some(cached) = crate::launcher::server_tracker::ServerTracker::get_cached_game_name(Some(pid)) {
+            return Some(cached);
+        }
+        if let Ok(guard) = async_slot.lock() {
+            if let Some((resolved_id, ref name)) = *guard {
+                if resolved_id == pid && !name.trim().is_empty() {
+                    return Some(name.clone());
+                }
+            }
+        }
+        if *async_requested_for != Some(pid) && !crate::launcher::gpu_driver::is_test_harness_active() {
+            *async_requested_for = Some(pid);
+            let slot = Arc::clone(async_slot);
+            thread::spawn(move || {
+                if let Some(name) = crate::launcher::server_tracker::ServerTracker::resolve_game_name(pid) {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some((pid, name));
+                    }
+                }
+            });
+        }
+        None
     }
 
     /// Queries Windows kernel for the exact process creation time of the target process
@@ -418,14 +587,27 @@ impl DiscordRpc {
                 crate::launcher::process::enable_high_resolution_timer();
             }
 
-            let mut pipe = if config.enable_discord_rpc {
+            let mut rpc_cfg = config.clone();
+            let mut rpc_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
+            let mut last_rpc_cfg_poll = Instant::now();
+            let resolved_game_name: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
+            let mut game_name_requested_for: Option<u64> = None;
+
+            let mut pipe = if rpc_cfg.enable_discord_rpc {
                 Self::connect_and_handshake(client_id)
             } else {
                 None
             };
 
             if let Some(ref mut p) = pipe {
-                Self::send_initial_activity(p, child_pid.unwrap_or(0), start_time);
+                let _ = Self::send_player_activity(
+                    p,
+                    child_pid.unwrap_or(0),
+                    None,
+                    None,
+                    start_time,
+                    &rpc_cfg,
+                );
             }
 
             let mut last_detected_place_id: Option<u64> = None;
@@ -439,6 +621,12 @@ impl DiscordRpc {
             let mut swapchain_tracker = SwapchainRecoveryTracker::default();
             let mut last_user_id: Option<u64> = None;
             let mut last_username: Option<String> = None;
+            let mut last_sent_rpc_state: (Option<u64>, Option<String>, bool, bool) = (
+                None,
+                None,
+                rpc_cfg.discord_hide_experience_name,
+                rpc_cfg.discord_hide_join_button,
+            );
 
             while running.load(Ordering::Relaxed) {
                 if let Some(pid) = child_pid {
@@ -551,9 +739,6 @@ impl DiscordRpc {
                             last_detected_place_id = None;
                             last_join_job_id = None;
                             crate::launcher::server_tracker::ActiveServerState::set_in_menu(child_pid);
-                            if let Some(ref mut p) = pipe {
-                                Self::send_initial_activity(p, child_pid.unwrap_or(0), start_time);
-                            }
                         }
                         _ => {
                             if let Some(ping) = latest_ping_in_batch {
@@ -568,13 +753,15 @@ impl DiscordRpc {
                         if let Some(place_id) = Self::extract_place_id(&line) {
                             if Some(place_id) != last_detected_place_id {
                                 last_detected_place_id = Some(place_id);
-                                if let Some(ref mut p) = pipe {
-                                    if Self::send_activity(p, child_pid.unwrap_or(0), place_id, start_time).is_err() {
-                                        pipe = None;
-                                    }
-                                }
                             }
                         }
+                    }
+                }
+
+                if last_rpc_cfg_poll.elapsed() >= Duration::from_secs(2) {
+                    last_rpc_cfg_poll = Instant::now();
+                    if Paths::config_file().exists() {
+                        rpc_cfg = AppConfig::load_if_changed(&mut rpc_cfg_cache);
                     }
                 }
 
@@ -591,13 +778,63 @@ impl DiscordRpc {
                     }
                 }
 
-                if config.enable_discord_rpc && pipe.is_none() {
-                    pipe = Self::connect_and_handshake(client_id);
+                if !rpc_cfg.enable_discord_rpc {
                     if let Some(ref mut p) = pipe {
-                        if let Some(pid) = last_detected_place_id {
-                            let _ = Self::send_activity(p, child_pid.unwrap_or(0), pid, start_time);
+                        Self::clear_activity(p, child_pid.unwrap_or(0));
+                    }
+                    pipe = None;
+                } else {
+                    let exp_name = Self::resolve_experience_name_cached_or_async(
+                        last_detected_place_id,
+                        rpc_cfg.discord_hide_experience_name,
+                        &resolved_game_name,
+                        &mut game_name_requested_for,
+                    );
+                    let desired_state = (
+                        last_detected_place_id,
+                        exp_name.clone(),
+                        rpc_cfg.discord_hide_experience_name,
+                        rpc_cfg.discord_hide_join_button,
+                    );
+                    if pipe.is_none() {
+                        let active_client_id = if rpc_cfg.discord_client_id.trim().is_empty() {
+                            Self::DEFAULT_CLIENT_ID
                         } else {
-                            let _ = Self::send_initial_activity(p, child_pid.unwrap_or(0), start_time);
+                            rpc_cfg.discord_client_id.trim()
+                        };
+                        pipe = Self::connect_and_handshake(active_client_id);
+                        if let Some(ref mut p) = pipe {
+                            if Self::send_player_activity(
+                                p,
+                                child_pid.unwrap_or(0),
+                                last_detected_place_id,
+                                exp_name.as_deref(),
+                                start_time,
+                                &rpc_cfg,
+                            )
+                            .is_err()
+                            {
+                                pipe = None;
+                            } else {
+                                last_sent_rpc_state = desired_state;
+                            }
+                        }
+                    } else if desired_state != last_sent_rpc_state {
+                        if let Some(ref mut p) = pipe {
+                            if Self::send_player_activity(
+                                p,
+                                child_pid.unwrap_or(0),
+                                last_detected_place_id,
+                                exp_name.as_deref(),
+                                start_time,
+                                &rpc_cfg,
+                            )
+                            .is_err()
+                            {
+                                pipe = None;
+                            } else {
+                                last_sent_rpc_state = desired_state;
+                            }
                         }
                     }
                 }
@@ -659,7 +896,17 @@ impl DiscordRpc {
     }
 
     /// Synchronously monitors the Roblox process in the detached background worker until Roblox exits.
+    #[allow(dead_code)]
     pub fn run_process_monitor(child_pid: u32, start_time_secs: Option<u64>, config: &AppConfig) {
+        Self::run_process_monitor_with_mode(child_pid, start_time_secs, config, false);
+    }
+
+    pub fn run_process_monitor_with_mode(
+        child_pid: u32,
+        start_time_secs: Option<u64>,
+        config: &AppConfig,
+        safe_mode: bool,
+    ) {
         let lock_handle = crate::launcher::process::acquire_watcher_lock(child_pid);
         if lock_handle.is_none() {
             return;
@@ -831,14 +1078,36 @@ impl DiscordRpc {
             crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(child_pid));
         }
 
-        let mut pipe = if config.enable_discord_rpc {
+        let mut rpc_cfg = config.clone();
+        let mut rpc_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
+        let mut last_rpc_cfg_poll = Instant::now();
+        let resolved_game_name: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
+        let mut game_name_requested_for: Option<u64> = None;
+
+        let initial_exp_name = Self::resolve_experience_name_cached_or_async(
+            last_detected_place_id,
+            rpc_cfg.discord_hide_experience_name,
+            &resolved_game_name,
+            &mut game_name_requested_for,
+        );
+        let mut last_sent_rpc_state: (Option<u64>, Option<String>, bool, bool) = (
+            last_detected_place_id,
+            initial_exp_name.clone(),
+            rpc_cfg.discord_hide_experience_name,
+            rpc_cfg.discord_hide_join_button,
+        );
+
+        let mut pipe = if rpc_cfg.enable_discord_rpc {
             let p = Self::connect_and_handshake(client_id);
             if let Some(mut connected) = p {
-                if let Some(pid) = last_detected_place_id {
-                    let _ = Self::send_activity(&mut connected, child_pid, pid, start_time);
-                } else {
-                    Self::send_initial_activity(&mut connected, child_pid, start_time);
-                }
+                let _ = Self::send_player_activity(
+                    &mut connected,
+                    child_pid,
+                    last_detected_place_id,
+                    initial_exp_name.as_deref(),
+                    start_time,
+                    &rpc_cfg,
+                );
                 Some(connected)
             } else {
                 None
@@ -947,7 +1216,7 @@ impl DiscordRpc {
             }
 
             // Guard target FPS and keep HighQoS active so unfocused windows stay responsive
-            if last_fps_guard.elapsed() >= Duration::from_secs(15) {
+            if !safe_mode && last_fps_guard.elapsed() >= Duration::from_secs(15) {
                 last_fps_guard = Instant::now();
                 Self::guard_fps_and_power_qos(&mut fps_cfg_cache, Some(child_pid), &mut configured_vulkan);
             }
@@ -1045,9 +1314,6 @@ impl DiscordRpc {
                         last_detected_place_id = None;
                         last_join_job_id = None;
                         crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(child_pid));
-                        if let Some(ref mut p) = pipe {
-                            Self::send_initial_activity(p, child_pid, start_time);
-                        }
                     }
                     _ => {
                         if let Some(ping) = latest_ping_in_batch {
@@ -1062,13 +1328,15 @@ impl DiscordRpc {
                     if let Some(place_id) = Self::extract_place_id(&line) {
                         if Some(place_id) != last_detected_place_id {
                             last_detected_place_id = Some(place_id);
-                            if let Some(ref mut p) = pipe {
-                                if Self::send_activity(p, child_pid, place_id, start_time).is_err() {
-                                    pipe = None;
-                                }
-                            }
                         }
                     }
+                }
+            }
+
+            if last_rpc_cfg_poll.elapsed() >= Duration::from_secs(2) {
+                last_rpc_cfg_poll = Instant::now();
+                if Paths::config_file().exists() {
+                    rpc_cfg = AppConfig::load_if_changed(&mut rpc_cfg_cache);
                 }
             }
 
@@ -1085,17 +1353,64 @@ impl DiscordRpc {
                 }
             }
 
-            if config.enable_discord_rpc
-                && pipe.is_none()
-                && last_discord_reconnect.elapsed() >= Duration::from_secs(10)
-            {
-                last_discord_reconnect = Instant::now();
-                pipe = Self::connect_and_handshake(client_id);
+            if !rpc_cfg.enable_discord_rpc {
                 if let Some(ref mut p) = pipe {
-                    if let Some(pid) = last_detected_place_id {
-                        let _ = Self::send_activity(p, child_pid, pid, start_time);
+                    Self::clear_activity(p, child_pid);
+                }
+                pipe = None;
+            } else {
+                let exp_name = Self::resolve_experience_name_cached_or_async(
+                    last_detected_place_id,
+                    rpc_cfg.discord_hide_experience_name,
+                    &resolved_game_name,
+                    &mut game_name_requested_for,
+                );
+                let desired_state = (
+                    last_detected_place_id,
+                    exp_name.clone(),
+                    rpc_cfg.discord_hide_experience_name,
+                    rpc_cfg.discord_hide_join_button,
+                );
+                if pipe.is_none() && last_discord_reconnect.elapsed() >= Duration::from_secs(10) {
+                    last_discord_reconnect = Instant::now();
+                    let active_client_id = if rpc_cfg.discord_client_id.trim().is_empty() {
+                        Self::DEFAULT_CLIENT_ID
                     } else {
-                        let _ = Self::send_initial_activity(p, child_pid, start_time);
+                        rpc_cfg.discord_client_id.trim()
+                    };
+                    pipe = Self::connect_and_handshake(active_client_id);
+                    if let Some(ref mut p) = pipe {
+                        if Self::send_player_activity(
+                            p,
+                            child_pid,
+                            last_detected_place_id,
+                            exp_name.as_deref(),
+                            start_time,
+                            &rpc_cfg,
+                        )
+                        .is_err()
+                        {
+                            pipe = None;
+                        } else {
+                            last_sent_rpc_state = desired_state;
+                        }
+                    }
+                } else if desired_state != last_sent_rpc_state {
+                    if let Some(ref mut p) = pipe {
+                        if Self::send_player_activity(
+                            p,
+                            child_pid,
+                            last_detected_place_id,
+                            exp_name.as_deref(),
+                            start_time,
+                            &rpc_cfg,
+                        )
+                        .is_err()
+                        {
+                            pipe = None;
+                        } else {
+                            last_sent_rpc_state = desired_state;
+                        }
                     }
                 }
             }
@@ -1179,6 +1494,9 @@ impl DiscordRpc {
         crate::launcher::server_tracker::ActiveServerState::remove_session(child_pid);
 
         if let Some(next_pid) = handoff_pid {
+            if !safe_mode {
+                crate::profiles::ProfileManager::transfer_auto_profile_pid(child_pid, next_pid);
+            }
             if config.high_res_timer_enabled {
                 crate::launcher::process::disable_high_resolution_timer();
             }
@@ -1192,7 +1510,7 @@ impl DiscordRpc {
                 }
             }
             crate::launcher::process::invalidate_process_cache();
-            Self::run_process_monitor(next_pid, None, config);
+            Self::run_process_monitor_with_mode(next_pid, None, config, safe_mode);
             return;
         }
         if config.high_res_timer_enabled {
@@ -1214,8 +1532,31 @@ impl DiscordRpc {
         let _ = state.save();
         crate::launcher::process::invalidate_process_cache();
 
-        let current_fps = crate::config::AppConfig::load().target_fps;
-        let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+        if !safe_mode {
+            if let Some(restored_cfg) = crate::profiles::ProfileManager::release_auto_profile_pid(Some(child_pid)) {
+                if !crate::launcher::process::is_roblox_running() {
+                    if let Some((_, ref version_dir)) =
+                        crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(&restored_cfg)
+                    {
+                        let _ = crate::fastflags::manager::FastFlagManager::apply_to_version(version_dir, &restored_cfg);
+                        let _ = crate::mods::asset_manager::AssetModManager::apply_mods(version_dir, &restored_cfg);
+                    }
+                    if let Some(profile) = restored_cfg
+                        .active_network_boost
+                        .as_deref()
+                        .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+                    {
+                        let _ = crate::fastflags::manager::FastFlagManager::apply_engine_xml_boost_profile(
+                            restored_cfg.target_fps,
+                            Some(profile),
+                        );
+                    }
+                }
+            }
+
+            let current_fps = crate::config::AppConfig::load().target_fps;
+            let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+        }
         if !crate::launcher::process::is_roblox_running() {
             crate::launcher::process::set_multi_instance_enabled(false);
             if config.multi_instance_enabled {
@@ -1266,8 +1607,152 @@ impl DiscordRpc {
             if config.multi_instance_enabled {
                 crate::launcher::process::set_multi_instance_enabled(true);
             }
+            if !safe_mode {
+                let live_cfg = crate::config::AppConfig::load();
+                let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_exit(None, &live_cfg);
+            }
         }
 
+        if let Some(h) = lock_handle {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
+        }
+    }
+
+    /// Read-only Discord Rich Presence monitor for `RobloxStudioBeta.exe`.
+    /// Strictly isolated from Player `ClientExitTracker`, `enforce_clean_orphan_roblox_on_exit`,
+    /// `ActiveServerState`, and any process termination.
+    pub fn run_studio_process_monitor(
+        studio_pid: u32,
+        start_time_secs: Option<u64>,
+        config: &AppConfig,
+    ) {
+        if studio_pid == 0 || !Self::is_process_running(studio_pid) {
+            return;
+        }
+        let lock_handle = crate::launcher::process::acquire_watcher_lock(studio_pid);
+        if lock_handle.is_none() {
+            return;
+        }
+
+        let start_time = start_time_secs.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
+
+        let mut live_cfg = config.clone();
+        let mut cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
+        let mut last_cfg_poll = Instant::now();
+        let mut last_reconnect = Instant::now() - Duration::from_secs(15);
+
+        let mut pipe: Option<File> = None;
+        let mut last_sent_detail = Self::effective_studio_detail(&live_cfg);
+        if live_cfg.enable_discord_rpc && live_cfg.discord_enable_studio_rpc {
+            let client_id = if live_cfg.discord_client_id.trim().is_empty() {
+                Self::DEFAULT_CLIENT_ID
+            } else {
+                live_cfg.discord_client_id.trim()
+            };
+            pipe = Self::connect_and_handshake(client_id);
+            if let Some(ref mut p) = pipe {
+                if Self::send_studio_activity(p, studio_pid, start_time, &live_cfg).is_err() {
+                    pipe = None;
+                }
+            }
+            last_reconnect = Instant::now();
+        }
+
+        #[cfg(windows)]
+        let proc_wait_handle = {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+            unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, studio_pid) }
+        };
+
+        loop {
+            let exited = {
+                #[cfg(windows)]
+                {
+                    if !proc_wait_handle.is_null() {
+                        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                        unsafe { WaitForSingleObject(proc_wait_handle, 250) == 0 }
+                    } else {
+                        if !Self::is_process_running(studio_pid) {
+                            true
+                        } else {
+                            thread::sleep(Duration::from_millis(250));
+                            false
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if !Self::is_process_running(studio_pid) {
+                        true
+                    } else {
+                        thread::sleep(Duration::from_millis(250));
+                        false
+                    }
+                }
+            };
+            if exited {
+                break;
+            }
+
+            if last_cfg_poll.elapsed() >= Duration::from_secs(2) {
+                last_cfg_poll = Instant::now();
+                if Paths::config_file().exists() {
+                    live_cfg = AppConfig::load_if_changed(&mut cfg_cache);
+                }
+            }
+
+            if !live_cfg.enable_discord_rpc || !live_cfg.discord_enable_studio_rpc {
+                if let Some(ref mut p) = pipe {
+                    Self::clear_activity(p, studio_pid);
+                }
+                pipe = None;
+                continue;
+            }
+
+            let desired_detail = Self::effective_studio_detail(&live_cfg);
+            if pipe.is_none() && last_reconnect.elapsed() >= Duration::from_secs(10) {
+                last_reconnect = Instant::now();
+                let client_id = if live_cfg.discord_client_id.trim().is_empty() {
+                    Self::DEFAULT_CLIENT_ID
+                } else {
+                    live_cfg.discord_client_id.trim()
+                };
+                pipe = Self::connect_and_handshake(client_id);
+                if let Some(ref mut p) = pipe {
+                    if Self::send_studio_activity(p, studio_pid, start_time, &live_cfg).is_err() {
+                        pipe = None;
+                    } else {
+                        last_sent_detail = desired_detail;
+                    }
+                }
+            } else if desired_detail != last_sent_detail {
+                if let Some(ref mut p) = pipe {
+                    if Self::send_studio_activity(p, studio_pid, start_time, &live_cfg).is_err() {
+                        pipe = None;
+                    } else {
+                        last_sent_detail = desired_detail;
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if !proc_wait_handle.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(proc_wait_handle) };
+        }
+        if let Some(ref mut p) = pipe {
+            Self::clear_activity(p, studio_pid);
+        }
         if let Some(h) = lock_handle {
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(h);
@@ -1491,57 +1976,26 @@ impl DiscordRpc {
         }
     }
 
-    fn send_initial_activity(pipe: &mut File, pid: u32, start_time: u64) {
-        let payload = json!({
-            "cmd": "SET_ACTIVITY",
-            "args": {
-                "pid": pid,
-                "activity": {
-                    "details": "Playing Roblox",
-                    "state": "Launched via OxideStrap",
-                    "timestamps": {
-                        "start": start_time
-                    },
-                    "assets": {
-                        "large_image": "https://raw.githubusercontent.com/oxidestrap/oxidestrap/main/assets/icon.png",
-                        "large_text": "OxideStrap - Next-Gen Roblox Bootstrapper",
-                        "small_image": "roblox_logo",
-                        "small_text": "Roblox Client"
-                    }
-                }
-            },
-            "nonce": "1"
-        });
-        let _ = Self::write_frame(pipe, 1, &payload.to_string());
+    fn send_player_activity(
+        pipe: &mut File,
+        pid: u32,
+        place_id: Option<u64>,
+        experience_name: Option<&str>,
+        start_time: u64,
+        config: &AppConfig,
+    ) -> std::io::Result<()> {
+        let payload =
+            Self::build_player_activity_payload(pid, place_id, experience_name, start_time, config);
+        Self::write_frame(pipe, 1, &payload.to_string())
     }
 
-    fn send_activity(pipe: &mut File, pid: u32, place_id: u64, start_time: u64) -> std::io::Result<()> {
-        let payload = json!({
-            "cmd": "SET_ACTIVITY",
-            "args": {
-                "pid": pid,
-                "activity": {
-                    "details": format!("Playing Roblox (Place {})", place_id),
-                    "state": "In Experience",
-                    "timestamps": {
-                        "start": start_time
-                    },
-                    "assets": {
-                        "large_image": "https://raw.githubusercontent.com/oxidestrap/oxidestrap/main/assets/icon.png",
-                        "large_text": "OxideStrap - Next-Gen Roblox Bootstrapper",
-                        "small_image": "roblox_logo",
-                        "small_text": "Roblox Client"
-                    },
-                    "buttons": [
-                        {
-                            "label": "View Place",
-                            "url": format!("https://www.roblox.com/games/{}", place_id)
-                        }
-                    ]
-                }
-            },
-            "nonce": "2"
-        });
+    fn send_studio_activity(
+        pipe: &mut File,
+        pid: u32,
+        start_time: u64,
+        config: &AppConfig,
+    ) -> std::io::Result<()> {
+        let payload = Self::build_studio_activity_payload(pid, start_time, config);
         Self::write_frame(pipe, 1, &payload.to_string())
     }
 
@@ -2080,5 +2534,60 @@ mod tests {
         assert!(tailer.is_verified_for_pid());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_m6_discord_privacy_and_studio_payload_builders() {
+        let mut cfg = AppConfig::default();
+
+        // 1. Default Player payload shows Place / Experience name and View Place button
+        let p_default = DiscordRpc::build_player_activity_payload(1234, Some(1818), Some("Natural Disaster"), 1000, &cfg);
+        let act_default = &p_default["args"]["activity"];
+        assert_eq!(act_default["details"], "Playing Natural Disaster");
+        assert_eq!(act_default["state"], "In Experience");
+        assert_eq!(act_default["buttons"][0]["label"], "View Place");
+        assert_eq!(act_default["buttons"][0]["url"], "https://www.roblox.com/games/1818");
+
+        // Fallback when experience name is unresolved
+        let p_place = DiscordRpc::build_player_activity_payload(1234, Some(1818), None, 1000, &cfg);
+        assert_eq!(p_place["args"]["activity"]["details"], "Playing Roblox (Place 1818)");
+
+        // 2. Hide experience name only -> "Playing Roblox", keeps View Place button
+        cfg.discord_hide_experience_name = true;
+        cfg.discord_hide_join_button = false;
+        let p_hide_name = DiscordRpc::build_player_activity_payload(1234, Some(1818), Some("Secret Game"), 1000, &cfg);
+        assert_eq!(p_hide_name["args"]["activity"]["details"], "Playing Roblox");
+        assert_eq!(p_hide_name["args"]["activity"]["state"], "In Experience");
+        assert!(p_hide_name["args"]["activity"].get("buttons").is_some());
+
+        // 3. Hide join button only -> keeps game name, omits buttons completely
+        cfg.discord_hide_experience_name = false;
+        cfg.discord_hide_join_button = true;
+        let p_hide_btn = DiscordRpc::build_player_activity_payload(1234, Some(1818), Some("Public Game"), 1000, &cfg);
+        assert_eq!(p_hide_btn["args"]["activity"]["details"], "Playing Public Game");
+        assert!(p_hide_btn["args"]["activity"].get("buttons").is_none());
+
+        // 4. Both privacy toggles on -> "Playing Roblox" + no buttons
+        cfg.discord_hide_experience_name = true;
+        cfg.discord_hide_join_button = true;
+        let p_both = DiscordRpc::build_player_activity_payload(1234, Some(1818), Some("Secret"), 1000, &cfg);
+        assert_eq!(p_both["args"]["activity"]["details"], "Playing Roblox");
+        assert!(p_both["args"]["activity"].get("buttons").is_none());
+
+        // 5. Studio detail fallback, custom detail, and 128-char UTF-8 safe capping
+        cfg.discord_studio_detail = "   ".to_string();
+        assert_eq!(DiscordRpc::effective_studio_detail(&cfg), "Editing in Roblox Studio");
+        cfg.discord_studio_detail = "Building Arena v2".to_string();
+        let studio_payload = DiscordRpc::build_studio_activity_payload(5678, 2000, &cfg);
+        assert_eq!(studio_payload["args"]["activity"]["details"], "Building Arena v2");
+        assert_eq!(studio_payload["args"]["activity"]["state"], "Roblox Studio");
+        assert!(studio_payload["args"]["activity"].get("buttons").is_none());
+
+        cfg.discord_studio_detail = "Editing \u{1F680} ".repeat(50);
+        let capped = DiscordRpc::effective_studio_detail(&cfg);
+        assert!(capped.chars().count() <= 128);
+
+        // 6. Read-only Studio monitor exits cleanly on invalid/non-running PID 0
+        DiscordRpc::run_studio_process_monitor(0, None, &cfg);
     }
 }

@@ -309,74 +309,119 @@ impl SmartFpsOptimizer {
         config: &mut AppConfig,
     ) -> Result<(SmartFpsPlan, String), String> {
         let specs = Self::detect_hardware_specs();
-        let plan = Self::compute_plan_for_specs(&specs, &config.rendering_api);
+        Self::apply_smart_maximize_fps_with_specs(current_flags_json, config, &specs)
+    }
+
+    /// Deterministic variant of `apply_smart_maximize_fps` using pre-supplied hardware specs.
+    pub fn apply_smart_maximize_fps_with_specs(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+        specs: &HardwareFpsSpecs,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        let plan = Self::compute_plan_for_specs(specs, &config.rendering_api);
+
+        // Stage all mutations on a clone so any JSON/boost error leaves `config` (including
+        // `smart_fps_backup`, `target_fps`, `rendering_api`, and `custom_flags`) untouched.
+        let mut staged_cfg = config.clone();
 
         // Preserve original pre-optimization settings so the user can restore in 1 click anytime
-        if config.smart_fps_backup.is_none() {
-            config.smart_fps_backup = Some(SmartFpsBackup {
-                target_fps: config.target_fps,
-                rendering_api: config.rendering_api.clone(),
-                lighting_technology: config.lighting_technology.clone(),
-                texture_quality: config.texture_quality.clone(),
-                msaa_antialiasing: config.msaa_antialiasing.clone(),
-                disable_post_fx: config.disable_post_fx,
-                disable_terrain_grass: config.disable_terrain_grass,
-                high_priority_process: config.high_priority_process,
-                high_res_timer_enabled: config.high_res_timer_enabled,
-                active_network_boost: config.active_network_boost.clone(),
+        if staged_cfg.smart_fps_backup.is_none() {
+            staged_cfg.smart_fps_backup = Some(SmartFpsBackup {
+                target_fps: staged_cfg.target_fps,
+                rendering_api: staged_cfg.rendering_api.clone(),
+                lighting_technology: staged_cfg.lighting_technology.clone(),
+                texture_quality: staged_cfg.texture_quality.clone(),
+                msaa_antialiasing: staged_cfg.msaa_antialiasing.clone(),
+                disable_post_fx: staged_cfg.disable_post_fx,
+                disable_terrain_grass: staged_cfg.disable_terrain_grass,
+                high_priority_process: staged_cfg.high_priority_process,
+                high_res_timer_enabled: staged_cfg.high_res_timer_enabled,
+                active_network_boost: staged_cfg.active_network_boost.clone(),
             });
         }
 
         let (boosted_json, _) = FastFlagManager::apply_network_boost_profile(
             current_flags_json,
-            config,
+            &mut staged_cfg,
             plan.boost_profile,
         )?;
 
         // Apply all computed SmartFpsPlan fields AFTER apply_network_boost_profile
         // (since apply_network_boost_profile syncs from current_flags_json) so the new
         // hardware-tuned target_fps and graphics settings always take precedence!
-        config.target_fps = plan.target_fps;
-        config.rendering_api = plan.rendering_api.clone();
-        config.lighting_technology = plan.lighting_technology.clone();
-        config.texture_quality = plan.texture_quality.clone();
-        config.msaa_antialiasing = plan.msaa_antialiasing.clone();
-        config.disable_post_fx = plan.disable_post_fx;
-        config.disable_terrain_grass = plan.disable_terrain_grass;
-        config.high_priority_process = plan.high_priority_process;
-        config.high_res_timer_enabled = plan.high_res_timer_enabled;
-        config.active_network_boost = plan.boost_profile.as_config_key().map(|s| s.to_string());
-        config.smart_fps_summary = Some(format!(
+        staged_cfg.target_fps = plan.target_fps;
+        staged_cfg.rendering_api = plan.rendering_api.clone();
+        staged_cfg.lighting_technology = plan.lighting_technology.clone();
+        staged_cfg.texture_quality = plan.texture_quality.clone();
+        staged_cfg.msaa_antialiasing = plan.msaa_antialiasing.clone();
+        staged_cfg.disable_post_fx = plan.disable_post_fx;
+        staged_cfg.disable_terrain_grass = plan.disable_terrain_grass;
+        staged_cfg.high_priority_process = plan.high_priority_process;
+        staged_cfg.high_res_timer_enabled = plan.high_res_timer_enabled;
+        staged_cfg.active_network_boost = plan.boost_profile.as_config_key().map(|s| s.to_string());
+        staged_cfg.smart_fps_summary = Some(format!(
             "{}  --  {}",
             specs.hardware_summary_line(),
             plan.plain_english_summary
         ));
 
+        // Remove contradictory rendering prefer/disable flags (any case) from custom_flags for the chosen API
+        staged_cfg.custom_flags.retain(|k, _| {
+            if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+                || k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+            {
+                return false;
+            }
+            if matches!(
+                staged_cfg.rendering_api,
+                RenderingApi::Direct3D11 | RenderingApi::Direct3D10
+            ) && k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+            {
+                return false;
+            }
+            true
+        });
+
         // Regenerate full Player FastFlags map so FPS, Rendering API, MSAA, Textures, PostFX & Grass all sync cleanly
         let full_map: serde_json::Map<String, serde_json::Value> =
-            FastFlagManager::generate_flags(config).into_iter().collect();
+            FastFlagManager::generate_flags(&staged_cfg).into_iter().collect();
         let mut merged: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&FastFlagManager::strip_json_comments(&boosted_json))
                 .unwrap_or_default();
 
-        // Sync preset keys from `config`
-        merged.remove("FFlagDebugGraphicsPreferVulkan");
-        merged.remove("FFlagDebugGraphicsPreferD3D11");
-        merged.remove("FFlagDebugGraphicsPreferD3D11FL10");
-        merged.remove("FFlagDebugForceFutureIsBrightPhase3");
-        merged.remove("DFFlagDebugRenderForceTechnologyVoxel");
-        merged.remove("DFFlagTextureQualityOverrideEnabled");
-        merged.remove("DFIntTextureQualityOverride");
-        merged.remove("FIntAntialiasingQuality");
-        merged.remove("FFlagDisablePostFx");
-        merged.remove("FIntFRMMaxGrassDistance");
-        merged.remove("FIntFRMMinGrassDistance");
-        // Never lock DFIntDebugFRMQualityLevelOverride so the user's 1-10 in-game graphics slider always works!
-        merged.remove("DFIntDebugFRMQualityLevelOverride");
+        // Sync preset keys from `staged_cfg` (case-insensitively to scrub shadow duplicates)
+        merged.retain(|k, _| {
+            !k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps")
+                && !k.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo240")
+                && !k.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo2402")
+                && !k.eq_ignore_ascii_case("FFlagEnableRefreshRateGuard")
+                && !k.eq_ignore_ascii_case("FFlagHandleAltEnterFullscreenManually")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+                && !k.eq_ignore_ascii_case("FFlagDebugForceFutureIsBrightPhase3")
+                && !k.eq_ignore_ascii_case("DFFlagDebugRenderForceTechnologyVoxel")
+                && !k.eq_ignore_ascii_case("DFFlagTextureQualityOverrideEnabled")
+                && !k.eq_ignore_ascii_case("DFIntTextureQualityOverride")
+                && !k.eq_ignore_ascii_case("FIntAntialiasingQuality")
+                && !k.eq_ignore_ascii_case("FFlagDisablePostFx")
+                && !k.eq_ignore_ascii_case("FIntFRMMaxGrassDistance")
+                && !k.eq_ignore_ascii_case("FIntFRMMinGrassDistance")
+                // Never lock DFIntDebugFRMQualityLevelOverride so the user's 1-10 in-game graphics slider always works!
+                && !k.eq_ignore_ascii_case("DFIntDebugFRMQualityLevelOverride")
+        });
         for (k, v) in full_map {
             merged.insert(k, v);
         }
         let formatted_json = FastFlagManager::format_flags_map_categorized(&merged);
+
+        *config = staged_cfg;
 
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
@@ -396,8 +441,9 @@ impl SmartFpsOptimizer {
     ) -> Result<String, String> {
         let backup = config
             .smart_fps_backup
-            .take()
-            .ok_or_else(|| "No previous Smart FPS backup found to restore.".to_string())?;
+            .as_ref()
+            .ok_or_else(|| "No previous Smart FPS backup found to restore.".to_string())?
+            .clone();
 
         let target_profile = backup
             .active_network_boost
@@ -405,45 +451,78 @@ impl SmartFpsOptimizer {
             .and_then(NetworkBoostProfile::from_config_key)
             .unwrap_or(NetworkBoostProfile::VanillaDefault);
 
+        // Stage restoration on a clone so invalid JSON preserves `config.smart_fps_backup` intact for retry.
+        let mut staged_cfg = config.clone();
         let (restored_boost_json, _) = FastFlagManager::apply_network_boost_profile(
             current_flags_json,
-            config,
+            &mut staged_cfg,
             target_profile,
         )?;
 
         // Restore all backed-up user fields AFTER apply_network_boost_profile so
         // sync_config_from_flags_map does not retain the optimized FPS/graphics values.
-        config.target_fps = backup.target_fps;
-        config.rendering_api = backup.rendering_api;
-        config.lighting_technology = backup.lighting_technology;
-        config.texture_quality = backup.texture_quality;
-        config.msaa_antialiasing = backup.msaa_antialiasing;
-        config.disable_post_fx = backup.disable_post_fx;
-        config.disable_terrain_grass = backup.disable_terrain_grass;
-        config.high_priority_process = backup.high_priority_process;
-        config.high_res_timer_enabled = backup.high_res_timer_enabled;
-        config.active_network_boost = backup.active_network_boost.clone();
-        config.smart_fps_summary = None;
+        staged_cfg.smart_fps_backup = None;
+        staged_cfg.target_fps = backup.target_fps;
+        staged_cfg.rendering_api = backup.rendering_api;
+        staged_cfg.lighting_technology = backup.lighting_technology;
+        staged_cfg.texture_quality = backup.texture_quality;
+        staged_cfg.msaa_antialiasing = backup.msaa_antialiasing;
+        staged_cfg.disable_post_fx = backup.disable_post_fx;
+        staged_cfg.disable_terrain_grass = backup.disable_terrain_grass;
+        staged_cfg.high_priority_process = backup.high_priority_process;
+        staged_cfg.high_res_timer_enabled = backup.high_res_timer_enabled;
+        staged_cfg.active_network_boost = backup.active_network_boost.clone();
+        staged_cfg.smart_fps_summary = None;
+
+        staged_cfg.custom_flags.retain(|k, _| {
+            if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+                || k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+            {
+                return false;
+            }
+            if !matches!(staged_cfg.rendering_api, RenderingApi::Vulkan)
+                && k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+            {
+                return false;
+            }
+            true
+        });
 
         let mut merged: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&FastFlagManager::strip_json_comments(&restored_boost_json))
                 .unwrap_or_default();
-        merged.remove("FFlagDebugGraphicsPreferVulkan");
-        merged.remove("FFlagDebugGraphicsPreferD3D11");
-        merged.remove("FFlagDebugGraphicsPreferD3D11FL10");
-        merged.remove("FFlagDebugForceFutureIsBrightPhase3");
-        merged.remove("DFFlagDebugRenderForceTechnologyVoxel");
-        merged.remove("DFFlagTextureQualityOverrideEnabled");
-        merged.remove("DFIntTextureQualityOverride");
-        merged.remove("FIntAntialiasingQuality");
-        merged.remove("FFlagDisablePostFx");
-        merged.remove("FIntFRMMaxGrassDistance");
-        merged.remove("FIntFRMMinGrassDistance");
+        merged.retain(|k, _| {
+            !k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps")
+                && !k.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo240")
+                && !k.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo2402")
+                && !k.eq_ignore_ascii_case("FFlagEnableRefreshRateGuard")
+                && !k.eq_ignore_ascii_case("FFlagHandleAltEnterFullscreenManually")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+                && !k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+                && !k.eq_ignore_ascii_case("FFlagDebugForceFutureIsBrightPhase3")
+                && !k.eq_ignore_ascii_case("DFFlagDebugRenderForceTechnologyVoxel")
+                && !k.eq_ignore_ascii_case("DFFlagTextureQualityOverrideEnabled")
+                && !k.eq_ignore_ascii_case("DFIntTextureQualityOverride")
+                && !k.eq_ignore_ascii_case("FIntAntialiasingQuality")
+                && !k.eq_ignore_ascii_case("FFlagDisablePostFx")
+                && !k.eq_ignore_ascii_case("FIntFRMMaxGrassDistance")
+                && !k.eq_ignore_ascii_case("FIntFRMMinGrassDistance")
+                && !k.eq_ignore_ascii_case("DFIntDebugFRMQualityLevelOverride")
+        });
 
-        for (k, v) in FastFlagManager::generate_flags(config) {
+        for (k, v) in FastFlagManager::generate_flags(&staged_cfg) {
             merged.insert(k, v);
         }
         let formatted_json = FastFlagManager::format_flags_map_categorized(&merged);
+
+        *config = staged_cfg;
 
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);

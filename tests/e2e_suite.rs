@@ -9,20 +9,101 @@
 //! Total Test Count: 76 comprehensive tests.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use serde_json::{json, Value};
 
 use oxidestrap::config::{AppConfig, AppState, Paths, RenderingApi, SoundTheme};
 use oxidestrap::fastflags::catalog::FlagCatalog;
 use oxidestrap::fastflags::manager::{FastFlagManager, PresetUpdate};
+use oxidestrap::launcher::gpu_driver::set_gpu_driver_test_mode;
+use oxidestrap::launcher::process::{
+    acquire_process_test_lock, set_mock_roblox_pids, set_test_safety_guard,
+};
 use oxidestrap::launcher::protocol::LaunchParams;
 use oxidestrap::launcher::server_tracker::{RobloxSession, ServerTracker};
 use oxidestrap::mods::asset_manager::AssetModManager;
 use oxidestrap::assets::{SOUND_MINECRAFT_HURT, SOUND_MINECRAFT_DAMAGE};
 use oxidestrap::ui::app::MainWindow;
 use oxidestrap::ui::style::StyleManager;
+
+static E2E_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn acquire_e2e_env_lock() -> MutexGuard<'static, ()> {
+    E2E_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct E2eHarnessGuard {
+    root: PathBuf,
+    prev_vars: Vec<(&'static str, Option<OsString>)>,
+    _env_lock: MutexGuard<'static, ()>,
+    _proc_lock: MutexGuard<'static, ()>,
+}
+
+impl E2eHarnessGuard {
+    fn new(prefix: &str) -> Self {
+        let _proc_lock = acquire_process_test_lock();
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(true);
+        set_gpu_driver_test_mode(true);
+
+        let _env_lock = acquire_e2e_env_lock();
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_e2e_env_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let lad = root.join("LocalAppData");
+        let appdata = root.join("AppData");
+        let userprof = root.join("UserProfile");
+        fs::create_dir_all(&lad).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&userprof).unwrap();
+
+        let overrides = [
+            ("LOCALAPPDATA", lad),
+            ("APPDATA", appdata),
+            ("USERPROFILE", userprof),
+        ];
+        let mut prev_vars = Vec::with_capacity(overrides.len());
+        for (k, v) in overrides {
+            prev_vars.push((k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+
+        Self {
+            root,
+            prev_vars,
+            _env_lock,
+            _proc_lock,
+        }
+    }
+}
+
+impl Drop for E2eHarnessGuard {
+    fn drop(&mut self) {
+        for (k, prev) in &self.prev_vars {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+        let _ = fs::remove_dir_all(&self.root);
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(false);
+    }
+}
 
 // ============================================================================
 // Shared Test Fixtures and Audio Parsing Utilities
@@ -218,6 +299,7 @@ fn test_tier1_f1_03_vulkan_sanitization_does_not_force_d3d11_true() {
 
 #[test]
 fn test_tier1_f1_04_vulkan_apply_to_version_writes_client_app_settings() {
+    let _env_guard = acquire_e2e_env_lock();
     let sandbox = TestSandbox::new("f1_apply_vulkan");
     let version_dir = sandbox.version_dir();
 
@@ -424,6 +506,7 @@ fn test_tier1_f3_05_minecraft_sound_asset_mod_deployment_lifecycle() {
 
 #[test]
 fn test_tier1_f4_01_catalog_cache_path_contract() {
+    let _hg = E2eHarnessGuard::new("f4_cache_path");
     let expected_dir = Paths::oxidestrap_dir();
     let cache_file = expected_dir.join("fastflags_catalog_cache.json");
 
@@ -743,6 +826,7 @@ fn test_tier2_f1_04_vulkan_preset_update_in_existing_json() {
 
 #[test]
 fn test_tier2_f1_05_vulkan_clean_removal_when_switching_to_automatic() {
+    let _env_guard = acquire_e2e_env_lock();
     let sandbox = TestSandbox::new("f1_auto_clean");
     let version_dir = sandbox.version_dir();
     let settings_file = sandbox.client_app_settings_file();
@@ -1056,6 +1140,7 @@ fn test_tier2_f5_05_deep_link_quoted_and_whitespace_padded_uri() {
 
 #[test]
 fn test_tier2_f6_01_dashboard_layout_extreme_narrow_width_320px() {
+    let _hg = E2eHarnessGuard::new("t2_f6_01");
     // Headless egui test at 320px width: ensures update_ui runs without panic
     let ctx = create_headless_egui_ctx();
     let raw_input = egui::RawInput {
@@ -1071,6 +1156,7 @@ fn test_tier2_f6_01_dashboard_layout_extreme_narrow_width_320px() {
 
 #[test]
 fn test_tier2_f6_02_dashboard_layout_ultrawide_width_3840px() {
+    let _hg = E2eHarnessGuard::new("t2_f6_02");
     let ctx = create_headless_egui_ctx();
     let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(3840.0, 2160.0))),
@@ -1085,6 +1171,7 @@ fn test_tier2_f6_02_dashboard_layout_ultrawide_width_3840px() {
 
 #[test]
 fn test_tier2_f6_03_dashboard_layout_various_dpi_scaling() {
+    let _hg = E2eHarnessGuard::new("t2_f6_03");
     let ctx = create_headless_egui_ctx();
     let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 768.0))),
@@ -1099,6 +1186,7 @@ fn test_tier2_f6_03_dashboard_layout_various_dpi_scaling() {
 
 #[test]
 fn test_tier2_f6_04_dashboard_layout_with_simulated_events() {
+    let _hg = E2eHarnessGuard::new("t2_f6_04");
     let ctx = create_headless_egui_ctx();
     let mut raw_input = egui::RawInput::default();
     raw_input.events.push(egui::Event::PointerMoved(egui::pos2(200.0, 300.0)));
@@ -1111,6 +1199,7 @@ fn test_tier2_f6_04_dashboard_layout_with_simulated_events() {
 
 #[test]
 fn test_tier2_f6_05_dashboard_layout_compact_height_400px() {
+    let _hg = E2eHarnessGuard::new("t2_f6_05");
     let ctx = create_headless_egui_ctx();
     let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 400.0))),
@@ -1129,6 +1218,7 @@ fn test_tier2_f6_05_dashboard_layout_compact_height_400px() {
 
 #[test]
 fn test_tier3_pair_01_vulkan_and_fps_zero_persistence() {
+    let _env_guard = acquire_e2e_env_lock();
     // Pairwise: F1 (Vulkan) + F2 (0 FPS Target)
     let sandbox = TestSandbox::new("pair_vulkan_fps_zero");
     let version_dir = sandbox.version_dir();
@@ -1171,6 +1261,7 @@ fn test_tier3_pair_02_vulkan_and_uncapped_9999() {
 
 #[test]
 fn test_tier3_pair_03_vulkan_and_minecraft_sound_theme() {
+    let _env_guard = acquire_e2e_env_lock();
     // Pairwise: F1 (Vulkan) + F3 (Minecraft Sound Theme)
     let sandbox = TestSandbox::new("pair_vulkan_mc_sound");
     let version_dir = sandbox.version_dir();
@@ -1237,6 +1328,7 @@ fn test_tier3_pair_06_deep_link_rejoin_with_uncapped_fps_applied() {
 
 #[test]
 fn test_tier3_pair_07_dashboard_layout_with_minecraft_theme_selected() {
+    let _hg = E2eHarnessGuard::new("t3_pair_07");
     // Pairwise: F3 (Minecraft Theme) + F6 (Dashboard Layout)
     let mut config = AppConfig::default();
     config.sound_theme = SoundTheme::Minecraft;
@@ -1267,6 +1359,7 @@ fn test_tier3_pair_08_catalog_search_and_custom_flag_vulkan_merge() {
 
 #[test]
 fn test_tier3_pair_09_deep_link_rejoin_and_dashboard_action_bar_trigger() {
+    let _hg = E2eHarnessGuard::new("t3_pair_09");
     // Pairwise: F5 (Deep Link Rejoin) + F6 (Dashboard Action Bar)
     let mut state = AppState::default();
     state.last_place_id = Some(1818);
@@ -1306,6 +1399,7 @@ fn test_tier3_pair_10_minecraft_sound_and_rejoin_pipeline() {
 
 #[test]
 fn test_tier4_scenario_1_fresh_install_vulkan_zero_fps_launch() {
+    let _env_guard = acquire_e2e_env_lock();
     // Scenario 1: Fresh install and configure Vulkan + 0 FPS target -> launch -> verify ClientAppSettings.json
     let sandbox = TestSandbox::new("scenario_1_install_vulkan_zero_fps");
     let version_dir = sandbox.version_dir();
@@ -1346,6 +1440,7 @@ fn test_tier4_scenario_1_fresh_install_vulkan_zero_fps_launch() {
 
 #[test]
 fn test_tier4_scenario_2_switch_framerate_to_uncapped_9999() {
+    let _env_guard = acquire_e2e_env_lock();
     // Scenario 2: Switch framerate to Uncapped -> verify DFIntTaskSchedulerTargetFps == 9999
     let sandbox = TestSandbox::new("scenario_2_switch_uncapped");
     let version_dir = sandbox.version_dir();
@@ -1405,6 +1500,7 @@ fn test_tier4_scenario_3_sound_theme_deployment_minecraft_vorbis() {
 
 #[test]
 fn test_tier4_scenario_4_online_fastflag_catalog_cdn_sync_and_cache() {
+    let _hg = E2eHarnessGuard::new("t4_s4_cache");
     // Scenario 4: FastFlag search against online catalog -> verify flag count > 20,000 and cache file write
     let cache_path = Paths::oxidestrap_dir().join("fastflags_catalog_cache.json");
 
@@ -1463,6 +1559,7 @@ fn test_tier4_scenario_5_server_rejoin_deep_link_direct_instance() {
 
 #[test]
 fn test_tier4_scenario_6_full_user_lifecycle_install_configure_launch_rejoin() {
+    let _env_guard = acquire_e2e_env_lock();
     // Scenario 6: Full user lifecycle: install, configure Vulkan + 0 FPS + Minecraft sound, launch, record session, rejoin
     let sandbox = TestSandbox::new("scenario_6_full_lifecycle");
     let version_dir = sandbox.version_dir();

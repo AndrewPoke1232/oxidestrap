@@ -409,7 +409,19 @@ fn test_challenge_05_atomic_write_idempotence_and_disk_avoidance() {
 
 #[test]
 fn test_challenge_06_studio_launch_pre_injection_ordering_and_mock_execution() {
-    let _lock = acquire_process_test_lock();
+    struct Guard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            oxidestrap::launcher::process::set_mock_roblox_pids(None);
+            set_test_safety_guard(false);
+        }
+    }
+    let _guard = Guard {
+        _lock: acquire_process_test_lock(),
+    };
+    oxidestrap::launcher::process::set_mock_roblox_pids(None);
     set_test_safety_guard(true);
 
     let test_dir = create_test_dir("challenge_pre_injection_order");

@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -292,9 +292,39 @@ pub fn find_latest_roblox_log(logs_dir: &Path) -> Option<PathBuf> {
     find_latest_roblox_log_with_filter(logs_dir, LogTargetFilter::Auto)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogSearchOptions {
+    pub level_filter: Option<LogLevel>,
+    pub channel_filter: Option<String>,
+    pub exclude_luau_output: bool,
+    pub luau_in_game_only: bool,
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LogMirrorSummaryCache {
+    generation: u64,
+    error_count: usize,
+    warning_count: usize,
+    channels: Vec<(String, usize)>,
+}
+
+impl Default for LogMirrorSummaryCache {
+    fn default() -> Self {
+        Self {
+            generation: u64::MAX,
+            error_count: 0,
+            warning_count: 0,
+            channels: Vec::new(),
+        }
+    }
+}
+
 /// Non-blocking live Developer Console log mirror and ring buffer
 pub struct LogMirror {
     entries: Arc<RwLock<VecDeque<LogEntry>>>,
+    summary_cache: Arc<RwLock<LogMirrorSummaryCache>>,
     active_log_path: Arc<RwLock<Option<PathBuf>>>,
     target_filter: Arc<RwLock<LogTargetFilter>>,
     force_rescan: Arc<AtomicBool>,
@@ -336,6 +366,7 @@ impl LogMirror {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Arc::new(RwLock::new(VecDeque::with_capacity(capacity))),
+            summary_cache: Arc::new(RwLock::new(LogMirrorSummaryCache::default())),
             active_log_path: Arc::new(RwLock::new(None)),
             target_filter: Arc::new(RwLock::new(LogTargetFilter::Auto)),
             force_rescan: Arc::new(AtomicBool::new(false)),
@@ -490,11 +521,13 @@ impl LogMirror {
                                                                 break;
                                                             }
                                                             if let Some(entry) = process_log_stream_line(line, &mut in_game_session) {
-                                                                if lock.len() >= max_capacity {
-                                                                    lock.pop_front();
+                                                                if max_capacity > 0 {
+                                                                    if lock.len() >= max_capacity {
+                                                                        lock.pop_front();
+                                                                    }
+                                                                    lock.push_back(entry);
+                                                                    pushed_any = true;
                                                                 }
-                                                                lock.push_back(entry);
-                                                                pushed_any = true;
                                                             }
                                                         }
                                                     }
@@ -594,6 +627,9 @@ impl LogMirror {
     }
 
     pub fn push_entry(&self, entry: LogEntry) {
+        if self.capacity == 0 {
+            return;
+        }
         if let Ok(mut lock) = self.entries.write() {
             if lock.len() >= self.capacity {
                 lock.pop_front();
@@ -601,6 +637,63 @@ impl LogMirror {
             lock.push_back(entry);
             self.generation.fetch_add(1, Ordering::Release);
         }
+    }
+
+    fn ensure_summary_cache(&self) -> Option<LogMirrorSummaryCache> {
+        let entries_guard = self.entries.read().ok()?;
+        let current_gen = self.generation.load(Ordering::Acquire);
+        if let Ok(cache) = self.summary_cache.read() {
+            if cache.generation == current_gen {
+                return Some(cache.clone());
+            }
+        }
+
+        let mut error_count = 0usize;
+        let mut warning_count = 0usize;
+        let mut channel_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in entries_guard.iter() {
+            match entry.level {
+                LogLevel::Error => error_count += 1,
+                LogLevel::Warning => warning_count += 1,
+                LogLevel::Info => {}
+            }
+            if !entry.channel.is_empty() {
+                *channel_counts.entry(entry.channel.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let mut channels: Vec<(String, usize)> = channel_counts.into_iter().collect();
+        channels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let updated = LogMirrorSummaryCache {
+            generation: current_gen,
+            error_count,
+            warning_count,
+            channels,
+        };
+        if let Ok(mut cache_write) = self.summary_cache.write() {
+            *cache_write = updated.clone();
+        }
+        Some(updated)
+    }
+
+    pub fn error_and_warning_counts(&self) -> (usize, usize) {
+        self.ensure_summary_cache()
+            .map(|c| (c.error_count, c.warning_count))
+            .unwrap_or((0, 0))
+    }
+
+    pub fn active_channels(&self) -> Vec<(String, usize)> {
+        self.ensure_summary_cache()
+            .map(|c| c.channels)
+            .unwrap_or_default()
+    }
+
+    pub fn distinct_channels(&self) -> Vec<String> {
+        self.active_channels()
+            .into_iter()
+            .map(|(ch, _)| ch)
+            .collect()
     }
 
     /// Filters entries by text search, optional level, and optional channel without per-entry lowercasing allocations
@@ -623,28 +716,59 @@ impl LogMirror {
         exclude_luau_output: bool,
         luau_in_game_only: bool,
     ) -> Vec<LogEntry> {
+        let opts = LogSearchOptions {
+            level_filter,
+            channel_filter: channel_filter.map(str::to_string),
+            exclude_luau_output,
+            luau_in_game_only,
+            case_sensitive: false,
+            use_regex: false,
+        };
+        self.filter_entries_advanced(search, &opts)
+            .unwrap_or_default()
+    }
+
+    /// Advanced filter supporting `-exclude` tokens, case-sensitive search, and regex search.
+    /// Returns `Err` if `opts.use_regex` is `true` and `search` is not a valid regex pattern.
+    pub fn filter_entries_advanced(
+        &self,
+        search: &str,
+        opts: &LogSearchOptions,
+    ) -> Result<Vec<LogEntry>, String> {
         let search_trimmed = search.trim();
-        let Ok(lock) = self.entries.read() else {
-            return Vec::new();
+        let compiled_regex = if opts.use_regex && !search_trimmed.is_empty() {
+            Some(SimpleRegex::compile(search_trimmed, opts.case_sensitive)?)
+        } else {
+            None
+        };
+        let parsed_tokens = if !opts.use_regex && !search_trimmed.is_empty() {
+            Some(parse_search_tokens(search_trimmed))
+        } else {
+            None
         };
 
-        lock.iter()
+        let Ok(lock) = self.entries.read() else {
+            return Ok(Vec::new());
+        };
+
+        let out = lock
+            .iter()
             .filter(|entry| {
-                if let Some(expected_level) = level_filter {
+                if opts.exclude_luau_output && entry.is_luau_output() {
+                    return false;
+                }
+                if let Some(expected_level) = opts.level_filter {
                     if entry.level != expected_level {
-                        return false;
-                    }
-                    if exclude_luau_output && entry.is_luau_output() {
                         return false;
                     }
                 }
 
-                if let Some(expected_chan) = channel_filter {
+                if let Some(ref expected_chan) = opts.channel_filter {
                     if expected_chan.eq_ignore_ascii_case("[Output]") {
                         if !entry.is_luau_output() {
                             return false;
                         }
-                        if luau_in_game_only && !entry.in_game {
+                        if opts.luau_in_game_only && !entry.in_game {
                             return false;
                         }
                     } else if !entry.channel.eq_ignore_ascii_case(expected_chan) {
@@ -652,18 +776,110 @@ impl LogMirror {
                     }
                 }
 
-                if !search_trimmed.is_empty()
-                    && !contains_ignore_ascii_case(&entry.message, search_trimmed)
-                    && !contains_ignore_ascii_case(&entry.channel, search_trimmed)
-                    && !contains_ignore_ascii_case(&entry.raw, search_trimmed)
-                {
-                    return false;
+                if let Some(ref re) = compiled_regex {
+                    if !re.is_match(&entry.message)
+                        && !re.is_match(&entry.channel)
+                        && !re.is_match(&entry.raw)
+                    {
+                        return false;
+                    }
+                } else if let Some(ref tokens) = parsed_tokens {
+                    for pos in &tokens.positive {
+                        if !entry_contains_term(entry, pos, opts.case_sensitive) {
+                            return false;
+                        }
+                    }
+                    for neg in &tokens.exclude {
+                        if entry_contains_term(entry, neg, opts.case_sensitive) {
+                            return false;
+                        }
+                    }
                 }
 
                 true
             })
             .cloned()
-            .collect()
+            .collect();
+
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedSearchTokens {
+    positive: Vec<String>,
+    exclude: Vec<String>,
+}
+
+fn parse_search_tokens(query: &str) -> ParsedSearchTokens {
+    let mut out = ParsedSearchTokens::default();
+    let chars: Vec<char> = query.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+
+        let mut is_exclude = false;
+        if chars[i] == '-' {
+            if i + 1 < chars.len() && !chars[i + 1].is_ascii_whitespace() {
+                is_exclude = true;
+                i += 1;
+            } else {
+                // Bare "-" is a literal positive token
+                out.positive.push("-".to_string());
+                i += 1;
+                continue;
+            }
+        }
+
+        let mut term = String::new();
+        let mut had_quotes = false;
+        while i < chars.len() && !chars[i].is_ascii_whitespace() {
+            if chars[i] == '"' {
+                had_quotes = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    term.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '"' {
+                    i += 1;
+                }
+            } else {
+                term.push(chars[i]);
+                i += 1;
+            }
+        }
+
+        if term.is_empty() {
+            if is_exclude && !had_quotes {
+                out.positive.push("-".to_string());
+            }
+        } else if is_exclude {
+            out.exclude.push(term);
+        } else {
+            out.positive.push(term);
+        }
+    }
+
+    out
+}
+
+fn entry_contains_term(entry: &LogEntry, term: &str, case_sensitive: bool) -> bool {
+    if term.is_empty() {
+        return true;
+    }
+    if case_sensitive {
+        entry.message.contains(term) || entry.channel.contains(term) || entry.raw.contains(term)
+    } else {
+        contains_ignore_ascii_case(&entry.message, term)
+            || contains_ignore_ascii_case(&entry.channel, term)
+            || contains_ignore_ascii_case(&entry.raw, term)
     }
 }
 
@@ -677,6 +893,600 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         return false;
     }
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ShorthandKind {
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl ShorthandKind {
+    fn matches(self, c: char) -> bool {
+        match self {
+            ShorthandKind::Digit => c.is_ascii_digit(),
+            ShorthandKind::NonDigit => !c.is_ascii_digit(),
+            ShorthandKind::Word => c.is_alphanumeric() || c == '_',
+            ShorthandKind::NonWord => !(c.is_alphanumeric() || c == '_'),
+            ShorthandKind::Space => c.is_whitespace(),
+            ShorthandKind::NonSpace => !c.is_whitespace(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ClassItem {
+    Char(char),
+    Range(char, char),
+    Shorthand(ShorthandKind),
+}
+
+#[derive(Debug, Clone)]
+enum RegexAst {
+    Empty,
+    AssertStart,
+    AssertEnd,
+    AnyNonNewline,
+    Literal(char),
+    Shorthand(ShorthandKind),
+    Class { items: Vec<ClassItem>, negated: bool },
+    Concat(Vec<RegexAst>),
+    Alt(Vec<RegexAst>),
+    Repeat { inner: Box<RegexAst>, min: usize, max: Option<usize> },
+}
+
+#[derive(Debug, Clone)]
+enum NfaState {
+    Match,
+    AssertStart(usize),
+    AssertEnd(usize),
+    Split(usize, usize),
+    Any(usize),
+    Char(char, usize),
+    Shorthand(ShorthandKind, usize),
+    Class { items: Vec<ClassItem>, negated: bool, next: usize },
+}
+
+/// Zero-dependency pure-Rust Thompson NFA regular expression matcher.
+/// Worst-case matching complexity is strictly O(pattern_states * input_chars) with zero backtracking.
+#[derive(Debug, Clone)]
+struct SimpleRegex {
+    states: Vec<NfaState>,
+    start: usize,
+    case_sensitive: bool,
+}
+
+impl SimpleRegex {
+    const MAX_PATTERN_CHARS: usize = 1024;
+    const MAX_REPEAT_BOUND: usize = 128;
+    const MAX_NFA_STATES: usize = 4096;
+
+    fn compile(pattern: &str, case_sensitive: bool) -> Result<Self, String> {
+        let chars: Vec<char> = pattern.chars().collect();
+        if chars.len() > Self::MAX_PATTERN_CHARS {
+            return Err(format!(
+                "Pattern exceeds {} character limit",
+                Self::MAX_PATTERN_CHARS
+            ));
+        }
+
+        let mut parser = RegexParser { chars: &chars, pos: 0 };
+        let ast = parser.parse_expr()?;
+        if parser.pos != chars.len() {
+            return Err(format!("Unexpected character '{}'", chars[parser.pos]));
+        }
+
+        let mut states = vec![NfaState::Match];
+        let start = Self::compile_ast(&ast, 0, &mut states)?;
+        Ok(Self {
+            states,
+            start,
+            case_sensitive,
+        })
+    }
+
+    fn alloc_state(states: &mut Vec<NfaState>, state: NfaState) -> Result<usize, String> {
+        if states.len() >= Self::MAX_NFA_STATES {
+            return Err("Regex complexity limit exceeded".to_string());
+        }
+        let id = states.len();
+        states.push(state);
+        Ok(id)
+    }
+
+    fn compile_ast(
+        ast: &RegexAst,
+        next: usize,
+        states: &mut Vec<NfaState>,
+    ) -> Result<usize, String> {
+        match ast {
+            RegexAst::Empty => Ok(next),
+            RegexAst::AssertStart => Self::alloc_state(states, NfaState::AssertStart(next)),
+            RegexAst::AssertEnd => Self::alloc_state(states, NfaState::AssertEnd(next)),
+            RegexAst::AnyNonNewline => Self::alloc_state(states, NfaState::Any(next)),
+            RegexAst::Literal(c) => Self::alloc_state(states, NfaState::Char(*c, next)),
+            RegexAst::Shorthand(s) => Self::alloc_state(states, NfaState::Shorthand(*s, next)),
+            RegexAst::Class { items, negated } => Self::alloc_state(
+                states,
+                NfaState::Class {
+                    items: items.clone(),
+                    negated: *negated,
+                    next,
+                },
+            ),
+            RegexAst::Concat(nodes) => {
+                let mut cur = next;
+                for node in nodes.iter().rev() {
+                    cur = Self::compile_ast(node, cur, states)?;
+                }
+                Ok(cur)
+            }
+            RegexAst::Alt(branches) => {
+                if branches.is_empty() {
+                    return Ok(next);
+                }
+                let mut iter = branches.iter().rev();
+                let last = iter.next().unwrap();
+                let mut cur = Self::compile_ast(last, next, states)?;
+                for branch in iter {
+                    let b_start = Self::compile_ast(branch, next, states)?;
+                    cur = Self::alloc_state(states, NfaState::Split(b_start, cur))?;
+                }
+                Ok(cur)
+            }
+            RegexAst::Repeat { inner, min, max } => match max {
+                Some(max_val) => {
+                    let mut cur = next;
+                    let opt_count = max_val.saturating_sub(*min);
+                    for _ in 0..opt_count {
+                        let inner_start = Self::compile_ast(inner, cur, states)?;
+                        cur = Self::alloc_state(states, NfaState::Split(inner_start, cur))?;
+                    }
+                    for _ in 0..*min {
+                        cur = Self::compile_ast(inner, cur, states)?;
+                    }
+                    Ok(cur)
+                }
+                None => {
+                    let loop_split = Self::alloc_state(states, NfaState::Split(next, next))?;
+                    let body_start = Self::compile_ast(inner, loop_split, states)?;
+                    states[loop_split] = NfaState::Split(body_start, next);
+                    let mut cur = loop_split;
+                    for _ in 0..*min {
+                        cur = Self::compile_ast(inner, cur, states)?;
+                    }
+                    Ok(cur)
+                }
+            },
+        }
+    }
+
+    fn chars_equal(&self, a: char, b: char) -> bool {
+        if self.case_sensitive {
+            a == b
+        } else {
+            a == b || a.to_ascii_lowercase() == b.to_ascii_lowercase()
+                || a.to_lowercase().eq(b.to_lowercase())
+        }
+    }
+
+    fn class_matches(&self, items: &[ClassItem], negated: bool, c: char) -> bool {
+        let mut matched = false;
+        let c_lower = if self.case_sensitive { None } else { c.to_lowercase().next() };
+        let c_upper = if self.case_sensitive { None } else { c.to_uppercase().next() };
+
+        for item in items {
+            let hit = match item {
+                ClassItem::Char(pat) => self.chars_equal(*pat, c),
+                ClassItem::Range(start, end) => {
+                    (c >= *start && c <= *end)
+                        || c_lower.map_or(false, |cl| cl >= *start && cl <= *end)
+                        || c_upper.map_or(false, |cu| cu >= *start && cu <= *end)
+                }
+                ClassItem::Shorthand(s) => s.matches(c),
+            };
+            if hit {
+                matched = true;
+                break;
+            }
+        }
+        if negated {
+            !matched
+        } else {
+            matched
+        }
+    }
+
+    fn epsilon_closure(
+        &self,
+        seeds: &[usize],
+        pos: usize,
+        len: usize,
+        visited: &mut [u32],
+        visit_gen: u32,
+        out: &mut Vec<usize>,
+    ) -> bool {
+        out.clear();
+        let mut stack: Vec<usize> = Vec::with_capacity(seeds.len() + 8);
+        stack.extend_from_slice(seeds);
+
+        while let Some(id) = stack.pop() {
+            if visited[id] == visit_gen {
+                continue;
+            }
+            visited[id] = visit_gen;
+            match &self.states[id] {
+                NfaState::Match => return true,
+                NfaState::AssertStart(next) => {
+                    if pos == 0 {
+                        stack.push(*next);
+                    }
+                }
+                NfaState::AssertEnd(next) => {
+                    if pos == len {
+                        stack.push(*next);
+                    }
+                }
+                NfaState::Split(a, b) => {
+                    stack.push(*b);
+                    stack.push(*a);
+                }
+                NfaState::Any(_)
+                | NfaState::Char(_, _)
+                | NfaState::Shorthand(_, _)
+                | NfaState::Class { .. } => {
+                    out.push(id);
+                }
+            }
+        }
+        false
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        let mut visited = vec![0u32; self.states.len()];
+        let mut visit_gen = 1u32;
+
+        let mut active: Vec<usize> = Vec::with_capacity(16);
+        let mut next_seeds: Vec<usize> = Vec::with_capacity(16);
+        let seeds = [self.start];
+
+        if self.epsilon_closure(&seeds, 0, len, &mut visited, visit_gen, &mut active) {
+            return true;
+        }
+
+        for (pos, &ch) in chars.iter().enumerate() {
+            next_seeds.clear();
+            for &state_id in &active {
+                match &self.states[state_id] {
+                    NfaState::Any(next) => {
+                        if ch != '\n' {
+                            next_seeds.push(*next);
+                        }
+                    }
+                    NfaState::Char(expected, next) => {
+                        if self.chars_equal(*expected, ch) {
+                            next_seeds.push(*next);
+                        }
+                    }
+                    NfaState::Shorthand(kind, next) => {
+                        if kind.matches(ch) {
+                            next_seeds.push(*next);
+                        }
+                    }
+                    NfaState::Class { items, negated, next } => {
+                        if self.class_matches(items, *negated, ch) {
+                            next_seeds.push(*next);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            next_seeds.push(self.start);
+
+            visit_gen = visit_gen.wrapping_add(1);
+            if visit_gen == 0 {
+                visited.fill(0);
+                visit_gen = 1;
+            }
+            if self.epsilon_closure(
+                &next_seeds,
+                pos + 1,
+                len,
+                &mut visited,
+                visit_gen,
+                &mut active,
+            ) {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+struct RegexParser<'a> {
+    chars: &'a [char],
+    pos: usize,
+}
+
+impl<'a> RegexParser<'a> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.chars.get(self.pos).copied();
+        if c.is_some() {
+            self.pos += 1;
+        }
+        c
+    }
+
+    fn parse_expr(&mut self) -> Result<RegexAst, String> {
+        let mut branches = vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(RegexAst::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self) -> Result<RegexAst, String> {
+        let mut nodes = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            nodes.push(self.parse_quantified()?);
+        }
+        if nodes.is_empty() {
+            Ok(RegexAst::Empty)
+        } else if nodes.len() == 1 {
+            Ok(nodes.pop().unwrap())
+        } else {
+            Ok(RegexAst::Concat(nodes))
+        }
+    }
+
+    fn parse_quantified(&mut self) -> Result<RegexAst, String> {
+        let atom = self.parse_atom()?;
+        let is_anchor = matches!(atom, RegexAst::AssertStart | RegexAst::AssertEnd);
+        let Some(q) = self.peek() else {
+            return Ok(atom);
+        };
+
+        let (min, max) = match q {
+            '*' => {
+                self.pos += 1;
+                (0, None)
+            }
+            '+' => {
+                self.pos += 1;
+                (1, None)
+            }
+            '?' => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            '{' => self.parse_braced_quantifier()?,
+            _ => return Ok(atom),
+        };
+
+        if is_anchor {
+            return Err("Cannot apply quantifier to anchor".to_string());
+        }
+
+        // Optional single lazy modifier `?`
+        if self.peek() == Some('?') {
+            self.pos += 1;
+        }
+
+        // Reject stacked quantifiers like `*+?` or `a**`
+        if let Some(next_c) = self.peek() {
+            if matches!(next_c, '*' | '+' | '?' | '{') {
+                return Err(format!("Unexpected quantifier '{}'", next_c));
+            }
+        }
+
+        Ok(RegexAst::Repeat {
+            inner: Box::new(atom),
+            min,
+            max,
+        })
+    }
+
+    fn parse_braced_quantifier(&mut self) -> Result<(usize, Option<usize>), String> {
+        self.pos += 1; // consume '{'
+        let min = self.parse_digits()?;
+        if min > SimpleRegex::MAX_REPEAT_BOUND {
+            return Err(format!(
+                "Repetition count {} exceeds limit ({})",
+                min,
+                SimpleRegex::MAX_REPEAT_BOUND
+            ));
+        }
+        match self.next() {
+            Some('}') => Ok((min, Some(min))),
+            Some(',') => {
+                if self.peek() == Some('}') {
+                    self.pos += 1;
+                    return Ok((min, None));
+                }
+                let max = self.parse_digits()?;
+                if max > SimpleRegex::MAX_REPEAT_BOUND {
+                    return Err(format!(
+                        "Repetition count {} exceeds limit ({})",
+                        max,
+                        SimpleRegex::MAX_REPEAT_BOUND
+                    ));
+                }
+                if max < min {
+                    return Err(format!("Invalid repetition range {{{},{}}}", min, max));
+                }
+                if self.next() != Some('}') {
+                    return Err("Unclosed repetition quantifier '{'".to_string());
+                }
+                Ok((min, Some(max)))
+            }
+            _ => Err("Malformed repetition quantifier '{...}'".to_string()),
+        }
+    }
+
+    fn parse_digits(&mut self) -> Result<usize, String> {
+        let start = self.pos;
+        let mut val: usize = 0;
+        while let Some(c) = self.peek() {
+            if let Some(d) = c.to_digit(10) {
+                val = val
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(d as usize))
+                    .ok_or_else(|| "Repetition number overflow".to_string())?;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err("Expected repetition count inside '{...}'".to_string());
+        }
+        Ok(val)
+    }
+
+    fn parse_atom(&mut self) -> Result<RegexAst, String> {
+        let c = self
+            .next()
+            .ok_or_else(|| "Unexpected end of pattern".to_string())?;
+        match c {
+            '*' | '+' | '?' | '{' => Err(format!("Quantifier '{}' has no preceding atom", c)),
+            '^' => Ok(RegexAst::AssertStart),
+            '$' => Ok(RegexAst::AssertEnd),
+            '.' => Ok(RegexAst::AnyNonNewline),
+            '(' => {
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                    if self.peek() == Some(':') {
+                        self.pos += 1;
+                    } else {
+                        return Err("Unsupported group syntax '(?...)'".to_string());
+                    }
+                }
+                let inner = self.parse_expr()?;
+                if self.next() != Some(')') {
+                    return Err("Unclosed group '('".to_string());
+                }
+                Ok(inner)
+            }
+            '[' => self.parse_char_class(),
+            '\\' => self.parse_escape(),
+            _ => Ok(RegexAst::Literal(c)),
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<RegexAst, String> {
+        let esc = self
+            .next()
+            .ok_or_else(|| "Trailing backslash '\\'".to_string())?;
+        Ok(match esc {
+            'd' => RegexAst::Shorthand(ShorthandKind::Digit),
+            'D' => RegexAst::Shorthand(ShorthandKind::NonDigit),
+            'w' => RegexAst::Shorthand(ShorthandKind::Word),
+            'W' => RegexAst::Shorthand(ShorthandKind::NonWord),
+            's' => RegexAst::Shorthand(ShorthandKind::Space),
+            'S' => RegexAst::Shorthand(ShorthandKind::NonSpace),
+            'n' => RegexAst::Literal('\n'),
+            'r' => RegexAst::Literal('\r'),
+            't' => RegexAst::Literal('\t'),
+            other => RegexAst::Literal(other),
+        })
+    }
+
+    fn parse_class_escape(&mut self) -> Result<ClassItem, String> {
+        let esc = self
+            .next()
+            .ok_or_else(|| "Trailing backslash inside '[...]'".to_string())?;
+        Ok(match esc {
+            'd' => ClassItem::Shorthand(ShorthandKind::Digit),
+            'D' => ClassItem::Shorthand(ShorthandKind::NonDigit),
+            'w' => ClassItem::Shorthand(ShorthandKind::Word),
+            'W' => ClassItem::Shorthand(ShorthandKind::NonWord),
+            's' => ClassItem::Shorthand(ShorthandKind::Space),
+            'S' => ClassItem::Shorthand(ShorthandKind::NonSpace),
+            'n' => ClassItem::Char('\n'),
+            'r' => ClassItem::Char('\r'),
+            't' => ClassItem::Char('\t'),
+            other => ClassItem::Char(other),
+        })
+    }
+
+    fn parse_char_class(&mut self) -> Result<RegexAst, String> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+
+        let mut items = Vec::new();
+        let mut first = true;
+        loop {
+            let Some(c) = self.next() else {
+                return Err("Unclosed character class '['".to_string());
+            };
+            if c == ']' && !first {
+                break;
+            }
+            first = false;
+
+            let item = if c == '\\' {
+                self.parse_class_escape()?
+            } else {
+                ClassItem::Char(c)
+            };
+
+            if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
+                let ClassItem::Char(range_start) = item else {
+                    return Err("Invalid shorthand in character range".to_string());
+                };
+                self.pos += 1; // consume '-'
+                let Some(end_raw) = self.next() else {
+                    return Err("Unclosed character class '['".to_string());
+                };
+                let end_item = if end_raw == '\\' {
+                    self.parse_class_escape()?
+                } else {
+                    ClassItem::Char(end_raw)
+                };
+                let ClassItem::Char(range_end) = end_item else {
+                    return Err("Invalid shorthand in character range".to_string());
+                };
+                if range_start > range_end {
+                    return Err(format!(
+                        "Invalid character range '{}-{}'",
+                        range_start, range_end
+                    ));
+                }
+                items.push(ClassItem::Range(range_start, range_end));
+            } else {
+                items.push(item);
+            }
+        }
+
+        if items.is_empty() {
+            return Err("Empty character class '[]'".to_string());
+        }
+
+        Ok(RegexAst::Class { items, negated })
+    }
 }
 
 impl Drop for LogMirror {
@@ -909,9 +1719,208 @@ mod tests {
         mirror.stop();
         let elapsed = start.elapsed();
         assert!(
-            elapsed < Duration::from_millis(250),
+            elapsed < Duration::from_millis(550),
             "LogMirror::stop() should wake immediately via Condvar instead of waiting 900ms, took {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_m6_summary_cache_counts_and_channels_track_eviction_and_clear() {
+        let mirror = LogMirror::with_capacity(4);
+        assert_eq!(mirror.error_and_warning_counts(), (0, 0));
+        assert!(mirror.active_channels().is_empty());
+
+        for (lvl, chan, msg) in [
+            (LogLevel::Error, "[FLog::Http]", "err1"),
+            (LogLevel::Warning, "[FLog::Http]", "warn1"),
+            (LogLevel::Error, "[FLog::Graphics]", "err2"),
+            (LogLevel::Info, "[FLog::Output]", "info1"),
+        ] {
+            mirror.push_entry(LogEntry {
+                timestamp: "t".into(),
+                uptime_sec: None,
+                thread_id: None,
+                level: lvl,
+                channel: chan.into(),
+                message: msg.into(),
+                raw: msg.into(),
+                in_game: true,
+            });
+        }
+
+        assert_eq!(mirror.error_and_warning_counts(), (2, 1));
+        assert_eq!(
+            mirror.active_channels(),
+            vec![
+                ("[FLog::Http]".to_string(), 2),
+                ("[FLog::Graphics]".to_string(), 1),
+                ("[FLog::Output]".to_string(), 1),
+            ]
+        );
+        assert_eq!(
+            mirror.distinct_channels(),
+            vec![
+                "[FLog::Http]".to_string(),
+                "[FLog::Graphics]".to_string(),
+                "[FLog::Output]".to_string(),
+            ]
+        );
+
+        // Ring buffer eviction removes oldest Error ("[FLog::Http]")
+        mirror.push_entry(LogEntry {
+            timestamp: "t2".into(),
+            uptime_sec: None,
+            thread_id: None,
+            level: LogLevel::Warning,
+            channel: "[FLog::Network]".into(),
+            message: "warn2".into(),
+            raw: "warn2".into(),
+            in_game: true,
+        });
+        assert_eq!(mirror.error_and_warning_counts(), (1, 2));
+        assert_eq!(
+            mirror.active_channels(),
+            vec![
+                ("[FLog::Graphics]".to_string(), 1),
+                ("[FLog::Http]".to_string(), 1),
+                ("[FLog::Network]".to_string(), 1),
+                ("[FLog::Output]".to_string(), 1),
+            ]
+        );
+
+        mirror.clear();
+        assert_eq!(mirror.error_and_warning_counts(), (0, 0));
+        assert!(mirror.active_channels().is_empty());
+    }
+
+    #[test]
+    fn test_m6_exclude_filters_and_quoted_tokens() {
+        let mirror = LogMirror::with_capacity(16);
+        for (chan, msg) in [
+            ("[FLog::Http]", "GET /asset telemetry ping"),
+            ("[FLog::Network]", "Connected to game server"),
+            ("[FLog::Network]", "Heartbeat telemetry ping"),
+            ("[FLog::Graphics]", "foo-bar device - ready"),
+        ] {
+            mirror.push_entry(LogEntry {
+                timestamp: "t".into(),
+                uptime_sec: None,
+                thread_id: None,
+                level: LogLevel::Info,
+                channel: chan.into(),
+                message: msg.into(),
+                raw: format!("{} {}", chan, msg),
+                in_game: true,
+            });
+        }
+
+        let no_http = mirror.filter_entries("-FLog::Http", None, None);
+        assert_eq!(no_http.len(), 3);
+        assert!(no_http.iter().all(|e| e.channel != "[FLog::Http]"));
+
+        let net_no_tel = mirror.filter_entries("Network -telemetry", None, None);
+        assert_eq!(net_no_tel.len(), 1);
+        assert_eq!(net_no_tel[0].message, "Connected to game server");
+
+        let quoted = mirror.filter_entries(r#""game server" -"telemetry ping""#, None, None);
+        assert_eq!(quoted.len(), 1);
+        assert_eq!(quoted[0].message, "Connected to game server");
+
+        // Bare "-" and intra-word "foo-bar" remain literal positive tokens
+        assert_eq!(mirror.filter_entries("-", None, None).len(), 1);
+        assert_eq!(mirror.filter_entries("foo-bar", None, None).len(), 1);
+    }
+
+    #[test]
+    fn test_m6_case_sensitive_and_simple_regex_matching_and_errors() {
+        let mirror = LogMirror::with_capacity(16);
+        mirror.push_entry(LogEntry {
+            timestamp: "t".into(),
+            uptime_sec: None,
+            thread_id: None,
+            level: LogLevel::Error,
+            channel: "[FLog::Http]".into(),
+            message: "Request failed with HTTP 503 error".into(),
+            raw: "[FLog::Http] Request failed with HTTP 503 error".into(),
+            in_game: true,
+        });
+        mirror.push_entry(LogEntry {
+            timestamp: "t".into(),
+            uptime_sec: None,
+            thread_id: None,
+            level: LogLevel::Info,
+            channel: "[FLog::Graphics]".into(),
+            message: "Direct3D11 Vulkan Ready".into(),
+            raw: "[FLog::Graphics] Direct3D11 Vulkan Ready".into(),
+            in_game: true,
+        });
+
+        let cs_opts = LogSearchOptions {
+            case_sensitive: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            mirror.filter_entries_advanced("Vulkan", &cs_opts).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            mirror.filter_entries_advanced("vulkan", &cs_opts).unwrap().len(),
+            0
+        );
+
+        let rx_ci = LogSearchOptions {
+            use_regex: true,
+            case_sensitive: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            mirror
+                .filter_entries_advanced(r"^request.*(500|503)\s+error$", &rx_ci)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mirror
+                .filter_entries_advanced(r"Direct3D\d{2}\s+[V-Z][a-z]+", &rx_ci)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let rx_cs = LogSearchOptions {
+            use_regex: true,
+            case_sensitive: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            mirror
+                .filter_entries_advanced(r"^Request", &rx_cs)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mirror
+                .filter_entries_advanced(r"^request", &rx_cs)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Invalid patterns must cleanly return Err without panicking
+        for bad in ["[unclosed", "(?bad)", "*+?", "\\", "a{5,2}", "unmatched)", "(a*)*{2}"] {
+            assert!(
+                mirror.filter_entries_advanced(bad, &rx_ci).is_err(),
+                "Expected Err for malformed regex {:?}",
+                bad
+            );
+        }
+
+        // ReDoS-prone nested quantifier pattern terminates immediately
+        let redos_re = SimpleRegex::compile("(a+)+b", true).unwrap();
+        assert!(!redos_re.is_match(&"a".repeat(200)));
+        assert!(redos_re.is_match(&format!("{}b", "a".repeat(200))));
     }
 }

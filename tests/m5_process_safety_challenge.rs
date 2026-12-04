@@ -10,24 +10,99 @@
 //! 7. Multi-threaded concurrency stress on test safety guard and mock PID state.
 //! 8. Architectural alignment and handle pointer width invariants across architectures.
 
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HANDLE;
 
+use oxidestrap::launcher::gpu_driver::set_gpu_driver_test_mode;
 use oxidestrap::launcher::process::{
     acquire_process_test_lock, clean_orphan_roblox_zombies, find_roblox_crash_handler_pids,
     find_roblox_pids, kill_roblox_processes, set_mock_roblox_pids,
     set_test_safety_guard, terminate_process_by_pid, SafeHandle,
 };
 
+static M5_PROC_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 fn spawn_benign_child() -> Child {
     Command::new("powershell")
         .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"])
         .spawn()
         .expect("Failed to spawn benign child process")
+}
+
+struct ProcessGuard {
+    root: PathBuf,
+    prev_vars: Vec<(&'static str, Option<OsString>)>,
+    _env_lock: MutexGuard<'static, ()>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ProcessGuard {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let _lock = acquire_process_test_lock();
+        set_mock_roblox_pids(None);
+        oxidestrap::launcher::process::set_test_safety_guard(true);
+        set_gpu_driver_test_mode(true);
+
+        let _env_lock = M5_PROC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_m5_proc_sb_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let lad = root.join("LocalAppData");
+        let appdata = root.join("AppData");
+        let userprof = root.join("UserProfile");
+        fs::create_dir_all(&lad).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&userprof).unwrap();
+
+        let overrides = [
+            ("LOCALAPPDATA", lad),
+            ("APPDATA", appdata),
+            ("USERPROFILE", userprof),
+        ];
+        let mut prev_vars = Vec::with_capacity(overrides.len());
+        for (k, v) in overrides {
+            prev_vars.push((k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+
+        Self {
+            root,
+            prev_vars,
+            _env_lock,
+            _lock,
+        }
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        for (k, prev) in &self.prev_vars {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+        let _ = fs::remove_dir_all(&self.root);
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(false);
+    }
 }
 
 fn cleanup_child(mut child: Child) {
@@ -37,9 +112,7 @@ fn cleanup_child(mut child: Child) {
 
 #[test]
 fn test_m5_challenge_01_guard_blocks_termination_of_real_pid() {
-    let _lock = acquire_process_test_lock();
-    set_test_safety_guard(true);
-    set_mock_roblox_pids(None);
+    let _pg = ProcessGuard::new();
 
     let host_pid = 16232;
 
@@ -47,15 +120,11 @@ fn test_m5_challenge_01_guard_blocks_termination_of_real_pid() {
     let res = terminate_process_by_pid(host_pid, 0);
     assert!(!res, "terminate_process_by_pid must return false when guard is active and PID is unauthorized");
 
-    // Clean up
-    set_test_safety_guard(false);
-    set_mock_roblox_pids(None);
 }
 
 #[test]
 fn test_m5_challenge_02_mock_simulation_never_calls_win32_terminate_on_real_pid() {
-    let _lock = acquire_process_test_lock();
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
     // Explicitly inject host PID 16232 as a mock PID
     set_mock_roblox_pids(Some(vec![16232, 999123]));
 
@@ -72,15 +141,11 @@ fn test_m5_challenge_02_mock_simulation_never_calls_win32_terminate_on_real_pid(
     // Remaining mock PID is 999123
     assert_eq!(find_roblox_pids(), vec![999123]);
 
-    // Clean up
-    set_test_safety_guard(false);
-    set_mock_roblox_pids(None);
 }
 
 #[test]
 fn test_m5_challenge_03_live_external_child_survives_adversarial_termination() {
-    let _lock = acquire_process_test_lock();
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
     set_mock_roblox_pids(None);
 
     let mut child = spawn_benign_child();
@@ -100,14 +165,11 @@ fn test_m5_challenge_03_live_external_child_survives_adversarial_termination() {
     assert!(child.try_wait().unwrap().is_none(), "Live child must still remain running");
 
     cleanup_child(child);
-    set_test_safety_guard(false);
-    set_mock_roblox_pids(None);
 }
 
 #[test]
 fn test_m5_challenge_04_system_and_boundary_pid_immunity() {
-    let _lock = acquire_process_test_lock();
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Even if maliciously injected into mock list, system PIDs 0 and 4 must return false
     set_mock_roblox_pids(Some(vec![0, 4, 12345]));
@@ -119,15 +181,11 @@ fn test_m5_challenge_04_system_and_boundary_pid_immunity() {
 
     // Boundary PID
     assert!(!terminate_process_by_pid(u32::MAX, 0), "u32::MAX must return false");
-
-    set_test_safety_guard(false);
-    set_mock_roblox_pids(None);
 }
 
 #[test]
 fn test_m5_challenge_05_kill_roblox_processes_isolation() {
-    let _lock = acquire_process_test_lock();
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
     set_mock_roblox_pids(Some(vec![44001, 44002, 44003]));
 
     let killed = kill_roblox_processes();
@@ -136,28 +194,20 @@ fn test_m5_challenge_05_kill_roblox_processes_isolation() {
     // Confirm mock PIDs are drained
     assert!(find_roblox_pids().is_empty());
     assert!(find_roblox_crash_handler_pids().is_empty());
-
-    set_test_safety_guard(false);
-    set_mock_roblox_pids(None);
 }
 
 #[test]
 fn test_m5_challenge_06_clean_orphan_zombies_isolation() {
-    let _lock = acquire_process_test_lock();
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
     set_mock_roblox_pids(Some(vec![33001, 33002]));
 
     // clean_orphan_roblox_zombies runs safely without panicking or affecting OS
     let _ = clean_orphan_roblox_zombies();
-
-    set_test_safety_guard(false);
-    set_mock_roblox_pids(None);
 }
 
 #[test]
 fn test_m5_challenge_07_concurrency_stress_guard_safety() {
-    let _lock = acquire_process_test_lock();
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let stop = Arc::new(AtomicBool::new(false));
     let counter = Arc::new(AtomicUsize::new(0));
@@ -202,9 +252,6 @@ fn test_m5_challenge_07_concurrency_stress_guard_safety() {
     }
 
     assert!(counter.load(Ordering::SeqCst) > 50);
-
-    set_test_safety_guard(false);
-    set_mock_roblox_pids(None);
 }
 
 #[test]

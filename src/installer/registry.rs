@@ -1,13 +1,17 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
+    REG_SZ,
 };
 
 pub struct RegistryManager;
+
+pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const TRAY_STARTUP_VALUE_NAME: &str = "OxideStrapTray";
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -485,6 +489,166 @@ impl RegistryManager {
             Ok(())
         }
     }
+
+    pub fn format_tray_startup_command(exe_path: &Path) -> Result<String, String> {
+        let exe_str = exe_path
+            .to_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Invalid executable path for Windows startup entry".to_string())?;
+        Ok(format!("\"{}\" --tray", exe_str))
+    }
+
+    pub fn set_tray_startup_in_subkey(sub_key: &str, exe_path: &Path) -> Result<(), String> {
+        let cmd = Self::format_tray_startup_command(exe_path)?;
+        let sub_key_w = to_wide_null(sub_key);
+        let val_name_w = to_wide_null(TRAY_STARTUP_VALUE_NAME);
+        let cmd_w = to_wide_null(&cmd);
+
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let mut disposition = 0u32;
+            let mut status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key_w.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_WRITE | KEY_READ,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disposition,
+            );
+            if status != ERROR_SUCCESS {
+                const KEY_SET_VALUE: u32 = 0x0002;
+                status = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    sub_key_w.as_ptr(),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                );
+            }
+            if status != ERROR_SUCCESS {
+                return Err(format!(
+                    "Failed to open HKCU\\{} for Windows startup: Win32 Error {}",
+                    sub_key, status
+                ));
+            }
+            let set_status = RegSetValueExW(
+                hkey,
+                val_name_w.as_ptr(),
+                0,
+                REG_SZ,
+                cmd_w.as_ptr() as *const u8,
+                (cmd_w.len() * 2) as u32,
+            );
+            RegCloseKey(hkey);
+            if set_status != ERROR_SUCCESS {
+                return Err(format!(
+                    "Failed to write startup value HKCU\\{}\\{}: Win32 Error {}",
+                    sub_key, TRAY_STARTUP_VALUE_NAME, set_status
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove_tray_startup_in_subkey(sub_key: &str) -> Result<(), String> {
+        let sub_key_w = to_wide_null(sub_key);
+        let val_name_w = to_wide_null(TRAY_STARTUP_VALUE_NAME);
+        const KEY_SET_VALUE: u32 = 0x0002;
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let open_status = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            );
+            if open_status == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            if open_status != ERROR_SUCCESS {
+                return Err(format!(
+                    "Failed to open HKCU\\{} while removing startup entry: Win32 Error {}",
+                    sub_key, open_status
+                ));
+            }
+            let del_status = RegDeleteValueW(hkey, val_name_w.as_ptr());
+            RegCloseKey(hkey);
+            if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Failed to remove startup value HKCU\\{}\\{}: Win32 Error {}",
+                    sub_key, TRAY_STARTUP_VALUE_NAME, del_status
+                ))
+            }
+        }
+    }
+
+    pub fn query_tray_startup_command_in_subkey(sub_key: &str) -> Option<String> {
+        let sub_key_w = to_wide_null(sub_key);
+        let val_name_w = to_wide_null(TRAY_STARTUP_VALUE_NAME);
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut value_type = 0u32;
+            let mut buffer = [0u16; 1024];
+            let mut buf_size = (buffer.len() * std::mem::size_of::<u16>()) as u32;
+            let status = RegQueryValueExW(
+                hkey,
+                val_name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                buffer.as_mut_ptr() as *mut u8,
+                &mut buf_size,
+            );
+            RegCloseKey(hkey);
+            if status == ERROR_SUCCESS && (value_type == REG_SZ || value_type == REG_EXPAND_SZ) {
+                let u16_len = ((buf_size as usize) / 2).min(buffer.len());
+                let trimmed_len = buffer[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+                let val_str = String::from_utf16_lossy(&buffer[..trimmed_len]);
+                let trimmed = val_str.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_tray_startup_enabled_in_subkey(sub_key: &str) -> bool {
+        Self::query_tray_startup_command_in_subkey(sub_key)
+            .map_or(false, |cmd| contains_ignore_ascii_case(&cmd, "--tray"))
+    }
+
+    pub fn is_tray_startup_enabled() -> bool {
+        Self::is_tray_startup_enabled_in_subkey(WINDOWS_RUN_SUBKEY)
+    }
+
+    pub fn set_tray_startup_enabled(enabled: bool, exe_path: &Path) -> Result<(), String> {
+        if enabled {
+            Self::set_tray_startup_in_subkey(WINDOWS_RUN_SUBKEY, exe_path)
+        } else {
+            Self::remove_tray_startup_in_subkey(WINDOWS_RUN_SUBKEY)
+        }
+    }
+
+    pub fn remove_tray_startup() -> Result<(), String> {
+        Self::remove_tray_startup_in_subkey(WINDOWS_RUN_SUBKEY)
+    }
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
@@ -502,10 +666,76 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static REG_TEST_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TestSubkeyGuard {
+        subkey: String,
+    }
+
+    impl TestSubkeyGuard {
+        fn new(tag: &str) -> Self {
+            let seq = REG_TEST_SEQ.fetch_add(1, Ordering::SeqCst);
+            Self {
+                subkey: format!(
+                    r"Software\OxideStrapTest\{}_{}_{}",
+                    tag,
+                    std::process::id(),
+                    seq
+                ),
+            }
+        }
+    }
+
+    impl Drop for TestSubkeyGuard {
+        fn drop(&mut self) {
+            let _ = RegistryManager::remove_tray_startup_in_subkey(&self.subkey);
+            unsafe {
+                let sub_w = to_wide_null(&self.subkey);
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, sub_w.as_ptr());
+                let parent_w = to_wide_null(r"Software\OxideStrapTest");
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, parent_w.as_ptr());
+            }
+        }
+    }
 
     #[test]
     fn test_is_registered_does_not_panic() {
         let path = Path::new(r"C:\NonExistent\OxideStrap.exe");
         assert!(!RegistryManager::is_registered(path));
+    }
+
+    #[test]
+    fn test_tray_startup_registry_isolated_subkey_roundtrip() {
+        let guard = TestSubkeyGuard::new("RunUnit");
+        let exe = Path::new(r"C:\Program Files\OxideStrap\OxideStrap.exe");
+        assert_eq!(
+            RegistryManager::format_tray_startup_command(exe).unwrap(),
+            r#""C:\Program Files\OxideStrap\OxideStrap.exe" --tray"#
+        );
+
+        assert!(!RegistryManager::is_tray_startup_enabled_in_subkey(&guard.subkey));
+        assert_eq!(
+            RegistryManager::query_tray_startup_command_in_subkey(&guard.subkey),
+            None
+        );
+
+        RegistryManager::set_tray_startup_in_subkey(&guard.subkey, exe).unwrap();
+        assert!(RegistryManager::is_tray_startup_enabled_in_subkey(&guard.subkey));
+        assert_eq!(
+            RegistryManager::query_tray_startup_command_in_subkey(&guard.subkey).as_deref(),
+            Some(r#""C:\Program Files\OxideStrap\OxideStrap.exe" --tray"#)
+        );
+
+        RegistryManager::remove_tray_startup_in_subkey(&guard.subkey).unwrap();
+        assert!(!RegistryManager::is_tray_startup_enabled_in_subkey(&guard.subkey));
+        assert_eq!(
+            RegistryManager::query_tray_startup_command_in_subkey(&guard.subkey),
+            None
+        );
+
+        // Idempotent when already removed (ERROR_FILE_NOT_FOUND)
+        RegistryManager::remove_tray_startup_in_subkey(&guard.subkey).unwrap();
     }
 }

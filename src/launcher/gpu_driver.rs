@@ -892,6 +892,7 @@ mod tests {
 
     #[test]
     fn test_isolated_mock_sync_never_touches_host() {
+        let _proc = crate::launcher::process::ProcessTestGuard::acquire();
         set_gpu_driver_test_mode(true);
         let rep_uncapped = sync_gpu_presentation_with_hz(9999, 180);
         assert!(rep_uncapped.isolated_mock);

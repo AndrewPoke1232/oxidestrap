@@ -315,6 +315,37 @@ impl StyleManager {
         });
     }
 
+    pub fn apply_ui_scale_and_density(
+        ctx: &egui::Context,
+        ui_scale: f32,
+        compact_density: bool,
+    ) {
+        let scale = crate::config::sanitize_ui_scale(ui_scale);
+        ctx.set_zoom_factor(scale);
+        ctx.style_mut(|style| {
+            let base = egui::style::Spacing::default();
+            if compact_density {
+                let mut compact = base.clone();
+                compact.item_spacing = egui::vec2(
+                    (base.item_spacing.x * 0.70).clamp(4.0, base.item_spacing.x),
+                    (base.item_spacing.y * 0.50)
+                        .max(1.0)
+                        .min((base.item_spacing.y - 0.5).max(1.0)),
+                );
+                compact.button_padding = egui::vec2(
+                    (base.button_padding.x * 0.75).max(2.5),
+                    (base.button_padding.y * 0.50).max(0.5),
+                );
+                compact.window_margin = egui::Margin::same(4.0);
+                compact.indent = (base.indent * 0.80).max(12.0);
+                style.spacing = compact;
+            } else {
+                style.spacing = base;
+            }
+            style.interaction.selectable_labels = false;
+        });
+    }
+
     pub fn title_font(size: f32) -> FontId {
         FontId::new(size, FontFamily::Name("TitleFont".into()))
     }
@@ -412,6 +443,41 @@ mod tests {
             assert_eq!(ctx.style().visuals.selection.bg_fill, p.selection_fill);
             assert_eq!(ctx.style().visuals.hyperlink_color, p.accent_primary);
         }
+    }
+
+    #[test]
+    fn test_apply_ui_scale_and_density_preserves_visuals_and_avoids_compounding() {
+        let ctx = egui::Context::default();
+        StyleManager::apply_theme_variant(&ctx, crate::config::UiTheme::JapaneseSakura);
+        let expected_panel_fill = ctx.style().visuals.panel_fill;
+
+        StyleManager::apply_ui_scale_and_density(&ctx, 1.0, false);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let normal_spacing = ctx.style().spacing.clone();
+        assert!((ctx.zoom_factor() - 1.0).abs() < 1e-5);
+        assert!(!ctx.style().interaction.selectable_labels);
+
+        StyleManager::apply_ui_scale_and_density(&ctx, 1.25, true);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let compact_1 = ctx.style().spacing.clone();
+        assert!((ctx.zoom_factor() - 1.25).abs() < 1e-5);
+        assert!(compact_1.item_spacing.y < normal_spacing.item_spacing.y);
+        assert!(compact_1.button_padding.y <= normal_spacing.button_padding.y);
+        assert_eq!(ctx.style().visuals.panel_fill, expected_panel_fill);
+        assert!(!ctx.style().interaction.selectable_labels);
+
+        // Toggling normal -> compact again must yield identical spacing without compounding
+        StyleManager::apply_ui_scale_and_density(&ctx, 0.90, false);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        assert!((ctx.zoom_factor() - 0.90).abs() < 1e-5);
+        assert_eq!(ctx.style().spacing.item_spacing, normal_spacing.item_spacing);
+
+        StyleManager::apply_ui_scale_and_density(&ctx, 1.15, true);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let compact_2 = ctx.style().spacing.clone();
+        assert!((ctx.zoom_factor() - 1.15).abs() < 1e-5);
+        assert_eq!(compact_2.item_spacing, compact_1.item_spacing);
+        assert_eq!(compact_2.button_padding, compact_1.button_padding);
     }
 }
 

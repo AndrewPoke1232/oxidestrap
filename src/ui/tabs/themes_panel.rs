@@ -2,8 +2,9 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 
-use crate::config::UiTheme;
+use crate::config::{StartupTab, UiTheme, UI_SCALE_PRESETS};
 use crate::ui::app::MainWindow;
+use crate::ui::style::StyleManager;
 use crate::ui::themes::{paint_theme_backdrop, BackdropMode, ThemePalette};
 
 fn paint_swatch_dots(ui: &mut egui::Ui, swatches: [Color32; 4], dot_r: f32) {
@@ -354,6 +355,89 @@ impl MainWindow {
 
         ui.add_space(10.0);
 
+        // --- Window Layout, UI Scale & Startup Ergonomics ---
+        ui.group(|ui| {
+            ui.label(
+                egui::RichText::new("Window Layout, UI Scale & Startup")
+                    .strong()
+                    .size(13.0)
+                    .color(palette.title_color),
+            );
+            ui.add_space(4.0);
+
+            let mut scale_or_density_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("UI Scale:");
+                for &preset in &UI_SCALE_PRESETS {
+                    let pct_label = format!("{}%", (preset * 100.0).round() as u32);
+                    let selected = (self.config.ui_scale - preset).abs() < 0.01;
+                    if ui.selectable_label(selected, pct_label).clicked() && !selected {
+                        self.config.ui_scale = preset;
+                        scale_or_density_changed = true;
+                    }
+                }
+                ui.separator();
+                if ui
+                    .checkbox(
+                        &mut self.config.compact_density,
+                        "Compact Density Mode (Tighter Padding & Spacing)",
+                    )
+                    .on_hover_text("Reduces panel padding and vertical spacing to fit more controls on screen")
+                    .changed()
+                {
+                    scale_or_density_changed = true;
+                }
+            });
+
+            if scale_or_density_changed {
+                StyleManager::apply_ui_scale_and_density(
+                    ui.ctx(),
+                    self.config.ui_scale,
+                    self.config.compact_density,
+                );
+                self.active_ui_scale = crate::config::sanitize_ui_scale(self.config.ui_scale);
+                self.active_compact_density = self.config.compact_density;
+                if self.config.autosave_enabled {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+                ui.ctx().request_repaint();
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Startup Tab:");
+                let prev_tab = self.config.startup_tab;
+                egui::ComboBox::from_id_salt("startup_tab_combo")
+                    .selected_text(self.config.startup_tab.label())
+                    .show_ui(ui, |ui| {
+                        for &opt in &StartupTab::ALL {
+                            ui.selectable_value(&mut self.config.startup_tab, opt, opt.label());
+                        }
+                    });
+                if self.config.startup_tab != prev_tab && self.config.autosave_enabled {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+
+                ui.separator();
+                if ui
+                    .button("Reset Window Position & Size")
+                    .on_hover_text("Clears saved window coordinates and dimensions so next launch re-centers at 780x580")
+                    .clicked()
+                {
+                    self.reset_saved_window_geometry(ui.ctx());
+                    self.status_msg = Some((
+                        "Cleared saved window position & size (next launch defaults to centered 780x580).".to_string(),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
         // --- 10 Aesthetic Themes 2-Column Visual Gallery ---
         let mut clicked_theme: Option<UiTheme> = None;
         let gap = 10.0_f32;
@@ -400,12 +484,47 @@ mod tests {
     use crate::ui::overlay_hud::{render_banner_to_rgba_image_themed, EguiSoftwareRenderer};
     use crate::ui::style::StyleManager;
 
+    struct ThemesTestSandbox {
+        _proc: crate::launcher::process::ProcessTestGuard,
+        root: std::path::PathBuf,
+    }
+
+    impl ThemesTestSandbox {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let _proc = crate::launcher::process::ProcessTestGuard::acquire_with_safety_guard();
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let root = std::env::temp_dir().join(format!(
+                "oxidestrap_themes_test_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            crate::config::Paths::set_test_oxidestrap_dir(Some(root.clone()));
+            crate::config::Paths::set_test_roblox_versions_dir(Some(root.join("Versions")));
+            crate::config::Paths::set_test_roblox_studio_dir(Some(root.join("Studio")));
+            Self { _proc, root }
+        }
+    }
+
+    impl Drop for ThemesTestSandbox {
+        fn drop(&mut self) {
+            crate::config::Paths::set_test_roblox_studio_dir(None);
+            crate::config::Paths::set_test_roblox_versions_dir(None);
+            crate::config::Paths::set_test_oxidestrap_dir(None);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     fn render_main_window_bgra_and_png(
         theme: UiTheme,
         tab: ActiveTab,
         width: usize,
         height: usize,
     ) -> (Vec<u8>, image::RgbaImage) {
+        let _sb = ThemesTestSandbox::new("render");
         let ctx = egui::Context::default();
         StyleManager::setup_fonts(&ctx);
         StyleManager::apply_theme_variant(&ctx, theme);
@@ -519,6 +638,53 @@ mod tests {
                 true,
             );
             let _ = hud_img.save(dir.join("preview_aurora_hud_v2.png"));
+        }
+    }
+
+    #[test]
+    fn test_ui_scale_presets_and_compact_density_render_without_corner_clipping() {
+        let _sb = ThemesTestSandbox::new("ui_scale");
+        for &scale in &UI_SCALE_PRESETS {
+            for compact in [false, true] {
+                let ctx = egui::Context::default();
+                StyleManager::setup_fonts(&ctx);
+                StyleManager::apply_theme_variant(&ctx, UiTheme::OxideMidnight);
+
+                let mut win = MainWindow::new();
+                win.config.ui_scale = scale;
+                win.config.compact_density = compact;
+                win.current_tab = ActiveTab::Themes;
+
+                let width = 780usize;
+                let height = 580usize;
+                let mut soft = EguiSoftwareRenderer::new();
+                let mut bgra = Vec::with_capacity(width * height * 4);
+
+                for _pass in 0..2 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(width as f32, height as f32),
+                        )),
+                        time: Some(0.5),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(raw, |ctx| {
+                        win.update_ui(ctx);
+                    });
+                    soft.render_output_to_bgra(&ctx, out, width, height, &mut bgra);
+                }
+
+                assert!((ctx.zoom_factor() - scale).abs() < 1e-4);
+                for &(x, y) in &[(0usize, 0usize), (779, 0), (0, 579), (779, 579)] {
+                    let alpha = bgra[(y * width + x) * 4 + 3];
+                    assert_eq!(
+                        alpha, 0,
+                        "Scale {} compact={} leaked alpha={} at corner ({}, {})",
+                        scale, compact, alpha, x, y
+                    );
+                }
+            }
         }
     }
 }

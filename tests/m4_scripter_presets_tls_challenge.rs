@@ -296,22 +296,88 @@ fn test_challenge_studio_launch_argument_formatting_matrix() {
 
 #[test]
 fn test_challenge_studio_launch_engine_missing_studio_graceful_error() {
-    let fake_config = AppConfig::default();
-    // In test environment, if Studio is not installed in standard registry/paths, launch_studio must return Err (not panic)
-    let result = FastLaunchEngine::launch_studio(None, &fake_config);
-    // Either it launched if Studio is installed or returned a descriptive Err
-    match result {
-        Ok(launch_res) => {
-            assert!(launch_res.success);
-        }
-        Err(e) => {
-            assert!(!e.is_empty(), "Error message must be non-empty");
-            assert!(
-                e.contains("Roblox Studio") || e.contains("not found"),
-                "Error message should mention Studio or not found: {}", e
-            );
+    use oxidestrap::launcher::process::{
+        acquire_process_test_lock, set_mock_roblox_pids, set_test_safety_guard,
+    };
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct StudioMissingSandbox {
+        _proc_lock: std::sync::MutexGuard<'static, ()>,
+        _env_lock: std::sync::MutexGuard<'static, ()>,
+        saved_env: Vec<(&'static str, Option<String>)>,
+        root: PathBuf,
+        harness_sandbox: PathBuf,
+    }
+    impl StudioMissingSandbox {
+        fn new() -> Self {
+            let proc_lock = acquire_process_test_lock();
+            let env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            set_mock_roblox_pids(None);
+            set_test_safety_guard(true);
+            let root = std::env::temp_dir().join(format!(
+                "oxidestrap_m4_missing_studio_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let harness_sandbox = std::env::temp_dir()
+                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&harness_sandbox);
+            fs::create_dir_all(&harness_sandbox).unwrap();
+
+            let keys = [
+                "LOCALAPPDATA",
+                "APPDATA",
+                "USERPROFILE",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "OXIDESTRAP_TEST_NO_HOST_STUDIO",
+            ];
+            let saved_env = keys
+                .iter()
+                .map(|&k| (k, std::env::var(k).ok()))
+                .collect();
+            for k in &keys[..5] {
+                std::env::set_var(k, &root);
+            }
+            std::env::set_var("OXIDESTRAP_TEST_NO_HOST_STUDIO", "1");
+            Self {
+                _proc_lock: proc_lock,
+                _env_lock: env_lock,
+                saved_env,
+                root,
+                harness_sandbox,
+            }
         }
     }
+    impl Drop for StudioMissingSandbox {
+        fn drop(&mut self) {
+            set_mock_roblox_pids(None);
+            set_test_safety_guard(false);
+            for (k, prev) in &self.saved_env {
+                if let Some(v) = prev {
+                    std::env::set_var(k, v);
+                } else {
+                    std::env::remove_var(k);
+                }
+            }
+            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.harness_sandbox);
+        }
+    }
+
+    let _sb = StudioMissingSandbox::new();
+    let fake_config = AppConfig::default();
+    let err = match FastLaunchEngine::launch_studio(None, &fake_config) {
+        Ok(_) => panic!("Missing Studio in isolated sandbox must return Err"),
+        Err(e) => e,
+    };
+    assert!(!err.is_empty(), "Error message must be non-empty");
+    assert!(
+        err.contains("Roblox Studio") || err.contains("not found"),
+        "Error message should mention Studio or not found: {}",
+        err
+    );
 }
 
 // ============================================================================

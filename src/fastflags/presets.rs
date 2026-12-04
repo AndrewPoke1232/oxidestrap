@@ -69,6 +69,41 @@ pub const ENGINEERING_PRESETS: &[EngineeringPreset] = &[
     },
 ];
 
+/// Case-insensitive multi-term search matcher across arbitrary text fields.
+/// Returns `true` when `query` is empty or every whitespace-separated term
+/// appears in at least one field.
+pub fn matches_search_terms(query: &str, fields: &[&str]) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lowered_fields: Vec<String> = fields.iter().map(|f| f.to_ascii_lowercase()).collect();
+    trimmed
+        .split_whitespace()
+        .all(|term| {
+            let t = term.to_ascii_lowercase();
+            lowered_fields.iter().any(|f| f.contains(&t))
+        })
+}
+
+/// Returns `true` if `preset` matches the search query across its id, name,
+/// category, description, or any underlying FastFlag key.
+pub fn preset_matches_query(preset: &EngineeringPreset, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut fields: Vec<&str> = Vec::with_capacity(4 + preset.flags.len());
+    fields.push(preset.id);
+    fields.push(preset.name);
+    fields.push(preset.category);
+    fields.push(preset.description);
+    for (flag_key, _) in preset.flags {
+        fields.push(flag_key);
+    }
+    matches_search_terms(trimmed, &fields)
+}
+
 /// Returns preset definition by identifier
 pub fn get_preset(id: &str) -> Option<&'static EngineeringPreset> {
     ENGINEERING_PRESETS.iter().find(|p| p.id.eq_ignore_ascii_case(id))
@@ -230,5 +265,23 @@ mod tests {
         assert!(!is_preset_active_in_map(&map, PRESET_WIREFRAME));
         assert!(is_preset_active_in_map(&map, PRESET_MESH_LOD));
         assert!(is_preset_active_in_map(&map, PRESET_GRAY_SKYBOX));
+    }
+
+    #[test]
+    fn test_engineering_preset_search_matching() {
+        let wireframe = get_preset(PRESET_WIREFRAME).unwrap();
+        assert!(preset_matches_query(wireframe, ""));
+        assert!(preset_matches_query(wireframe, "wireframe"));
+        assert!(preset_matches_query(wireframe, "Graphics"));
+        assert!(preset_matches_query(wireframe, "FFlagDebugRenderingSetWireframe"));
+        assert!(preset_matches_query(wireframe, "rasterizer topology"));
+        assert!(!preset_matches_query(wireframe, "zzzz_nonexistent"));
+
+        let matching_1338: Vec<_> = ENGINEERING_PRESETS
+            .iter()
+            .filter(|p| preset_matches_query(p, "1338"))
+            .collect();
+        assert_eq!(matching_1338.len(), 1);
+        assert_eq!(matching_1338[0].id, PRESET_MICROPROFILER);
     }
 }

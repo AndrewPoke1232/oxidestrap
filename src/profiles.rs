@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::config::{
-    atomic_write_file, AppConfig, FontTheme, LightingTech, MsaaLevel, NetworkPredictionMode,
-    Paths, PhysicsSendRate, RenderingApi, SoundTheme, TextureQuality, UNLIMITED_FPS,
+    atomic_write_file, AppConfig, AppState, AutoProfileRestoreState, ConfigFileLock, FontTheme,
+    LightingTech, MsaaLevel, NetworkPredictionMode, Paths, PhysicsSendRate, RenderingApi,
+    SoundTheme, TextureQuality, UNLIMITED_FPS,
 };
 
 /// Built-in 1-click profile presets that adjust quality, FPS, and power posture cleanly.
@@ -199,6 +200,7 @@ impl ProfileManager {
         let path = dir.join(format!("{}.json", sanitized));
         let mut loaded = Self::import_config_from_path(&path, current)?;
         loaded.active_profile_name = Some(sanitized);
+        loaded.place_profile_rules = current.place_profile_rules.clone();
         Ok(loaded)
     }
 
@@ -243,7 +245,344 @@ impl ProfileManager {
         if imported.pinned_player_version.is_none() {
             imported.pinned_player_version = current.pinned_player_version.clone();
         }
+        if imported.place_profile_rules.is_empty() && !current.place_profile_rules.is_empty() {
+            imported.place_profile_rules = current.place_profile_rules.clone();
+        }
         Ok(imported)
+    }
+
+    fn parse_place_id_token(token: &str) -> Option<u64> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return trimmed.parse::<u64>().ok().filter(|&id| id > 0);
+        }
+        if let Some(idx) = trimmed.to_ascii_lowercase().find("/games/") {
+            let rest = &trimmed[idx + "/games/".len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u64>() {
+                if id > 0 {
+                    return Some(id);
+                }
+            }
+        }
+        crate::launcher::protocol::LaunchParams::extract_place_id(trimmed)
+    }
+
+    #[allow(dead_code)]
+    pub fn bind_place_profile(
+        config: &mut AppConfig,
+        place_id: u64,
+        profile_name: &str,
+    ) -> Result<String, String> {
+        Self::bind_place_profile_in(&Paths::profiles_dir(), config, place_id, profile_name)
+    }
+
+    #[allow(dead_code)]
+    pub fn bind_place_profile_in(
+        profiles_dir: &Path,
+        config: &mut AppConfig,
+        place_id: u64,
+        profile_name: &str,
+    ) -> Result<String, String> {
+        if place_id == 0 {
+            return Err("Place ID must be a positive number.".to_string());
+        }
+        let sanitized = Self::sanitize_profile_name(profile_name)
+            .ok_or_else(|| "Select a valid saved profile first.".to_string())?;
+        let existing = Self::list_profiles_in(profiles_dir);
+        let canonical = existing
+            .into_iter()
+            .find(|p| p.eq_ignore_ascii_case(&sanitized))
+            .ok_or_else(|| format!("Saved profile '{}' does not exist.", sanitized))?;
+        config.place_profile_rules.insert(place_id, canonical.clone());
+        Ok(canonical)
+    }
+
+    pub fn bind_place_profiles_batch(
+        config: &mut AppConfig,
+        raw_input: &str,
+        profile_name: &str,
+    ) -> Result<Vec<u64>, String> {
+        Self::bind_place_profiles_batch_in(&Paths::profiles_dir(), config, raw_input, profile_name)
+    }
+
+    pub fn bind_place_profiles_batch_in(
+        profiles_dir: &Path,
+        config: &mut AppConfig,
+        raw_input: &str,
+        profile_name: &str,
+    ) -> Result<Vec<u64>, String> {
+        let sanitized = Self::sanitize_profile_name(profile_name)
+            .ok_or_else(|| "Select a valid saved profile first.".to_string())?;
+        let existing = Self::list_profiles_in(profiles_dir);
+        let canonical = existing
+            .into_iter()
+            .find(|p| p.eq_ignore_ascii_case(&sanitized))
+            .ok_or_else(|| format!("Saved profile '{}' does not exist.", sanitized))?;
+
+        let tokens: Vec<&str> = raw_input
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Err("Enter one or more numeric Place IDs or roblox.com/games/... URLs.".to_string());
+        }
+
+        let mut parsed_ids = Vec::new();
+        for tok in tokens {
+            let pid = Self::parse_place_id_token(tok).ok_or_else(|| {
+                format!(
+                    "Invalid Place ID '{}'. Use positive numbers (e.g. 286090429) or roblox.com/games/... URLs.",
+                    tok
+                )
+            })?;
+            if !parsed_ids.contains(&pid) {
+                parsed_ids.push(pid);
+            }
+        }
+
+        for &pid in &parsed_ids {
+            config.place_profile_rules.insert(pid, canonical.clone());
+        }
+        Ok(parsed_ids)
+    }
+
+    pub fn unbind_place_profile(config: &mut AppConfig, place_id: u64) -> bool {
+        config.place_profile_rules.remove(&place_id).is_some()
+    }
+
+    pub fn prune_rules_for_deleted_profile(config: &mut AppConfig, profile_name: &str) -> usize {
+        let target = Self::sanitize_profile_name(profile_name)
+            .unwrap_or_else(|| profile_name.trim().to_string());
+        if target.is_empty() {
+            return 0;
+        }
+        let before = config.place_profile_rules.len();
+        config
+            .place_profile_rules
+            .retain(|_, v| !v.eq_ignore_ascii_case(&target));
+        before.saturating_sub(config.place_profile_rules.len())
+    }
+
+    pub fn resolve_place_profile(
+        config: &AppConfig,
+        place_id: Option<u64>,
+        is_studio: bool,
+        safe_mode: bool,
+    ) -> Option<String> {
+        if is_studio || safe_mode {
+            return None;
+        }
+        place_id.and_then(|pid| config.place_profile_rules.get(&pid).cloned())
+    }
+
+    fn is_pid_alive_for_auto_profile(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if crate::launcher::process::is_test_safety_guard_active() {
+            return crate::launcher::process::find_roblox_pids().contains(&pid);
+        }
+        crate::rpc::discord::DiscordRpc::is_process_running(pid)
+    }
+
+    fn is_launcher_pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        crate::rpc::discord::DiscordRpc::is_process_running(pid)
+    }
+
+    /// Restores the saved default configuration if an auto-profile restore snapshot exists
+    /// and all tracked Roblox Player PIDs and pending launcher PIDs have exited.
+    pub fn reconcile_auto_profile_restore_if_idle() -> bool {
+        let restored_cfg: Option<AppConfig> = {
+            let _lock = ConfigFileLock::acquire();
+            let mut state = AppState::load_raw();
+            let Some(mut restore) = state.auto_profile_restore.take() else {
+                return false;
+            };
+            restore
+                .active_pids
+                .retain(|&pid| Self::is_pid_alive_for_auto_profile(pid));
+            restore
+                .pending_launcher_pids
+                .retain(|&pid| Self::is_launcher_pid_alive(pid));
+            if restore.active_pids.is_empty() && restore.pending_launcher_pids.is_empty() {
+                let disk_cfg = AppConfig::load_unlocked();
+                let mut restored = restore.original_config;
+                restored.place_profile_rules = disk_cfg.place_profile_rules;
+                let _ = restored.save_unlocked();
+                let _ = state.save();
+                Some(restored)
+            } else {
+                state.auto_profile_restore = Some(restore);
+                let _ = state.save();
+                None
+            }
+        };
+
+        if let Some(restored) = restored_cfg {
+            // Drop ConfigFileLock before invoking FastFlagManager (sync_managed_custom_flag_keys
+            // acquires the non-reentrant INTRA_CONFIG_LOCK).
+            crate::fastflags::manager::FastFlagManager::apply_profile_to_installed_player(
+                &restored,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Resolves and applies any `PlaceId` Auto-Profile rule for an upcoming Roblox Player launch.
+    /// Returns `true` if a bound profile was applied and snapshotted in `AppState::auto_profile_restore`.
+    pub fn apply_place_profile_for_launch(
+        config: &mut AppConfig,
+        place_id: Option<u64>,
+        is_studio: bool,
+        safe_mode: bool,
+    ) -> bool {
+        if is_studio || safe_mode {
+            return false;
+        }
+        let _lock = ConfigFileLock::acquire();
+        let mut state = AppState::load_raw();
+
+        if let Some(mut restore) = state.auto_profile_restore.take() {
+            restore
+                .active_pids
+                .retain(|&pid| Self::is_pid_alive_for_auto_profile(pid));
+            restore
+                .pending_launcher_pids
+                .retain(|&pid| Self::is_launcher_pid_alive(pid));
+            if restore.active_pids.is_empty() && restore.pending_launcher_pids.is_empty() {
+                let mut restored = restore.original_config;
+                restored.place_profile_rules = config.place_profile_rules.clone();
+                *config = restored;
+                let _ = config.save_unlocked();
+                let _ = state.save();
+            } else {
+                state.auto_profile_restore = Some(restore);
+            }
+        }
+
+        if let Some(profile_name) = Self::resolve_place_profile(config, place_id, is_studio, safe_mode) {
+            let true_default = state
+                .auto_profile_restore
+                .as_ref()
+                .map(|r| r.original_config.clone())
+                .unwrap_or_else(|| config.clone());
+            match Self::load_profile(&profile_name, &true_default) {
+                Ok(mut bound_cfg) => {
+                    bound_cfg.place_profile_rules = true_default.place_profile_rules.clone();
+                    let active_pids = state
+                        .auto_profile_restore
+                        .as_ref()
+                        .map(|r| r.active_pids.clone())
+                        .unwrap_or_default();
+                    let mut pending_launcher_pids = state
+                        .auto_profile_restore
+                        .as_ref()
+                        .map(|r| r.pending_launcher_pids.clone())
+                        .unwrap_or_default();
+                    let launcher_pid = std::process::id();
+                    if !pending_launcher_pids.contains(&launcher_pid) {
+                        pending_launcher_pids.push(launcher_pid);
+                    }
+                    state.auto_profile_restore = Some(AutoProfileRestoreState {
+                        original_config: true_default,
+                        active_pids,
+                        pending_launcher_pids,
+                        last_applied_profile: Some(profile_name),
+                    });
+                    let _ = state.save();
+                    let _ = bound_cfg.save_unlocked();
+                    *config = bound_cfg;
+                    return true;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[OxideStrap] Auto-profile '{}' could not be loaded ({}); continuing with default config.",
+                        profile_name, e
+                    );
+                    if let Some(ref restore) = state.auto_profile_restore {
+                        let mut fallback = restore.original_config.clone();
+                        fallback.place_profile_rules = config.place_profile_rules.clone();
+                        *config = fallback;
+                    }
+                    return false;
+                }
+            }
+        } else if let Some(ref restore) = state.auto_profile_restore {
+            let mut unbound_cfg = restore.original_config.clone();
+            unbound_cfg.place_profile_rules = config.place_profile_rules.clone();
+            *config = unbound_cfg;
+        }
+        false
+    }
+
+    pub fn register_auto_profile_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        let _lock = ConfigFileLock::acquire();
+        let mut state = AppState::load_raw();
+        if let Some(ref mut restore) = state.auto_profile_restore {
+            let launcher_pid = std::process::id();
+            restore.pending_launcher_pids.retain(|&p| p != launcher_pid);
+            if !restore.active_pids.contains(&pid) {
+                restore.active_pids.push(pid);
+            }
+            let _ = state.save();
+        }
+    }
+
+    pub fn transfer_auto_profile_pid(old_pid: u32, new_pid: u32) {
+        if new_pid == 0 {
+            return;
+        }
+        let _lock = ConfigFileLock::acquire();
+        let mut state = AppState::load_raw();
+        if let Some(ref mut restore) = state.auto_profile_restore {
+            restore.active_pids.retain(|&p| p != old_pid);
+            if !restore.active_pids.contains(&new_pid) {
+                restore.active_pids.push(new_pid);
+            }
+            let _ = state.save();
+        }
+    }
+
+    pub fn release_auto_profile_pid(exited_pid: Option<u32>) -> Option<AppConfig> {
+        let _lock = ConfigFileLock::acquire();
+        let mut state = AppState::load_raw();
+        let mut restore = state.auto_profile_restore.take()?;
+        if let Some(pid) = exited_pid {
+            restore.active_pids.retain(|&p| p != pid);
+        } else {
+            let launcher_pid = std::process::id();
+            restore.pending_launcher_pids.retain(|&p| p != launcher_pid);
+        }
+        restore
+            .active_pids
+            .retain(|&p| Self::is_pid_alive_for_auto_profile(p));
+        restore
+            .pending_launcher_pids
+            .retain(|&p| Self::is_launcher_pid_alive(p));
+        if restore.active_pids.is_empty() && restore.pending_launcher_pids.is_empty() {
+            let disk_cfg = AppConfig::load_unlocked();
+            let mut restored = restore.original_config;
+            restored.place_profile_rules = disk_cfg.place_profile_rules;
+            let _ = restored.save_unlocked();
+            let _ = state.save();
+            Some(restored)
+        } else {
+            state.auto_profile_restore = Some(restore);
+            let _ = state.save();
+            None
+        }
     }
 
     /// Detects an existing Bloxstrap installation in `%LocalAppData%\Bloxstrap`.
@@ -599,5 +938,282 @@ mod tests {
             .exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_place_profile_rules_bind_batch_preserve_and_prune() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_place_rules_unit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let profiles_dir = temp_dir.join("profiles");
+        fs::create_dir_all(&profiles_dir).unwrap();
+
+        // Backward-compat: legacy JSON without place_profile_rules or auto_pin_on_update
+        let legacy: AppConfig = serde_json::from_str(r#"{"target_fps": 144}"#).unwrap();
+        assert!(legacy.place_profile_rules.is_empty());
+        assert!(legacy.auto_pin_on_update);
+
+        let mut pvp = AppConfig::default();
+        BuiltInPreset::CompetitiveFps.apply_to_config(&mut pvp);
+        ProfileManager::save_profile_in(&profiles_dir, "PvP", &pvp).unwrap();
+
+        let mut cfg = AppConfig::default();
+        assert!(ProfileManager::bind_place_profile_in(&profiles_dir, &mut cfg, 0, "PvP").is_err());
+        assert!(ProfileManager::bind_place_profile_in(&profiles_dir, &mut cfg, 1818, "Missing").is_err());
+        assert_eq!(
+            ProfileManager::bind_place_profile_in(&profiles_dir, &mut cfg, 1818, "pvp").unwrap(),
+            "PvP"
+        );
+
+        let batch = ProfileManager::bind_place_profiles_batch_in(
+            &profiles_dir,
+            &mut cfg,
+            "286090429, https://www.roblox.com/games/10449761463/TSB",
+            "PvP",
+        )
+        .unwrap();
+        assert_eq!(batch, vec![286090429, 10449761463]);
+        assert!(ProfileManager::bind_place_profiles_batch_in(
+            &profiles_dir,
+            &mut cfg,
+            "286090429, not_valid",
+            "PvP",
+        )
+        .is_err());
+
+        assert_eq!(
+            ProfileManager::resolve_place_profile(&cfg, Some(10449761463), false, false).as_deref(),
+            Some("PvP")
+        );
+        assert_eq!(
+            ProfileManager::resolve_place_profile(&cfg, Some(10449761463), true, false),
+            None
+        );
+        assert_eq!(
+            ProfileManager::resolve_place_profile(&cfg, Some(10449761463), false, true),
+            None
+        );
+
+        // load_profile_from must preserve place_profile_rules
+        let loaded = ProfileManager::load_profile_from(&profiles_dir, "PvP", &cfg).unwrap();
+        assert_eq!(loaded.place_profile_rules.len(), 3);
+
+        // Unbind and prune
+        assert!(ProfileManager::unbind_place_profile(&mut cfg, 1818));
+        assert!(!ProfileManager::unbind_place_profile(&mut cfg, 1818));
+        let pruned = ProfileManager::prune_rules_for_deleted_profile(&mut cfg, "PvP");
+        assert_eq!(pruned, 2);
+        assert!(cfg.place_profile_rules.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_auto_profile_apply_multi_instance_and_crash_recovery() {
+        let _proc_lock = crate::launcher::process::acquire_process_test_lock();
+        struct Guard {
+            dir: PathBuf,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::launcher::process::set_mock_roblox_pids(None);
+                crate::launcher::process::set_test_safety_guard(false);
+                Paths::set_test_roblox_versions_dir(None);
+                Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_auto_profile_lifecycle_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let _g = Guard {
+            dir: temp_dir.clone(),
+        };
+
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        Paths::set_test_roblox_versions_dir(Some(temp_dir.join("_test_roblox").join("Versions")));
+        crate::launcher::process::set_test_safety_guard(true);
+        crate::launcher::process::set_mock_roblox_pids(Some(Vec::new()));
+
+        let mut pvp = AppConfig::default();
+        pvp.target_fps = UNLIMITED_FPS;
+        pvp.lighting_technology = LightingTech::Voxel;
+        ProfileManager::save_profile("PvP", &pvp).unwrap();
+
+        let mut max_gfx = AppConfig::default();
+        max_gfx.target_fps = 144;
+        max_gfx.lighting_technology = LightingTech::FutureIsBright;
+        ProfileManager::save_profile("MaxGfx", &max_gfx).unwrap();
+
+        let mut default_cfg = AppConfig::default();
+        default_cfg.target_fps = 240;
+        default_cfg.place_profile_rules.insert(1818, "PvP".to_string());
+        default_cfg.place_profile_rules.insert(2020, "MaxGfx".to_string());
+        default_cfg.save().unwrap();
+
+        // Instance 1 launches Place 1818 -> PvP applied, original (240 FPS) snapshotted
+        let mut launch1_cfg = AppConfig::load();
+        assert!(ProfileManager::apply_place_profile_for_launch(
+            &mut launch1_cfg,
+            Some(1818),
+            false,
+            false
+        ));
+        assert_eq!(launch1_cfg.target_fps, UNLIMITED_FPS);
+        ProfileManager::register_auto_profile_pid(1001);
+        crate::launcher::process::set_mock_roblox_pids(Some(vec![1001]));
+
+        // Instance 2 launches Place 2020 concurrently -> MaxGfx applied, original remains 240 FPS
+        let mut launch2_cfg = AppConfig::load();
+        assert!(ProfileManager::apply_place_profile_for_launch(
+            &mut launch2_cfg,
+            Some(2020),
+            false,
+            false
+        ));
+        assert_eq!(launch2_cfg.target_fps, 144);
+        ProfileManager::register_auto_profile_pid(1002);
+        crate::launcher::process::set_mock_roblox_pids(Some(vec![1001, 1002]));
+
+        // WebPlay handoff on Instance 1: 1001 -> 1003
+        ProfileManager::transfer_auto_profile_pid(1001, 1003);
+        crate::launcher::process::set_mock_roblox_pids(Some(vec![1003, 1002]));
+
+        // Instance 1 exits -> Instance 2 still running, so original default NOT restored yet
+        crate::launcher::process::set_mock_roblox_pids(Some(vec![1002]));
+        assert!(ProfileManager::release_auto_profile_pid(Some(1003)).is_none());
+        assert_eq!(AppConfig::load().target_fps, 144);
+
+        // Instance 2 exits -> original default (240 FPS) restored cleanly
+        crate::launcher::process::set_mock_roblox_pids(Some(Vec::new()));
+        let restored = ProfileManager::release_auto_profile_pid(Some(1002)).unwrap();
+        assert_eq!(restored.target_fps, 240);
+        assert_eq!(AppConfig::load().target_fps, 240);
+        assert!(AppState::load_raw().auto_profile_restore.is_none());
+
+        // Crash recovery: stale dead PID in state triggers reconcile_auto_profile_restore_if_idle
+        let mut crash_cfg = AppConfig::load();
+        assert!(ProfileManager::apply_place_profile_for_launch(
+            &mut crash_cfg,
+            Some(1818),
+            false,
+            false
+        ));
+        ProfileManager::register_auto_profile_pid(9999);
+        assert_eq!(AppConfig::load().target_fps, UNLIMITED_FPS);
+        assert!(ProfileManager::reconcile_auto_profile_restore_if_idle());
+        assert_eq!(AppConfig::load().target_fps, 240);
+        assert!(AppState::load_raw().auto_profile_restore.is_none());
+    }
+
+    #[test]
+    fn test_auto_profile_pending_launcher_pid_blocks_premature_reconcile_and_prunes_dead_pid() {
+        let _proc_lock = crate::launcher::process::acquire_process_test_lock();
+        struct Guard {
+            dir: PathBuf,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::launcher::process::set_mock_roblox_pids(None);
+                crate::launcher::process::set_test_safety_guard(false);
+                Paths::set_test_roblox_versions_dir(None);
+                Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_auto_profile_pending_pid_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let _g = Guard {
+            dir: temp_dir.clone(),
+        };
+
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        Paths::set_test_roblox_versions_dir(Some(temp_dir.join("_test_roblox").join("Versions")));
+        crate::launcher::process::set_test_safety_guard(true);
+        crate::launcher::process::set_mock_roblox_pids(Some(Vec::new()));
+
+        let mut pvp = AppConfig::default();
+        pvp.target_fps = UNLIMITED_FPS;
+        ProfileManager::save_profile("PvP", &pvp).unwrap();
+
+        let mut default_cfg = AppConfig::default();
+        default_cfg.target_fps = 120;
+        default_cfg.place_profile_rules.insert(1818, "PvP".to_string());
+        default_cfg.save().unwrap();
+
+        // 1. Apply bound profile while launcher (current test process) is pending (before Roblox spawns)
+        let mut launch_cfg = AppConfig::load();
+        assert!(ProfileManager::apply_place_profile_for_launch(
+            &mut launch_cfg,
+            Some(1818),
+            false,
+            false
+        ));
+        assert_eq!(launch_cfg.target_fps, UNLIMITED_FPS);
+        let state_after_apply = AppState::load_raw();
+        let restore_after_apply = state_after_apply.auto_profile_restore.as_ref().unwrap();
+        assert!(restore_after_apply
+            .pending_launcher_pids
+            .contains(&std::process::id()));
+
+        // 2. MainWindow periodic reconcile runs while Splash CrashGuard is open (no Roblox PID yet)
+        assert!(
+            !ProfileManager::reconcile_auto_profile_restore_if_idle(),
+            "Live pending launcher PID must prevent premature reconcile"
+        );
+        assert!(AppState::load_raw().auto_profile_restore.is_some());
+
+        // 3. Simulate CrashGuard Auto-Repair & Launch saving the bound profile config
+        launch_cfg.save().unwrap();
+
+        // 4. Roblox spawns and registers PID; pending launcher PID is cleared
+        let mock_roblox_pid = 4242;
+        ProfileManager::register_auto_profile_pid(mock_roblox_pid);
+        crate::launcher::process::set_mock_roblox_pids(Some(vec![mock_roblox_pid]));
+        let state_after_reg = AppState::load_raw();
+        let restore_after_reg = state_after_reg.auto_profile_restore.as_ref().unwrap();
+        assert!(!restore_after_reg
+            .pending_launcher_pids
+            .contains(&std::process::id()));
+        assert!(restore_after_reg.active_pids.contains(&mock_roblox_pid));
+
+        // 5. Roblox exits -> original default (120 FPS) is preserved and restored
+        crate::launcher::process::set_mock_roblox_pids(Some(Vec::new()));
+        let restored = ProfileManager::release_auto_profile_pid(Some(mock_roblox_pid))
+            .expect("Final exit must restore original_config");
+        assert_eq!(restored.target_fps, 120);
+        assert_eq!(AppConfig::load().target_fps, 120);
+        assert!(AppState::load_raw().auto_profile_restore.is_none());
+
+        // 6. Dead pending_launcher_pid (e.g. Splash crashed before spawning Roblox) IS cleaned up
+        let mut dead_cfg = AppConfig::load();
+        assert!(ProfileManager::apply_place_profile_for_launch(
+            &mut dead_cfg,
+            Some(1818),
+            false,
+            false
+        ));
+        let mut dead_state = AppState::load_raw();
+        let restore_mut = dead_state.auto_profile_restore.as_mut().unwrap();
+        restore_mut.pending_launcher_pids = vec![999_999];
+        dead_state.save().unwrap();
+
+        assert!(
+            ProfileManager::reconcile_auto_profile_restore_if_idle(),
+            "Dead pending launcher PID must be pruned and original_config restored"
+        );
+        assert_eq!(AppConfig::load().target_fps, 120);
+        assert!(AppState::load_raw().auto_profile_restore.is_none());
     }
 }

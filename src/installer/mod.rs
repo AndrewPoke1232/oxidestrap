@@ -254,6 +254,7 @@ impl Installer {
     pub fn uninstall() -> Result<(), String> {
         crate::launcher::gpu_driver::restore_default_gpu_presentation();
         let _ = RegistryManager::unregister_protocols();
+        let _ = RegistryManager::remove_tray_startup();
         let _ = Self::remove_desktop_shortcut();
         let _ = Self::remove_taskbar_shortcut();
         let _ = Self::remove_start_menu_shortcut();
@@ -1041,7 +1042,16 @@ mod tests {
 
     #[test]
     fn test_desktop_and_taskbar_shortcut_detection_and_creation() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Installer::set_test_shortcut_dirs(None, None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let sandbox = std::env::temp_dir().join(format!("oxidestrap_shortcut_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        let _guard = Guard(sandbox.clone());
         let desktop_dir = sandbox.join("Desktop");
         let taskbar_dir = sandbox.join("TaskBar");
         let _ = fs::create_dir_all(&desktop_dir);
@@ -1071,9 +1081,6 @@ mod tests {
         let _ = Installer::remove_taskbar_shortcut();
         assert!(!Installer::has_desktop_shortcut());
         assert!(!Installer::has_taskbar_shortcut());
-
-        Installer::set_test_shortcut_dirs(None, None);
-        let _ = fs::remove_dir_all(&sandbox);
     }
 
     #[test]

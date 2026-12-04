@@ -20,7 +20,29 @@ use oxidestrap::fastflags::catalog::{
     DynamicFlagAggregator, FastFlagCatalogCache, FastFlagFilterState, FlagCategory,
     FlagScope, OnlineFlagCatalog, OnlineFlagItem,
 };
-use oxidestrap::launcher::process::set_test_safety_guard;
+use oxidestrap::launcher::process::{
+    acquire_process_test_lock, set_mock_roblox_pids, set_test_safety_guard,
+};
+
+struct ProcessGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessGuard {
+    fn new() -> Self {
+        let _lock = acquire_process_test_lock();
+        set_mock_roblox_pids(None);
+        oxidestrap::launcher::process::set_test_safety_guard(true);
+        Self { _lock }
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(false);
+    }
+}
 
 fn create_temp_test_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("oxidestrap_m3_{}_{}", prefix, std::process::id()));
@@ -31,7 +53,7 @@ fn create_temp_test_dir(prefix: &str) -> PathBuf {
 /// Challenge 1: Multi-endpoint merging with overlapping and unique flags across Player and Studio
 #[test]
 fn test_challenge_01_multi_endpoint_merging_logic() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let mut merged = HashMap::new();
 
@@ -80,7 +102,7 @@ fn test_challenge_01_multi_endpoint_merging_logic() {
 /// Challenge 2: Scope classification rules & keyword heuristics stress matrix
 #[test]
 fn test_challenge_02_scope_keyword_classification_matrix() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Test matrix: (name, in_player, in_studio, expected_scope)
     let cases = vec![
@@ -137,7 +159,7 @@ fn test_challenge_02_scope_keyword_classification_matrix() {
 /// Challenge 3: Infer flag type and functional category verification
 #[test]
 fn test_challenge_03_type_and_category_inference() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Type inference based on prefix or value
     let type_cases = vec![
@@ -213,7 +235,7 @@ fn test_challenge_03_type_and_category_inference() {
 /// Challenge 4: Cache Roundtrip Serialization (v2 format integrity)
 #[test]
 fn test_challenge_04_cache_v2_roundtrip_integrity() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_dir = create_temp_test_dir("cache_v2_roundtrip");
     let cache_file = temp_dir.join("fastflags_catalog_cache.json");
@@ -296,7 +318,7 @@ fn test_challenge_04_cache_v2_roundtrip_integrity() {
 /// Challenge 5: Cache Schema Migration & Backward Compatibility
 #[test]
 fn test_challenge_05_cache_backward_compatibility_and_fallbacks() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_dir = create_temp_test_dir("cache_migration");
 
@@ -358,7 +380,7 @@ fn test_challenge_05_cache_backward_compatibility_and_fallbacks() {
 /// Challenge 6: Cache Corruption Recovery & Adversarial Inputs
 #[test]
 fn test_challenge_06_cache_corruption_resilience() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_dir = create_temp_test_dir("cache_corruption");
 
@@ -405,7 +427,7 @@ fn test_challenge_06_cache_corruption_resilience() {
 /// Challenge 7: Virtualized Filter State Stress & Performance Benchmark
 #[test]
 fn test_challenge_07_filter_state_stress_and_virtualization() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Generate synthetic dataset of 35,000 flags representing real-world Roblox catalog size
     let mut flags = Vec::with_capacity(35_000);
@@ -461,7 +483,7 @@ fn test_challenge_07_filter_state_stress_and_virtualization() {
 /// Challenge 8: Concurrency Stress Test across Multi-threaded Readers & Writers
 #[test]
 fn test_challenge_08_multithreaded_concurrency_stress() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_dir = create_temp_test_dir("concurrency_stress");
     let cache_file = Arc::new(temp_dir.join("shared_cache.json"));
@@ -536,7 +558,7 @@ fn test_challenge_08_multithreaded_concurrency_stress() {
 /// Challenge 9: Value collision and empty value backfilling across multiple endpoints
 #[test]
 fn test_challenge_09_value_conflict_and_empty_backfill() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Scenario A: First endpoint provides empty string "", second provides "True"
     let mut merged = HashMap::new();
@@ -573,7 +595,7 @@ fn test_challenge_09_value_conflict_and_empty_backfill() {
 /// Challenge 10: Curated catalog flag enrichment and missing flag preservation
 #[test]
 fn test_challenge_10_curated_catalog_enrichment_and_preservation() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Provide a merged map that contains ONE curated flag with dynamic value, and one unknown flag
     let mut merged = HashMap::new();
@@ -603,7 +625,7 @@ fn test_challenge_10_curated_catalog_enrichment_and_preservation() {
 /// Challenge 11: Virtualized filter state robustness with regex characters, whitespace, and case variations
 #[test]
 fn test_challenge_11_filter_state_special_characters_and_edge_cases() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let flags = vec![
         OnlineFlagItem {
@@ -653,7 +675,7 @@ fn test_challenge_11_filter_state_special_characters_and_edge_cases() {
 /// Challenge 12: Offline curated fallback completeness
 #[test]
 fn test_challenge_12_offline_curated_fallback_completeness() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let fallback = OnlineFlagCatalog::fallback_curated();
     assert!(!fallback.is_empty(), "Fallback curated catalog must not be empty");

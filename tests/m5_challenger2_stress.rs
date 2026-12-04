@@ -26,8 +26,30 @@ use oxidestrap::fastflags::manager::FastFlagManager;
 use oxidestrap::fastflags::presets::*;
 use oxidestrap::launcher::fast_launch::{FastLaunchEngine, StudioLaunchEngine};
 use oxidestrap::launcher::log_watcher::{find_latest_roblox_log, parse_log_line, LogLevel, LogMirror};
-use oxidestrap::launcher::process::set_test_safety_guard;
+use oxidestrap::launcher::process::{
+    acquire_process_test_lock, set_mock_roblox_pids, set_test_safety_guard,
+};
 use oxidestrap::launcher::updater::RobloxUpdater;
+
+struct ProcessGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessGuard {
+    fn new() -> Self {
+        let _lock = acquire_process_test_lock();
+        set_mock_roblox_pids(None);
+        oxidestrap::launcher::process::set_test_safety_guard(true);
+        Self { _lock }
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(false);
+    }
+}
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -49,7 +71,7 @@ fn cleanup_temp_dir(dir: &Path) {
 
 #[test]
 fn test_m5_challenge_01_studio_launch_arguments_matrix() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Invariant 1: None produces completely empty argument vector
     let empty_args = FastLaunchEngine::build_studio_args(None);
@@ -87,7 +109,7 @@ fn test_m5_challenge_01_studio_launch_arguments_matrix() {
 
 #[test]
 fn test_m5_challenge_02_studio_discovery_isolation_and_safety() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_root = create_temp_dir("studio_discovery_mock");
     let version_dir = temp_root.join("version-mockstudio12345");
@@ -123,7 +145,7 @@ fn test_m5_challenge_02_studio_discovery_isolation_and_safety() {
 
 #[test]
 fn test_m5_challenge_03_studio_client_app_settings_injection_lifecycle() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_studio = create_temp_dir("studio_flag_injection");
     let settings_dir = temp_studio.join("ClientSettings");
@@ -198,7 +220,7 @@ fn test_m5_challenge_03_studio_client_app_settings_injection_lifecycle() {
 
 #[test]
 fn test_m5_challenge_04_dynamic_aggregator_scope_and_category_inference() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Test scope classification oracle across player, studio, and shared domains
     assert_eq!(
@@ -258,7 +280,7 @@ fn test_m5_challenge_04_dynamic_aggregator_scope_and_category_inference() {
 
 #[test]
 fn test_m5_challenge_05_catalog_cache_persistence_and_recovery() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_cache_dir = create_temp_dir("catalog_cache_test");
     let cache_file = temp_cache_dir.join("test_fastflags_cache.json");
@@ -331,7 +353,7 @@ fn test_m5_challenge_05_catalog_cache_persistence_and_recovery() {
 
 #[test]
 fn test_m5_challenge_06_engineering_presets_exactness_and_microprofiler() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // 1. Collision Visualizer exact flags
     let collision_preset = get_preset(PRESET_COLLISION_GEOMETRY).expect("Collision preset must exist");
@@ -378,7 +400,7 @@ fn test_m5_challenge_06_engineering_presets_exactness_and_microprofiler() {
 
 #[test]
 fn test_m5_challenge_07_developer_console_log_mirror_stress_and_rotation() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let logs_dir = create_temp_dir("log_mirror_stress");
 
@@ -425,7 +447,7 @@ fn test_m5_challenge_07_developer_console_log_mirror_stress_and_rotation() {
 
 #[test]
 fn test_m5_challenge_08_live_roblox_process_safety_guard() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     // Verify mock PID isolation: Calling terminate on an unmocked PID returns false without calling Win32 TerminateProcess
     let unmocked_pid = 999999u32;

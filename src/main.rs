@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup;
 mod config;
 mod fastflags;
 mod installer;
@@ -20,6 +21,106 @@ use ui::splash::SplashApp;
 
 
 
+
+#[derive(Debug, Clone, PartialEq)]
+enum CliLaunchIntent {
+    PreviewSplash { is_studio: bool },
+    LaunchSplash(LaunchParams),
+}
+
+fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
+    if args.iter().any(|a| a == "--preview-splash-studio") {
+        return Some(CliLaunchIntent::PreviewSplash { is_studio: true });
+    }
+    if args.iter().any(|a| a == "--preview-splash") {
+        return Some(CliLaunchIntent::PreviewSplash { is_studio: false });
+    }
+
+    let safe_mode = args
+        .iter()
+        .skip(1)
+        .any(|a| a.eq_ignore_ascii_case("--safe-mode"));
+    let skip_crash_guard = args
+        .iter()
+        .skip(1)
+        .any(|a| a.eq_ignore_ascii_case("--skip-crash-guard"));
+
+    let positional: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .filter(|a| {
+            !a.eq_ignore_ascii_case("--safe-mode")
+                && !a.eq_ignore_ascii_case("--skip-crash-guard")
+        })
+        .collect();
+
+    if let Some(splash_idx) = positional.iter().position(|&a| a == "--splash-studio") {
+        let place_path = positional.get(splash_idx + 1).map(std::path::Path::new);
+        let mut params = LaunchParams::from_studio_place(place_path);
+        params.safe_mode = safe_mode;
+        params.skip_crash_guard = skip_crash_guard;
+        return Some(CliLaunchIntent::LaunchSplash(params));
+    }
+
+    if positional.contains(&"--splash") {
+        let params = LaunchParams {
+            safe_mode,
+            skip_crash_guard,
+            ..Default::default()
+        };
+        return Some(CliLaunchIntent::LaunchSplash(params));
+    }
+
+    if let Some(&uri_arg) = positional
+        .iter()
+        .find(|&&a| LaunchParams::is_supported_uri_arg(a))
+    {
+        let mut params = LaunchParams::parse(uri_arg);
+        params.safe_mode = safe_mode;
+        params.skip_crash_guard = skip_crash_guard;
+        return Some(CliLaunchIntent::LaunchSplash(params));
+    }
+
+    if let Some(player_idx) = positional
+        .iter()
+        .position(|&a| a == "-player" || a == "--player")
+    {
+        if let Some(&uri_arg) = positional.get(player_idx + 1) {
+            let mut params = LaunchParams::parse(uri_arg);
+            params.safe_mode = safe_mode;
+            params.skip_crash_guard = skip_crash_guard;
+            return Some(CliLaunchIntent::LaunchSplash(params));
+        }
+    }
+
+    if let Some(studio_idx) = positional
+        .iter()
+        .position(|&a| a == "-studio" || a == "--studio")
+    {
+        let mut params = if let Some(&uri_arg) = positional.get(studio_idx + 1) {
+            let mut p = LaunchParams::parse(uri_arg);
+            p.is_studio = true;
+            p
+        } else {
+            LaunchParams::from_studio_place(None)
+        };
+        params.safe_mode = safe_mode;
+        params.skip_crash_guard = skip_crash_guard;
+        return Some(CliLaunchIntent::LaunchSplash(params));
+    }
+
+    if safe_mode {
+        let params = LaunchParams {
+            safe_mode: true,
+            skip_crash_guard,
+            ..Default::default()
+        };
+        return Some(CliLaunchIntent::LaunchSplash(params));
+    }
+
+    None
+}
 
 fn prepare_player_launch_env(multi_instance_enabled: bool) {
     // Synchronously reap any leftover `--launch-to-tray` or >=20s zombie holdovers before
@@ -60,6 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         position,
                         ui_theme: cfg.ui_theme,
                         theme_ambient_effects: cfg.theme_ambient_effects,
+                        high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
                     }
                 } else {
                     crate::ui::overlay_hud::OverlayOptions {
@@ -67,6 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         position: cfg.overlay_position,
                         ui_theme: cfg.ui_theme,
                         theme_ambient_effects: cfg.theme_ambient_effects,
+                        high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
                     }
                 };
                 crate::ui::overlay_hud::ServerOverlayApp::run_with_options(title, message, options)?;
@@ -79,9 +182,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--watch" => {
                 if let Some(pid_str) = args.get(2) {
                     if let Ok(pid) = pid_str.parse::<u32>() {
-                        let start_time_secs = args.get(3).and_then(|s| s.parse::<u64>().ok());
+                        let start_time_secs = args
+                            .iter()
+                            .skip(3)
+                            .find(|s| !s.starts_with("--"))
+                            .and_then(|s| s.parse::<u64>().ok());
+                        let watch_safe_mode = args
+                            .iter()
+                            .skip(2)
+                            .any(|a| a.eq_ignore_ascii_case("--safe-mode"));
+                        let watch_studio = args
+                            .iter()
+                            .skip(2)
+                            .any(|a| a.eq_ignore_ascii_case("--studio"))
+                            || crate::launcher::process::find_roblox_studio_pids().contains(&pid);
                         let config = AppConfig::load();
-                        crate::rpc::discord::DiscordRpc::run_process_monitor(pid, start_time_secs, &config);
+                        if watch_studio {
+                            crate::rpc::discord::DiscordRpc::run_studio_process_monitor(
+                                pid,
+                                start_time_secs,
+                                &config,
+                            );
+                        } else {
+                            crate::rpc::discord::DiscordRpc::run_process_monitor_with_mode(
+                                pid,
+                                start_time_secs,
+                                &config,
+                                watch_safe_mode,
+                            );
+                        }
                         return Ok(());
                     }
                 }
@@ -100,6 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  --install        Install OxideStrap and register protocol handlers");
                 println!("  --uninstall      Unregister protocol handlers and clean shortcuts");
                 println!("  --sync-settings           Headlessly synchronize FastFlags, XML FPS cap, and GPU VSync overrides");
+                println!("  --safe-mode               Launch Roblox with zero custom FastFlags and no asset mods (non-destructive)");
                 println!("  --preview-splash-studio   Preview the Roblox Studio Splash HUD without launching Studio");
                 println!("  --preview-splash          Preview the Player Beta Splash HUD without launching Roblox");
                 println!("  --notify-overlay <T> <M>  Display native GPU Top-Right Notification HUD banner");
@@ -135,6 +265,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if args.get(1).map(|s| s.as_str()) != Some("--sync-settings") {
+        let _ = crate::profiles::ProfileManager::reconcile_auto_profile_restore_if_idle();
+    }
+
     let config = AppConfig::load();
 
     // Headless settings & GPU VSync/DirectX synchronization without touching running sessions
@@ -156,8 +290,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
             s.spawn(|| {
-                if let Some((_, ref path)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
+                if let Some((_, ref path)) = crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(&config) {
                     let _ = crate::fastflags::manager::FastFlagManager::apply_to_version(path, &config);
+                    let is_live_roblox = path.starts_with(crate::config::Paths::roblox_versions_dir())
+                        || path.starts_with(crate::config::Paths::bloxstrap_versions_dir());
+                    if !is_live_roblox {
+                        let _ = crate::fastflags::manager::FastFlagManager::sync_authoritative_mirrors_only(&config);
+                    }
+                } else {
+                    let _ = crate::fastflags::manager::FastFlagManager::sync_authoritative_mirrors_only(&config);
                 }
             });
             s.spawn(|| {
@@ -167,62 +308,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Check if invoked purely as a safe visual preview of the Studio or Player Splash HUD
-    if args.iter().any(|a| a == "--preview-splash-studio") {
-        SplashApp::run_preview(true, config)?;
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "--preview-splash") {
-        SplashApp::run_preview(false, config)?;
-        return Ok(());
-    }
-
-    // Check if invoked to show Studio splash loader from UI (--splash-studio [optional_place_file])
-    if let Some(splash_idx) = args.iter().position(|a| a == "--splash-studio") {
-        let place_path = args.get(splash_idx + 1).map(std::path::Path::new);
-        let params = LaunchParams::from_studio_place(place_path);
-        SplashApp::run(params, config)?;
-        return Ok(());
-    }
-
-    // Check if invoked to show Player loader from UI play button (--splash)
-    if args.iter().any(|a| a == "--splash") {
-        prepare_player_launch_env(config.multi_instance_enabled);
-        let params = LaunchParams::default();
-        SplashApp::run(params, config)?;
-        return Ok(());
-    }
-
-    // Check if invoked via URI protocol (roblox-player:, roblox:, roblox-studio:, roblox-studio-auth:)
-    if let Some(uri_arg) = args.iter().skip(1).find(|a| LaunchParams::is_supported_uri_arg(a)) {
-        let params = LaunchParams::parse(uri_arg);
-        if !params.is_studio {
-            prepare_player_launch_env(config.multi_instance_enabled);
+    match parse_cli_launch_intent(&args) {
+        Some(CliLaunchIntent::PreviewSplash { is_studio }) => {
+            SplashApp::run_preview(is_studio, config)?;
+            return Ok(());
         }
-        SplashApp::run(params, config)?;
-        return Ok(());
-    }
-
-    // Support -player / --player or -studio / --studio arguments from external launchers / shortcuts
-    if let Some(player_idx) = args.iter().position(|a| a == "-player" || a == "--player") {
-        if let Some(uri_arg) = args.get(player_idx + 1) {
-            prepare_player_launch_env(config.multi_instance_enabled);
-            let params = LaunchParams::parse(uri_arg);
+        Some(CliLaunchIntent::LaunchSplash(params)) => {
+            if !params.is_studio {
+                prepare_player_launch_env(config.multi_instance_enabled);
+            }
             SplashApp::run(params, config)?;
             return Ok(());
         }
-    }
-    if let Some(studio_idx) = args.iter().position(|a| a == "-studio" || a == "--studio") {
-        if let Some(uri_arg) = args.get(studio_idx + 1) {
-            let mut params = LaunchParams::parse(uri_arg);
-            params.is_studio = true;
-            SplashApp::run(params, config)?;
-            return Ok(());
-        } else {
-            let params = LaunchParams::from_studio_place(None);
-            SplashApp::run(params, config)?;
-            return Ok(());
-        }
+        None => {}
     }
 
     crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
@@ -241,4 +339,87 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Default action / --menu: Open Configuration Dashboard with pre-loaded config
     MainWindow::run_with_config(config)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn test_cli_safe_mode_flag_combinations() {
+        assert_eq!(parse_cli_launch_intent(&s(&["oxidestrap.exe"])), None);
+
+        match parse_cli_launch_intent(&s(&["oxidestrap.exe", "--safe-mode"])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.safe_mode);
+                assert!(!p.is_studio);
+            }
+            other => panic!("Unexpected intent: {:?}", other),
+        }
+
+        match parse_cli_launch_intent(&s(&["oxidestrap.exe", "--safe-mode", "--splash"])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.safe_mode);
+                assert!(!p.is_studio);
+            }
+            other => panic!("Unexpected intent: {:?}", other),
+        }
+
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            "roblox://experiences/start?placeId=1818",
+            "--safe-mode",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.safe_mode);
+                assert_eq!(p.place_id, Some(1818));
+                assert!(!p.is_studio);
+            }
+            other => panic!("Unexpected intent: {:?}", other),
+        }
+
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            "--safe-mode",
+            "-player",
+            "roblox-player:1+launchmode:play+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3FplaceId%3D987654",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.safe_mode);
+                assert_eq!(p.place_id, Some(987654));
+                assert!(!p.is_studio);
+            }
+            other => panic!("Unexpected intent: {:?}", other),
+        }
+
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            "--safe-mode",
+            "--splash-studio",
+            "C:\\Places\\Test.rbxl",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.safe_mode);
+                assert!(p.is_studio);
+                assert_eq!(p.local_place_file.as_deref(), Some("C:\\Places\\Test.rbxl"));
+            }
+            other => panic!("Unexpected intent: {:?}", other),
+        }
+
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            "--splash",
+            "--skip-crash-guard",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(!p.safe_mode);
+                assert!(p.skip_crash_guard);
+            }
+            other => panic!("Unexpected intent: {:?}", other),
+        }
+    }
 }

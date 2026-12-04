@@ -132,6 +132,13 @@ static MOCK_ROBLOX_PIDS: RwLock<Option<Vec<u32>>> = RwLock::new(None);
 #[allow(dead_code)]
 pub fn set_test_safety_guard(active: bool) {
     TEST_SAFETY_GUARD.store(active, Ordering::SeqCst);
+    invalidate_process_cache();
+}
+
+/// Returns whether the test safety guard is currently active.
+#[allow(dead_code)]
+pub fn is_test_safety_guard_active() -> bool {
+    TEST_SAFETY_GUARD.load(Ordering::SeqCst)
 }
 
 /// Sets mock Roblox PIDs for safe unit and integration testing.
@@ -140,6 +147,7 @@ pub fn set_mock_roblox_pids(pids: Option<Vec<u32>>) {
     if let Ok(mut guard) = MOCK_ROBLOX_PIDS.write() {
         *guard = pids;
     }
+    invalidate_process_cache();
 }
 
 static TEST_GUARD_MUTEX: Mutex<()> = Mutex::new(());
@@ -148,6 +156,34 @@ static TEST_GUARD_MUTEX: Mutex<()> = Mutex::new(());
 #[allow(dead_code)]
 pub fn acquire_process_test_lock() -> std::sync::MutexGuard<'static, ()> {
     TEST_GUARD_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) struct ProcessTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ProcessTestGuard {
+    pub(crate) fn acquire() -> Self {
+        let _lock = acquire_process_test_lock();
+        Self { _lock }
+    }
+
+    pub(crate) fn acquire_with_safety_guard() -> Self {
+        let _lock = acquire_process_test_lock();
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(true);
+        Self { _lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProcessTestGuard {
+    fn drop(&mut self) {
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(false);
+    }
 }
 
 /// Queries running processes for all instances of `RobloxPlayerBeta.exe` (case-insensitive).
@@ -726,6 +762,54 @@ pub fn terminate_process_by_pid(pid: u32, exit_code: u32) -> bool {
             false
         }
     }
+}
+
+/// Brings the target Roblox `WINDOWSCLIENT` window (if any) to the foreground, unminimizing if iconic.
+pub fn focus_window_by_pid(pid: u32) -> bool {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+        let wins = find_client_windows_for_pid(pid);
+        if wins.is_empty() {
+            return false;
+        }
+        let mut focused = false;
+        for (hwnd, iconic, _) in wins {
+            ShowWindow(hwnd, if iconic { SW_RESTORE } else { SW_SHOW });
+            if SetForegroundWindow(hwnd) != 0 || iconic {
+                focused = true;
+            }
+        }
+        focused
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Terminates only the targeted Roblox session PID, removes it from `ActiveServerState`,
+/// invalidates the process cache, and releases any bound auto-profile restore tracking for that PID.
+pub fn close_session_by_pid(pid: u32) -> bool {
+    if pid == 0 || pid == 4 {
+        return false;
+    }
+    let killed = terminate_process_by_pid(pid, 0);
+    let already_dead = !killed
+        && !TEST_SAFETY_GUARD.load(Ordering::SeqCst)
+        && !crate::rpc::discord::DiscordRpc::is_process_running(pid);
+    if killed || already_dead {
+        crate::launcher::server_tracker::ActiveServerState::remove_session(pid);
+        invalidate_process_cache();
+        let _ = crate::profiles::ProfileManager::release_auto_profile_pid(Some(pid));
+    }
+    killed
 }
 
 struct WindowEnumContext {
@@ -1332,6 +1416,11 @@ pub fn configure_crash_handler(version_dir: &Path, disable: bool) -> std::io::Re
 
 /// Applies crash handler configuration immediately across all installed Roblox client versions.
 pub fn configure_crash_handler_for_installed(disable: bool) -> std::io::Result<()> {
+    if crate::launcher::gpu_driver::is_test_harness_active()
+        && !crate::config::Paths::has_test_roblox_versions_dir()
+    {
+        return Ok(());
+    }
     let dirs = crate::launcher::updater::RobloxUpdater::get_all_installed_version_dirs();
     if dirs.is_empty() {
         if let Some((_, version_dir)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
@@ -1408,6 +1497,15 @@ mod tests {
 
     #[test]
     fn test_multi_instance_mutex_lifecycle() {
+        let _guard = ProcessTestGuard::acquire();
+        struct MultiReset;
+        impl Drop for MultiReset {
+            fn drop(&mut self) {
+                set_multi_instance_enabled(false);
+            }
+        }
+        let _reset = MultiReset;
+
         set_multi_instance_enabled(false);
         assert!(!is_multi_instance_active());
 
@@ -1436,13 +1534,10 @@ mod tests {
 
     #[test]
     fn test_clean_orphan_roblox_zombies_does_not_panic() {
-        let _lock = acquire_process_test_lock();
-        set_test_safety_guard(true);
-        set_mock_roblox_pids(None);
+        let _guard = ProcessTestGuard::acquire_with_safety_guard();
         let cleaned = clean_orphan_roblox_zombies();
         let enforced = enforce_clean_orphan_roblox_on_exit();
         println!("Cleaned orphan zombies: {}, enforced: {}", cleaned, enforced);
-        set_test_safety_guard(false);
     }
 
     #[test]
@@ -1537,7 +1632,7 @@ mod tests {
         ));
 
         // Live command-line query reads current test binary without panicking and respects safety guard
-        let _lock = acquire_process_test_lock();
+        let _guard = ProcessTestGuard::acquire();
         set_test_safety_guard(false);
         let self_cmd = query_process_command_line(std::process::id());
         assert!(
@@ -1547,13 +1642,11 @@ mod tests {
         set_test_safety_guard(true);
         assert_eq!(query_process_command_line(std::process::id()), None);
         assert!(!is_tray_launch_process(std::process::id()));
-        set_test_safety_guard(false);
     }
 
     #[test]
     fn test_test_safety_guard_prevents_unauthorized_termination() {
-        let _lock = acquire_process_test_lock();
-        set_test_safety_guard(true);
+        let _guard = ProcessTestGuard::acquire_with_safety_guard();
         set_mock_roblox_pids(Some(vec![88881, 88882]));
 
         // Mock authorized PIDs can be simulated as terminated
@@ -1567,17 +1660,21 @@ mod tests {
         // find_roblox_pids returns remaining mock PIDs
         let pids = find_roblox_pids();
         assert_eq!(pids, vec![88882]);
-
-        // Cleanup
-        set_test_safety_guard(false);
-        set_mock_roblox_pids(None);
     }
 
     #[test]
     fn test_configure_crash_handler_filesystem_lifecycle() {
+        let _guard = ProcessTestGuard::acquire();
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_crash_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
+        let _dir_guard = TempDirGuard(temp_dir.clone());
 
         let crash_exe = temp_dir.join("RobloxCrashHandler.exe");
         let disabled_exe = temp_dir.join("RobloxCrashHandler.exe.disabled");
@@ -1602,13 +1699,11 @@ mod tests {
         configure_crash_handler(&temp_dir, false).unwrap();
         assert!(crash_exe.is_file());
         assert!(!disabled_exe.exists());
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_swapchain_nudge_and_power_throttling_invalid_pid_guards() {
-        let _lock = acquire_process_test_lock();
+        let _guard = ProcessTestGuard::acquire();
         assert!(!disable_process_power_throttling(0));
         assert!(!disable_process_power_throttling(4));
         assert!(!recover_window_swapchain_resize_nudge(0));
@@ -1620,16 +1715,91 @@ mod tests {
         assert!(!disable_process_power_throttling(std::process::id()));
         assert!(!recover_window_swapchain_resize_nudge(std::process::id()));
         assert_eq!(is_window_minimized_for_pid(std::process::id()), None);
-        set_test_safety_guard(false);
     }
 
     #[test]
     fn test_kill_orphan_crash_handler_processes_spares_when_player_running() {
-        let _lock = acquire_process_test_lock();
-        set_test_safety_guard(true);
+        let _guard = ProcessTestGuard::acquire_with_safety_guard();
         set_mock_roblox_pids(Some(vec![88890]));
         assert_eq!(kill_orphan_crash_handler_processes(), 0);
-        set_test_safety_guard(false);
-        set_mock_roblox_pids(None);
+    }
+
+    #[test]
+    fn test_focus_and_close_session_by_pid_safety_guard() {
+        let _proc_guard = ProcessTestGuard::acquire();
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_server_state_path(None);
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let sb_file = std::env::temp_dir().join(format!(
+            "oxidestrap_proc_session_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sb_file);
+        let _guard = Guard(sb_file.clone());
+        crate::config::Paths::set_test_server_state_path(Some(sb_file.clone()));
+
+        set_test_safety_guard(true);
+        set_mock_roblox_pids(Some(vec![88901, 88902]));
+
+        assert!(!focus_window_by_pid(0));
+        assert!(!focus_window_by_pid(4));
+        assert!(!focus_window_by_pid(std::process::id()));
+
+        let s1 = crate::launcher::server_tracker::RobloxSession {
+            pid: 88901,
+            username: Some("Alpha".to_string()),
+            server_ip: Some("203.0.113.10".to_string()),
+            server_location: Some("Tokyo".to_string()),
+            ping_ms: Some(30),
+            job_id: Some("job-1".to_string()),
+            place_id: Some(1818),
+            status: crate::config::ServerStatus::InGame,
+            updated_at: 1000,
+            ..Default::default()
+        };
+        let s2 = crate::launcher::server_tracker::RobloxSession {
+            pid: 88902,
+            username: Some("Beta".to_string()),
+            server_ip: Some("203.0.113.20".to_string()),
+            server_location: Some("London".to_string()),
+            ping_ms: Some(45),
+            job_id: Some("job-2".to_string()),
+            place_id: Some(920587237),
+            status: crate::config::ServerStatus::InGame,
+            updated_at: 1001,
+            ..Default::default()
+        };
+        let mut sessions_map = std::collections::HashMap::new();
+        sessions_map.insert(88901, s1);
+        sessions_map.insert(88902, s2);
+        let active_state = crate::launcher::server_tracker::ActiveServerState {
+            pid: Some(88901),
+            status: crate::config::ServerStatus::InGame,
+            updated_at: 1001,
+            sessions: sessions_map,
+            ..Default::default()
+        };
+        std::fs::write(&sb_file, serde_json::to_string(&active_state).unwrap()).unwrap();
+
+        let read_sessions = || -> crate::launcher::server_tracker::ActiveServerState {
+            let txt = std::fs::read_to_string(&sb_file).unwrap();
+            serde_json::from_str(&txt).unwrap()
+        };
+
+        // Unauthorized PID must not terminate or remove active sessions
+        assert!(!close_session_by_pid(99999));
+        assert_eq!(read_sessions().sessions.len(), 2);
+
+        // Targeted close removes ONLY 88901 and keeps 88902 intact
+        assert!(close_session_by_pid(88901));
+        assert_eq!(find_roblox_pids(), vec![88902]);
+        let remaining = read_sessions();
+        assert_eq!(remaining.sessions.len(), 1);
+        assert!(remaining.sessions.contains_key(&88902));
+        assert_eq!(remaining.pid, Some(88902));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
@@ -6,6 +6,7 @@ use crate::config::{
     AppConfig, LightingTech, MenuStyle, MsaaLevel, NetworkPredictionMode, Paths, PhysicsSendRate,
     RenderingApi, TextureQuality,
 };
+use crate::fastflags::catalog::{FlagScope, OnlineFlagItem};
 
 /// Presets that can be modified via the UI controls
 #[derive(Debug, Clone, PartialEq)]
@@ -464,10 +465,87 @@ impl FastFlagManager {
             if has_active_boost && Self::is_booster_managed_flag(key) {
                 continue;
             }
-            flags.insert(key.clone(), val.clone());
+            if config.rendering_api != RenderingApi::Automatic
+                && ((key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+                    && key != "FFlagDebugGraphicsPreferVulkan")
+                    || (key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+                        && key != "FFlagDebugGraphicsPreferD3D11")
+                    || (key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+                        && key != "FFlagDebugGraphicsPreferD3D11FL10")
+                    || (key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+                        && key != "FFlagDebugGraphicsPreferD3D12")
+                    || (key.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+                        && key != "FFlagDebugGraphicsDisableVulkan"))
+            {
+                continue;
+            }
+            if matches!(
+                config.rendering_api,
+                RenderingApi::Direct3D11 | RenderingApi::Direct3D10
+            ) && key.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+            {
+                continue;
+            }
+            if config.rendering_api == RenderingApi::Vulkan
+                && key.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+            {
+                continue;
+            }
+            let target_key = if key.eq_ignore_ascii_case("FFlagHandleAltEnterFullscreenManually") {
+                "FFlagHandleAltEnterFullscreenManually".to_string()
+            } else {
+                key.clone()
+            };
+            flags.insert(target_key, val.clone());
         }
 
         flags
+    }
+
+    fn remove_keys_ci(map: &mut serde_json::Map<String, Value>, keys: &[&str]) {
+        map.retain(|k, _| !keys.iter().any(|target| k.eq_ignore_ascii_case(target)));
+    }
+
+    fn get_flag_ci<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
+        map.get(key).or_else(|| {
+            map.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+    }
+
+    fn is_preset_managed_key_ci(key: &str) -> bool {
+        const PRESET_KEYS: &[&str] = &[
+            "DFIntTaskSchedulerTargetFps",
+            "FFlagTaskSchedulerLimitTargetFpsTo240",
+            "FFlagTaskSchedulerLimitTargetFpsTo2402",
+            "FFlagEnableRefreshRateGuard",
+            "FFlagDebugGraphicsPreferVulkan",
+            "FFlagDebugGraphicsPreferD3D11",
+            "FFlagDebugGraphicsPreferD3D11FL10",
+            "FFlagDebugGraphicsDisableVulkan",
+            "FFlagDebugForceFutureIsBrightPhase3",
+            "DFFlagDebugRenderForceTechnologyVoxel",
+            "DFFlagTextureQualityOverrideEnabled",
+            "DFIntTextureQualityOverride",
+            "FIntAntialiasingQuality",
+            "FFlagDisablePostFx",
+            "FIntFRMMaxGrassDistance",
+            "FIntFRMMinGrassDistance",
+            "FFlagEnableInGameMenuChrome",
+            "FFlagDisableNewIGMinDUA",
+            "FFlagEnableBubbleChatFromChatService",
+            "FFlagDisableFaceAnim",
+            "DFFlagEnableDynamicHeadByDefault",
+            "DFIntAnimationLodFacsDistanceMin",
+            "DFIntAnimationLodFacsDistanceMax",
+            "DFIntAnimationLodFacsVisibilityDenominator",
+            "DFIntS2PhysicsSenderRate",
+            "DFIntMaxAcceptableUpdateDelay",
+            "DFIntClientPacketMaxDelayMs",
+            "DFIntLargePacketQueueSizeCutoffMB",
+        ];
+        PRESET_KEYS.iter().any(|p| key.eq_ignore_ascii_case(p))
     }
 
     /// Updates specific preset keys within an existing JSON text while preserving all custom flags and formatting
@@ -483,17 +561,32 @@ impl FastFlagManager {
                 } else {
                     json!(fps)
                 };
+                Self::remove_keys_ci(
+                    &mut map,
+                    &[
+                        "DFIntTaskSchedulerTargetFps",
+                        "FFlagTaskSchedulerLimitTargetFpsTo240",
+                        "FFlagTaskSchedulerLimitTargetFpsTo2402",
+                        "FFlagEnableRefreshRateGuard",
+                    ],
+                );
                 map.insert("DFIntTaskSchedulerTargetFps".to_string(), target);
                 map.insert("FFlagTaskSchedulerLimitTargetFpsTo240".to_string(), json!("False"));
                 map.insert("FFlagTaskSchedulerLimitTargetFpsTo2402".to_string(), json!("False"));
                 map.insert("FFlagEnableRefreshRateGuard".to_string(), json!("False"));
             }
             PresetUpdate::Rendering(api) => {
-                map.remove("FFlagDebugGraphicsPreferVulkan");
-                map.remove("FFlagDebugGraphicsPreferD3D11");
-                map.remove("FFlagDebugGraphicsPreferD3D11FL10");
-                map.remove("FFlagDebugGraphicsDisableVulkan");
-                map.remove("FFlagDebugGraphicsDisableDirect3D11");
+                Self::remove_keys_ci(
+                    &mut map,
+                    &[
+                        "FFlagDebugGraphicsPreferVulkan",
+                        "FFlagDebugGraphicsPreferD3D11",
+                        "FFlagDebugGraphicsPreferD3D11FL10",
+                        "FFlagDebugGraphicsPreferD3D12",
+                        "FFlagDebugGraphicsDisableVulkan",
+                        "FFlagDebugGraphicsDisableDirect3D11",
+                    ],
+                );
 
                 match api {
                     RenderingApi::Direct3D11 => {
@@ -513,8 +606,13 @@ impl FastFlagManager {
                 }
             }
             PresetUpdate::Lighting(tech) => {
-                map.remove("FFlagDebugForceFutureIsBrightPhase3");
-                map.remove("DFFlagDebugRenderForceTechnologyVoxel");
+                Self::remove_keys_ci(
+                    &mut map,
+                    &[
+                        "FFlagDebugForceFutureIsBrightPhase3",
+                        "DFFlagDebugRenderForceTechnologyVoxel",
+                    ],
+                );
 
                 match tech {
                     LightingTech::FutureIsBright => {
@@ -533,8 +631,13 @@ impl FastFlagManager {
                 }
             }
             PresetUpdate::TextureQuality(tq) => {
-                map.remove("DFFlagTextureQualityOverrideEnabled");
-                map.remove("DFIntTextureQualityOverride");
+                Self::remove_keys_ci(
+                    &mut map,
+                    &[
+                        "DFFlagTextureQualityOverrideEnabled",
+                        "DFIntTextureQualityOverride",
+                    ],
+                );
                 match tq {
                     TextureQuality::Default => {}
                     TextureQuality::Low => {
@@ -552,7 +655,7 @@ impl FastFlagManager {
                 }
             }
             PresetUpdate::Msaa(msaa) => {
-                map.remove("FIntAntialiasingQuality");
+                Self::remove_keys_ci(&mut map, &["FIntAntialiasingQuality"]);
                 match msaa {
                     MsaaLevel::Default => {}
                     MsaaLevel::Off => {
@@ -567,22 +670,26 @@ impl FastFlagManager {
                 }
             }
             PresetUpdate::DisablePostFx(val) => {
-                map.remove("FFlagDisablePostFx");
+                Self::remove_keys_ci(&mut map, &["FFlagDisablePostFx"]);
                 if *val {
                     map.insert("FFlagDisablePostFx".into(), json!("True"));
                 }
             }
             PresetUpdate::DisableGrass(val) => {
-                map.remove("FIntFRMMaxGrassDistance");
-                map.remove("FIntFRMMinGrassDistance");
+                Self::remove_keys_ci(
+                    &mut map,
+                    &["FIntFRMMaxGrassDistance", "FIntFRMMinGrassDistance"],
+                );
                 if *val {
                     map.insert("FIntFRMMaxGrassDistance".into(), json!(0));
                     map.insert("FIntFRMMinGrassDistance".into(), json!(0));
                 }
             }
             PresetUpdate::MenuStyle(style) => {
-                map.remove("FFlagEnableInGameMenuChrome");
-                map.remove("FFlagDisableNewIGMinDUA");
+                Self::remove_keys_ci(
+                    &mut map,
+                    &["FFlagEnableInGameMenuChrome", "FFlagDisableNewIGMinDUA"],
+                );
                 match style {
                     MenuStyle::Default => {}
                     MenuStyle::Classic2020 => {
@@ -592,17 +699,22 @@ impl FastFlagManager {
                 }
             }
             PresetUpdate::ClassicBubbleChat(val) => {
-                map.remove("FFlagEnableBubbleChatFromChatService");
+                Self::remove_keys_ci(&mut map, &["FFlagEnableBubbleChatFromChatService"]);
                 if *val {
                     map.insert("FFlagEnableBubbleChatFromChatService".into(), json!("False"));
                 }
             }
             PresetUpdate::DisableFaceAnim(val) => {
-                map.remove("FFlagDisableFaceAnim");
-                map.remove("DFFlagEnableDynamicHeadByDefault");
-                map.remove("DFIntAnimationLodFacsDistanceMin");
-                map.remove("DFIntAnimationLodFacsDistanceMax");
-                map.remove("DFIntAnimationLodFacsVisibilityDenominator");
+                Self::remove_keys_ci(
+                    &mut map,
+                    &[
+                        "FFlagDisableFaceAnim",
+                        "DFFlagEnableDynamicHeadByDefault",
+                        "DFIntAnimationLodFacsDistanceMin",
+                        "DFIntAnimationLodFacsDistanceMax",
+                        "DFIntAnimationLodFacsVisibilityDenominator",
+                    ],
+                );
                 if *val {
                     map.insert("FFlagDisableFaceAnim".into(), json!("True"));
                     map.insert("DFFlagEnableDynamicHeadByDefault".into(), json!("False"));
@@ -612,7 +724,7 @@ impl FastFlagManager {
                 }
             }
             PresetUpdate::PhysicsSendRate(rate) => {
-                map.remove("DFIntS2PhysicsSenderRate");
+                Self::remove_keys_ci(&mut map, &["DFIntS2PhysicsSenderRate"]);
                 match rate {
                     PhysicsSendRate::Default => {}
                     PhysicsSendRate::Hz30 => {
@@ -624,9 +736,14 @@ impl FastFlagManager {
                 }
             }
             PresetUpdate::NetworkPrediction(mode) => {
-                map.remove("DFIntNetworkPredictPhysFactor");
-                map.remove("DFIntMaxAcceptableUpdateDelay");
-                map.remove("DFIntClientPacketMaxDelayMs");
+                Self::remove_keys_ci(
+                    &mut map,
+                    &[
+                        "DFIntNetworkPredictPhysFactor",
+                        "DFIntMaxAcceptableUpdateDelay",
+                        "DFIntClientPacketMaxDelayMs",
+                    ],
+                );
                 match mode {
                     NetworkPredictionMode::Default => {}
                     NetworkPredictionMode::LowLatency => {
@@ -640,8 +757,13 @@ impl FastFlagManager {
                 }
             }
             PresetUpdate::HighThroughputPackets(val) => {
-                map.remove("DFIntRakNetMaxSplitPackets");
-                map.remove("DFIntLargePacketQueueSizeCutoffMB");
+                Self::remove_keys_ci(
+                    &mut map,
+                    &[
+                        "DFIntRakNetMaxSplitPackets",
+                        "DFIntLargePacketQueueSizeCutoffMB",
+                    ],
+                );
                 if *val {
                     map.insert("DFIntLargePacketQueueSizeCutoffMB".into(), json!(1000));
                 }
@@ -653,39 +775,45 @@ impl FastFlagManager {
 
     /// Synchronizes AppConfig fields from a parsed FastFlags map
     pub fn sync_config_from_flags_map(parsed: &serde_json::Map<String, Value>, config: &mut AppConfig) {
+        let is_true_val = |v: &Value| -> bool {
+            v.as_bool() == Some(true)
+                || v == &json!(1)
+                || v.as_str().map_or(false, |s| s.eq_ignore_ascii_case("true"))
+        };
+        let is_false_val = |v: &Value| -> bool {
+            v.as_bool() == Some(false)
+                || v.as_str().map_or(false, |s| s.eq_ignore_ascii_case("false"))
+        };
+        let has_true_ci = |target: &str| -> bool {
+            parsed
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(target) && is_true_val(v))
+        };
+
         // 1. FPS Limiter
-        if let Some(val) = parsed.get("DFIntTaskSchedulerTargetFps") {
-            let fps_num = if let Some(n) = val.as_i64() {
-                n
+        if let Some(val) = Self::get_flag_ci(parsed, "DFIntTaskSchedulerTargetFps") {
+            let fps_num_opt = if let Some(n) = val.as_i64() {
+                Some(n)
             } else if let Some(s) = val.as_str() {
-                s.parse::<i64>().unwrap_or(0)
+                s.trim().parse::<i64>().ok()
             } else {
-                0
+                None
             };
-            config.target_fps = if fps_num >= 2147483647 {
-                crate::config::UNLIMITED_FPS
-            } else if fps_num >= 9999 {
-                fps_num as u32
-            } else if fps_num <= 0 {
-                0
-            } else {
-                fps_num as u32
-            };
+            if let Some(fps_num) = fps_num_opt {
+                if fps_num >= 2147483647 {
+                    config.target_fps = crate::config::UNLIMITED_FPS;
+                } else if fps_num >= 0 {
+                    config.target_fps = fps_num as u32;
+                }
+                // Negative or unparseable values preserve the existing/default valid target_fps
+                // instead of coercing to 0 FPS (which freezes client startup).
+            }
         }
 
         // 2. Rendering API
-        let is_vulkan = parsed
-            .get("FFlagDebugGraphicsPreferVulkan")
-            .map(|v| v == "True" || v == &json!(true) || v == &json!(1))
-            .unwrap_or(false);
-        let is_d3d11 = parsed
-            .get("FFlagDebugGraphicsPreferD3D11")
-            .map(|v| v == "True" || v == &json!(true) || v == &json!(1))
-            .unwrap_or(false);
-        let is_d3d10 = parsed
-            .get("FFlagDebugGraphicsPreferD3D11FL10")
-            .map(|v| v == "True" || v == &json!(true) || v == &json!(1))
-            .unwrap_or(false);
+        let is_vulkan = has_true_ci("FFlagDebugGraphicsPreferVulkan");
+        let is_d3d11 = has_true_ci("FFlagDebugGraphicsPreferD3D11");
+        let is_d3d10 = has_true_ci("FFlagDebugGraphicsPreferD3D11FL10");
 
         if is_vulkan {
             config.rendering_api = RenderingApi::Vulkan;
@@ -698,21 +826,17 @@ impl FastFlagManager {
         }
 
         // 3. Lighting Tech
-        let fib = parsed
-            .get("FFlagDebugForceFutureIsBrightPhase3")
-            .map(|v| v == "True" || v == &json!(true))
+        let fib = Self::get_flag_ci(parsed, "FFlagDebugForceFutureIsBrightPhase3")
+            .map(is_true_val)
             .unwrap_or(false);
-        let voxel = parsed
-            .get("DFFlagDebugRenderForceTechnologyVoxel")
-            .map(|v| v == "True" || v == &json!(true))
+        let voxel = Self::get_flag_ci(parsed, "DFFlagDebugRenderForceTechnologyVoxel")
+            .map(is_true_val)
             .unwrap_or(false);
-        let fib_false = parsed
-            .get("FFlagDebugForceFutureIsBrightPhase3")
-            .map(|v| v == "False" || v == &json!(false))
+        let fib_false = Self::get_flag_ci(parsed, "FFlagDebugForceFutureIsBrightPhase3")
+            .map(is_false_val)
             .unwrap_or(false);
-        let voxel_false = parsed
-            .get("DFFlagDebugRenderForceTechnologyVoxel")
-            .map(|v| v == "False" || v == &json!(false))
+        let voxel_false = Self::get_flag_ci(parsed, "DFFlagDebugRenderForceTechnologyVoxel")
+            .map(is_false_val)
             .unwrap_or(false);
 
         if fib {
@@ -726,12 +850,11 @@ impl FastFlagManager {
         }
 
         // 4. Texture Quality
-        let tq_enabled = parsed
-            .get("DFFlagTextureQualityOverrideEnabled")
-            .map(|v| v == "True" || v == &json!(true))
+        let tq_enabled = Self::get_flag_ci(parsed, "DFFlagTextureQualityOverrideEnabled")
+            .map(is_true_val)
             .unwrap_or(false);
         if tq_enabled {
-            if let Some(val) = parsed.get("DFIntTextureQualityOverride") {
+            if let Some(val) = Self::get_flag_ci(parsed, "DFIntTextureQualityOverride") {
                 let lvl = val.as_i64().or_else(|| val.as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
                 config.texture_quality = match lvl {
                     1 => TextureQuality::Low,
@@ -747,7 +870,7 @@ impl FastFlagManager {
         }
 
         // 5. MSAA Anti-Aliasing
-        if let Some(val) = parsed.get("FIntAntialiasingQuality") {
+        if let Some(val) = Self::get_flag_ci(parsed, "FIntAntialiasingQuality") {
             let lvl = val.as_i64().or_else(|| val.as_str().and_then(|s| s.parse().ok())).unwrap_or(-1);
             config.msaa_antialiasing = match lvl {
                 0 => MsaaLevel::Off,
@@ -760,13 +883,12 @@ impl FastFlagManager {
         }
 
         // 6. Disable Post-FX
-        config.disable_post_fx = parsed
-            .get("FFlagDisablePostFx")
-            .map(|v| v == "True" || v == &json!(true))
+        config.disable_post_fx = Self::get_flag_ci(parsed, "FFlagDisablePostFx")
+            .map(is_true_val)
             .unwrap_or(false);
 
         // 7. Disable 3D Terrain Grass
-        if let Some(val) = parsed.get("FIntFRMMaxGrassDistance") {
+        if let Some(val) = Self::get_flag_ci(parsed, "FIntFRMMaxGrassDistance") {
             let dist = val.as_i64().or_else(|| val.as_str().and_then(|s| s.parse().ok())).unwrap_or(150);
             config.disable_terrain_grass = dist == 0;
         } else {
@@ -774,9 +896,8 @@ impl FastFlagManager {
         }
 
         // 8. Menu Style
-        let chrome_disabled = parsed
-            .get("FFlagEnableInGameMenuChrome")
-            .map(|v| v == "False" || v == &json!(false))
+        let chrome_disabled = Self::get_flag_ci(parsed, "FFlagEnableInGameMenuChrome")
+            .map(is_false_val)
             .unwrap_or(false);
         if chrome_disabled {
             config.menu_style = MenuStyle::Classic2020;
@@ -785,30 +906,26 @@ impl FastFlagManager {
         }
 
         // 9. Classic Bubble Chat
-        let bubble_disabled = parsed
-            .get("FFlagEnableBubbleChatFromChatService")
-            .map(|v| v == "False" || v == &json!(false))
+        let bubble_disabled = Self::get_flag_ci(parsed, "FFlagEnableBubbleChatFromChatService")
+            .map(is_false_val)
             .unwrap_or(false);
         config.classic_bubble_chat = bubble_disabled;
 
         // 10. Disable Facial Animation
-        let has_face_flag = parsed
-            .get("FFlagDisableFaceAnim")
-            .map(|v| v == "True" || v == &json!(true))
+        let has_face_flag = Self::get_flag_ci(parsed, "FFlagDisableFaceAnim")
+            .map(is_true_val)
             .unwrap_or(false);
-        let has_dynamic_head_flag = parsed
-            .get("DFFlagEnableDynamicHeadByDefault")
-            .map(|v| v == "False" || v == &json!(false))
+        let has_dynamic_head_flag = Self::get_flag_ci(parsed, "DFFlagEnableDynamicHeadByDefault")
+            .map(is_false_val)
             .unwrap_or(false);
-        let has_facs_lod = parsed
-            .get("DFIntAnimationLodFacsDistanceMin")
+        let has_facs_lod = Self::get_flag_ci(parsed, "DFIntAnimationLodFacsDistanceMin")
             .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
             .map(|n| n == 0)
             .unwrap_or(false);
         config.disable_facial_animation = has_face_flag || has_dynamic_head_flag || has_facs_lod;
 
         // 11. Physics Send Rate
-        if let Some(val) = parsed.get("DFIntS2PhysicsSenderRate") {
+        if let Some(val) = Self::get_flag_ci(parsed, "DFIntS2PhysicsSenderRate") {
             let rate = val.as_i64().or_else(|| val.as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
             config.physics_send_rate = match rate {
                 30 => PhysicsSendRate::Hz30,
@@ -820,7 +937,7 @@ impl FastFlagManager {
         }
 
         // 12. Network Update Delay / Prediction Mode
-        if let Some(val) = parsed.get("DFIntMaxAcceptableUpdateDelay") {
+        if let Some(val) = Self::get_flag_ci(parsed, "DFIntMaxAcceptableUpdateDelay") {
             let delay = val.as_i64().or_else(|| val.as_str().and_then(|s| s.parse().ok())).unwrap_or(4);
             config.network_prediction_mode = if delay <= 2 {
                 NetworkPredictionMode::LowLatency
@@ -834,7 +951,7 @@ impl FastFlagManager {
         }
 
         // 13. High-Throughput Stream Packet Buffer
-        config.high_throughput_packets = parsed.contains_key("DFIntLargePacketQueueSizeCutoffMB");
+        config.high_throughput_packets = Self::get_flag_ci(parsed, "DFIntLargePacketQueueSizeCutoffMB").is_some();
 
         // 14. Active 1-Click Player-Favored Boost Profile
         config.active_network_boost = Self::detect_active_network_boost_map(parsed)
@@ -851,52 +968,60 @@ impl FastFlagManager {
             if boost_is_active && Self::is_booster_managed_flag(key) {
                 continue;
             }
-            match key.as_str() {
-                "DFIntTaskSchedulerTargetFps"
-                | "FFlagTaskSchedulerLimitTargetFpsTo240"
-                | "FFlagTaskSchedulerLimitTargetFpsTo2402"
-                | "FFlagEnableRefreshRateGuard"
-                | "FFlagDebugGraphicsPreferVulkan"
-                | "FFlagDebugGraphicsPreferD3D11"
-                | "FFlagDebugGraphicsPreferD3D11FL10"
-                | "FFlagDebugGraphicsDisableVulkan"
-                | "FFlagDebugForceFutureIsBrightPhase3"
-                | "DFFlagDebugRenderForceTechnologyVoxel"
-                | "FFlagHandleAltEnterFullscreenManually"
-                | "DFFlagTextureQualityOverrideEnabled"
-                | "DFIntTextureQualityOverride"
-                | "FIntAntialiasingQuality"
-                | "FFlagDisablePostFx"
-                | "FIntFRMMaxGrassDistance"
-                | "FIntFRMMinGrassDistance"
-                | "FFlagEnableInGameMenuChrome"
-                | "FFlagDisableNewIGMinDUA"
-                | "FFlagEnableBubbleChatFromChatService"
-                | "FFlagDisableFaceAnim"
-                | "DFFlagEnableDynamicHeadByDefault"
-                | "DFIntAnimationLodFacsDistanceMin"
-                | "DFIntAnimationLodFacsDistanceMax"
-                | "DFIntAnimationLodFacsVisibilityDenominator"
-                | "DFIntS2PhysicsSenderRate"
-                | "DFIntMaxAcceptableUpdateDelay"
-                | "DFIntClientPacketMaxDelayMs"
-                | "DFIntLargePacketQueueSizeCutoffMB" => {}
-                _ => {
-                    custom.insert(key.clone(), val.clone());
+            if key.eq_ignore_ascii_case("FFlagHandleAltEnterFullscreenManually") {
+                if !is_false_val(val) {
+                    custom.insert(
+                        "FFlagHandleAltEnterFullscreenManually".to_string(),
+                        val.clone(),
+                    );
                 }
+                continue;
             }
+            if Self::is_preset_managed_key_ci(key) {
+                continue;
+            }
+            if config.rendering_api != RenderingApi::Automatic
+                && key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+            {
+                continue;
+            }
+            custom.insert(key.clone(), val.clone());
         }
         config.custom_flags = custom;
     }
 
-    /// Resolves the file path of ClientAppSettings.json
-    pub fn resolve_client_app_settings_path(version_dir: Option<&Path>) -> Option<PathBuf> {
+    /// Resolves the file path of ClientAppSettings.json for an optional `AppConfig`
+    /// (honoring `pinned_player_version` and Studio-profile isolation when no Player version is resolved).
+    pub fn resolve_client_app_settings_path_for_config(
+        config: Option<&AppConfig>,
+        version_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
         if let Some(dir) = version_dir {
             return Some(dir.join("ClientSettings").join("ClientAppSettings.json"));
         }
-        if let Some((_, dir)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
+        let resolved_player = if let Some(cfg) = config {
+            crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(cfg)
+        } else {
+            crate::launcher::updater::RobloxUpdater::get_installed_version_fast()
+        };
+        if let Some((_, dir)) = resolved_player {
             return Some(dir.join("ClientSettings").join("ClientAppSettings.json"));
         }
+
+        let dedicated_studio_active = config.map_or(false, |c| !c.studio_custom_flags.is_empty())
+            || Paths::studio_flags_file().exists();
+        if dedicated_studio_active {
+            let oxidestrap_mod = Paths::oxidestrap_mods_client_settings_file();
+            if oxidestrap_mod.exists() {
+                return Some(oxidestrap_mod);
+            }
+            let bloxstrap_file = Paths::bloxstrap_modifications_client_settings_file();
+            if bloxstrap_file.exists() {
+                return Some(bloxstrap_file);
+            }
+            return Some(oxidestrap_mod);
+        }
+
         let rbx_file = Paths::roblox_client_settings_file();
         if rbx_file.exists() {
             return Some(rbx_file);
@@ -905,7 +1030,17 @@ impl FastFlagManager {
         if bloxstrap_file.exists() {
             return Some(bloxstrap_file);
         }
+        let oxidestrap_mod = Paths::oxidestrap_mods_client_settings_file();
+        if oxidestrap_mod.exists() {
+            return Some(oxidestrap_mod);
+        }
         Some(rbx_file)
+    }
+
+    /// Resolves the file path of ClientAppSettings.json
+    #[allow(dead_code)]
+    pub fn resolve_client_app_settings_path(version_dir: Option<&Path>) -> Option<PathBuf> {
+        Self::resolve_client_app_settings_path_for_config(None, version_dir)
     }
 
     /// Resolves the file path of ClientAppSettings.json for Roblox Studio
@@ -937,8 +1072,16 @@ impl FastFlagManager {
 
     /// Loads the live ClientAppSettings.json from disk, or generates it from config if not present
     pub fn get_live_flags_json(config: &AppConfig, version_dir: Option<&Path>) -> (String, Option<PathBuf>) {
-        let path_opt = Self::resolve_client_app_settings_path(version_dir);
-        if let Some(ref path) = path_opt {
+        let path_opt = Self::resolve_client_app_settings_path_for_config(Some(config), version_dir);
+        let read_path = if version_dir.is_none()
+            && path_opt.as_deref() == Some(Paths::roblox_client_settings_file().as_path())
+            && Paths::oxidestrap_mods_client_settings_file().is_file()
+        {
+            Some(Paths::oxidestrap_mods_client_settings_file())
+        } else {
+            path_opt.clone()
+        };
+        if let Some(ref path) = read_path {
             if path.exists() {
                 if let Ok(content) = fs::read_to_string(path) {
                     let cleaned = Self::strip_json_comments(&content);
@@ -967,8 +1110,8 @@ impl FastFlagManager {
 
         Self::scrub_fake_community_flags(&mut parsed);
 
-        let target_path = Self::resolve_client_app_settings_path(version_dir)
-            .unwrap_or_else(|| Paths::roblox_client_settings_file());
+        let target_path = Self::resolve_client_app_settings_path_for_config(Some(config), version_dir)
+            .unwrap_or_else(Paths::roblox_client_settings_file);
 
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)
@@ -976,8 +1119,19 @@ impl FastFlagManager {
         }
 
         let formatted = Self::format_flags_map_categorized(&parsed);
+        let roblox_root = Paths::roblox_client_settings_file();
+        let target_formatted = if target_path == roblox_root {
+            // Strip Studio-breaking flags when writing directly to Roblox root ClientSettings
+            // because RobloxStudioBeta.exe 0.745+ reads %LocalAppData%\Roblox\ClientSettings\ClientAppSettings.json,
+            // while preserving other raw flags (e.g. CrashDoctor-detectable renderer conflicts).
+            let mut root_safe = parsed.clone();
+            Self::strip_studio_breaking_flags(&mut root_safe);
+            Self::format_flags_map_categorized(&root_safe)
+        } else {
+            formatted.clone()
+        };
 
-        crate::config::atomic_write_file(&target_path, &formatted)
+        crate::config::atomic_write_file(&target_path, &target_formatted)
             .map_err(|e| format!("Failed to write ClientAppSettings.json: {}", e))?;
 
         if version_dir.is_none() {
@@ -991,7 +1145,6 @@ impl FastFlagManager {
 
             // Mirror to Roblox root ClientSettings only if no dedicated Studio profile is active,
             // and always sanitize Studio-breaking flags because RobloxStudioBeta.exe 0.745+ reads %LocalAppData%\Roblox\ClientSettings\ClientAppSettings.json
-            let roblox_root = Paths::roblox_client_settings_file();
             if target_path != roblox_root
                 && config.studio_custom_flags.is_empty()
                 && !Paths::studio_flags_file().exists()
@@ -1017,6 +1170,7 @@ impl FastFlagManager {
 
         // Sync flags back to config presets & custom flags
         Self::sync_config_from_flags_map(&parsed, config);
+        Self::sync_managed_custom_flag_keys(config);
         if version_dir.is_none() {
             let _ = config.save();
             let active_profile = config
@@ -1046,9 +1200,7 @@ impl FastFlagManager {
             flags.insert("FFlagEnableRefreshRateGuard".to_string(), json!("False"));
         } else {
             for (k, v) in &config.studio_custom_flags {
-                if k == "FFlagDebugGraphicsDisableDirect3D11"
-                    || k == "FFlagHandleAltEnterFullscreenManually"
-                {
+                if Self::is_studio_breaking_flag(k) {
                     continue;
                 }
                 flags.insert(k.clone(), v.clone());
@@ -1057,13 +1209,25 @@ impl FastFlagManager {
         flags
     }
 
+    /// Returns true if a flag key breaks Roblox Studio's Qt6 native Win32 titlebar / swapchain
+    /// (case-insensitive to match `studio_incompatible_reason`).
+    pub fn is_studio_breaking_flag(key: &str) -> bool {
+        key.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+            || key.eq_ignore_ascii_case("FFlagHandleAltEnterFullscreenManually")
+    }
+
+    /// Strips Player-only fullscreen/swapchain overrides (`FFlagDebugGraphicsDisableDirect3D11`,
+    /// `FFlagHandleAltEnterFullscreenManually`) that break Roblox Studio's Qt6 native Win32 title bar.
+    pub fn strip_studio_breaking_flags(flags: &mut serde_json::Map<String, Value>) {
+        flags.retain(|k, _| !Self::is_studio_breaking_flag(k));
+    }
+
     /// Sanitizes Studio FastFlags map and strips Player-only fullscreen/swapchain overrides
     /// (`FFlagDebugGraphicsDisableDirect3D11`, `FFlagHandleAltEnterFullscreenManually`)
     /// that suppress or break Roblox Studio's Qt6 native Win32 top title bar (`WS_CAPTION`).
     pub fn sanitize_studio_flags_map(flags: &mut serde_json::Map<String, Value>) {
         Self::sanitize_flags_map(flags);
-        flags.remove("FFlagDebugGraphicsDisableDirect3D11");
-        flags.remove("FFlagHandleAltEnterFullscreenManually");
+        Self::strip_studio_breaking_flags(flags);
     }
 
     /// Generates deterministically sorted & categorized pretty JSON string for Roblox Studio FastFlags
@@ -1172,19 +1336,14 @@ impl FastFlagManager {
 
     /// Returns true if a flag key is a community-made fake/placebo flag or retired non-engine key
     pub fn is_fake_community_flag(key: &str) -> bool {
-        matches!(
-            key,
-            "FFlagOptimizeNetwork"
-                | "FFlagOptimizeNetworkTransport"
-                | "FFlagOptimizeNetworkRouting"
-        )
+        key.eq_ignore_ascii_case("FFlagOptimizeNetwork")
+            || key.eq_ignore_ascii_case("FFlagOptimizeNetworkTransport")
+            || key.eq_ignore_ascii_case("FFlagOptimizeNetworkRouting")
     }
 
     /// Removes fake community-myth flags from any FastFlags JSON map
     pub fn scrub_fake_community_flags(map: &mut serde_json::Map<String, Value>) {
-        map.remove("FFlagOptimizeNetwork");
-        map.remove("FFlagOptimizeNetworkTransport");
-        map.remove("FFlagOptimizeNetworkRouting");
+        map.retain(|k, _| !Self::is_fake_community_flag(k));
     }
 
     /// All current and historical 1-Click Engine Booster keys (excluding RenderingApi & Section 3 Graphics presets).
@@ -1242,7 +1401,9 @@ impl FastFlagManager {
 
     /// Returns true if a flag key is managed by the 1-Click Engine Booster profiles
     pub fn is_booster_managed_flag(key: &str) -> bool {
-        Self::BOOST_MANAGED_KEYS.contains(&key)
+        Self::BOOST_MANAGED_KEYS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(key))
     }
 
     /// Inserts 100% genuine, binary-verified Roblox C++ Engine flags (`InExe=True` in `0.746`) for the selected 1-Click profile.
@@ -1370,10 +1531,10 @@ impl FastFlagManager {
         };
 
         // Clear all booster keys + legacy FRM/CSG quality locks + fake myth keys so switching profiles leaves zero stale keys
-        for &k in Self::BOOST_MANAGED_KEYS {
-            map.remove(k);
-            config.custom_flags.remove(k);
-        }
+        map.retain(|k, _| !Self::is_booster_managed_flag(k));
+        config
+            .custom_flags
+            .retain(|k, _| !Self::is_booster_managed_flag(k));
 
         let applied_count = Self::insert_profile_engine_flags(profile, &mut map);
 
@@ -1467,21 +1628,7 @@ impl FastFlagManager {
             serde_json::from_str(&cleaned_existing).unwrap_or_default()
         };
 
-        let cleaned_imported = Self::strip_json_comments(imported_json_str);
-        let imported_val: Value = serde_json::from_str(&cleaned_imported)
-            .map_err(|e| format!("Invalid imported JSON syntax: {}", e))?;
-
-        let imported_map = match imported_val {
-            Value::Object(map) => {
-                // If it contains a nested ClientAppSettings wrapper, unpack it
-                if let Some(Value::Object(nested)) = map.get("ClientAppSettings") {
-                    nested.clone()
-                } else {
-                    map
-                }
-            }
-            _ => return Err("Imported JSON must be a JSON object ({...})".to_string()),
-        };
+        let imported_map = Self::parse_imported_flags_object(imported_json_str)?;
 
         let mut appended_count = 0;
         for (k, v) in imported_map {
@@ -1499,6 +1646,301 @@ impl FastFlagManager {
         let content = fs::read_to_string(file_path)
             .map_err(|e| format!("Failed to read file {:?}: {}", file_path, e))?;
         Self::append_flags_from_json(existing_json_str, &content)
+    }
+
+    fn parse_imported_flags_object(imported_json_str: &str) -> Result<serde_json::Map<String, Value>, String> {
+        let cleaned_imported = Self::strip_json_comments(imported_json_str);
+        let imported_val: Value = serde_json::from_str(&cleaned_imported)
+            .map_err(|e| format!("Invalid imported JSON syntax: {}", e))?;
+
+        match imported_val {
+            Value::Object(map) => {
+                // If it contains a nested ClientAppSettings wrapper, unpack it
+                if let Some(Value::Object(nested)) = map.get("ClientAppSettings") {
+                    Ok(nested.clone())
+                } else {
+                    Ok(map)
+                }
+            }
+            _ => Err("Imported JSON must be a JSON object ({...})".to_string()),
+        }
+    }
+
+    /// Parses a raw FastFlags JSON string (stripping `//` comments) into a map,
+    /// treating an empty/whitespace-only string as an empty map while surfacing syntax errors.
+    pub fn parse_flags_map_lenient(raw_json: &str) -> Result<serde_json::Map<String, Value>, String> {
+        let cleaned = Self::strip_json_comments(raw_json);
+        if cleaned.trim().is_empty() {
+            Ok(serde_json::Map::new())
+        } else {
+            serde_json::from_str::<serde_json::Map<String, Value>>(&cleaned)
+                .map_err(|e| format!("JSON syntax error: {}", e))
+        }
+    }
+
+    /// Computes a deterministic preview diff between the current editor JSON and an imported JSON string
+    /// without mutating either input. Returns `Err` if either JSON string has invalid syntax.
+    pub fn preview_import_merge(
+        existing_json_str: &str,
+        imported_json_str: &str,
+    ) -> Result<FastFlagImportDiff, String> {
+        let existing_map = Self::parse_flags_map_lenient(existing_json_str)
+            .map_err(|e| format!("Current editor {}", e))?;
+        let imported_map = Self::parse_imported_flags_object(imported_json_str)?;
+
+        let sorted_imported: BTreeMap<String, Value> = imported_map.into_iter().collect();
+        let imported_count = sorted_imported.len();
+
+        let mut merged_map = existing_map.clone();
+        let mut added = Vec::new();
+        let mut modified = Vec::new();
+        let mut unchanged_count = 0usize;
+
+        for (k, new_val) in sorted_imported {
+            match existing_map.get(&k) {
+                None => {
+                    added.push((k.clone(), new_val.clone()));
+                }
+                Some(old_val) if old_val != &new_val => {
+                    modified.push(FastFlagDiffChange {
+                        key: k.clone(),
+                        old_value: old_val.clone(),
+                        new_value: new_val.clone(),
+                    });
+                }
+                Some(_) => {
+                    unchanged_count += 1;
+                }
+            }
+            merged_map.insert(k, new_val);
+        }
+
+        let merged_json = Self::format_flags_map_categorized(&merged_map);
+        Ok(FastFlagImportDiff {
+            added,
+            modified,
+            removed: Vec::new(),
+            unchanged_count,
+            merged_json,
+            imported_count,
+        })
+    }
+
+    /// Reads an external JSON file and computes a preview diff against `existing_json_str`.
+    pub fn preview_import_merge_from_file(
+        existing_json_str: &str,
+        file_path: &Path,
+    ) -> Result<FastFlagImportDiff, String> {
+        let content = fs::read_to_string(file_path)
+            .map_err(|e| format!("Failed to read file {:?}: {}", file_path, e))?;
+        Self::preview_import_merge(existing_json_str, &content)
+    }
+
+    /// Returns `Some(reason)` if a FastFlag key is incompatible with Roblox Studio
+    /// (breaks Studio Qt6 titlebar/swapchain, is a fake community myth flag, deprecated/crash-prone,
+    /// or is a Player-only UI/input flag).
+    pub fn studio_incompatible_reason(key: &str) -> Option<&'static str> {
+        if Self::is_studio_breaking_flag(key) {
+            return Some("Breaks Roblox Studio Qt6 titlebar / swapchain");
+        }
+        let lower = key.to_ascii_lowercase();
+        if Self::is_fake_community_flag(key) {
+            return Some("Fake/placebo community flag");
+        }
+        if matches!(
+            lower.as_str(),
+            "fflagdebuggraphicspreferopengl"
+                | "fflagdebuggraphicsprefermetal"
+                | "fflagdebugdisablegpucrashhandling"
+                | "fflagdebugforcevulkansurface"
+        ) {
+            return Some("Deprecated/crash-prone or non-Windows graphics flag");
+        }
+        const PLAYER_ONLY_SUBSTRINGS: &[&str] = &[
+            "ingamemenu",
+            "newigmindua",
+            "bubblechat",
+            "voicechat",
+            "spatialaudio",
+            "playergui",
+            "gamepad",
+            "touch",
+        ];
+        if PLAYER_ONLY_SUBSTRINGS.iter().any(|kw| lower.contains(kw)) {
+            return Some("Player-only UI/input flag");
+        }
+        None
+    }
+
+    /// Returns `Some(reason)` if a FastFlag key is incompatible with Roblox Player
+    /// (Studio-only ribbon/debugger/scripteditor/plugin keywords, Studio-scoped catalog flag,
+    /// fake myth flag, or deprecated/crash-prone graphics flag).
+    pub fn player_incompatible_reason(
+        key: &str,
+        catalog: Option<&[OnlineFlagItem]>,
+    ) -> Option<&'static str> {
+        let lower = key.to_ascii_lowercase();
+        const STUDIO_ONLY_SUBSTRINGS: &[&str] = &[
+            "studio",
+            "ribbon",
+            "scripteditor",
+            "pluginmanager",
+            "debugger",
+            "robloxplugin",
+        ];
+        if STUDIO_ONLY_SUBSTRINGS.iter().any(|kw| lower.contains(kw)) {
+            return Some("Studio-only flag");
+        }
+        if let Some(items) = catalog {
+            if items
+                .iter()
+                .any(|item| item.name.eq_ignore_ascii_case(key) && item.scope == FlagScope::Studio)
+            {
+                return Some("Studio-scoped catalog flag");
+            }
+        }
+        if Self::is_fake_community_flag(key) {
+            return Some("Fake/placebo community flag");
+        }
+        if matches!(
+            lower.as_str(),
+            "fflagdebuggraphicspreferopengl"
+                | "fflagdebuggraphicsprefermetal"
+                | "fflagdebugdisablegpucrashhandling"
+                | "fflagdebugforcevulkansurface"
+        ) {
+            return Some("Deprecated/crash-prone or non-Windows graphics flag");
+        }
+        None
+    }
+
+    /// Computes a sorted side-by-side diff report comparing live Player vs Studio FastFlag maps.
+    pub fn compute_player_studio_diff(
+        player_map: &serde_json::Map<String, Value>,
+        studio_map: &serde_json::Map<String, Value>,
+        catalog: Option<&[OnlineFlagItem]>,
+    ) -> FlagSyncDiffReport {
+        let mut all_keys = BTreeSet::new();
+        for k in player_map.keys() {
+            all_keys.insert(k.clone());
+        }
+        for k in studio_map.keys() {
+            all_keys.insert(k.clone());
+        }
+
+        let mut report = FlagSyncDiffReport::default();
+        for key in all_keys {
+            let p_val = player_map.get(&key).cloned();
+            let s_val = studio_map.get(&key).cloned();
+            let status = match (&p_val, &s_val) {
+                (Some(pv), Some(sv)) if pv == sv => {
+                    report.same_count += 1;
+                    FlagSyncDiffStatus::Same
+                }
+                (Some(_), Some(_)) => {
+                    report.different_count += 1;
+                    FlagSyncDiffStatus::Different
+                }
+                (Some(_), None) => {
+                    report.only_player_count += 1;
+                    FlagSyncDiffStatus::OnlyInPlayer
+                }
+                (None, Some(_)) => {
+                    report.only_studio_count += 1;
+                    FlagSyncDiffStatus::OnlyInStudio
+                }
+                (None, None) => continue,
+            };
+
+            let incompatible_for_studio = if p_val.is_some() {
+                Self::studio_incompatible_reason(&key)
+            } else {
+                None
+            };
+            let incompatible_for_player = if s_val.is_some() {
+                Self::player_incompatible_reason(&key, catalog)
+            } else {
+                None
+            };
+
+            if incompatible_for_studio.is_some() {
+                report.excluded_for_studio_count += 1;
+            }
+            if incompatible_for_player.is_some() {
+                report.excluded_for_player_count += 1;
+            }
+
+            report.entries.push(FlagSyncDiffEntry {
+                key,
+                status,
+                player_value: p_val,
+                studio_value: s_val,
+                incompatible_for_studio,
+                incompatible_for_player,
+            });
+        }
+        report
+    }
+
+    /// Copies compatible FastFlags from `player_map` into `studio_map` (either selected keys or all keys),
+    /// skipping Studio-incompatible keys and sanitizing the destination map.
+    pub fn sync_player_to_studio_map(
+        player_map: &serde_json::Map<String, Value>,
+        studio_map: &mut serde_json::Map<String, Value>,
+        selected_keys: Option<&[String]>,
+    ) -> FlagSyncCopyResult {
+        let mut result = FlagSyncCopyResult::default();
+        let keys_to_visit: Vec<String> = match selected_keys {
+            Some(sel) => sel.to_vec(),
+            None => player_map.keys().cloned().collect::<BTreeSet<_>>().into_iter().collect(),
+        };
+
+        for key in keys_to_visit {
+            let Some(val) = player_map.get(&key) else {
+                continue;
+            };
+            if let Some(reason) = Self::studio_incompatible_reason(&key) {
+                result.skipped_incompatible.push((key, reason));
+                continue;
+            }
+            studio_map.insert(key.clone(), val.clone());
+            result.copied_keys.push(key);
+        }
+
+        Self::sanitize_studio_flags_map(studio_map);
+        Self::scrub_fake_community_flags(studio_map);
+        result
+    }
+
+    /// Copies compatible FastFlags from `studio_map` into `player_map` (either selected keys or all keys),
+    /// skipping Player-incompatible keys and sanitizing the destination map.
+    pub fn sync_studio_to_player_map(
+        studio_map: &serde_json::Map<String, Value>,
+        player_map: &mut serde_json::Map<String, Value>,
+        selected_keys: Option<&[String]>,
+        catalog: Option<&[OnlineFlagItem]>,
+    ) -> FlagSyncCopyResult {
+        let mut result = FlagSyncCopyResult::default();
+        let keys_to_visit: Vec<String> = match selected_keys {
+            Some(sel) => sel.to_vec(),
+            None => studio_map.keys().cloned().collect::<BTreeSet<_>>().into_iter().collect(),
+        };
+
+        for key in keys_to_visit {
+            let Some(val) = studio_map.get(&key) else {
+                continue;
+            };
+            if let Some(reason) = Self::player_incompatible_reason(&key, catalog) {
+                result.skipped_incompatible.push((key, reason));
+                continue;
+            }
+            player_map.insert(key.clone(), val.clone());
+            result.copied_keys.push(key);
+        }
+
+        Self::sanitize_flags_map(player_map);
+        Self::scrub_fake_community_flags(player_map);
+        result
     }
 
     /// Prettifies and organizes a FastFlags JSON string by logical category (FPS, Network, Graphics, Lighting, Interface, Custom)
@@ -1693,54 +2135,181 @@ impl FastFlagManager {
         Ok(())
     }
 
-    /// Applies flags to a specific Roblox version without wiping existing custom flags
-    pub fn apply_to_version(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
+    fn managed_custom_flag_keys_for_config(config: &AppConfig) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        let boost_profile = config
+            .active_network_boost
+            .as_deref()
+            .and_then(NetworkBoostProfile::from_config_key);
+        let has_active_boost = boost_profile.is_some();
+
+        for key in config.custom_flags.keys() {
+            if Self::is_fake_community_flag(key) {
+                continue;
+            }
+            if has_active_boost && Self::is_booster_managed_flag(key) {
+                continue;
+            }
+            keys.push(key.clone());
+        }
+
+        if let Some(profile) = boost_profile {
+            let mut boost_map = serde_json::Map::new();
+            Self::insert_profile_engine_flags(profile, &mut boost_map);
+            for key in boost_map.keys() {
+                keys.push(key.clone());
+            }
+        }
+
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    fn load_managed_custom_flag_keys() -> Vec<String> {
+        let _lock = crate::config::ConfigFileLock::acquire();
+        crate::config::AppState::load_raw().managed_custom_flag_keys
+    }
+
+    fn sync_managed_custom_flag_keys(config: &AppConfig) {
+        let desired = Self::managed_custom_flag_keys_for_config(config);
+        let _lock = crate::config::ConfigFileLock::acquire();
+        let mut state = crate::config::AppState::load_raw();
+        if state.managed_custom_flag_keys != desired {
+            state.managed_custom_flag_keys = desired;
+            let state_path = Paths::state_file();
+            if let Some(parent) = state_path.parent() {
+                if !crate::launcher::gpu_driver::is_test_harness_active()
+                    || parent.exists()
+                    || !state.managed_custom_flag_keys.is_empty()
+                {
+                    let _ = fs::create_dir_all(parent);
+                    if let Ok(json) = serde_json::to_string_pretty(&state) {
+                        let _ = crate::config::atomic_write_file(&state_path, &json);
+                    }
+                }
+            }
+        }
+    }
+
+    fn mirror_live_flags_to_secondary_targets(
+        flags: &serde_json::Map<String, Value>,
+        serialized: &str,
+        target_file: Option<&Path>,
+        config: &AppConfig,
+        only_if_existing: bool,
+    ) {
+        let roblox_root = Paths::roblox_client_settings_file();
+        if target_file != Some(roblox_root.as_path())
+            && config.studio_custom_flags.is_empty()
+            && !Paths::studio_flags_file().exists()
+            && (!only_if_existing || roblox_root.is_file())
+        {
+            let mut root_safe = flags.clone();
+            Self::sanitize_studio_flags_map(&mut root_safe);
+            let root_serialized = Self::format_flags_map_categorized(&root_safe);
+            let rbx_needs = match fs::read_to_string(&roblox_root) {
+                Ok(existing) => existing != root_serialized,
+                Err(_) => !only_if_existing,
+            };
+            if rbx_needs {
+                let _ = crate::config::atomic_write_file(&roblox_root, &root_serialized);
+            }
+        }
+
+        let bloxstrap_mod = Paths::bloxstrap_modifications_client_settings_file();
+        if target_file != Some(bloxstrap_mod.as_path())
+            && Paths::bloxstrap_dir().exists()
+            && (!only_if_existing || bloxstrap_mod.is_file())
+        {
+            let blox_needs = match fs::read_to_string(&bloxstrap_mod) {
+                Ok(existing) => existing != serialized,
+                Err(_) => !only_if_existing,
+            };
+            if blox_needs {
+                let _ = crate::config::atomic_write_file(&bloxstrap_mod, serialized);
+            }
+        }
+
+        let oxidestrap_mod = Paths::oxidestrap_mods_client_settings_file();
+        if target_file != Some(oxidestrap_mod.as_path())
+            && (!only_if_existing || oxidestrap_mod.is_file())
+        {
+            let ox_needs = match fs::read_to_string(&oxidestrap_mod) {
+                Ok(existing) => existing != serialized,
+                Err(_) => !only_if_existing,
+            };
+            if ox_needs {
+                let _ = crate::config::atomic_write_file(&oxidestrap_mod, serialized);
+            }
+        }
+    }
+
+    fn apply_to_version_internal(
+        version_dir: &Path,
+        config: &AppConfig,
+        preserve_unmanaged_disk_flags: bool,
+    ) -> std::io::Result<()> {
         let settings_dir = version_dir.join("ClientSettings");
         let target_file = settings_dir.join("ClientAppSettings.json");
 
         let existing_target = fs::read_to_string(&target_file).ok();
-        let mut flags: serde_json::Map<String, Value> = existing_target
-            .as_deref()
-            .and_then(|c| serde_json::from_str(c).ok())
-            .unwrap_or_default();
+        let mut flags: serde_json::Map<String, Value> = if preserve_unmanaged_disk_flags {
+            existing_target
+                .as_deref()
+                .and_then(|c| serde_json::from_str(c).ok())
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
 
-        // 1. Purge all preset keys unconditionally so obsolete choices do not linger
-        flags.remove("FFlagTaskSchedulerLimitTargetFpsTo240");
-        flags.remove("FFlagTaskSchedulerLimitTargetFpsTo2402");
-        flags.remove("FFlagEnableRefreshRateGuard");
-        flags.remove("FFlagDebugGraphicsPreferVulkan");
-        flags.remove("FFlagDebugGraphicsPreferD3D11");
-        flags.remove("FFlagDebugGraphicsPreferD3D11FL10");
-        flags.remove("FFlagDebugGraphicsDisableVulkan");
-        flags.remove("FFlagDebugGraphicsDisableDirect3D11");
-        flags.remove("FFlagDebugForceFutureIsBrightPhase3");
-        flags.remove("DFFlagDebugRenderForceTechnologyVoxel");
-        flags.remove("DFFlagTextureQualityOverrideEnabled");
-        flags.remove("DFIntTextureQualityOverride");
-        flags.remove("FIntAntialiasingQuality");
-        flags.remove("FFlagDisablePostFx");
-        flags.remove("FIntFRMMaxGrassDistance");
-        flags.remove("FIntFRMMinGrassDistance");
-        flags.remove("FFlagEnableInGameMenuChrome");
-        flags.remove("FFlagDisableNewIGMinDUA");
-        flags.remove("FFlagEnableBubbleChatFromChatService");
-        flags.remove("FFlagDisableFaceAnim");
-        flags.remove("DFFlagEnableDynamicHeadByDefault");
-        flags.remove("DFIntAnimationLodFacsDistanceMin");
-        flags.remove("DFIntAnimationLodFacsDistanceMax");
-        flags.remove("DFIntAnimationLodFacsVisibilityDenominator");
-        flags.remove("DFIntS2PhysicsSenderRate");
-        flags.remove("DFIntMaxAcceptableUpdateDelay");
-        flags.remove("DFIntClientPacketMaxDelayMs");
-        flags.remove("DFIntLargePacketQueueSizeCutoffMB");
-        flags.remove("DFIntNetworkPredictPhysFactor");
-        flags.remove("DFIntRakNetMaxSplitPackets");
-        if config.active_network_boost.is_some() {
-            for &k in Self::BOOST_MANAGED_KEYS {
-                flags.remove(k);
+        if preserve_unmanaged_disk_flags {
+            // 1. Purge all preset keys unconditionally (case-insensitively) so obsolete choices do not linger
+            Self::remove_keys_ci(
+                &mut flags,
+                &[
+                    "FFlagTaskSchedulerLimitTargetFpsTo240",
+                    "FFlagTaskSchedulerLimitTargetFpsTo2402",
+                    "FFlagEnableRefreshRateGuard",
+                    "FFlagDebugGraphicsPreferVulkan",
+                    "FFlagDebugGraphicsPreferD3D11",
+                    "FFlagDebugGraphicsPreferD3D11FL10",
+                    "FFlagDebugGraphicsPreferD3D12",
+                    "FFlagDebugGraphicsDisableVulkan",
+                    "FFlagDebugGraphicsDisableDirect3D11",
+                    "FFlagDebugForceFutureIsBrightPhase3",
+                    "DFFlagDebugRenderForceTechnologyVoxel",
+                    "DFFlagTextureQualityOverrideEnabled",
+                    "DFIntTextureQualityOverride",
+                    "FIntAntialiasingQuality",
+                    "FFlagDisablePostFx",
+                    "FIntFRMMaxGrassDistance",
+                    "FIntFRMMinGrassDistance",
+                    "FFlagEnableInGameMenuChrome",
+                    "FFlagDisableNewIGMinDUA",
+                    "FFlagEnableBubbleChatFromChatService",
+                    "FFlagDisableFaceAnim",
+                    "DFFlagEnableDynamicHeadByDefault",
+                    "DFIntAnimationLodFacsDistanceMin",
+                    "DFIntAnimationLodFacsDistanceMax",
+                    "DFIntAnimationLodFacsVisibilityDenominator",
+                    "DFIntS2PhysicsSenderRate",
+                    "DFIntMaxAcceptableUpdateDelay",
+                    "DFIntClientPacketMaxDelayMs",
+                    "DFIntLargePacketQueueSizeCutoffMB",
+                    "DFIntNetworkPredictPhysFactor",
+                    "DFIntRakNetMaxSplitPackets",
+                ],
+            );
+            if config.active_network_boost.is_some() {
+                flags.retain(|k, _| !Self::is_booster_managed_flag(k));
             }
+            // Purge custom/profile keys previously written by OxideStrap that are no longer active
+            for prev_key in Self::load_managed_custom_flag_keys() {
+                flags.remove(&prev_key);
+            }
+            Self::scrub_fake_community_flags(&mut flags);
         }
-        Self::scrub_fake_community_flags(&mut flags);
 
         // 2. Apply all configured presets and custom flags from config
         let generated = Self::generate_flags(config);
@@ -1760,47 +2329,100 @@ impl FastFlagManager {
             crate::config::atomic_write_file(&target_file, &serialized)?;
         }
 
+        Self::sync_managed_custom_flag_keys(config);
+
         // Mirror to other locations atomically if they exist or differ (only when targeting a live Roblox version installation)
         let is_live_roblox = version_dir.starts_with(Paths::roblox_versions_dir())
             || version_dir.starts_with(Paths::bloxstrap_versions_dir());
 
         if is_live_roblox {
-            let roblox_root = Paths::roblox_client_settings_file();
-            if target_file != roblox_root
+            Self::mirror_live_flags_to_secondary_targets(
+                &flags,
+                &serialized,
+                Some(&target_file),
+                config,
+                false,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Applies flags to a specific Roblox version without wiping unmanaged external disk flags,
+    /// while removing any previously OxideStrap-managed custom/profile keys that are no longer active.
+    pub fn apply_to_version(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
+        Self::apply_to_version_internal(version_dir, config, true)
+    }
+
+    /// Authoritatively replaces a version directory's `ClientAppSettings.json` (and live mirrors)
+    /// to match `config` cleanly on profile switch, preset apply, or backup restore.
+    pub fn apply_profile_to_version(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
+        Self::apply_to_version_internal(version_dir, config, false)
+    }
+
+    /// Authoritatively updates any existing secondary `ClientAppSettings.json` mirror locations
+    /// from `config` when no local Player version directory is resolved.
+    pub fn sync_authoritative_mirrors_only(config: &AppConfig) -> std::io::Result<()> {
+        let mut flags: serde_json::Map<String, Value> = Self::generate_flags(config)
+            .into_iter()
+            .collect();
+        Self::sanitize_flags_map(&mut flags);
+        let serialized = Self::format_flags_map_categorized(&flags);
+        Self::sync_managed_custom_flag_keys(config);
+        Self::mirror_live_flags_to_secondary_targets(&flags, &serialized, None, config, true);
+        Ok(())
+    }
+
+    /// Synchronizes the resolved Player `ClientAppSettings.json` (and authoritative mirrors)
+    /// to match `config` on profile switch or idle auto-profile recovery.
+    pub fn apply_profile_to_installed_player(config: &AppConfig) {
+        if let Some((_, ref ver_dir)) =
+            crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(config)
+        {
+            let _ = Self::apply_profile_to_version(ver_dir, config);
+            let is_live_roblox = ver_dir.starts_with(Paths::roblox_versions_dir())
+                || ver_dir.starts_with(Paths::bloxstrap_versions_dir());
+            if !is_live_roblox {
+                let _ = Self::sync_authoritative_mirrors_only(config);
+            }
+        } else {
+            let _ = Self::sync_authoritative_mirrors_only(config);
+        }
+    }
+
+    /// Removes FastFlag overrides from a Roblox version directory for Safe Mode without
+    /// mutating `config.json`, `studio_flags.json`, or `mods/`.
+    /// Deletes `ClientAppSettings.json` rather than writing `{}` so live-flag sync does not wipe `config.custom_flags`.
+    pub fn clear_version_flags_for_safe_mode(
+        version_dir: &Path,
+        is_studio: bool,
+        config: &AppConfig,
+    ) -> std::io::Result<()> {
+        let settings_dir = version_dir.join("ClientSettings");
+        let target_file = settings_dir.join("ClientAppSettings.json");
+        if target_file.is_file() {
+            fs::remove_file(&target_file)?;
+        }
+        if settings_dir.is_dir() {
+            let is_empty = fs::read_dir(&settings_dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+            if is_empty {
+                let _ = fs::remove_dir(&settings_dir);
+            }
+        }
+
+        if !is_studio {
+            let is_live_roblox = version_dir.starts_with(Paths::roblox_versions_dir())
+                || version_dir.starts_with(Paths::bloxstrap_versions_dir());
+            if is_live_roblox
                 && config.studio_custom_flags.is_empty()
                 && !Paths::studio_flags_file().exists()
+                && !crate::launcher::process::is_roblox_studio_running()
             {
-                let mut root_safe = flags.clone();
-                Self::sanitize_studio_flags_map(&mut root_safe);
-                let root_serialized = Self::format_flags_map_categorized(&root_safe);
-                let rbx_needs = match fs::read_to_string(&roblox_root) {
-                    Ok(existing) => existing != root_serialized,
-                    Err(_) => true,
-                };
-                if rbx_needs {
-                    let _ = crate::config::atomic_write_file(&roblox_root, &root_serialized);
-                }
-            }
-
-            let bloxstrap_mod = Paths::bloxstrap_modifications_client_settings_file();
-            if target_file != bloxstrap_mod && Paths::bloxstrap_dir().exists() {
-                let blox_needs = match fs::read_to_string(&bloxstrap_mod) {
-                    Ok(existing) => existing != serialized,
-                    Err(_) => true,
-                };
-                if blox_needs {
-                    let _ = crate::config::atomic_write_file(&bloxstrap_mod, &serialized);
-                }
-            }
-
-            let oxidestrap_mod = Paths::oxidestrap_mods_client_settings_file();
-            if target_file != oxidestrap_mod {
-                let ox_needs = match fs::read_to_string(&oxidestrap_mod) {
-                    Ok(existing) => existing != serialized,
-                    Err(_) => true,
-                };
-                if ox_needs {
-                    let _ = crate::config::atomic_write_file(&oxidestrap_mod, &serialized);
+                let roblox_root = Paths::roblox_client_settings_file();
+                if roblox_root.is_file() {
+                    let _ = fs::remove_file(&roblox_root);
                 }
             }
         }
@@ -2053,6 +2675,165 @@ pub struct AllowlistAuditReport {
     pub unknown_custom: Vec<String>,
 }
 
+/// Bounded multi-step undo/redo history for FastFlags JSON text.
+#[derive(Debug, Clone)]
+pub struct FastFlagUndoHistory {
+    entries: Vec<String>,
+    cursor: usize,
+    max_entries: usize,
+}
+
+impl FastFlagUndoHistory {
+    pub const DEFAULT_MAX_ENTRIES: usize = 100;
+
+    pub fn new(initial: String) -> Self {
+        Self::with_capacity(initial, Self::DEFAULT_MAX_ENTRIES)
+    }
+
+    pub fn with_capacity(initial: String, max_entries: usize) -> Self {
+        Self {
+            entries: vec![initial],
+            cursor: 0,
+            max_entries: max_entries.max(2),
+        }
+    }
+
+    pub fn current(&self) -> &str {
+        self.entries.get(self.cursor).map(|s| s.as_str()).unwrap_or("")
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.cursor > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.cursor + 1 < self.entries.len()
+    }
+
+    /// Ensures the current active snapshot matches `current_text` before applying a mutation.
+    pub fn ensure_baseline(&mut self, current_text: &str) {
+        if self.current() != current_text {
+            self.record(current_text);
+        }
+    }
+
+    /// Records a new snapshot, deduplicating consecutive identical entries and discarding any redo tail.
+    pub fn record(&mut self, next_text: &str) -> bool {
+        if self.entries.get(self.cursor).map(|s| s.as_str()) == Some(next_text) {
+            return false;
+        }
+        self.entries.truncate(self.cursor + 1);
+        self.entries.push(next_text.to_string());
+        while self.entries.len() > self.max_entries {
+            self.entries.remove(0);
+        }
+        self.cursor = self.entries.len().saturating_sub(1);
+        true
+    }
+
+    pub fn undo(&mut self) -> Option<&str> {
+        if !self.can_undo() {
+            return None;
+        }
+        self.cursor -= 1;
+        Some(self.entries[self.cursor].as_str())
+    }
+
+    pub fn redo(&mut self) -> Option<&str> {
+        if !self.can_redo() {
+            return None;
+        }
+        self.cursor += 1;
+        Some(self.entries[self.cursor].as_str())
+    }
+
+    pub fn reset(&mut self, initial: String) {
+        self.entries.clear();
+        self.entries.push(initial);
+        self.cursor = 0;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastFlagDiffChange {
+    pub key: String,
+    pub old_value: Value,
+    pub new_value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastFlagImportDiff {
+    pub added: Vec<(String, Value)>,
+    pub modified: Vec<FastFlagDiffChange>,
+    pub removed: Vec<(String, Value)>,
+    pub unchanged_count: usize,
+    pub merged_json: String,
+    pub imported_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagSyncDiffStatus {
+    Same,
+    OnlyInPlayer,
+    OnlyInStudio,
+    Different,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlagSyncDiffEntry {
+    pub key: String,
+    pub status: FlagSyncDiffStatus,
+    pub player_value: Option<Value>,
+    pub studio_value: Option<Value>,
+    pub incompatible_for_studio: Option<&'static str>,
+    pub incompatible_for_player: Option<&'static str>,
+}
+
+impl FlagSyncDiffEntry {
+    pub fn can_copy_to_studio(&self) -> bool {
+        self.player_value.is_some()
+            && self.incompatible_for_studio.is_none()
+            && self.status != FlagSyncDiffStatus::Same
+    }
+
+    pub fn can_copy_to_player(&self) -> bool {
+        self.studio_value.is_some()
+            && self.incompatible_for_player.is_none()
+            && self.status != FlagSyncDiffStatus::Same
+    }
+
+    pub fn is_incompatible(&self) -> bool {
+        self.incompatible_for_studio.is_some() || self.incompatible_for_player.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FlagSyncDiffReport {
+    pub entries: Vec<FlagSyncDiffEntry>,
+    pub same_count: usize,
+    pub only_player_count: usize,
+    pub only_studio_count: usize,
+    pub different_count: usize,
+    pub excluded_for_studio_count: usize,
+    pub excluded_for_player_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlagSyncCopyResult {
+    pub copied_keys: Vec<String>,
+    pub skipped_incompatible: Vec<(String, &'static str)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2088,8 +2869,17 @@ mod tests {
 
     #[test]
     fn test_save_from_json_sync_and_validation() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_config_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_test_version_{}", std::process::id()));
         let _ = fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
         let test_cfg = temp_dir.join("config.json");
         crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
         crate::config::Paths::set_test_config_path(Some(test_cfg));
@@ -2113,11 +2903,6 @@ mod tests {
         assert_eq!(config.rendering_api, RenderingApi::Vulkan);
         assert_eq!(config.lighting_technology, LightingTech::FutureIsBright);
         assert_eq!(config.custom_flags.get("FFlagCustomTestFlag"), Some(&json!("Active")));
-
-        // Clean up
-        crate::config::Paths::set_test_config_path(None);
-        crate::config::Paths::set_test_oxidestrap_dir(None);
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -2131,7 +2916,7 @@ mod tests {
 
     #[test]
     fn test_invalid_json_does_not_corrupt_disk_file() {
-        let temp_dir = std::env::temp_dir().join("oxidestrap_test_no_corrupt");
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_test_no_corrupt_{}", std::process::id()));
         let settings_dir = temp_dir.join("ClientSettings");
         let _ = fs::create_dir_all(&settings_dir);
         let target_file = settings_dir.join("ClientAppSettings.json");
@@ -2177,7 +2962,7 @@ mod tests {
 
     #[test]
     fn test_apply_to_version_preserves_existing_custom_flags() {
-        let temp_dir = std::env::temp_dir().join("oxidestrap_test_preserve");
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_test_preserve_{}", std::process::id()));
         let settings_dir = temp_dir.join("ClientSettings");
         let _ = fs::create_dir_all(&settings_dir);
         let target_file = settings_dir.join("ClientAppSettings.json");
@@ -2532,8 +3317,18 @@ mod tests {
 
     #[test]
     fn test_separate_studio_fastflags_profile_isolation() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("test_isolated_studio_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
         let _ = fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.join("ox")));
 
         let mut config = AppConfig::default();
         config.custom_flags.insert("FFlagPlayerOnlySetting".to_string(), json!("True"));
@@ -2832,6 +3627,183 @@ mod tests {
 
         let studio_report = FastFlagManager::audit_flags_allowlist(raw, true);
         assert_eq!(studio_report.may_be_dropped.len(), 0);
+    }
+
+    #[test]
+    fn test_fastflag_undo_history_multistep_dedup_capacity_and_truncate() {
+        let mut h = FastFlagUndoHistory::with_capacity("{\"A\": 1}".to_string(), 3);
+        assert!(!h.can_undo());
+        assert!(!h.can_redo());
+
+        // Consecutive duplicate is ignored
+        assert!(!h.record("{\"A\": 1}"));
+        assert_eq!(h.len(), 1);
+
+        assert!(h.record("{\"A\": 2}"));
+        assert!(h.record("{\"A\": 3}"));
+        assert_eq!(h.len(), 3);
+        assert!(h.can_undo());
+        assert!(!h.can_redo());
+
+        // Exceeding capacity drops oldest entry
+        assert!(h.record("{\"A\": 4}"));
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.current(), "{\"A\": 4}");
+
+        assert_eq!(h.undo(), Some("{\"A\": 3}"));
+        assert_eq!(h.undo(), Some("{\"A\": 2}"));
+        assert_eq!(h.undo(), None);
+        assert!(h.can_redo());
+
+        // Recording after undo truncates the redo tail
+        assert!(h.record("{\"A\": 99}"));
+        assert!(!h.can_redo());
+        assert_eq!(h.current(), "{\"A\": 99}");
+        assert_eq!(h.undo(), Some("{\"A\": 2}"));
+        assert_eq!(h.redo(), Some("{\"A\": 99}"));
+
+        h.reset("{\"Reset\": true}".to_string());
+        assert!(!h.can_undo());
+        assert!(!h.can_redo());
+        assert_eq!(h.current(), "{\"Reset\": true}");
+    }
+
+    #[test]
+    fn test_preview_import_merge_diff_and_invalid_json_handling() {
+        let existing = r#"{
+            // Existing comment
+            "DFIntTaskSchedulerTargetFps": 144,
+            "FFlagDisablePostFx": "True",
+            "FFlagKeepExisting": "True"
+        }"#;
+        let imported_nested = r#"{
+            // Nested ClientAppSettings format
+            "ClientAppSettings": {
+                "DFIntTaskSchedulerTargetFps": 240,
+                "FFlagDisablePostFx": "True",
+                "FFlagDebugSkyGray": "True"
+            }
+        }"#;
+
+        let diff = FastFlagManager::preview_import_merge(existing, imported_nested)
+            .expect("Valid nested JSON should compute diff");
+        assert_eq!(diff.added, vec![("FFlagDebugSkyGray".to_string(), json!("True"))]);
+        assert_eq!(
+            diff.modified,
+            vec![FastFlagDiffChange {
+                key: "DFIntTaskSchedulerTargetFps".to_string(),
+                old_value: json!(144),
+                new_value: json!(240),
+            }]
+        );
+        assert!(diff.removed.is_empty());
+        assert_eq!(diff.unchanged_count, 1);
+        assert_eq!(diff.imported_count, 3);
+        assert!(diff.merged_json.contains("\"FFlagKeepExisting\": \"True\""));
+        assert!(diff.merged_json.contains("\"DFIntTaskSchedulerTargetFps\": 240"));
+        assert!(diff.merged_json.contains("\"FFlagDebugSkyGray\": \"True\""));
+
+        // Invalid existing JSON must return Err rather than silently wiping flags
+        let err_existing = FastFlagManager::preview_import_merge("{ bad json", r#"{"A": 1}"#)
+            .expect_err("Invalid existing JSON must return Err");
+        assert!(err_existing.contains("Current editor"));
+
+        // Invalid imported JSON must return Err
+        let err_imported = FastFlagManager::preview_import_merge("{}", "[1, 2, 3]")
+            .expect_err("Non-object imported JSON must return Err");
+        assert!(err_imported.contains("JSON object"));
+    }
+
+    #[test]
+    fn test_m3_item14_diff_status_and_incompatibility_classification() {
+        use crate::fastflags::catalog::{FlagCategory, FlagScope, OnlineFlagItem};
+
+        let mut player = serde_json::Map::new();
+        player.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(240));
+        player.insert("FFlagDebugGraphicsPreferVulkan".to_string(), json!("True"));
+        player.insert("FFlagDisablePostFx".to_string(), json!("True"));
+        player.insert("FFlagDebugGraphicsDisableDirect3D11".to_string(), json!("True"));
+        player.insert("FFlagHandleAltEnterFullscreenManually".to_string(), json!("False"));
+        player.insert("FFlagEnableInGameMenuChrome".to_string(), json!("False"));
+        player.insert("FFlagOptimizeNetwork".to_string(), json!("True"));
+
+        let mut studio = serde_json::Map::new();
+        studio.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(120));
+        studio.insert("FFlagDebugGraphicsPreferVulkan".to_string(), json!("True"));
+        studio.insert("FFlagDebugSkyGray".to_string(), json!("True"));
+        studio.insert("FFlagStudioRibbonBarV2".to_string(), json!("True"));
+        studio.insert("FFlagCustomCatalogStudioFlag".to_string(), json!("True"));
+
+        let catalog = vec![OnlineFlagItem {
+            name: "FFlagCustomCatalogStudioFlag".to_string(),
+            flag_type: "FFlag".to_string(),
+            default_val_str: "False".to_string(),
+            category: FlagCategory::Debug,
+            scope: FlagScope::Studio,
+            description: "Studio catalog flag".to_string(),
+        }];
+
+        let report = FastFlagManager::compute_player_studio_diff(&player, &studio, Some(&catalog));
+        assert_eq!(report.same_count, 1); // FFlagDebugGraphicsPreferVulkan
+        assert_eq!(report.different_count, 1); // DFIntTaskSchedulerTargetFps
+        assert_eq!(report.only_player_count, 5);
+        assert_eq!(report.only_studio_count, 3);
+        assert_eq!(report.excluded_for_studio_count, 4); // DisableD3D11, AltEnter, InGameMenu, OptimizeNetwork
+        assert_eq!(report.excluded_for_player_count, 2); // StudioRibbonBarV2, CustomCatalogStudioFlag
+
+        let by_key = |k: &str| report.entries.iter().find(|e| e.key == k).unwrap();
+        assert_eq!(by_key("FFlagDebugGraphicsPreferVulkan").status, FlagSyncDiffStatus::Same);
+        assert!(!by_key("FFlagDebugGraphicsPreferVulkan").can_copy_to_studio());
+        assert_eq!(by_key("DFIntTaskSchedulerTargetFps").status, FlagSyncDiffStatus::Different);
+        assert!(by_key("DFIntTaskSchedulerTargetFps").can_copy_to_studio());
+        assert!(by_key("DFIntTaskSchedulerTargetFps").can_copy_to_player());
+        assert!(by_key("FFlagDisablePostFx").can_copy_to_studio());
+        assert!(!by_key("FFlagDebugGraphicsDisableDirect3D11").can_copy_to_studio());
+        assert!(!by_key("FFlagHandleAltEnterFullscreenManually").can_copy_to_studio());
+        assert!(!by_key("FFlagEnableInGameMenuChrome").can_copy_to_studio());
+        assert!(!by_key("FFlagOptimizeNetwork").can_copy_to_studio());
+        assert!(by_key("FFlagDebugSkyGray").can_copy_to_player());
+        assert!(!by_key("FFlagStudioRibbonBarV2").can_copy_to_player());
+        assert!(!by_key("FFlagCustomCatalogStudioFlag").can_copy_to_player());
+    }
+
+    #[test]
+    fn test_m3_item14_selective_and_bulk_bidirectional_sync() {
+        let mut player = serde_json::Map::new();
+        player.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(240));
+        player.insert("FFlagDisablePostFx".to_string(), json!("True"));
+        player.insert("FFlagDebugGraphicsDisableDirect3D11".to_string(), json!("True"));
+        player.insert("FFlagHandleAltEnterFullscreenManually".to_string(), json!("False"));
+        player.insert("FFlagEnableBubbleChatFromChatService".to_string(), json!("False"));
+
+        let mut studio = serde_json::Map::new();
+        studio.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(120));
+        studio.insert("FFlagDebugSkyGray".to_string(), json!("True"));
+        studio.insert("FFlagStudioRibbonBarV2".to_string(), json!("True"));
+
+        // Selective Player -> Studio (asks for DisablePostFx + DisableDirect3D11)
+        let sel_p2s = vec![
+            "FFlagDisablePostFx".to_string(),
+            "FFlagDebugGraphicsDisableDirect3D11".to_string(),
+        ];
+        let res_p2s = FastFlagManager::sync_player_to_studio_map(&player, &mut studio, Some(&sel_p2s));
+        assert_eq!(res_p2s.copied_keys, vec!["FFlagDisablePostFx".to_string()]);
+        assert_eq!(res_p2s.skipped_incompatible.len(), 1);
+        assert_eq!(studio.get("FFlagDisablePostFx"), Some(&json!("True")));
+        assert!(!studio.contains_key("FFlagDebugGraphicsDisableDirect3D11"));
+        assert_eq!(studio.get("DFIntTaskSchedulerTargetFps"), Some(&json!(120))); // non-selected preserved
+
+        // Bulk Studio -> Player
+        let res_s2p = FastFlagManager::sync_studio_to_player_map(&studio, &mut player, None, None);
+        assert!(res_s2p.copied_keys.contains(&"FFlagDebugSkyGray".to_string()));
+        assert!(res_s2p.copied_keys.contains(&"DFIntTaskSchedulerTargetFps".to_string()));
+        assert_eq!(res_s2p.skipped_incompatible.len(), 1);
+        assert_eq!(res_s2p.skipped_incompatible[0].0, "FFlagStudioRibbonBarV2");
+        assert_eq!(player.get("FFlagDebugSkyGray"), Some(&json!("True")));
+        assert_eq!(player.get("DFIntTaskSchedulerTargetFps"), Some(&json!(120)));
+        assert!(!player.contains_key("FFlagStudioRibbonBarV2"));
+        // Existing Player-only flags preserved
+        assert_eq!(player.get("FFlagEnableBubbleChatFromChatService"), Some(&json!("False")));
     }
 }
 

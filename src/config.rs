@@ -341,6 +341,126 @@ pub struct SmartFpsBackup {
     pub active_network_boost: Option<String>,
 }
 
+pub const UI_SCALE_PRESETS: [f32; 4] = [0.90, 1.00, 1.15, 1.25];
+
+pub fn sanitize_ui_scale(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        1.0
+    } else {
+        scale.clamp(0.90, 1.25)
+    }
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+fn deserialize_ui_scale<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    let raw = match val {
+        serde_json::Value::Number(n) => n.as_f64().map(|f| f as f32).unwrap_or(1.0),
+        _ => 1.0,
+    };
+    Ok(sanitize_ui_scale(raw))
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StartupTab {
+    RememberLast,
+    Dashboard,
+    FastFlags,
+    DeveloperConsole,
+    Mods,
+    Themes,
+    Integrations,
+    Installation,
+    AboutDonate,
+}
+
+impl Default for StartupTab {
+    fn default() -> Self {
+        StartupTab::RememberLast
+    }
+}
+
+impl StartupTab {
+    pub const ALL: [StartupTab; 9] = [
+        StartupTab::RememberLast,
+        StartupTab::Dashboard,
+        StartupTab::FastFlags,
+        StartupTab::DeveloperConsole,
+        StartupTab::Mods,
+        StartupTab::Themes,
+        StartupTab::Integrations,
+        StartupTab::Installation,
+        StartupTab::AboutDonate,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            StartupTab::RememberLast => "Remember Last Active Tab",
+            StartupTab::Dashboard => "Dashboard",
+            StartupTab::FastFlags => "FastFlags & FPS",
+            StartupTab::DeveloperConsole => "Developer Console",
+            StartupTab::Mods => "Mods",
+            StartupTab::Themes => "Themes",
+            StartupTab::Integrations => "Integrations",
+            StartupTab::Installation => "Installation",
+            StartupTab::AboutDonate => "About / Donate",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let norm: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "rememberlast" | "last" | "lasttab" | "rememberlasttab" => StartupTab::RememberLast,
+            "dashboard" => StartupTab::Dashboard,
+            "fastflags" | "fastflagsfps" => StartupTab::FastFlags,
+            "developerconsole" | "devconsole" | "console" => StartupTab::DeveloperConsole,
+            "mods" => StartupTab::Mods,
+            "themes" => StartupTab::Themes,
+            "integrations" => StartupTab::Integrations,
+            "installation" => StartupTab::Installation,
+            "aboutdonate" | "about" | "donate" => StartupTab::AboutDonate,
+            _ => StartupTab::RememberLast,
+        }
+    }
+}
+
+fn deserialize_startup_tab<'de, D>(deserializer: D) -> Result<StartupTab, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::String(s) => StartupTab::from_str_lossy(&s),
+        _ => StartupTab::RememberLast,
+    })
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_log_retention_days() -> u32 {
+    1
+}
+
+fn default_high_ping_threshold() -> u32 {
+    150
+}
+
+fn default_visit_count() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -414,6 +534,7 @@ pub struct AppConfig {
     pub cursor_theme: CursorTheme,
     pub custom_cursor_path: Option<String>,
     pub disabled_mod_packs: Vec<String>,
+    pub mod_pack_order: Vec<String>,
     pub apply_mods_to_studio: bool,
     pub active_profile_name: Option<String>,
 
@@ -425,6 +546,48 @@ pub struct AppConfig {
     // UI Visual Theme & Ambient Artwork Effects
     pub ui_theme: UiTheme,
     pub theme_ambient_effects: bool,
+
+    // M1: Per-Game Auto-Profiles (PlaceId -> saved profile name) & Player Update Retention
+    pub place_profile_rules: std::collections::BTreeMap<u64, String>,
+    pub auto_pin_on_update: bool,
+
+    // M2: Window Geometry, Startup Tab Persistence, UI Scale & Compact Density
+    pub window_x: Option<f32>,
+    pub window_y: Option<f32>,
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_startup_tab")]
+    pub startup_tab: StartupTab,
+    pub last_active_tab: Option<String>,
+    #[serde(default = "default_ui_scale", deserialize_with = "deserialize_ui_scale")]
+    pub ui_scale: f32,
+    pub compact_density: bool,
+
+    // M5: Selective & Automatic Cache/Log Maintenance + High-Ping Alert Threshold
+    #[serde(default = "default_true")]
+    pub clean_logs: bool,
+    #[serde(default = "default_true")]
+    pub clean_http_cache: bool,
+    #[serde(default = "default_true")]
+    pub clean_crash_dumps: bool,
+    #[serde(default = "default_log_retention_days")]
+    pub log_retention_days: u32,
+    #[serde(default)]
+    pub auto_clean_on_launch: bool,
+    #[serde(default)]
+    pub auto_clean_on_exit: bool,
+    #[serde(default = "default_high_ping_threshold")]
+    pub high_ping_alert_threshold_ms: u32,
+
+    // M6: Granular Discord Rich Presence Privacy & Studio Controls
+    #[serde(default)]
+    pub discord_hide_experience_name: bool,
+    #[serde(default)]
+    pub discord_hide_join_button: bool,
+    #[serde(default)]
+    pub discord_studio_detail: String,
+    #[serde(default = "default_true")]
+    pub discord_enable_studio_rpc: bool,
 }
 
 impl Default for AppConfig {
@@ -498,6 +661,7 @@ impl Default for AppConfig {
             cursor_theme: CursorTheme::Default,
             custom_cursor_path: None,
             disabled_mod_packs: Vec::new(),
+            mod_pack_order: Vec::new(),
             apply_mods_to_studio: false,
             active_profile_name: None,
 
@@ -509,6 +673,35 @@ impl Default for AppConfig {
             // UI Visual Theme & Ambient Artwork Effects
             ui_theme: UiTheme::OxideMidnight,
             theme_ambient_effects: true,
+
+            // M1: Per-Game Auto-Profiles & Player Update Retention
+            place_profile_rules: std::collections::BTreeMap::new(),
+            auto_pin_on_update: true,
+
+            // M2: Window Geometry, Startup Tab Persistence, UI Scale & Compact Density
+            window_x: None,
+            window_y: None,
+            window_width: None,
+            window_height: None,
+            startup_tab: StartupTab::RememberLast,
+            last_active_tab: None,
+            ui_scale: 1.0,
+            compact_density: false,
+
+            // M5: Selective & Automatic Cache/Log Maintenance + High-Ping Alert Threshold
+            clean_logs: true,
+            clean_http_cache: true,
+            clean_crash_dumps: true,
+            log_retention_days: 1,
+            auto_clean_on_launch: false,
+            auto_clean_on_exit: false,
+            high_ping_alert_threshold_ms: 150,
+
+            // M6: Granular Discord Rich Presence Privacy & Studio Controls
+            discord_hide_experience_name: false,
+            discord_hide_join_button: false,
+            discord_studio_detail: String::new(),
+            discord_enable_studio_rpc: true,
         }
     }
 }
@@ -539,6 +732,27 @@ pub struct ServerHistoryEntry {
     pub location: String,
     pub ping_ms: Option<u32>,
     pub timestamp: u64,
+    #[serde(default = "default_visit_count")]
+    pub visit_count: u32,
+    #[serde(default)]
+    pub best_ping_ms: Option<u32>,
+}
+
+impl Default for ServerHistoryEntry {
+    fn default() -> Self {
+        Self {
+            place_id: None,
+            job_id: None,
+            game_name: None,
+            username: None,
+            server_ip: String::new(),
+            location: String::new(),
+            ping_ms: None,
+            timestamp: 0,
+            visit_count: 1,
+            best_ping_ms: None,
+        }
+    }
 }
 
 impl ServerHistoryEntry {
@@ -607,6 +821,16 @@ impl ServerHistoryEntry {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AutoProfileRestoreState {
+    pub original_config: AppConfig,
+    pub active_pids: Vec<u32>,
+    #[serde(default)]
+    pub pending_launcher_pids: Vec<u32>,
+    pub last_applied_profile: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct AppState {
@@ -637,6 +861,12 @@ pub struct AppState {
     pub server_notes: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub last_auto_removed_server_notice: Option<(String, u64)>,
+    #[serde(default)]
+    pub auto_profile_restore: Option<AutoProfileRestoreState>,
+    #[serde(default)]
+    pub previous_player_version: Option<String>,
+    #[serde(default)]
+    pub managed_custom_flag_keys: Vec<String>,
     #[serde(skip)]
     pub last_server_ip: Option<String>,
     #[serde(skip)]
@@ -656,6 +886,7 @@ thread_local! {
     static TEST_CONFIG_BACKUP_PATH: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
     static TEST_OXIDESTRAP_DIR: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
     static TEST_ROBLOX_STUDIO_DIR: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+    static TEST_ROBLOX_VERSIONS_DIR: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
 }
 
 static INTRA_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -754,6 +985,51 @@ pub fn atomic_write_file(target_path: &std::path::Path, content: &str) -> std::i
     Ok(())
 }
 
+/// Strictly atomically writes content to a target file, propagating any write/rename failure.
+pub fn atomic_write_file_strict(target_path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent directory for {:?}: {}", target_path, e))?;
+    }
+
+    static STRICT_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = STRICT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = target_path.with_extension(format!("tmp.{}.{}", std::process::id(), count));
+
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp file {:?}: {}", tmp_path, e))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write temp file {:?}: {}", tmp_path, e))?;
+        let _ = file.sync_all();
+    }
+
+    let mut last_rename_err: Option<std::io::Error> = None;
+    for _ in 0..10 {
+        match fs::rename(&tmp_path, target_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_rename_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    let write_res = fs::write(target_path, content);
+    let _ = fs::remove_file(&tmp_path);
+    write_res.map_err(|write_err| {
+        if let Some(rename_err) = last_rename_err {
+            format!(
+                "Failed to replace {:?} (rename: {}; write: {})",
+                target_path, rename_err, write_err
+            )
+        } else {
+            format!("Failed to write {:?}: {}", target_path, write_err)
+        }
+    })
+}
+
 impl Paths {
     pub fn local_app_data() -> PathBuf {
         std::env::var("LOCALAPPDATA")
@@ -783,6 +1059,15 @@ impl Paths {
         TEST_CONFIG_BACKUP_PATH.with(|p| *p.borrow_mut() = backup);
     }
 
+    fn test_harness_sandbox_dir() -> PathBuf {
+        if let Some(dir) = std::env::var_os("OXIDESTRAP_TEST_SANDBOX_DIR") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+        std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
+    }
+
     pub fn config_file() -> PathBuf {
         #[cfg(test)]
         {
@@ -794,9 +1079,7 @@ impl Paths {
             }
         }
         if crate::launcher::gpu_driver::is_test_harness_active() {
-            return std::env::temp_dir()
-                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
-                .join("config.json");
+            return Self::test_harness_sandbox_dir().join("config.json");
         }
         Self::oxidestrap_dir().join("config.json")
     }
@@ -812,9 +1095,7 @@ impl Paths {
             }
         }
         if crate::launcher::gpu_driver::is_test_harness_active() {
-            return std::env::temp_dir()
-                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
-                .join("config.json.bak");
+            return Self::test_harness_sandbox_dir().join("config.json.bak");
         }
         Self::oxidestrap_dir().join("config.json.bak")
     }
@@ -827,9 +1108,7 @@ impl Paths {
             }
         }
         if crate::launcher::gpu_driver::is_test_harness_active() {
-            return std::env::temp_dir()
-                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
-                .join("state.json");
+            return Self::test_harness_sandbox_dir().join("state.json");
         }
         Self::oxidestrap_dir().join("state.json")
     }
@@ -862,10 +1141,39 @@ impl Paths {
     }
 
     pub fn roblox_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("_test_roblox");
+            }
+        }
         Self::local_app_data().join("Roblox")
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn set_test_roblox_versions_dir(path: Option<PathBuf>) {
+        TEST_ROBLOX_VERSIONS_DIR.with(|p| *p.borrow_mut() = path);
+    }
+
+    pub fn has_test_roblox_versions_dir() -> bool {
+        #[cfg(test)]
+        {
+            return TEST_ROBLOX_VERSIONS_DIR.with(|d| d.borrow().is_some());
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     pub fn roblox_versions_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_ROBLOX_VERSIONS_DIR.with(|d| d.borrow().clone()) {
+                return dir;
+            }
+        }
         Self::roblox_dir().join("Versions")
     }
 
@@ -934,9 +1242,7 @@ impl Paths {
             }
         }
         if crate::launcher::gpu_driver::is_test_harness_active() {
-            return std::env::temp_dir()
-                .join(format!("oxidestrap_test_sandbox_{}", std::process::id()))
-                .join("studio_flags.json");
+            return Self::test_harness_sandbox_dir().join("studio_flags.json");
         }
         Self::oxidestrap_dir().join("studio_flags.json")
     }
@@ -947,6 +1253,12 @@ impl Paths {
     }
 
     pub fn bloxstrap_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("_test_bloxstrap");
+            }
+        }
         Self::local_app_data().join("Bloxstrap")
     }
 
@@ -1037,6 +1349,10 @@ impl Paths {
 impl AppConfig {
     pub fn load() -> Self {
         let _lock = ConfigFileLock::acquire();
+        Self::load_unlocked()
+    }
+
+    pub(crate) fn load_unlocked() -> Self {
         let path = Paths::config_file();
         let backup_path = Paths::config_backup_file();
 
@@ -1134,6 +1450,10 @@ impl AppConfig {
 
     pub fn save(&self) -> std::io::Result<()> {
         let _lock = ConfigFileLock::acquire();
+        self.save_unlocked()
+    }
+
+    pub(crate) fn save_unlocked(&self) -> std::io::Result<()> {
         let _ = Paths::ensure_directories();
         let json = serde_json::to_string_pretty(self)?;
         let path = Paths::config_file();
@@ -1283,7 +1603,7 @@ impl AppState {
         atomic_write_file(&Paths::state_file(), &json)
     }
 
-    pub const MAX_SERVER_HISTORY: usize = 25;
+    pub const MAX_SERVER_HISTORY: usize = 500;
 
     /// Records a newly joined game server in persistent history, or keeps an existing matching server
     /// in place without duplicating or resetting its resolved state.
@@ -1333,9 +1653,12 @@ impl AppState {
             if let Some(existing_idx) = state.server_history.iter().position(|e| {
                 e.server_identity_matches(server_ip, resolved_place, resolved_job.as_deref())
             }) {
-                // Rejoining the same server: preserve its state and position in-place; only enrich missing fields.
+                // Rejoining the same server: preserve its state and position in-place; enrich fields & track visit stats.
                 {
                     let existing = &mut state.server_history[existing_idx];
+                    existing.visit_count = existing.visit_count.max(1).saturating_add(1);
+                    existing.timestamp = existing.timestamp.max(now);
+                    let prev_best = existing.best_ping_ms.or(existing.ping_ms);
                     if existing.place_id.is_none() {
                         existing.place_id = resolved_place;
                     }
@@ -1349,6 +1672,9 @@ impl AppState {
                     }
                     if let Some(p) = ping_ms {
                         existing.ping_ms = Some(p);
+                        existing.best_ping_ms = Some(prev_best.map_or(p, |b| b.min(p)));
+                    } else if existing.best_ping_ms.is_none() {
+                        existing.best_ping_ms = prev_best;
                     }
                     if !location.trim().is_empty()
                         && location != "Unknown Location"
@@ -1406,6 +1732,8 @@ impl AppState {
                         location: location.to_string(),
                         ping_ms,
                         timestamp: now,
+                        visit_count: 1,
+                        best_ping_ms: ping_ms,
                     },
                 );
 
@@ -1628,8 +1956,14 @@ impl AppState {
                 }
             } else if let Some(entry) = state.server_history.iter_mut().find(|e| &e.entry_key() == key) {
                 if let Some(p) = new_ping {
+                    let prev_best = entry.best_ping_ms.or(entry.ping_ms);
                     if entry.ping_ms != Some(*p) {
                         entry.ping_ms = Some(*p);
+                        changed = true;
+                    }
+                    let new_best = Some(prev_best.map_or(*p, |b| b.min(*p)));
+                    if entry.best_ping_ms != new_best {
+                        entry.best_ping_ms = new_best;
                         changed = true;
                     }
                 }
@@ -2037,6 +2371,8 @@ mod tests {
             location: "Los Angeles, US".to_string(),
             ping_ms: Some(18),
             timestamp: 100,
+            visit_count: 1,
+            best_ping_ms: Some(18),
         };
         let other_entry = ServerHistoryEntry {
             place_id: Some(222),
@@ -2047,6 +2383,8 @@ mod tests {
             location: "Dallas, US".to_string(),
             ping_ms: Some(40),
             timestamp: 200,
+            visit_count: 1,
+            best_ping_ms: Some(40),
         };
 
         let mut state = AppState::default();
@@ -2064,13 +2402,32 @@ mod tests {
         assert_eq!(state.server_history[0].stable_id(), fav_entry.stable_id());
 
         // Starred entry survives rollover even when MAX_SERVER_HISTORY + 2 new servers are recorded
-        for i in 0..=AppState::MAX_SERVER_HISTORY {
+        {
+            let mut seeded = AppState::load_raw();
+            for i in 0..AppState::MAX_SERVER_HISTORY.saturating_sub(1) {
+                seeded.server_history.push(ServerHistoryEntry {
+                    place_id: Some(5000 + i as u64),
+                    job_id: Some(format!("job-roll-{}", i)),
+                    game_name: None,
+                    username: None,
+                    server_ip: format!("128.116.50.{}", (i % 200) + 1),
+                    location: "Tokyo, JP".to_string(),
+                    ping_ms: Some(35),
+                    timestamp: 100 + i as u64,
+                    visit_count: 1,
+                    best_ping_ms: Some(35),
+                });
+            }
+            let _ = seeded.save();
+        }
+        for i in 0..2 {
+            let idx = AppState::MAX_SERVER_HISTORY + i;
             AppState::record_server_history_with_user(
-                &format!("128.116.50.{}", (i % 200) + 1),
+                &format!("128.116.51.{}", (idx % 200) + 1),
                 "Tokyo, JP",
                 Some(35),
-                Some(5000 + i as u64),
-                Some(format!("job-roll-{}", i)),
+                Some(5000 + idx as u64),
+                Some(format!("job-roll-{}", idx)),
                 None,
             );
         }
@@ -2153,5 +2510,142 @@ mod tests {
         assert_eq!(fs::read(&ico_path).unwrap(), ICON_ICO);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_m2_window_ergonomics_ui_scale_and_startup_tab_defaults_and_sanitization() {
+        // Legacy JSON missing all M2 fields deserializes cleanly with defaults
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.window_x, None);
+        assert_eq!(legacy.window_y, None);
+        assert_eq!(legacy.window_width, None);
+        assert_eq!(legacy.window_height, None);
+        assert_eq!(legacy.startup_tab, StartupTab::RememberLast);
+        assert_eq!(legacy.last_active_tab, None);
+        assert!((legacy.ui_scale - 1.0).abs() < 1e-5);
+        assert!(!legacy.compact_density);
+
+        // sanitize_ui_scale handles extreme and non-finite inputs
+        assert!((sanitize_ui_scale(f32::NAN) - 1.0).abs() < 1e-5);
+        assert!((sanitize_ui_scale(f32::INFINITY) - 1.0).abs() < 1e-5);
+        assert!((sanitize_ui_scale(f32::NEG_INFINITY) - 1.0).abs() < 1e-5);
+        assert!((sanitize_ui_scale(0.0) - 1.0).abs() < 1e-5);
+        assert!((sanitize_ui_scale(-1.0) - 1.0).abs() < 1e-5);
+        assert!((sanitize_ui_scale(0.5) - 0.90).abs() < 1e-5);
+        assert!((sanitize_ui_scale(1.15) - 1.15).abs() < 1e-5);
+        assert!((sanitize_ui_scale(5.0) - 1.25).abs() < 1e-5);
+        assert!((sanitize_ui_scale(999.0) - 1.25).abs() < 1e-5);
+
+        // Invalid startup_tab & extreme ui_scale values in JSON never fail deserialization
+        let weird: AppConfig = serde_json::from_str(
+            r#"{
+                "startup_tab": "NonExistentTab_99",
+                "ui_scale": 999.0,
+                "compact_density": true,
+                "window_x": -32000.0,
+                "window_width": 0.0
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(weird.startup_tab, StartupTab::RememberLast);
+        assert!((weird.ui_scale - 1.25).abs() < 1e-5);
+        assert!(weird.compact_density);
+
+        let num_tab: AppConfig = serde_json::from_str(r#"{"startup_tab": 12345, "ui_scale": -1.0}"#).unwrap();
+        assert_eq!(num_tab.startup_tab, StartupTab::RememberLast);
+        assert!((num_tab.ui_scale - 1.0).abs() < 1e-5);
+
+        // Round-trip all StartupTab variants
+        for &tab in &StartupTab::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.startup_tab = tab;
+            cfg.ui_scale = 1.15;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.startup_tab, tab);
+            assert!((parsed.ui_scale - 1.15).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_m5_config_defaults_and_server_history_visit_stats() {
+        let legacy_cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy_cfg.clean_logs);
+        assert!(legacy_cfg.clean_http_cache);
+        assert!(legacy_cfg.clean_crash_dumps);
+        assert_eq!(legacy_cfg.log_retention_days, 1);
+        assert!(!legacy_cfg.auto_clean_on_launch);
+        assert!(!legacy_cfg.auto_clean_on_exit);
+        assert_eq!(legacy_cfg.high_ping_alert_threshold_ms, 150);
+
+        let legacy_entry: ServerHistoryEntry = serde_json::from_str(
+            r#"{"place_id":1818,"job_id":"j1","server_ip":"1.2.3.4","location":"US","ping_ms":42,"timestamp":100}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_entry.visit_count, 1);
+        assert_eq!(legacy_entry.best_ping_ms, None);
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_m5_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+            }
+        }
+        let _g = Guard;
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+
+        for ping in [68, 21, 44] {
+            AppState::record_server_history_with_user(
+                "128.116.5.5",
+                "Tokyo, JP",
+                Some(ping),
+                Some(1818),
+                Some("job-m5-visit".to_string()),
+                Some("Tester".to_string()),
+            );
+        }
+        let s = AppState::load_raw();
+        assert_eq!(s.server_history.len(), 1);
+        assert_eq!(s.server_history[0].visit_count, 3);
+        assert_eq!(s.server_history[0].best_ping_ms, Some(21));
+        assert_eq!(s.server_history[0].ping_ms, Some(44));
+
+        let key = s.server_history[0].entry_key();
+        AppState::apply_server_history_probe_results(&[(key, Some(15), None, false)]);
+        let s2 = AppState::load_raw();
+        assert_eq!(s2.server_history[0].visit_count, 3);
+        assert_eq!(s2.server_history[0].best_ping_ms, Some(15));
+        assert_eq!(s2.server_history[0].ping_ms, Some(15));
+
+        drop(_g);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_m6_discord_privacy_and_studio_config_defaults_and_roundtrip() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.discord_hide_experience_name);
+        assert!(!legacy.discord_hide_join_button);
+        assert_eq!(legacy.discord_studio_detail, "");
+        assert!(legacy.discord_enable_studio_rpc);
+
+        let mut cfg = AppConfig::default();
+        cfg.discord_hide_experience_name = true;
+        cfg.discord_hide_join_button = true;
+        cfg.discord_studio_detail = "  Editing \u{1F680} Map  ".to_string();
+        cfg.discord_enable_studio_rpc = false;
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let roundtrip: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(roundtrip.discord_hide_experience_name);
+        assert!(roundtrip.discord_hide_join_button);
+        assert_eq!(roundtrip.discord_studio_detail, "  Editing \u{1F680} Map  ");
+        assert!(!roundtrip.discord_enable_studio_rpc);
     }
 }

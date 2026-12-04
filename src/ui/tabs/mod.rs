@@ -6,7 +6,7 @@ pub mod profiles_panel;
 pub mod server_history_panel;
 pub mod themes_panel;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,15 @@ use crate::config::ServerHistorySort;
 use crate::launcher::cleaner::CleanerReport;
 use crate::launcher::crash_doctor::DiagnosticReport;
 use crate::launcher::updater::{InstalledPlayerVersion, RobloxStudioInfo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui) enum FlagSyncFilterMode {
+    #[default]
+    All,
+    DiffsOnly,
+    Same,
+    Excluded,
+}
 
 /// Consolidated UI state for Quality-of-Life features and TTL disk caches
 /// so scrolling and tab switching stay non-blocking at 60 FPS.
@@ -28,6 +37,11 @@ pub(in crate::ui) struct QolUiState {
     // Recent Game Servers QoL
     pub history_search: String,
     pub history_sort: ServerHistorySort,
+    pub history_favorites_only: bool,
+    pub history_max_ping_ms: String,
+    pub history_show_all: bool,
+    pub history_page: usize,
+    pub history_export_favorites_only: bool,
     pub editing_note_key: Option<String>,
     pub editing_note_buf: String,
     // Active Session Uptime Cache (PID -> unix start seconds)
@@ -47,8 +61,21 @@ pub(in crate::ui) struct QolUiState {
     pub cached_cleaner_report: Option<CleanerReport>,
     pub cached_studio_info: (Option<RobloxStudioInfo>, Instant),
     pub cached_player_versions: (Vec<InstalledPlayerVersion>, Instant),
+    // Per-Game Auto-Profiles (PlaceId rules)
+    pub selected_rule_profile: Option<String>,
+    pub place_rule_input: String,
     // Window-wide non-interactive drag tracking
     pub window_drag_armed: bool,
+    // M2: Cached Tray Windows Startup toggle & Window Ergonomics debouncing
+    pub cached_tray_startup_enabled: Option<bool>,
+    pub last_geometry_snapshot: Option<(f32, f32, f32, f32)>,
+    pub geometry_dirty_since: Option<Instant>,
+    pub last_persisted_tab: Option<String>,
+    // M3: Bidirectional Studio <-> Player FastFlag Sync & Diff UI state
+    pub studio_sync_open: bool,
+    pub studio_sync_filter_mode: FlagSyncFilterMode,
+    pub studio_sync_search: String,
+    pub studio_sync_selected_keys: BTreeSet<String>,
 }
 
 impl Default for QolUiState {
@@ -64,6 +91,11 @@ impl Default for QolUiState {
             force_quit_requested: false,
             history_search: String::new(),
             history_sort: ServerHistorySort::FavoritesFirst,
+            history_favorites_only: false,
+            history_max_ping_ms: String::new(),
+            history_show_all: false,
+            history_page: 0,
+            history_export_favorites_only: false,
             editing_note_key: None,
             editing_note_buf: String::new(),
             pid_start_secs: HashMap::new(),
@@ -79,7 +111,17 @@ impl Default for QolUiState {
             cached_cleaner_report: None,
             cached_studio_info: (None, expired),
             cached_player_versions: (Vec::new(), expired),
+            selected_rule_profile: None,
+            place_rule_input: String::new(),
             window_drag_armed: false,
+            cached_tray_startup_enabled: None,
+            last_geometry_snapshot: None,
+            geometry_dirty_since: None,
+            last_persisted_tab: None,
+            studio_sync_open: false,
+            studio_sync_filter_mode: FlagSyncFilterMode::All,
+            studio_sync_search: String::new(),
+            studio_sync_selected_keys: BTreeSet::new(),
         }
     }
 }
@@ -174,6 +216,57 @@ pub fn pick_config_save_file() -> Option<PathBuf> {
     )
 }
 
+pub fn pick_backup_zip_open_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        pick_file_dialog_with_default(
+            "Import Full Portable Backup (.zip)",
+            "OxideStrap Backup Archive (*.zip)\0*.zip\0All Files (*.*)\0*.*\0\0",
+            false,
+            "oxidestrap-backup.zip",
+            "zip",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn pick_mod_pack_zip_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        pick_file_dialog_with_default(
+            "Import Mod Pack Archive (.zip)",
+            "Mod Pack Archives (*.zip)\0*.zip\0All Files (*.*)\0*.*\0\0",
+            false,
+            "modpack.zip",
+            "zip",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn pick_backup_zip_save_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        pick_file_dialog_with_default(
+            "Export Full Portable Backup (.zip)",
+            "OxideStrap Backup Archive (*.zip)\0*.zip\0All Files (*.*)\0*.*\0\0",
+            true,
+            "oxidestrap-backup.zip",
+            "zip",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn pick_log_save_file() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -187,6 +280,52 @@ pub fn pick_log_save_file() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
+        None
+    }
+}
+
+pub fn pick_server_history_json_save_file(favorites_only: bool) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let default_name = if favorites_only {
+            "oxidestrap-favorite-servers.json"
+        } else {
+            "oxidestrap-server-history.json"
+        };
+        pick_file_dialog_with_default(
+            "Export Server History (.json)",
+            "JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0",
+            true,
+            default_name,
+            "json",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = favorites_only;
+        None
+    }
+}
+
+pub fn pick_server_history_csv_save_file(favorites_only: bool) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let default_name = if favorites_only {
+            "oxidestrap-favorite-servers.csv"
+        } else {
+            "oxidestrap-server-history.csv"
+        };
+        pick_file_dialog_with_default(
+            "Export Server History (.csv)",
+            "CSV Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0\0",
+            true,
+            default_name,
+            "csv",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = favorites_only;
         None
     }
 }

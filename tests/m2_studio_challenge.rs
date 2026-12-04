@@ -16,13 +16,37 @@ use std::path::Path;
 use oxidestrap::config::{AppConfig, Paths};
 use oxidestrap::fastflags::manager::FastFlagManager;
 use oxidestrap::launcher::fast_launch::{FastLaunchEngine, StudioLaunchEngine};
-use oxidestrap::launcher::process::set_test_safety_guard;
+use oxidestrap::launcher::process::{
+    acquire_process_test_lock, set_mock_roblox_pids, set_test_safety_guard,
+};
 use oxidestrap::launcher::updater::{extract_exe_from_command, RobloxUpdater};
+
+struct ProcessGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessGuard {
+    fn new() -> Self {
+        let _lock = acquire_process_test_lock();
+        set_mock_roblox_pids(None);
+        oxidestrap::launcher::process::set_test_safety_guard(true);
+        Self { _lock }
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(false);
+    }
+}
 
 /// Challenge 1: Verify real Windows environment discovers Roblox Studio on this machine
 #[test]
 fn test_challenge_01_real_windows_studio_discovery() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let expected_dir = Paths::local_app_data().join("Roblox Studio");
     let expected_exe = expected_dir.join("RobloxStudioBeta.exe");
@@ -68,7 +92,7 @@ fn test_challenge_01_real_windows_studio_discovery() {
 /// Challenge 2: Verify candidate directory enumeration invariants
 #[test]
 fn test_challenge_02_candidate_directories_invariants() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let candidates = RobloxUpdater::get_all_installed_studio_dirs();
     println!("[CHALLENGE] Discovered {} candidate Studio directories", candidates.len());
@@ -97,7 +121,7 @@ fn test_challenge_02_candidate_directories_invariants() {
 /// Challenge 3: Healing corrupt, missing, and zero-byte AppSettings.xml in Studio dir
 #[test]
 fn test_challenge_03_app_settings_xml_healing() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_dir = std::env::temp_dir().join(format!("test_m2_challenge_xml_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
@@ -135,7 +159,7 @@ fn test_challenge_03_app_settings_xml_healing() {
 /// Challenge 4: Registry command string parsing and executable extraction
 #[test]
 fn test_challenge_04_registry_command_extraction_matrix() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_dir = std::env::temp_dir().join(format!("test_m2_challenge_cmd_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
@@ -245,7 +269,7 @@ fn test_challenge_05_place_argument_generation_matrix() {
 /// Challenge 6: FastFlag injection into Studio directory
 #[test]
 fn test_challenge_06_fastflag_injection_into_studio_directory() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_dir = std::env::temp_dir().join(format!("test_m2_challenge_fflag_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
@@ -315,7 +339,7 @@ fn test_challenge_06_fastflag_injection_into_studio_directory() {
 /// Challenge 7: Unquoted command with spaces stress test
 #[test]
 fn test_challenge_07_unquoted_registry_command_with_spaces_behavior() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let temp_dir = std::env::temp_dir().join(format!("test_m2_challenge_unquoted_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);

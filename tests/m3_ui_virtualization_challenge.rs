@@ -22,12 +22,91 @@
 //!    - Out-of-bounds index safety
 //!    - Null bytes and rapid typing churn simulation
 
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use oxidestrap::fastflags::catalog::{
     FastFlagFilterState, FlagCategory, FlagScope, OnlineFlagCatalog, OnlineFlagItem,
 };
-use oxidestrap::launcher::process::set_test_safety_guard;
+use oxidestrap::launcher::gpu_driver::set_gpu_driver_test_mode;
+use oxidestrap::launcher::process::{
+    acquire_process_test_lock, set_mock_roblox_pids, set_test_safety_guard,
+};
+
+static M3_VIRT_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct ProcessGuard {
+    root: PathBuf,
+    prev_vars: Vec<(&'static str, Option<OsString>)>,
+    _env_lock: MutexGuard<'static, ()>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ProcessGuard {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let _lock = acquire_process_test_lock();
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(true);
+        set_gpu_driver_test_mode(true);
+
+        let _env_lock = M3_VIRT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_m3_virt_sb_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let lad = root.join("LocalAppData");
+        let appdata = root.join("AppData");
+        let userprof = root.join("UserProfile");
+        fs::create_dir_all(&lad).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&userprof).unwrap();
+
+        let overrides = [
+            ("LOCALAPPDATA", lad),
+            ("APPDATA", appdata),
+            ("USERPROFILE", userprof),
+        ];
+        let mut prev_vars = Vec::with_capacity(overrides.len());
+        for (k, v) in overrides {
+            prev_vars.push((k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+
+        Self {
+            root,
+            prev_vars,
+            _env_lock,
+            _lock,
+        }
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        for (k, prev) in &self.prev_vars {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+        let _ = fs::remove_dir_all(&self.root);
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(false);
+    }
+}
 
 /// Helper: generate a realistic synthetic dataset of 26,500 FastFlags
 fn generate_synthetic_flag_dataset(count: usize) -> Vec<OnlineFlagItem> {
@@ -84,41 +163,46 @@ fn generate_synthetic_flag_dataset(count: usize) -> Vec<OnlineFlagItem> {
     flags
 }
 
-/// Helper: load real cache if present, otherwise fallback to synthetic 26,500 items
+/// Helper: fetch into sandboxed cache once per test binary, otherwise fallback to synthetic 26,500 items
 fn get_test_flag_dataset() -> Vec<OnlineFlagItem> {
-    if let Ok(items) = OnlineFlagCatalog::fetch_and_cache() {
-        if items.len() >= 26_000 {
-            println!("[CHALLENGE] Fetched live multi-endpoint catalog: {} flags", items.len());
-            return items;
-        }
-    }
-    if let Some(mut loaded) = OnlineFlagCatalog::load_cached() {
-        if loaded.len() >= 26_000 {
-            println!("[CHALLENGE] Using LIVE cached dataset: {} flags", loaded.len());
-            return loaded;
-        }
-        println!("[CHALLENGE] Live cache has {} flags, padding with Studio flags to 26,500", loaded.len());
-        let needed = 26_500_usize.saturating_sub(loaded.len());
-        for i in 0..needed {
-            loaded.push(OnlineFlagItem {
-                name: format!("FFlagStudioFeatureExtension_{:05}", i),
-                category: FlagCategory::Debug,
-                scope: FlagScope::Studio,
-                description: format!("Dynamic Studio test flag #{}", i),
-                default_val_str: "True".to_string(),
-                flag_type: "Bool".to_string(),
-            });
-        }
-        return loaded;
-    }
-    println!("[CHALLENGE] Generating synthetic dataset of 26,500 flags");
-    generate_synthetic_flag_dataset(26_500)
+    static DATASET: OnceLock<Vec<OnlineFlagItem>> = OnceLock::new();
+    DATASET
+        .get_or_init(|| {
+            if let Ok(items) = OnlineFlagCatalog::fetch_and_cache() {
+                if items.len() >= 26_000 {
+                    println!("[CHALLENGE] Fetched sandboxed multi-endpoint catalog: {} flags", items.len());
+                    return items;
+                }
+            }
+            if let Some(mut loaded) = OnlineFlagCatalog::load_cached() {
+                if loaded.len() >= 26_000 {
+                    println!("[CHALLENGE] Using sandboxed cached dataset: {} flags", loaded.len());
+                    return loaded;
+                }
+                println!("[CHALLENGE] Sandboxed cache has {} flags, padding with Studio flags to 26,500", loaded.len());
+                let needed = 26_500_usize.saturating_sub(loaded.len());
+                for i in 0..needed {
+                    loaded.push(OnlineFlagItem {
+                        name: format!("FFlagStudioFeatureExtension_{:05}", i),
+                        category: FlagCategory::Debug,
+                        scope: FlagScope::Studio,
+                        description: format!("Dynamic Studio test flag #{}", i),
+                        default_val_str: "True".to_string(),
+                        flag_type: "Bool".to_string(),
+                    });
+                }
+                return loaded;
+            }
+            println!("[CHALLENGE] Generating synthetic dataset of 26,500 flags");
+            generate_synthetic_flag_dataset(26_500)
+        })
+        .clone()
 }
 
 /// Challenge 1: Benchmark FastFlagFilterState across 26,000+ items across various search queries
 #[test]
 fn test_challenge_benchmark_fastflag_filter_state_26k() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let flags = get_test_flag_dataset();
     assert!(
@@ -214,7 +298,7 @@ fn test_challenge_benchmark_fastflag_filter_state_26k() {
 /// Challenge 2: Verify that ScrollArea::show_rows virtualized rendering operates in <1ms without instantiating all 26,000 rows
 #[test]
 fn test_challenge_scrollarea_show_rows_virtualization() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let flags = get_test_flag_dataset();
     let total_flags = flags.len();
@@ -319,7 +403,7 @@ fn test_challenge_scrollarea_show_rows_virtualization() {
 /// Challenge 3: Verify that scope chips correctly filter flags by Player, Studio, and Shared
 #[test]
 fn test_challenge_scope_chip_filtering_partitions() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let flags = get_test_flag_dataset();
     let total = flags.len();
@@ -408,7 +492,7 @@ fn test_challenge_scope_chip_filtering_partitions() {
 /// Challenge 4: Adversarial dynamic shifts, rapid typing churn, and memory safety
 #[test]
 fn test_challenge_adversarial_shifts_and_safety() {
-    set_test_safety_guard(true);
+    let _pg = ProcessGuard::new();
 
     let mut filter = FastFlagFilterState::default();
 

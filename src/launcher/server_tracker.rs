@@ -1668,6 +1668,37 @@ impl ActiveServerState {
         ActiveServerState::default()
     }
 
+    pub fn format_hud_reshow_payload(&self, cfg: &crate::config::AppConfig) -> Option<(String, String)> {
+        if self.status != crate::config::ServerStatus::InGame {
+            return None;
+        }
+        let loc = self
+            .location
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Connected to Roblox Game Server");
+        let ip_disp = self
+            .ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ip| ServerTracker::format_server_ip_display(ip, cfg.hide_server_ip))
+            .unwrap_or_else(|| "Unavailable".to_string());
+        let ping_str = self
+            .ping_ms
+            .map(|p| format!(" ({} ms)", p))
+            .unwrap_or_default();
+        Some((
+            "OxideStrap - Connected to Server".to_string(),
+            format!("{}\nServer IP: {}{}", loc, ip_disp, ping_str),
+        ))
+    }
+
+    pub fn load_hud_reshow_payload(cfg: &crate::config::AppConfig) -> Option<(String, String)> {
+        Self::load().and_then(|s| s.format_hud_reshow_payload(cfg))
+    }
+
     pub fn load() -> Option<Self> {
         let _lock = ActiveStateFileLock::acquire();
         let path = crate::config::Paths::server_state_file();
@@ -2558,9 +2589,20 @@ mod tests {
 
     #[test]
     fn test_active_server_state_transient_lifecycle() {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_server_state_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
         let test_file = temp_dir.join("test_active_server.json");
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
         crate::config::Paths::set_test_server_state_path(Some(test_file.clone()));
 
         // Test setting in-menu
@@ -2599,9 +2641,6 @@ mod tests {
         // Test clear
         ActiveServerState::clear();
         assert!(ActiveServerState::load().is_none());
-
-        crate::config::Paths::set_test_server_state_path(None);
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[cfg(windows)]
@@ -2694,9 +2733,20 @@ mod tests {
 
     #[test]
     fn test_session_registry_multi_account_isolation() {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_server_state_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_sess_reg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
         let test_file = temp_dir.join("test_multi_sessions.json");
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
         crate::config::Paths::set_test_server_state_path(Some(test_file.clone()));
 
         SessionRegistry::clear();
@@ -2755,16 +2805,24 @@ mod tests {
 
         SessionRegistry::clear();
         assert!(SessionRegistry::get_sessions().is_empty());
-
-        crate::config::Paths::set_test_server_state_path(None);
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_concurrent_multi_session_writes_mutex_contention() {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_server_state_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_stress_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
         let test_file = temp_dir.join("test_stress_sessions.json");
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
         crate::config::Paths::set_test_server_state_path(Some(test_file.clone()));
 
         SessionRegistry::clear();
@@ -2773,8 +2831,18 @@ mod tests {
         let mut handles = Vec::new();
 
         for i in 0..num_threads {
+            let thread_dir = temp_dir.clone();
             let thread_file = test_file.clone();
             let thread_handle = std::thread::spawn(move || {
+                struct ThreadPathsGuard;
+                impl Drop for ThreadPathsGuard {
+                    fn drop(&mut self) {
+                        crate::config::Paths::set_test_server_state_path(None);
+                        crate::config::Paths::set_test_oxidestrap_dir(None);
+                    }
+                }
+                let _tg = ThreadPathsGuard;
+                crate::config::Paths::set_test_oxidestrap_dir(Some(thread_dir));
                 crate::config::Paths::set_test_server_state_path(Some(thread_file));
                 let pid = if i == 0 { 0 } else { 100 + i };
                 for step in 0..15 {
@@ -2803,9 +2871,6 @@ mod tests {
 
         SessionRegistry::clear();
         assert!(SessionRegistry::get_sessions().is_empty());
-
-        crate::config::Paths::set_test_server_state_path(None);
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -2820,8 +2885,16 @@ mod tests {
             "UgcExperienceController: join: initialized: placeId 8444591321"
         ));
 
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_ended_srv_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
         crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
 
         crate::config::AppState::record_server_history(
@@ -2841,9 +2914,6 @@ mod tests {
         let after = crate::config::AppState::load_raw();
         assert!(after.server_history.is_empty());
         assert!(after.last_auto_removed_server_notice.is_some());
-
-        crate::config::Paths::set_test_oxidestrap_dir(None);
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -2870,9 +2940,19 @@ mod tests {
         assert_eq!(ServerTracker::extract_user_id(log_line), Some(2827905923));
         assert_eq!(ServerTracker::extract_user_id("no user id here"), None);
 
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ActiveServerState::clear();
+                crate::config::Paths::set_test_server_state_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_acct_sw_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
         let storage_file = temp_dir.join("appStorage.json");
         std::fs::write(&storage_file, r#"{"Username":"shchukinFederation","UserId":"11828153769"}"#).unwrap();
         let parsed = ServerTracker::detect_account_from_app_storage_file(&storage_file);
@@ -2912,10 +2992,7 @@ mod tests {
         let entry = hist.server_history.iter().find(|e| e.job_id.as_deref() == Some("job-switch-test")).unwrap();
         assert_eq!(entry.username.as_deref(), Some("AndrewPoke1232lol"));
 
-        ActiveServerState::clear();
-        crate::config::Paths::set_test_server_state_path(None);
-        crate::config::Paths::set_test_oxidestrap_dir(None);
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(_guard);
 
         assert_eq!(
             ServerTracker::format_server_ip_display("128.116.2.33", false),

@@ -41,6 +41,7 @@ impl MainWindow {
                 ui.label("Filter Active Keys:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.qol.inspector_filter)
+                        .id(egui::Id::new("flags_inspector_filter_input"))
                         .hint_text("Type key name (e.g. D3D11, Fps, Render)...")
                         .desired_width(220.0),
                 );
@@ -107,7 +108,8 @@ impl MainWindow {
 
             if let Some(rm_key) = key_to_remove {
                 map.remove(&rm_key);
-                self.flags_editor_text = FastFlagManager::format_flags_map_categorized(&map);
+                let formatted = FastFlagManager::format_flags_map_categorized(&map);
+                self.record_active_flags_mutation(formatted);
                 self.flags_syntax_error = None;
                 self.sync_and_autosave_live_editor();
                 self.status_msg = Some((

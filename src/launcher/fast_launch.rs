@@ -29,6 +29,44 @@ pub struct LaunchResult {
 }
 
 impl FastLaunchEngine {
+    /// Applies or strips version-directory FastFlags, mods, crash handler, GPU overrides, and XML settings
+    /// for optimistic launch, honoring `params.safe_mode` without mutating user config or `mods/`.
+    pub fn prepare_optimistic_launch_version_dir(
+        version_path: &Path,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) {
+        if !params.safe_mode {
+            let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_launch(None, config);
+        }
+        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        if params.safe_mode {
+            let _ = FastFlagManager::clear_version_flags_for_safe_mode(version_path, false, config);
+            let _ = RobloxUpdater::ensure_app_settings_xml(version_path);
+            let _ = AssetModManager::strip_mods_for_safe_mode(version_path);
+        } else {
+            let _ = crate::launcher::process::configure_crash_handler(version_path, config.disable_crash_handler);
+            let _ = FastFlagManager::apply_to_version(version_path, config);
+            let _ = RobloxUpdater::ensure_app_settings_xml(version_path);
+
+            // Apply asset mods (sound and font themes, or restore defaults) BEFORE spawning Roblox so they take effect on launch
+            let _ = AssetModManager::apply_mods(version_path, config);
+
+            // Synchronize native XML FramerateCap & per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
+            // so swapchain initialization and engine startup observe the exact target FPS without any race condition
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+            if let Some(profile) = config
+                .active_network_boost
+                .as_deref()
+                .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+            {
+                let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile));
+            } else {
+                let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
+            }
+        }
+    }
+
     /// Ultra-fast sub-5ms optimistic launch.
     /// Directly executes Roblox without opening splash window or running filesystem scans.
     #[allow(dead_code)]
@@ -45,27 +83,8 @@ impl FastLaunchEngine {
             return Err(format!("Roblox executable not found at {:?}", player_exe));
         }
 
-        // 2. Pre-inject FastFlags, guarantee AppSettings.xml is present, configure crash handler, and set Multi-Instance lock
-        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
-        let _ = crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler);
-        let _ = FastFlagManager::apply_to_version(&version_path, config);
-        let _ = RobloxUpdater::ensure_app_settings_xml(&version_path);
-
-        // Apply asset mods (sound and font themes, or restore defaults) BEFORE spawning Roblox so they take effect on launch
-        let _ = AssetModManager::apply_mods(&version_path, config);
-
-        // Synchronize native XML FramerateCap & per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
-        // so swapchain initialization and engine startup observe the exact target FPS without any race condition
-        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
-        if let Some(profile) = config
-            .active_network_boost
-            .as_deref()
-            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
-        {
-            let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile));
-        } else {
-            let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
-        }
+        // 2. Pre-inject FastFlags (or strip in Safe Mode), guarantee AppSettings.xml, and configure mods/GPU/XML
+        Self::prepare_optimistic_launch_version_dir(&version_path, params, config);
 
         // 3. Spawn process cleanly with standard priority to avoid anti-cheat flag triggers
         let exec_args = params.to_exec_args();
@@ -87,38 +106,40 @@ impl FastLaunchEngine {
         if config.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer();
         }
-        let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
+        let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(pid, params.safe_mode);
 
         // 4. Detached background worker for non-latency-critical background synchronization
-        let config_clone = config.clone();
-        let version_path_clone = version_path.clone();
-        let version_name_clone = version_name.clone();
-        let place_id_opt = params.place_id;
-        let job_id_opt = params.job_id.clone();
+        if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
+            let config_clone = config.clone();
+            let version_path_clone = version_path.clone();
+            let version_name_clone = version_name.clone();
+            let place_id_opt = params.place_id;
+            let job_id_opt = params.job_id.clone();
 
-        thread::spawn(move || {
-            // Update app state
-            let mut state = AppState::load();
-            if let Some(pid) = place_id_opt {
-                state.last_place_id = Some(pid);
-            }
-            if let Some(ref jid) = job_id_opt {
-                state.last_job_id = Some(jid.clone());
-            }
-            state.cached_version_dir = Some(version_path_clone);
-            state.cached_version_guid = Some(version_name_clone.clone());
-            state.last_server_ip = None;
-            state.last_server_location = None;
-            state.last_server_ping = None;
-            state.server_status = crate::config::ServerStatus::Connecting;
-            crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
-            let _ = state.save();
+            thread::spawn(move || {
+                // Update app state
+                let mut state = AppState::load();
+                if let Some(pid) = place_id_opt {
+                    state.last_place_id = Some(pid);
+                }
+                if let Some(ref jid) = job_id_opt {
+                    state.last_job_id = Some(jid.clone());
+                }
+                state.cached_version_dir = Some(version_path_clone);
+                state.cached_version_guid = Some(version_name_clone.clone());
+                state.last_server_ip = None;
+                state.last_server_location = None;
+                state.last_server_ping = None;
+                state.server_status = crate::config::ServerStatus::Connecting;
+                crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
+                let _ = state.save();
 
-            // Background update verifier
-            if config_clone.fast_launch_cache_enabled {
-                Self::background_version_verifier(version_name_clone, &config_clone);
-            }
-        });
+                // Background update verifier
+                if config_clone.fast_launch_cache_enabled {
+                    Self::background_version_verifier(version_name_clone, &config_clone);
+                }
+            });
+        }
 
         Ok(LaunchResult {
             success: true,
@@ -267,23 +288,44 @@ impl FastLaunchEngine {
         // Stage 0 verified -> transition cleanly to Stage 1
         stages[0] = StageState::Done;
         stages[1] = StageState::Active;
-        telemetry_cb(
-            0.32,
-            &format!("Handshake ready -> build {}; injecting FastFlags & GPU...", version_name),
-            stages,
-        );
+        if params.safe_mode {
+            telemetry_cb(
+                0.32,
+                &format!(
+                    "Safe Mode -> build {}; clearing FastFlags & restoring vanilla assets...",
+                    version_name
+                ),
+                stages,
+            );
+        } else {
+            telemetry_cb(
+                0.32,
+                &format!("Handshake ready -> build {}; injecting FastFlags & GPU...", version_name),
+                stages,
+            );
+        }
 
         // Run Stage 1 (FastFlags, CrashHandler, AppSettings, GPU/XML) and Stage 2 (Mods) in parallel
+        if !params.safe_mode {
+            let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_launch(None, config);
+        }
         let (stage1_warn, mod_res) = std::thread::scope(|s| {
             let h_flags = s.spawn(|| {
                 let mut warn = false;
                 crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
-                if crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler).is_err() {
-                    warn = true;
-                }
-                if let Err(e) = FastFlagManager::apply_to_version(&version_path, config) {
-                    eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
-                    warn = true;
+                if params.safe_mode {
+                    if let Err(e) = FastFlagManager::clear_version_flags_for_safe_mode(&version_path, false, config) {
+                        eprintln!("[OxideStrap] Warning: Failed to clear FastFlags for Safe Mode: {}", e);
+                        warn = true;
+                    }
+                } else {
+                    if crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler).is_err() {
+                        warn = true;
+                    }
+                    if let Err(e) = FastFlagManager::apply_to_version(&version_path, config) {
+                        eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
+                        warn = true;
+                    }
                 }
                 if RobloxUpdater::ensure_app_settings_xml(&version_path).is_err() {
                     warn = true;
@@ -292,6 +334,9 @@ impl FastLaunchEngine {
             });
 
             let h_gpu_xml = s.spawn(|| {
+                if params.safe_mode {
+                    return false;
+                }
                 let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target(
                     config.target_fps,
                     &player_exe,
@@ -309,7 +354,13 @@ impl FastLaunchEngine {
                 xml_res.is_err()
             });
 
-            let h_mods = s.spawn(|| AssetModManager::apply_mods(&version_path, config));
+            let h_mods = s.spawn(|| {
+                if params.safe_mode {
+                    AssetModManager::strip_mods_for_safe_mode(&version_path)
+                } else {
+                    AssetModManager::apply_mods(&version_path, config)
+                }
+            });
 
             let flags_warn = h_flags.join().unwrap_or(true);
             let xml_warn = h_gpu_xml.join().unwrap_or(true);
@@ -321,7 +372,11 @@ impl FastLaunchEngine {
                 StageState::Done
             };
             stages[2] = StageState::Active;
-            telemetry_cb(0.68, "Applying sound, font & asset mods...", stages);
+            if params.safe_mode {
+                telemetry_cb(0.68, "Safe Mode: Restoring vanilla fonts, sounds, cursors & assets...", stages);
+            } else {
+                telemetry_cb(0.68, "Applying sound, font & asset mods...", stages);
+            }
 
             let mods_res = h_mods
                 .join()
@@ -368,46 +423,48 @@ impl FastLaunchEngine {
         if config.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer();
         }
-        let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
+        let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(pid, params.safe_mode);
         crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
 
         stages[3] = StageState::Done;
         telemetry_cb(1.0, &format!("Roblox client active (PID {})!", pid), stages);
 
         // 5. Update state and spawn background verifier asynchronously
-        let config_clone = config.clone();
-        let version_path_clone = version_path.clone();
-        let version_name_clone = version_name.clone();
-        let place_id_opt = params.place_id;
-        let job_id_opt = params.job_id.clone();
+        if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
+            let config_clone = config.clone();
+            let version_path_clone = version_path.clone();
+            let version_name_clone = version_name.clone();
+            let place_id_opt = params.place_id;
+            let job_id_opt = params.job_id.clone();
 
-        thread::spawn(move || {
-            let mut s = AppState::load_raw();
-            let mut dirty = false;
-            if place_id_opt.is_some() && s.last_place_id != place_id_opt {
-                s.last_place_id = place_id_opt;
-                dirty = true;
-            }
-            if job_id_opt.is_some() && s.last_job_id != job_id_opt {
-                s.last_job_id = job_id_opt;
-                dirty = true;
-            }
-            if s.cached_version_dir.as_ref() != Some(&version_path_clone) {
-                s.cached_version_dir = Some(version_path_clone);
-                dirty = true;
-            }
-            if s.cached_version_guid.as_ref() != Some(&version_name_clone) {
-                s.cached_version_guid = Some(version_name_clone.clone());
-                dirty = true;
-            }
-            if dirty {
-                let _ = s.save();
-            }
+            thread::spawn(move || {
+                let mut s = AppState::load_raw();
+                let mut dirty = false;
+                if place_id_opt.is_some() && s.last_place_id != place_id_opt {
+                    s.last_place_id = place_id_opt;
+                    dirty = true;
+                }
+                if job_id_opt.is_some() && s.last_job_id != job_id_opt {
+                    s.last_job_id = job_id_opt;
+                    dirty = true;
+                }
+                if s.cached_version_dir.as_ref() != Some(&version_path_clone) {
+                    s.cached_version_dir = Some(version_path_clone);
+                    dirty = true;
+                }
+                if s.cached_version_guid.as_ref() != Some(&version_name_clone) {
+                    s.cached_version_guid = Some(version_name_clone.clone());
+                    dirty = true;
+                }
+                if dirty {
+                    let _ = s.save();
+                }
 
-            if config_clone.fast_launch_cache_enabled {
-                Self::background_version_verifier(version_name_clone, &config_clone);
-            }
-        });
+                if config_clone.fast_launch_cache_enabled {
+                    Self::background_version_verifier(version_name_clone, &config_clone);
+                }
+            });
+        }
 
         Ok(LaunchResult {
             success: true,
@@ -532,22 +589,37 @@ impl FastLaunchEngine {
         // Stage 0 passed -> transition to Stage 1
         stages[0] = StageState::Done;
         stages[1] = StageState::Active;
-        telemetry_cb(
-            0.34,
-            &format!("Injecting Studio FastFlags ({})...", studio.version_name),
-            stages,
-        );
+        if params.safe_mode {
+            telemetry_cb(
+                0.34,
+                &format!("Safe Mode: Clearing Studio FastFlags & mods ({})...", studio.version_name),
+                stages,
+            );
+        } else {
+            telemetry_cb(
+                0.34,
+                &format!("Injecting Studio FastFlags ({})...", studio.version_name),
+                stages,
+            );
+        }
 
         // Run Stage 1 (isolated Studio FastFlags + protocol check) and Stage 2 (AppSettings, XML, GPU/Qt frame) in parallel
         let (stage1_warn, app_xml_res, engine_xml_res) = std::thread::scope(|s| {
             let h_stage1 = s.spawn(|| {
-                let flags_res = FastFlagManager::apply_to_studio_version(&studio.version_dir, config);
-                if let Err(ref e) = flags_res {
-                    eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
-                }
-                if config.apply_mods_to_studio {
-                    let _ = AssetModManager::apply_mods(&studio.version_dir, config);
-                }
+                let flags_res: std::io::Result<()> = if params.safe_mode {
+                    let r = FastFlagManager::clear_version_flags_for_safe_mode(&studio.version_dir, true, config);
+                    let _ = AssetModManager::strip_mods_for_safe_mode(&studio.version_dir);
+                    r
+                } else {
+                    let r = FastFlagManager::apply_to_studio_version(&studio.version_dir, config).map(|_| ());
+                    if let Err(ref e) = r {
+                        eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
+                    }
+                    if config.apply_mods_to_studio {
+                        let _ = AssetModManager::apply_mods(&studio.version_dir, config);
+                    }
+                    r
+                };
 
                 let mut warn = flags_res.is_err();
                 if !crate::launcher::gpu_driver::is_test_harness_active() {
@@ -564,6 +636,9 @@ impl FastLaunchEngine {
 
             let h_stage2 = s.spawn(|| {
                 let app_res = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
+                if params.safe_mode {
+                    return (app_res, Ok(()));
+                }
                 let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target(
                     config.target_fps,
                     &studio.exe_path,
@@ -643,30 +718,32 @@ impl FastLaunchEngine {
         telemetry_cb(1.0, &format!("Roblox Studio active (PID {})!", pid), stages);
 
         // 4. Update cached state and check for Studio updates asynchronously
-        let version_dir_clone = studio.version_dir.clone();
-        let exe_path_clone = studio.exe_path.clone();
-        let version_name_clone = studio.version_name.clone();
-        let config_clone = config.clone();
-        thread::spawn(move || {
-            if !crate::config::Paths::has_test_roblox_studio_dir() {
-                let mut state = AppState::load_raw();
-                if state.cached_studio_dir.as_ref() != Some(&version_dir_clone)
-                    || state.cached_studio_exe.as_ref() != Some(&exe_path_clone)
-                    || state.cached_studio_version.as_ref() != Some(&version_name_clone)
-                {
-                    state.cached_studio_dir = Some(version_dir_clone);
-                    state.cached_studio_exe = Some(exe_path_clone);
-                    state.cached_studio_version = Some(version_name_clone.clone());
-                    let _ = state.save();
+        if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
+            let version_dir_clone = studio.version_dir.clone();
+            let exe_path_clone = studio.exe_path.clone();
+            let version_name_clone = studio.version_name.clone();
+            let config_clone = config.clone();
+            thread::spawn(move || {
+                if !crate::config::Paths::has_test_roblox_studio_dir() {
+                    let mut state = AppState::load_raw();
+                    if state.cached_studio_dir.as_ref() != Some(&version_dir_clone)
+                        || state.cached_studio_exe.as_ref() != Some(&exe_path_clone)
+                        || state.cached_studio_version.as_ref() != Some(&version_name_clone)
+                    {
+                        state.cached_studio_dir = Some(version_dir_clone);
+                        state.cached_studio_exe = Some(exe_path_clone);
+                        state.cached_studio_version = Some(version_name_clone.clone());
+                        let _ = state.save();
+                    }
                 }
-            }
 
-            if config_clone.fast_launch_cache_enabled
-                && !crate::launcher::gpu_driver::is_test_harness_active()
-            {
-                Self::background_studio_version_verifier(version_name_clone, &config_clone);
-            }
-        });
+                if config_clone.fast_launch_cache_enabled
+                    && !crate::launcher::gpu_driver::is_test_harness_active()
+                {
+                    Self::background_studio_version_verifier(version_name_clone, &config_clone);
+                }
+            });
+        }
 
         Ok(LaunchResult {
             success: true,
@@ -738,6 +815,7 @@ impl StudioLaunchEngine {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
 
     #[test]
     fn test_build_studio_args_empty_and_with_place() {
@@ -759,10 +837,54 @@ mod tests {
         assert_eq!(alias_args, args);
     }
 
+    fn wait_for_child_exit(pid: Option<u32>) {
+        #[cfg(windows)]
+        if let Some(pid) = pid {
+            unsafe {
+                const SYNCHRONIZE: u32 = 0x00100000;
+                let h = windows_sys::Win32::System::Threading::OpenProcess(SYNCHRONIZE, 0, pid);
+                if !h.is_null() {
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(h, 2000);
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    struct StudioSandboxGuard {
+        _proc: crate::launcher::process::ProcessTestGuard,
+        temp_dir: PathBuf,
+        ox_dir: PathBuf,
+    }
+
+    impl StudioSandboxGuard {
+        fn new(tag: &str) -> Self {
+            let _proc = crate::launcher::process::ProcessTestGuard::acquire();
+            let temp_dir = std::env::temp_dir().join(format!("{}_{}", tag, std::process::id()));
+            let ox_dir = std::env::temp_dir().join(format!("{}_ox_{}", tag, std::process::id()));
+            let _ = fs::remove_dir_all(&temp_dir);
+            let _ = fs::remove_dir_all(&ox_dir);
+            fs::create_dir_all(&temp_dir).unwrap();
+            fs::create_dir_all(&ox_dir).unwrap();
+            crate::config::Paths::set_test_oxidestrap_dir(Some(ox_dir.clone()));
+            crate::config::Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
+            Self { _proc, temp_dir, ox_dir }
+        }
+    }
+
+    impl Drop for StudioSandboxGuard {
+        fn drop(&mut self) {
+            crate::config::Paths::set_test_roblox_studio_dir(None);
+            crate::config::Paths::set_test_oxidestrap_dir(None);
+            let _ = fs::remove_dir_all(&self.temp_dir);
+            let _ = fs::remove_dir_all(&self.ox_dir);
+        }
+    }
+
     #[test]
     fn test_studio_launch_mock_execution() {
-        let temp_dir = std::env::temp_dir().join(format!("test_studio_launch_{}", std::process::id()));
-        let _ = fs::create_dir_all(&temp_dir);
+        let sb = StudioSandboxGuard::new("test_studio_launch");
+        let temp_dir = &sb.temp_dir;
 
         // Copy a harmless Windows system binary that exits immediately to act as RobloxStudioBeta.exe
         let studio_fake_exe = temp_dir.join("RobloxStudioBeta.exe");
@@ -774,14 +896,13 @@ mod tests {
             fs::copy(cmd_exe, &studio_fake_exe).expect("Must copy test binary");
         }
 
-        crate::config::Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
-
         let mut config = AppConfig::default();
         config.target_fps = 165;
         config.custom_flags.insert("FFlagStudioIntegrationTest".to_string(), serde_json::json!("Active"));
 
         let result = FastLaunchEngine::launch_studio(None, &config)
             .expect("Studio launch must succeed with valid binary");
+        wait_for_child_exit(result.child_pid);
 
         assert!(result.success);
         assert!(result.child_pid.is_some());
@@ -799,17 +920,14 @@ mod tests {
         // Verify StudioLaunchEngine alias works
         let alias_res = StudioLaunchEngine::launch(None, &config)
             .expect("StudioLaunchEngine alias must succeed");
+        wait_for_child_exit(alias_res.child_pid);
         assert!(alias_res.success);
-
-        crate::config::Paths::set_test_roblox_studio_dir(None);
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_studio_real_stage_telemetry_and_failure_attribution() {
-        let temp_dir = std::env::temp_dir().join(format!("test_studio_telemetry_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).unwrap();
+        let sb = StudioSandboxGuard::new("test_studio_telemetry");
+        let temp_dir = &sb.temp_dir;
 
         let studio_fake_exe = temp_dir.join("RobloxStudioBeta.exe");
         let sys_exe = Path::new(r"C:\Windows\System32\where.exe");
@@ -819,17 +937,16 @@ mod tests {
             fs::copy(r"C:\Windows\System32\cmd.exe", &studio_fake_exe).unwrap();
         }
 
-        crate::config::Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
-
         let config = AppConfig::default();
         let params = LaunchParams::from_studio_place(None);
         let mut transitions: Vec<[StageState; 4]> = Vec::new();
-        FastLaunchEngine::launch_studio_with_telemetry(&params, &config, |_pct, _msg, stages| {
+        let launch_res = FastLaunchEngine::launch_studio_with_telemetry(&params, &config, |_pct, _msg, stages| {
             if transitions.last() != Some(&stages) {
                 transitions.push(stages);
             }
         })
         .expect("Studio launch telemetry test should succeed");
+        wait_for_child_exit(launch_res.child_pid);
 
         assert!(transitions.contains(&[
             StageState::Active,
@@ -882,16 +999,12 @@ mod tests {
                 StageState::Pending,
             ])
         );
-
-        crate::config::Paths::set_test_roblox_studio_dir(None);
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_studio_parallel_pre_spawn_stages_complete_cleanly() {
-        let temp_dir = std::env::temp_dir().join(format!("test_studio_parallel_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).unwrap();
+        let sb = StudioSandboxGuard::new("test_studio_parallel");
+        let temp_dir = &sb.temp_dir;
 
         let studio_fake_exe = temp_dir.join("RobloxStudioBeta.exe");
         let sys_exe = Path::new(r"C:\Windows\System32\where.exe");
@@ -901,8 +1014,6 @@ mod tests {
             fs::copy(r"C:\Windows\System32\cmd.exe", &studio_fake_exe).unwrap();
         }
 
-        crate::config::Paths::set_test_roblox_studio_dir(Some(temp_dir.clone()));
-
         let mut config = AppConfig::default();
         config.target_fps = 240;
         let params = LaunchParams::from_studio_place(None);
@@ -910,6 +1021,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let res = FastLaunchEngine::launch_studio_with_telemetry(&params, &config, |_pct, _msg, _stages| {})
             .expect("Parallel Studio launch must succeed");
+        wait_for_child_exit(res.child_pid);
         let elapsed = t0.elapsed();
 
         assert!(res.success);
@@ -920,8 +1032,140 @@ mod tests {
             "Isolated parallel Studio launch unexpectedly slow: {:?}",
             elapsed
         );
+    }
 
-        crate::config::Paths::set_test_roblox_studio_dir(None);
-        let _ = fs::remove_dir_all(&temp_dir);
+    #[test]
+    fn test_safe_mode_launch_strips_flags_and_mods_without_mutating_user_config() {
+        let _proc = crate::launcher::process::ProcessTestGuard::acquire();
+        struct SafeModeSandbox {
+            root: PathBuf,
+        }
+        impl Drop for SafeModeSandbox {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                crate::config::Paths::set_test_roblox_versions_dir(None);
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_safe_mode_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ox_dir = root.join("OxideStrap");
+        let versions_dir = root.join("Versions");
+        let version_dir = versions_dir.join("version-safemode-001");
+        fs::create_dir_all(version_dir.join("content").join("fonts").join("families")).unwrap();
+        fs::create_dir_all(version_dir.join("content").join("sounds")).unwrap();
+        fs::create_dir_all(
+            version_dir
+                .join("content")
+                .join("textures")
+                .join("Cursors")
+                .join("KeyboardMouse"),
+        )
+        .unwrap();
+        let _guard = SafeModeSandbox { root: root.clone() };
+
+        crate::config::Paths::set_test_oxidestrap_dir(Some(ox_dir.clone()));
+        crate::config::Paths::set_test_roblox_versions_dir(Some(versions_dir.clone()));
+
+        let fake_exe = version_dir.join("RobloxPlayerBeta.exe");
+        let sys_exe = Path::new(r"C:\Windows\System32\where.exe");
+        if sys_exe.is_file() {
+            fs::copy(sys_exe, &fake_exe).unwrap();
+        } else {
+            fs::copy(r"C:\Windows\System32\cmd.exe", &fake_exe).unwrap();
+        }
+        let exe_bytes_before = fs::read(&fake_exe).unwrap();
+
+        // Seed vanilla files inside version_dir
+        let vanilla_font_file = version_dir.join("content").join("fonts").join("BuilderSans-Regular.otf");
+        let vanilla_ouch = version_dir.join("content").join("sounds").join("ouch.ogg");
+        let vanilla_cursor = version_dir
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse")
+            .join("ArrowCursor.png");
+        let vanilla_terrain = version_dir.join("content").join("textures").join("terrain.png");
+
+        let mut vanilla_sound_bytes = b"OggS_VANILLA_PUFF_".to_vec();
+        vanilla_sound_bytes.resize(1200, b'V');
+
+        fs::write(&vanilla_font_file, b"VANILLA_FONT_BYTES").unwrap();
+        fs::write(&vanilla_ouch, &vanilla_sound_bytes).unwrap();
+        fs::write(&vanilla_cursor, b"\x89PNG\r\n\x1a\nVANILLA_CURSOR").unwrap();
+        fs::write(&vanilla_terrain, b"VANILLA_TERRAIN_PNG").unwrap();
+
+        // Seed user mods & config
+        let pack_dir = ox_dir.join("mods").join("packs").join("SkyPack").join("content").join("textures");
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(pack_dir.join("sky.png"), b"PACK_SKY_MOD").unwrap();
+        fs::write(pack_dir.join("terrain.png"), b"PACK_TERRAIN_OVERRIDE").unwrap();
+
+        let loose_dir = ox_dir.join("mods").join("content").join("textures");
+        fs::create_dir_all(&loose_dir).unwrap();
+        fs::write(loose_dir.join("loose.png"), b"LOOSE_MOD_PNG").unwrap();
+
+        let custom_font_src = root.join("UserFont.ttf");
+        fs::write(&custom_font_src, b"USER_CUSTOM_FONT").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 360;
+        cfg.font_theme = crate::config::FontTheme::Custom;
+        cfg.custom_font_path = Some(custom_font_src.to_string_lossy().into_owned());
+        cfg.sound_theme = crate::config::SoundTheme::ClassicOof;
+        cfg.cursor_theme = crate::config::CursorTheme::Crosshair;
+        cfg.custom_flags.insert("FFlagUserCustomTest".to_string(), serde_json::json!("True"));
+        cfg.save().unwrap();
+        fs::write(crate::config::Paths::studio_flags_file(), r#"{"FFlagStudioKeep":"True"}"#).unwrap();
+
+        // Deploy normal FastFlags & Mods first
+        FastFlagManager::apply_to_version(&version_dir, &cfg).unwrap();
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert!(version_dir.join("ClientSettings").join("ClientAppSettings.json").is_file());
+        assert_eq!(fs::read(&vanilla_font_file).unwrap(), b"USER_CUSTOM_FONT");
+        assert_eq!(fs::read(&vanilla_terrain).unwrap(), b"PACK_TERRAIN_OVERRIDE");
+        assert!(version_dir.join("content").join("textures").join("sky.png").is_file());
+        assert!(version_dir.join("content").join("textures").join("loose.png").is_file());
+
+        let cfg_bytes_before = fs::read(crate::config::Paths::config_file()).unwrap();
+        let studio_bytes_before = fs::read(crate::config::Paths::studio_flags_file()).unwrap();
+
+        // Launch in Safe Mode!
+        let mut safe_params = LaunchParams::default();
+        safe_params.safe_mode = true;
+        let res = FastLaunchEngine::launch_with_telemetry(&safe_params, &cfg, |_p, _m, _s| {})
+            .expect("Safe mode launch must succeed");
+        wait_for_child_exit(res.child_pid);
+        assert!(res.success);
+
+        // ClientAppSettings.json must be removed (NOT `{}`)
+        assert!(
+            !version_dir
+                .join("ClientSettings")
+                .join("ClientAppSettings.json")
+                .exists()
+        );
+        // Vanilla assets & overwritten texture restored; added mod files removed
+        assert_eq!(fs::read(&vanilla_font_file).unwrap(), b"VANILLA_FONT_BYTES");
+        assert_eq!(fs::read(&vanilla_ouch).unwrap(), vanilla_sound_bytes);
+        assert_eq!(fs::read(&vanilla_cursor).unwrap(), b"\x89PNG\r\n\x1a\nVANILLA_CURSOR");
+        assert_eq!(fs::read(&vanilla_terrain).unwrap(), b"VANILLA_TERRAIN_PNG");
+        assert!(!version_dir.join("content").join("textures").join("sky.png").exists());
+        assert!(!version_dir.join("content").join("textures").join("loose.png").exists());
+
+        // Executable and saved user configuration/mods untouched
+        assert_eq!(fs::read(&fake_exe).unwrap(), exe_bytes_before);
+        assert_eq!(fs::read(crate::config::Paths::config_file()).unwrap(), cfg_bytes_before);
+        assert_eq!(fs::read(crate::config::Paths::studio_flags_file()).unwrap(), studio_bytes_before);
+        assert_eq!(fs::read(pack_dir.join("sky.png")).unwrap(), b"PACK_SKY_MOD");
+        assert_eq!(fs::read(loose_dir.join("loose.png")).unwrap(), b"LOOSE_MOD_PNG");
+
+        // Live flags helper still reconstructs user's saved custom flags from config.json
+        let (reconstructed, _) = FastFlagManager::get_live_flags_json(&cfg, Some(&version_dir));
+        assert!(reconstructed.contains("FFlagUserCustomTest"));
     }
 }

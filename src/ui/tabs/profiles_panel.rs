@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use eframe::egui;
 
+use crate::backup::BackupManager;
 use crate::profiles::{BuiltInPreset, ProfileManager};
 use crate::ui::app::MainWindow;
 
@@ -171,15 +172,31 @@ impl MainWindow {
                         {
                             match ProfileManager::delete_profile(&name) {
                                 Ok(_) => {
-                                    if self.config.active_profile_name.as_deref() == Some(name.as_str()) {
+                                    let was_active = self.config.active_profile_name.as_deref() == Some(name.as_str());
+                                    if was_active {
                                         self.config.active_profile_name = None;
                                     }
+                                    let pruned = ProfileManager::prune_rules_for_deleted_profile(
+                                        &mut self.config,
+                                        &name,
+                                    );
+                                    if self.qol.selected_rule_profile.as_deref() == Some(name.as_str()) {
+                                        self.qol.selected_rule_profile = None;
+                                    }
+                                    if was_active || pruned > 0 {
+                                        let _ = self.config.save();
+                                        self.last_saved_config = self.config.clone();
+                                    }
                                     self.available_profiles = ProfileManager::list_profiles();
-                                    self.status_msg = Some((
-                                        format!("Deleted profile '{}'.", name),
-                                        false,
-                                        Instant::now(),
-                                    ));
+                                    let msg = if pruned > 0 {
+                                        format!(
+                                            "Deleted profile '{}' and removed {} bound PlaceId rule(s).",
+                                            name, pruned
+                                        )
+                                    } else {
+                                        format!("Deleted profile '{}'.", name)
+                                    };
+                                    self.status_msg = Some((msg, false, Instant::now()));
                                 }
                                 Err(e) => {
                                     self.status_msg = Some((e, true, Instant::now()));
@@ -266,6 +283,185 @@ impl MainWindow {
                     }
                 }
             });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Portable Full Backup (.zip):").strong().size(11.5));
+                if ui
+                    .small_button("Export Full Backup (.zip)...")
+                    .on_hover_text(
+                        "Exports config, Studio flags, saved profiles, mods & mod packs, custom font/sound/cursor assets, favorite servers, and notes into one portable .zip",
+                    )
+                    .clicked()
+                {
+                    if self.config.autosave_enabled {
+                        let _ = self.save_active_editor_flags();
+                        let _ = self.config.save();
+                        self.last_saved_config = self.config.clone();
+                    }
+                    if let Some(path) = super::pick_backup_zip_save_file() {
+                        match BackupManager::export_full_backup(&self.config, &path) {
+                            Ok(sum) => {
+                                self.status_msg = Some((
+                                    format!(
+                                        "Exported full backup ({} profile(s), {} mod file(s), {} custom asset(s), {} favorite(s)) to {}",
+                                        sum.profiles_count,
+                                        sum.mod_files_count,
+                                        sum.custom_assets_count,
+                                        sum.favorite_servers_count,
+                                        path.display()
+                                    ),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_msg = Some((e, true, Instant::now()));
+                            }
+                        }
+                    }
+                }
+
+                if ui
+                    .small_button("Import Full Backup (.zip)...")
+                    .on_hover_text(
+                        "Restores a portable OxideStrap .zip backup (config, profiles, mods, custom assets, favorite servers, and notes) with automatic path remapping",
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = super::pick_backup_zip_open_file() {
+                        match BackupManager::import_full_backup(&self.config, &path) {
+                            Ok((imported_cfg, imported_state, sum)) => {
+                                self.config = imported_cfg;
+                                self.state = imported_state;
+                                self.available_profiles = ProfileManager::list_profiles();
+                                self.cursor_preview_cache = None;
+                                self.reload_studio_flags_after_import();
+                                self.invalidate_version_and_pack_caches();
+                                self.refresh_after_config_replace();
+                                self.status_msg = Some((
+                                    format!(
+                                        "Restored full backup ({} profile(s), {} mod file(s), {} custom asset(s), {} favorite(s))!",
+                                        sum.profiles_count,
+                                        sum.mod_files_count,
+                                        sum.custom_assets_count,
+                                        sum.favorite_servers_count
+                                    ),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_msg = Some((e, true, Instant::now()));
+                            }
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Per-Game Auto-Profiles (PlaceId Rules):")
+                    .strong()
+                    .size(11.5),
+            );
+            ui.weak(
+                "Launching a bound Place ID automatically applies that saved profile and restores your previous default afterward.",
+            );
+            ui.add_space(3.0);
+
+            if self.qol.selected_rule_profile.is_none() && !self.available_profiles.is_empty() {
+                self.qol.selected_rule_profile = Some(self.available_profiles[0].clone());
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                let selected_label = self
+                    .qol
+                    .selected_rule_profile
+                    .as_deref()
+                    .unwrap_or("(select profile)");
+                egui::ComboBox::from_id_salt("place_rule_profile_combo")
+                    .selected_text(selected_label)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for prof in &self.available_profiles {
+                            ui.selectable_value(
+                                &mut self.qol.selected_rule_profile,
+                                Some(prof.clone()),
+                                prof,
+                            );
+                        }
+                    });
+
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.qol.place_rule_input)
+                        .hint_text("Place ID(s) or roblox.com/games/... URLs (comma/space separated)")
+                        .desired_width(295.0),
+                );
+
+                let can_bind = !self.available_profiles.is_empty()
+                    && self.qol.selected_rule_profile.is_some();
+                if ui
+                    .add_enabled(can_bind, egui::Button::new("Bind Place ID(s)").small())
+                    .clicked()
+                {
+                    if let Some(prof) = self.qol.selected_rule_profile.clone() {
+                        match ProfileManager::bind_place_profiles_batch(
+                            &mut self.config,
+                            &self.qol.place_rule_input,
+                            &prof,
+                        ) {
+                            Ok(bound_ids) => {
+                                self.qol.place_rule_input.clear();
+                                let _ = self.config.save();
+                                self.last_saved_config = self.config.clone();
+                                self.status_msg = Some((
+                                    format!(
+                                        "Bound {} Place ID(s) to profile '{}'.",
+                                        bound_ids.len(),
+                                        prof
+                                    ),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_msg = Some((e, true, Instant::now()));
+                            }
+                        }
+                    }
+                }
+            });
+
+            if !self.config.place_profile_rules.is_empty() {
+                ui.add_space(4.0);
+                let rules_snapshot: Vec<(u64, String)> = self
+                    .config
+                    .place_profile_rules
+                    .iter()
+                    .map(|(&pid, prof)| (pid, prof.clone()))
+                    .collect();
+                for (pid, prof) in rules_snapshot {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(format!("Place #{}", pid));
+                        ui.label("->");
+                        ui.colored_label(egui::Color32::from_rgb(0, 215, 255), &prof);
+                        if ui.small_button("Unbind").clicked() {
+                            if ProfileManager::unbind_place_profile(&mut self.config, pid) {
+                                let _ = self.config.save();
+                                self.last_saved_config = self.config.clone();
+                                self.status_msg = Some((
+                                    format!("Removed auto-profile rule for Place #{}.", pid),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                    });
+                }
+            }
 
             // 1-Click Bloxstrap Importer (only shows extra details when Bloxstrap data exists)
             if let Some(bs) = self.bloxstrap_detected.clone() {

@@ -543,9 +543,35 @@ mod tests {
         assert!(xml.ends_with("</binding></visual></toast>"));
     }
 
+    struct NotifDirGuard(std::path::PathBuf);
+    impl NotifDirGuard {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "oxidestrap_notif_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::config::Paths::set_test_oxidestrap_dir(Some(dir.clone()));
+            Self(dir)
+        }
+    }
+    impl Drop for NotifDirGuard {
+        fn drop(&mut self) {
+            crate::config::Paths::set_test_oxidestrap_dir(None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn test_ensure_icons_persisted() {
+        let _dir_guard = NotifDirGuard::new("ensure_icons");
         OsNotifier::ensure_icons_persisted();
+        let _ = crate::config::Paths::ensure_directories();
         let png = crate::config::Paths::icon_png_file();
         let ico = crate::config::Paths::icon_ico_file();
         assert!(png.is_file(), "icon.png should exist");
@@ -556,10 +582,12 @@ mod tests {
 
     #[test]
     fn test_load_app_hicon_does_not_panic() {
+        let _dir_guard = NotifDirGuard::new("load_hicon");
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, LoadIconW, IDI_APPLICATION};
             OsNotifier::ensure_icons_persisted();
+            let _ = crate::config::Paths::ensure_directories();
             let (hicon, should_destroy) = OsNotifier::load_app_hicon();
             assert!(!hicon.is_null());
             let default_icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);

@@ -7,19 +7,95 @@
 //! - Test 4: Extreme FPS limit inputs (underflow, overflow, huge values, floats, hex).
 //! - Test 5: Extreme UI layout constraints (micro, ultrawide 8K/16K, extreme DPI scaling, rapid resizing).
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use serde_json::{json, Value};
 
 use oxidestrap::config::AppConfig;
 use oxidestrap::fastflags::catalog::FlagCatalog;
 use oxidestrap::fastflags::manager::{FastFlagManager, PresetUpdate};
+use oxidestrap::launcher::gpu_driver::set_gpu_driver_test_mode;
+use oxidestrap::launcher::process::{
+    acquire_process_test_lock, set_mock_roblox_pids, set_test_safety_guard,
+};
 use oxidestrap::launcher::protocol::LaunchParams;
 use oxidestrap::ui::app::MainWindow;
 use oxidestrap::ui::style::StyleManager;
+
+static T5_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct T5HarnessGuard {
+    root: PathBuf,
+    prev_vars: Vec<(&'static str, Option<OsString>)>,
+    _env_lock: MutexGuard<'static, ()>,
+    _proc_lock: MutexGuard<'static, ()>,
+}
+
+impl T5HarnessGuard {
+    fn new(prefix: &str) -> Self {
+        let _proc_lock = acquire_process_test_lock();
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(true);
+        set_gpu_driver_test_mode(true);
+
+        let _env_lock = T5_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_t5_env_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let lad = root.join("LocalAppData");
+        let appdata = root.join("AppData");
+        let userprof = root.join("UserProfile");
+        fs::create_dir_all(&lad).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&userprof).unwrap();
+
+        let overrides = [
+            ("LOCALAPPDATA", lad),
+            ("APPDATA", appdata),
+            ("USERPROFILE", userprof),
+        ];
+        let mut prev_vars = Vec::with_capacity(overrides.len());
+        for (k, v) in overrides {
+            prev_vars.push((k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+
+        Self {
+            root,
+            prev_vars,
+            _env_lock,
+            _proc_lock,
+        }
+    }
+}
+
+impl Drop for T5HarnessGuard {
+    fn drop(&mut self) {
+        for (k, prev) in &self.prev_vars {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pid_sb);
+        let _ = fs::remove_dir_all(&self.root);
+        set_mock_roblox_pids(None);
+        set_test_safety_guard(false);
+    }
+}
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(1000);
 
@@ -452,6 +528,7 @@ fn test_tier5_adversarial_04_fps_extreme_inputs_underflow_overflow() {
 
 #[test]
 fn test_tier5_adversarial_05_ui_extreme_layout_constraints() {
+    let _hg = T5HarnessGuard::new("ui_layout");
     let test_resolutions: Vec<(f32, f32, f32)> = vec![
         // (width, height, ppp / dpi_scale)
         (1.0, 1.0, 1.0),          // Micro dimension 1x1

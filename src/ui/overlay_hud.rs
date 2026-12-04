@@ -21,6 +21,7 @@ pub struct OverlayOptions {
     pub position: crate::config::OverlayPosition,
     pub ui_theme: crate::config::UiTheme,
     pub theme_ambient_effects: bool,
+    pub high_ping_alert_threshold_ms: u32,
 }
 
 impl Default for OverlayOptions {
@@ -30,8 +31,14 @@ impl Default for OverlayOptions {
             position: crate::config::OverlayPosition::TopRight,
             ui_theme: crate::config::UiTheme::OxideMidnight,
             theme_ambient_effects: true,
+            high_ping_alert_threshold_ms: 150,
         }
     }
+}
+
+pub fn is_high_ping_alert(ping_ms: Option<u32>, high_ping_alert_threshold_ms: u32) -> bool {
+    high_ping_alert_threshold_ms > 0
+        && ping_ms.map_or(false, |ms| ms > high_ping_alert_threshold_ms)
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +285,31 @@ impl ParsedOverlayBanner {
                 if !candidate_num.is_empty() && candidate_num.chars().all(|c| c.is_ascii_digit()) {
                     if let Ok(ms) = candidate_num.parse::<u32>() {
                         let ip_only = before_ms[..open_idx].trim();
+                        let final_ip = if ip_only.is_empty() {
+                            "Unavailable".to_string()
+                        } else {
+                            ip_only.to_string()
+                        };
+                        return (final_ip, Some(ms));
+                    }
+                }
+            }
+        }
+
+        if let Some((left_ip, right_ping)) = without_prefix.rsplit_once('|') {
+            let ping_trimmed = right_ping.trim();
+            if ping_trimmed.len() >= 5 && ping_trimmed[..5].eq_ignore_ascii_case("ping:") {
+                let after_ping = ping_trimmed[5..].trim();
+                let ms_part = if after_ping.len() >= 2
+                    && after_ping[after_ping.len() - 2..].eq_ignore_ascii_case("ms")
+                {
+                    after_ping[..after_ping.len() - 2].trim()
+                } else {
+                    ""
+                };
+                if !ms_part.is_empty() && ms_part.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(ms) = ms_part.parse::<u32>() {
+                        let ip_only = left_ip.trim();
                         let final_ip = if ip_only.is_empty() {
                             "Unavailable".to_string()
                         } else {
@@ -667,6 +699,7 @@ pub struct ServerOverlayApp {
     cached_icon_ppp: f32,
     ui_theme: crate::config::UiTheme,
     theme_ambient_effects: bool,
+    high_ping_alert_threshold_ms: u32,
 }
 
 impl ServerOverlayApp {
@@ -686,6 +719,18 @@ impl ServerOverlayApp {
             cached_icon_ppp: 0.0,
             ui_theme,
             theme_ambient_effects,
+            high_ping_alert_threshold_ms: 150,
+        }
+    }
+
+    pub fn new_with_options(banner: ParsedOverlayBanner, options: OverlayOptions) -> Self {
+        Self {
+            banner,
+            icon_tex: None,
+            cached_icon_ppp: 0.0,
+            ui_theme: options.ui_theme,
+            theme_ambient_effects: options.theme_ambient_effects,
+            high_ping_alert_threshold_ms: options.high_ping_alert_threshold_ms,
         }
     }
 
@@ -700,6 +745,7 @@ impl ServerOverlayApp {
                 position: cfg.overlay_position,
                 ui_theme: cfg.ui_theme,
                 theme_ambient_effects: cfg.theme_ambient_effects,
+                high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
             },
         )
     }
@@ -741,14 +787,34 @@ impl ServerOverlayApp {
         });
     }
 
+    fn render_high_ping_alert_pill(ui: &mut egui::Ui) {
+        let badge_frame = egui::Frame::none()
+            .fill(egui::Color32::from_rgb(130, 24, 34))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 90, 90)))
+            .rounding(4.0)
+            .inner_margin(egui::Margin::symmetric(6.0, 2.0));
+        badge_frame.show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("HIGH PING")
+                    .size(10.5)
+                    .color(egui::Color32::from_rgb(255, 225, 225))
+                    .strong(),
+            );
+        });
+    }
+
     fn render_status_pill(
         ui: &mut egui::Ui,
         banner: &ParsedOverlayBanner,
+        high_ping_alert_threshold_ms: u32,
         palette: &crate::ui::themes::ThemePalette,
     ) {
+        let high_ping = is_high_ping_alert(banner.ping_ms, high_ping_alert_threshold_ms);
         let (dot_color, status_label) = match banner.ping_ms {
             Some(ms) => {
-                let color = if ms < 60 {
+                let color = if high_ping {
+                    egui::Color32::from_rgb(255, 75, 75)
+                } else if ms < 60 {
                     egui::Color32::from_rgb(80, 220, 120)
                 } else if ms < 120 {
                     egui::Color32::from_rgb(255, 215, 0)
@@ -773,9 +839,20 @@ impl ServerOverlayApp {
             },
         };
 
+        let pill_border = if high_ping {
+            egui::Color32::from_rgb(255, 90, 90)
+        } else {
+            palette.card_border
+        };
+        let pill_fill = if high_ping {
+            egui::Color32::from_rgb(56, 18, 24)
+        } else {
+            palette.card_bg
+        };
+
         let pill_frame = egui::Frame::none()
-            .fill(palette.card_bg)
-            .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
+            .fill(pill_fill)
+            .stroke(egui::Stroke::new(1.0_f32, pill_border))
             .rounding(4.0)
             .inner_margin(egui::Margin::symmetric(7.0, 2.0));
 
@@ -838,6 +915,8 @@ impl ServerOverlayApp {
             bottom: 9.0,
         });
 
+        let high_ping = is_high_ping_alert(self.banner.ping_ms, self.high_ping_alert_threshold_ms);
+
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(1.0);
@@ -849,6 +928,9 @@ impl ServerOverlayApp {
                         .color(palette.title_color),
                 );
                 Self::render_menu_blue_pill(ui, self.banner.badge_text, &palette);
+                if high_ping {
+                    Self::render_high_ping_alert_pill(ui);
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let dismiss_bg = if is_hovered {
@@ -870,7 +952,7 @@ impl ServerOverlayApp {
                             ui.label(egui::RichText::new("x").size(10.5).color(dismiss_fg).strong());
                         });
                     ui.add_space(4.0);
-                    Self::render_status_pill(ui, &self.banner, &palette);
+                    Self::render_status_pill(ui, &self.banner, self.high_ping_alert_threshold_ms, &palette);
                 });
             });
 
@@ -878,9 +960,14 @@ impl ServerOverlayApp {
             ui.separator();
             ui.add_space(5.0);
 
+            let card_border = if high_ping {
+                egui::Color32::from_rgb(255, 90, 90)
+            } else {
+                palette.card_border
+            };
             let card_frame = egui::Frame::none()
                 .fill(palette.card_bg)
-                .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
+                .stroke(egui::Stroke::new(1.0_f32, card_border))
                 .rounding(egui::Rounding::same(6.0))
                 .inner_margin(egui::Margin::symmetric(10.0, 7.0));
 
@@ -1010,7 +1097,12 @@ impl ServerOverlayApp {
             if fill_w > 0.5 {
                 let fill_rect =
                     egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
-                painter.rect_filled(fill_rect, 1.5, palette.accent_primary);
+                let bar_color = if high_ping {
+                    egui::Color32::from_rgb(255, 95, 75)
+                } else {
+                    palette.accent_primary
+                };
+                painter.rect_filled(fill_rect, 1.5, bar_color);
             }
         });
     }
@@ -1044,18 +1136,38 @@ pub fn render_banner_to_rgba_image_themed(
     theme: crate::config::UiTheme,
     ambient_effects: bool,
 ) -> image::RgbaImage {
+    render_banner_to_rgba_image_with_options(
+        title,
+        message,
+        pixels_per_point,
+        remaining_ratio,
+        OverlayOptions {
+            ui_theme: theme,
+            theme_ambient_effects: ambient_effects,
+            ..Default::default()
+        },
+    )
+}
+
+#[allow(dead_code)]
+pub fn render_banner_to_rgba_image_with_options(
+    title: &str,
+    message: &str,
+    pixels_per_point: f32,
+    remaining_ratio: f32,
+    options: OverlayOptions,
+) -> image::RgbaImage {
     let ppp = pixels_per_point.clamp(1.0, 4.0);
     let phys_w = (OVERLAY_WIDTH * ppp).round() as usize;
     let phys_h = (OVERLAY_HEIGHT * ppp).round() as usize;
 
     let ctx = egui::Context::default();
     crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
-    crate::ui::style::StyleManager::apply_theme_variant(&ctx, theme);
+    crate::ui::style::StyleManager::apply_theme_variant(&ctx, options.ui_theme);
 
-    let mut app = ServerOverlayApp::new_themed(
+    let mut app = ServerOverlayApp::new_with_options(
         ParsedOverlayBanner::parse(title, message),
-        theme,
-        ambient_effects,
+        options,
     );
     let mut soft = EguiSoftwareRenderer::new();
     let mut bgra = Vec::with_capacity(phys_w * phys_h * 4);
@@ -1354,11 +1466,7 @@ fn run_win32_layered_egui_overlay(
         crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
         crate::ui::style::StyleManager::apply_theme_variant(&ctx, options.ui_theme);
 
-        let mut app = ServerOverlayApp::new_themed(
-            banner,
-            options.ui_theme,
-            options.theme_ambient_effects,
-        );
+        let mut app = ServerOverlayApp::new_with_options(banner, options);
         let mut soft = EguiSoftwareRenderer::new();
         let mut bgra_buf = Vec::with_capacity((phys_w as usize) * (phys_h as usize) * 4);
 
@@ -1715,6 +1823,36 @@ mod tests {
             sakura_pink_pixels > 250,
             "Expected visible Japanese Sakura pink accents & blossoms in HUD, got {}",
             sakura_pink_pixels
+        );
+    }
+
+    #[test]
+    fn test_high_ping_alert_threshold_and_rasterized_badge() {
+        assert!(!is_high_ping_alert(Some(999), 0));
+        assert!(!is_high_ping_alert(None, 150));
+        assert!(!is_high_ping_alert(Some(120), 120));
+        assert!(is_high_ping_alert(Some(121), 120));
+
+        let alert_img = render_banner_to_rgba_image_with_options(
+            "OxideStrap - Connected to Server",
+            "Tokyo, Japan\nServer IP: 128.116.30.33 (210 ms)",
+            1.0,
+            0.85,
+            OverlayOptions {
+                high_ping_alert_threshold_ms: 150,
+                ..Default::default()
+            },
+        );
+        let mut red_alert_pixels = 0usize;
+        for px in alert_img.pixels() {
+            if px[3] > 200 && px[0] > 210 && px[1] < 110 && px[2] < 110 {
+                red_alert_pixels += 1;
+            }
+        }
+        assert!(
+            red_alert_pixels > 80,
+            "Expected red HIGH PING alert pixels in HUD, got {}",
+            red_alert_pixels
         );
     }
 }

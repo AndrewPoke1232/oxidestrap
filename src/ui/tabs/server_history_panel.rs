@@ -1,12 +1,21 @@
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
+use serde::Serialize;
 
-use crate::config::{AppState, ServerHistoryEntry, ServerHistorySort};
+use crate::config::{atomic_write_file_strict, AppState, ServerHistoryEntry, ServerHistorySort};
 use crate::launcher::server_tracker::ServerTracker;
+use crate::tray::TrayCompanion;
 use crate::ui::app::MainWindow;
+use crate::ui::overlay_hud::is_high_ping_alert;
+use crate::ui::tabs::{
+    pick_server_history_csv_save_file, pick_server_history_json_save_file,
+};
 
+pub const SERVER_HISTORY_PAGE_SIZE: usize = 20;
+
+#[allow(dead_code)]
 pub fn sort_and_filter_server_history<'a>(
     entries: &'a [ServerHistoryEntry],
     state: &AppState,
@@ -14,10 +23,30 @@ pub fn sort_and_filter_server_history<'a>(
     sort: ServerHistorySort,
     hide_ip: bool,
 ) -> Vec<&'a ServerHistoryEntry> {
+    sort_and_filter_server_history_with_filters(entries, state, query, sort, hide_ip, false, None)
+}
+
+pub fn sort_and_filter_server_history_with_filters<'a>(
+    entries: &'a [ServerHistoryEntry],
+    state: &AppState,
+    query: &str,
+    sort: ServerHistorySort,
+    hide_ip: bool,
+    favorites_only: bool,
+    max_ping_ms: Option<u32>,
+) -> Vec<&'a ServerHistoryEntry> {
     let q = query.trim().to_ascii_lowercase();
     let mut filtered: Vec<&'a ServerHistoryEntry> = entries
         .iter()
         .filter(|entry| {
+            if favorites_only && !state.is_server_favorite(entry) {
+                return false;
+            }
+            if let Some(max_p) = max_ping_ms {
+                if !entry.ping_ms.map_or(false, |p| p <= max_p) {
+                    return false;
+                }
+            }
             if q.is_empty() {
                 return true;
             }
@@ -64,6 +93,165 @@ pub fn sort_and_filter_server_history<'a>(
     }
 
     filtered
+}
+
+pub fn format_roblox_web_url(place_id: u64) -> String {
+    format!("https://www.roblox.com/games/{}", place_id)
+}
+
+pub fn format_place_job_pair(place_id: u64, job_id: Option<&str>) -> String {
+    match job_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(jid) => format!("{}:{}", place_id, jid),
+        None => place_id.to_string(),
+    }
+}
+
+pub fn escape_csv_field(field: &str) -> String {
+    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportedServerHistoryRow {
+    place_id: Option<u64>,
+    job_id: Option<String>,
+    game_name: String,
+    username: Option<String>,
+    server_ip: String,
+    location: String,
+    ping_ms: Option<u32>,
+    best_ping_ms: Option<u32>,
+    visit_count: u32,
+    timestamp: u64,
+    favorite: bool,
+    note: Option<String>,
+    roblox_deep_link: Option<String>,
+    roblox_web_url: Option<String>,
+    place_job_pair: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportedServerHistoryPayload {
+    exported_at_unix: u64,
+    favorites_only: bool,
+    privacy_masked: bool,
+    total_exported: usize,
+    entries: Vec<ExportedServerHistoryRow>,
+}
+
+fn collect_export_rows(
+    state: &AppState,
+    favorites_only: bool,
+    hide_ip: bool,
+) -> Vec<ExportedServerHistoryRow> {
+    state
+        .server_history
+        .iter()
+        .filter(|e| !favorites_only || state.is_server_favorite(e))
+        .map(|entry| {
+            let pid_valid = entry.place_id.filter(|&p| p > 0);
+            ExportedServerHistoryRow {
+                place_id: entry.place_id,
+                job_id: entry.job_id.clone(),
+                game_name: entry.display_game_name(),
+                username: entry.username.clone(),
+                server_ip: ServerTracker::format_server_ip_display(&entry.server_ip, hide_ip),
+                location: entry.location.clone(),
+                ping_ms: entry.ping_ms,
+                best_ping_ms: entry.best_ping_ms.or(entry.ping_ms),
+                visit_count: entry.visit_count.max(1),
+                timestamp: entry.timestamp,
+                favorite: state.is_server_favorite(entry),
+                note: state.get_server_note(entry).map(str::to_string),
+                roblox_deep_link: pid_valid
+                    .map(|pid| TrayCompanion::format_join_uri(pid, entry.job_id.as_deref())),
+                roblox_web_url: pid_valid.map(format_roblox_web_url),
+                place_job_pair: pid_valid
+                    .map(|pid| format_place_job_pair(pid, entry.job_id.as_deref())),
+            }
+        })
+        .collect()
+}
+
+pub fn export_server_history_json(
+    state: &AppState,
+    favorites_only: bool,
+    hide_ip: bool,
+) -> Result<String, String> {
+    let entries = collect_export_rows(state, favorites_only, hide_ip);
+    let payload = ExportedServerHistoryPayload {
+        exported_at_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        favorites_only,
+        privacy_masked: hide_ip,
+        total_exported: entries.len(),
+        entries,
+    };
+    serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize server history JSON: {}", e))
+}
+
+pub fn export_server_history_csv(
+    state: &AppState,
+    favorites_only: bool,
+    hide_ip: bool,
+) -> String {
+    let rows = collect_export_rows(state, favorites_only, hide_ip);
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(
+        "game_name,place_id,job_id,location,server_ip,ping_ms,best_ping_ms,visit_count,favorite,note,username,timestamp,roblox_deep_link,roblox_web_url,place_job_pair"
+            .to_string(),
+    );
+    for r in rows {
+        let fields = [
+            escape_csv_field(&r.game_name),
+            escape_csv_field(&r.place_id.map(|p| p.to_string()).unwrap_or_default()),
+            escape_csv_field(r.job_id.as_deref().unwrap_or("")),
+            escape_csv_field(&r.location),
+            escape_csv_field(&r.server_ip),
+            escape_csv_field(&r.ping_ms.map(|p| p.to_string()).unwrap_or_default()),
+            escape_csv_field(&r.best_ping_ms.map(|p| p.to_string()).unwrap_or_default()),
+            escape_csv_field(&r.visit_count.to_string()),
+            escape_csv_field(if r.favorite { "true" } else { "false" }),
+            escape_csv_field(r.note.as_deref().unwrap_or("")),
+            escape_csv_field(r.username.as_deref().unwrap_or("")),
+            escape_csv_field(&r.timestamp.to_string()),
+            escape_csv_field(r.roblox_deep_link.as_deref().unwrap_or("")),
+            escape_csv_field(r.roblox_web_url.as_deref().unwrap_or("")),
+            escape_csv_field(r.place_job_pair.as_deref().unwrap_or("")),
+        ];
+        lines.push(fields.join(","));
+    }
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    out
+}
+
+pub fn export_server_history_to_file(
+    path: &Path,
+    state: &AppState,
+    favorites_only: bool,
+    hide_ip: bool,
+    as_csv: bool,
+) -> Result<usize, String> {
+    let count = state
+        .server_history
+        .iter()
+        .filter(|e| !favorites_only || state.is_server_favorite(e))
+        .count();
+    let content = if as_csv {
+        export_server_history_csv(state, favorites_only, hide_ip)
+    } else {
+        export_server_history_json(state, favorites_only, hide_ip)?
+    };
+    atomic_write_file_strict(path, &content)
+        .map_err(|e| format!("Failed to write server history export: {}", e))?;
+    Ok(count)
 }
 
 pub fn format_duration_compact(secs: u64) -> String {
@@ -208,6 +396,78 @@ impl MainWindow {
                         {
                             self.spawn_server_history_probe();
                         }
+
+                        if ui
+                            .small_button("Export CSV...")
+                            .on_hover_text("Export full or favorites server history as RFC 4180 CSV")
+                            .clicked()
+                        {
+                            if let Some(path) =
+                                pick_server_history_csv_save_file(self.qol.history_export_favorites_only)
+                            {
+                                match export_server_history_to_file(
+                                    &path,
+                                    &self.state,
+                                    self.qol.history_export_favorites_only,
+                                    self.config.hide_server_ip,
+                                    true,
+                                ) {
+                                    Ok(n) => {
+                                        self.status_msg = Some((
+                                            format!("Exported {} server(s) to CSV: {:?}", n, path),
+                                            false,
+                                            Instant::now(),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        self.status_msg = Some((err, true, Instant::now()));
+                                    }
+                                }
+                            }
+                        }
+
+                        if ui
+                            .small_button("Export JSON...")
+                            .on_hover_text("Export full or favorites server history as JSON")
+                            .clicked()
+                        {
+                            if let Some(path) =
+                                pick_server_history_json_save_file(self.qol.history_export_favorites_only)
+                            {
+                                match export_server_history_to_file(
+                                    &path,
+                                    &self.state,
+                                    self.qol.history_export_favorites_only,
+                                    self.config.hide_server_ip,
+                                    false,
+                                ) {
+                                    Ok(n) => {
+                                        self.status_msg = Some((
+                                            format!("Exported {} server(s) to JSON: {:?}", n, path),
+                                            false,
+                                            Instant::now(),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        self.status_msg = Some((err, true, Instant::now()));
+                                    }
+                                }
+                            }
+                        }
+
+                        let scope_lbl = if self.qol.history_export_favorites_only {
+                            "Export: Favorites"
+                        } else {
+                            "Export: All"
+                        };
+                        if ui
+                            .selectable_label(self.qol.history_export_favorites_only, scope_lbl)
+                            .on_hover_text("Toggle export scope between All servers and Favorites Only")
+                            .clicked()
+                        {
+                            self.qol.history_export_favorites_only =
+                                !self.qol.history_export_favorites_only;
+                        }
                     }
                 });
             });
@@ -219,7 +479,7 @@ impl MainWindow {
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.qol.history_search)
                             .hint_text("Filter by game, region, username, note, or Place ID...")
-                            .desired_width(245.0),
+                            .desired_width(210.0),
                     );
                     if self.qol.focus_tab_search_requested {
                         search_resp.request_focus();
@@ -227,6 +487,7 @@ impl MainWindow {
                     }
                     if !self.qol.history_search.is_empty() && ui.small_button("Clear").clicked() {
                         self.qol.history_search.clear();
+                        self.qol.history_page = 0;
                     }
 
                     ui.separator();
@@ -240,7 +501,31 @@ impl MainWindow {
                             .clicked()
                         {
                             self.qol.history_sort = sort_mode;
+                            self.qol.history_page = 0;
                         }
+                    }
+
+                    ui.separator();
+                    if ui
+                        .selectable_label(self.qol.history_favorites_only, "Favorites Only")
+                        .on_hover_text("Show only starred favorite servers")
+                        .clicked()
+                    {
+                        self.qol.history_favorites_only = !self.qol.history_favorites_only;
+                        self.qol.history_page = 0;
+                    }
+
+                    ui.label(egui::RichText::new("Max Ping (ms):").size(11.0).weak());
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.qol.history_max_ping_ms)
+                                .hint_text("e.g. 100")
+                                .desired_width(54.0),
+                        )
+                        .changed()
+                    {
+                        self.qol.history_max_ping_ms.retain(|c| c.is_ascii_digit());
+                        self.qol.history_page = 0;
                     }
                 });
             }
@@ -301,21 +586,84 @@ impl MainWindow {
                     .unwrap_or_default()
                     .as_secs();
 
-                let visible_entries: Vec<ServerHistoryEntry> = sort_and_filter_server_history(
-                    &self.state.server_history,
-                    &self.state,
-                    &self.qol.history_search,
-                    self.qol.history_sort,
-                    self.config.hide_server_ip,
-                )
-                .into_iter()
-                .take(20)
-                .cloned()
-                .collect();
+                let max_ping_filter = self
+                    .qol
+                    .history_max_ping_ms
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&p| p > 0);
+                let filtered_entries: Vec<ServerHistoryEntry> =
+                    sort_and_filter_server_history_with_filters(
+                        &self.state.server_history,
+                        &self.state,
+                        &self.qol.history_search,
+                        self.qol.history_sort,
+                        self.config.hide_server_ip,
+                        self.qol.history_favorites_only,
+                        max_ping_filter,
+                    )
+                    .into_iter()
+                    .cloned()
+                    .collect();
+
+                let total_filtered = filtered_entries.len();
+                let total_pages = if total_filtered == 0 {
+                    1
+                } else {
+                    (total_filtered + SERVER_HISTORY_PAGE_SIZE - 1) / SERVER_HISTORY_PAGE_SIZE
+                };
+                if self.qol.history_page >= total_pages {
+                    self.qol.history_page = total_pages.saturating_sub(1);
+                }
+
+                if total_filtered > SERVER_HISTORY_PAGE_SIZE {
+                    ui.horizontal_wrapped(|ui| {
+                        let show_all_lbl = format!("Show All ({})", total_filtered);
+                        if ui
+                            .selectable_label(self.qol.history_show_all, show_all_lbl)
+                            .clicked()
+                        {
+                            self.qol.history_show_all = !self.qol.history_show_all;
+                        }
+                        if !self.qol.history_show_all {
+                            ui.separator();
+                            if ui
+                                .add_enabled(self.qol.history_page > 0, egui::Button::new("Prev").small())
+                                .clicked()
+                            {
+                                self.qol.history_page = self.qol.history_page.saturating_sub(1);
+                            }
+                            ui.weak(format!(
+                                "Page {} / {}",
+                                self.qol.history_page + 1,
+                                total_pages
+                            ));
+                            if ui
+                                .add_enabled(
+                                    self.qol.history_page + 1 < total_pages,
+                                    egui::Button::new("Next").small(),
+                                )
+                                .clicked()
+                            {
+                                self.qol.history_page += 1;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
+                let visible_entries: Vec<ServerHistoryEntry> = if self.qol.history_show_all {
+                    filtered_entries
+                } else {
+                    let start = self.qol.history_page * SERVER_HISTORY_PAGE_SIZE;
+                    let end = (start + SERVER_HISTORY_PAGE_SIZE).min(total_filtered);
+                    filtered_entries[start..end].to_vec()
+                };
 
                 let mut join_action: Option<(Option<u64>, Option<String>, String, String, u64)> =
                     None;
-                let mut copy_link_action: Option<String> = None;
+                let mut copy_link_action: Option<(String, String)> = None;
                 let mut copy_ip_action: Option<String> = None;
                 let mut web_place_action: Option<u64> = None;
                 let mut remove_single_key: Option<String> = None;
@@ -424,7 +772,13 @@ impl MainWindow {
                                         ui.label("|");
 
                                         if let Some(ping) = entry.ping_ms {
-                                            let ping_color = if ping < 60 {
+                                            let high_ping = is_high_ping_alert(
+                                                Some(ping),
+                                                self.config.high_ping_alert_threshold_ms,
+                                            );
+                                            let ping_color = if high_ping {
+                                                egui::Color32::from_rgb(255, 75, 75)
+                                            } else if ping < 60 {
                                                 egui::Color32::from_rgb(80, 225, 125)
                                             } else if ping < 120 {
                                                 egui::Color32::from_rgb(255, 215, 0)
@@ -442,11 +796,24 @@ impl MainWindow {
                                                     .size(11.5)
                                                     .strong(),
                                             );
+                                            if high_ping {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(255, 95, 95),
+                                                    egui::RichText::new("[HIGH PING]").size(10.5).strong(),
+                                                );
+                                            }
                                         } else {
                                             ui.colored_label(
                                                 egui::Color32::from_rgb(140, 150, 170),
                                                 egui::RichText::new("Ping: Probing...").size(11.0),
                                             );
+                                        }
+
+                                        ui.label("|");
+                                        ui.weak(format!("Visits: {}", entry.visit_count.max(1)));
+                                        if let Some(best_p) = entry.best_ping_ms.or(entry.ping_ms) {
+                                            ui.label("|");
+                                            ui.weak(format!("Best: {} ms", best_p));
                                         }
 
                                         ui.label("|");
@@ -579,14 +946,10 @@ impl MainWindow {
                                         if let Some(pid) =
                                             entry.place_id.or(self.state.last_place_id)
                                         {
-                                            let link = if let Some(ref jid) = entry.job_id {
-                                                format!(
-                                                    "roblox://experiences/start?placeId={}&gameInstanceId={}",
-                                                    pid, jid
-                                                )
-                                            } else {
-                                                format!("roblox://experiences/start?placeId={}", pid)
-                                            };
+                                            let link = TrayCompanion::format_join_uri(
+                                                pid,
+                                                entry.job_id.as_deref(),
+                                            );
                                             if ui
                                                 .button(egui::RichText::new("Copy Link").size(11.0))
                                                 .on_hover_text(
@@ -594,7 +957,41 @@ impl MainWindow {
                                                 )
                                                 .clicked()
                                             {
-                                                copy_link_action = Some(link);
+                                                copy_link_action = Some((
+                                                    link,
+                                                    "Server join link copied to clipboard!".to_string(),
+                                                ));
+                                            }
+
+                                            let web_url = format_roblox_web_url(pid);
+                                            if ui
+                                                .button(egui::RichText::new("Copy Web URL").size(11.0))
+                                                .on_hover_text(
+                                                    "Copy https://www.roblox.com/games/... URL to clipboard",
+                                                )
+                                                .clicked()
+                                            {
+                                                copy_link_action = Some((
+                                                    web_url,
+                                                    "Roblox web URL copied to clipboard!".to_string(),
+                                                ));
+                                            }
+
+                                            let pair = format_place_job_pair(
+                                                pid,
+                                                entry.job_id.as_deref(),
+                                            );
+                                            if ui
+                                                .button(egui::RichText::new("Copy placeId:jobId").size(11.0))
+                                                .on_hover_text(
+                                                    "Copy placeId:jobId quick-join token to clipboard",
+                                                )
+                                                .clicked()
+                                            {
+                                                copy_link_action = Some((
+                                                    pair,
+                                                    "Copied placeId:jobId to clipboard!".to_string(),
+                                                ));
                                             }
                                         }
 
@@ -698,10 +1095,10 @@ impl MainWindow {
                     let _ = open::that(&url);
                 }
 
-                if let Some(link) = copy_link_action {
+                if let Some((link, status_label)) = copy_link_action {
                     ui.output_mut(|o| o.copied_text = link);
                     self.status_msg = Some((
-                        "Server join link copied to clipboard!".to_string(),
+                        status_label,
                         false,
                         Instant::now(),
                     ));
@@ -798,8 +1195,33 @@ mod tests {
         assert_eq!(format_duration_compact(3661), "1h 01m 01s");
     }
 
+    struct ServerHistoryDirGuard(std::path::PathBuf);
+    impl ServerHistoryDirGuard {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "oxidestrap_sh_panel_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::config::Paths::set_test_oxidestrap_dir(Some(dir.clone()));
+            Self(dir)
+        }
+    }
+    impl Drop for ServerHistoryDirGuard {
+        fn drop(&mut self) {
+            crate::config::Paths::set_test_oxidestrap_dir(None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn test_sort_and_filter_server_history_and_privacy_mask() {
+        let _dir_guard = ServerHistoryDirGuard::new("sort_filter");
         let mut state = AppState::default();
         let older_fav = ServerHistoryEntry {
             place_id: Some(1001),
@@ -810,6 +1232,8 @@ mod tests {
             location: "Los Angeles, US".to_string(),
             ping_ms: Some(45),
             timestamp: 100,
+            visit_count: 1,
+            best_ping_ms: Some(45),
         };
         let newer_low_ping = ServerHistoryEntry {
             place_id: Some(2002),
@@ -820,6 +1244,8 @@ mod tests {
             location: "Dallas, US".to_string(),
             ping_ms: Some(12),
             timestamp: 300,
+            visit_count: 1,
+            best_ping_ms: Some(12),
         };
         let entries = vec![older_fav.clone(), newer_low_ping.clone()];
         state.toggle_server_favorite(&older_fav);
@@ -872,5 +1298,95 @@ mod tests {
             true,
         );
         assert!(by_masked_ip.is_empty());
+
+        // Favorites-Only & Max Ping filters
+        let fav_low = sort_and_filter_server_history_with_filters(
+            &entries,
+            &state,
+            "",
+            ServerHistorySort::Newest,
+            false,
+            true,
+            Some(45),
+        );
+        assert_eq!(fav_low.len(), 1);
+        assert_eq!(fav_low[0].stable_id(), older_fav.stable_id());
+
+        let fav_too_tight = sort_and_filter_server_history_with_filters(
+            &entries,
+            &state,
+            "",
+            ServerHistorySort::Newest,
+            false,
+            true,
+            Some(40),
+        );
+        assert!(fav_too_tight.is_empty());
+    }
+
+    #[test]
+    fn test_server_history_export_and_link_formatting() {
+        let _dir_guard = ServerHistoryDirGuard::new("export_links");
+        assert_eq!(
+            format_roblox_web_url(1818),
+            "https://www.roblox.com/games/1818"
+        );
+        assert_eq!(
+            format_place_job_pair(1818, Some("job-99")),
+            "1818:job-99"
+        );
+        assert_eq!(format_place_job_pair(1818, None), "1818");
+        assert_eq!(escape_csv_field("plain"), "plain");
+        assert_eq!(
+            escape_csv_field("Anime, \"Pro\"\nLine"),
+            "\"Anime, \"\"Pro\"\"\nLine\""
+        );
+        assert_eq!(escape_csv_field("=CMD|'calc'!A0"), "=CMD|'calc'!A0");
+
+        let mut state = AppState::default();
+        let fav = ServerHistoryEntry {
+            place_id: Some(1818),
+            job_id: Some("job-csv-1".to_string()),
+            game_name: Some("Anime, \"Pro\" Arena".to_string()),
+            username: Some("Tester".to_string()),
+            server_ip: "203.0.113.42".to_string(),
+            location: "Tokyo, Japan".to_string(),
+            ping_ms: Some(33),
+            timestamp: 1000,
+            visit_count: 4,
+            best_ping_ms: Some(19),
+        };
+        let non_fav = ServerHistoryEntry {
+            place_id: Some(9999),
+            job_id: Some("job-other".to_string()),
+            game_name: Some("Other".to_string()),
+            username: None,
+            server_ip: "198.51.100.88".to_string(),
+            location: "Dallas, US".to_string(),
+            ping_ms: Some(77),
+            timestamp: 900,
+            visit_count: 1,
+            best_ping_ms: Some(77),
+        };
+        state.favorite_servers.insert(fav.stable_id());
+        state.set_server_note(&fav, "Note with \"quotes\", commas\nand newline");
+        state.server_history = vec![fav, non_fav];
+
+        let json_favs = export_server_history_json(&state, true, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_favs).unwrap();
+        assert_eq!(parsed["total_exported"], 1);
+        assert_eq!(parsed["entries"][0]["visit_count"], 4);
+        assert_eq!(parsed["entries"][0]["best_ping_ms"], 19);
+        assert_eq!(
+            parsed["entries"][0]["server_ip"],
+            "[Hidden by Privacy Mode]"
+        );
+
+        let csv_favs = export_server_history_csv(&state, true, true);
+        assert!(csv_favs.contains("\r\n"));
+        assert!(csv_favs.contains("\"Anime, \"\"Pro\"\" Arena\""));
+        assert!(csv_favs.contains("[Hidden by Privacy Mode]"));
+        assert!(!csv_favs.contains("203.0.113.42"));
+        assert!(!csv_favs.contains("198.51.100.88"));
     }
 }

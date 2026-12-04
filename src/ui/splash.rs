@@ -17,17 +17,44 @@ pub struct SplashState {
     pub child_pid: Option<u32>,
 }
 
+pub(crate) struct SplashCrashGuard {
+    pub issues: Vec<crate::launcher::crash_doctor::DiagnosticIssue>,
+    pub flags_text: String,
+    pub params: LaunchParams,
+    pub auto_profile_applied: bool,
+}
+
 pub struct SplashApp {
     state: Arc<Mutex<SplashState>>,
     config: AppConfig,
     is_studio: bool,
+    safe_mode: bool,
     preview_mode: bool,
+    auto_profile_applied: bool,
     #[allow(dead_code)]
     start_time: std::time::Instant,
     first_painted_at: Option<std::time::Instant>,
     rendered_frames: u32,
     icon_tex: Option<egui::TextureHandle>,
     is_closing: bool,
+    pending_crash_guard: Option<SplashCrashGuard>,
+    egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+}
+
+pub(crate) fn resolve_splash_crash_guard_flags(
+    config: &AppConfig,
+    is_studio: bool,
+    auto_profile_applied: bool,
+) -> String {
+    if is_studio {
+        crate::fastflags::manager::FastFlagManager::get_live_studio_flags_json(config, None).0
+    } else if auto_profile_applied
+        || crate::config::AppState::load_raw().auto_profile_restore.is_some()
+    {
+        crate::fastflags::manager::FastFlagManager::generate_flags_pretty_json(config)
+    } else {
+        crate::fastflags::manager::FastFlagManager::get_live_flags_json(config, None).0
+    }
 }
 
 pub(crate) fn splash_ready_to_auto_close(
@@ -48,10 +75,20 @@ pub(crate) fn splash_ready_to_auto_close(
 impl SplashApp {
     /// Spawns the Player loader HUD as a dedicated child process with --splash
     pub fn spawn_loader_process() -> std::io::Result<std::process::Child> {
+        Self::spawn_loader_process_with_args(&["--splash"])
+    }
+
+    /// Spawns the Player loader HUD in Safe Mode (--splash --safe-mode)
+    pub fn spawn_safe_mode_loader_process() -> std::io::Result<std::process::Child> {
+        Self::spawn_loader_process_with_args(&["--splash", "--safe-mode"])
+    }
+
+    /// Spawns the loader HUD with explicit CLI flags
+    pub fn spawn_loader_process_with_args(args: &[&str]) -> std::io::Result<std::process::Child> {
         let current_exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("OxideStrap.exe"));
-        std::process::Command::new(current_exe)
-            .arg("--splash")
-            .spawn()
+        let mut cmd = std::process::Command::new(current_exe);
+        cmd.args(args);
+        cmd.spawn()
     }
 
     /// Spawns the Studio loader HUD as a dedicated child process with --splash-studio
@@ -79,8 +116,129 @@ impl SplashApp {
         Self::run_internal(params, config, false)
     }
 
-    fn run_internal(params: LaunchParams, config: AppConfig, preview_mode: bool) -> Result<(), eframe::Error> {
+    fn spawn_launch_worker(
+        state: Arc<Mutex<SplashState>>,
+        egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+        params: LaunchParams,
+        config: AppConfig,
+        start_time: std::time::Instant,
+        auto_profile_applied: bool,
+    ) {
         let is_studio = params.is_studio;
+        thread::spawn(move || {
+            let wake_ui = |slot: &Arc<Mutex<Option<egui::Context>>>| {
+                if let Ok(guard) = slot.lock() {
+                    if let Some(ref c) = *guard {
+                        c.request_repaint();
+                    }
+                }
+            };
+
+            let res = if is_studio {
+                FastLaunchEngine::launch_studio_with_telemetry(
+                    &params,
+                    &config,
+                    |pct, msg, stage_states| {
+                        if let Ok(mut s) = state.lock() {
+                            s.progress = pct;
+                            s.status = msg.to_string();
+                            s.stages = stage_states;
+                        }
+                        wake_ui(&egui_ctx_slot);
+                    },
+                )
+            } else {
+                FastLaunchEngine::launch_with_telemetry(
+                    &params,
+                    &config,
+                    |pct, msg, stage_states| {
+                        if let Ok(mut s) = state.lock() {
+                            s.progress = pct;
+                            s.status = msg.to_string();
+                            s.stages = stage_states;
+                        }
+                        wake_ui(&egui_ctx_slot);
+                    },
+                )
+            };
+
+            let elapsed = start_time.elapsed().as_millis() as u64;
+            match res {
+                Ok(result) => {
+                    if !is_studio && auto_profile_applied {
+                        if let Some(pid) = result.child_pid {
+                            crate::profiles::ProfileManager::register_auto_profile_pid(pid);
+                        } else {
+                            let _ = crate::profiles::ProfileManager::release_auto_profile_pid(None);
+                        }
+                    }
+                    if let Ok(mut s) = state.lock() {
+                        s.progress = 1.0;
+                        for st in &mut s.stages {
+                            if *st == StageState::Active || *st == StageState::Pending {
+                                *st = StageState::Done;
+                            }
+                        }
+                        s.elapsed_ms = Some(elapsed);
+                        s.status = if is_studio {
+                            match result.child_pid {
+                                Some(pid) => format!("Roblox Studio spawned (PID {}) in {}ms", pid, elapsed),
+                                None => format!("Roblox Studio launched in {}ms!", elapsed),
+                            }
+                        } else {
+                            match result.child_pid {
+                                Some(pid) => format!("Roblox client spawned (PID {}) in {}ms", pid, elapsed),
+                                None => format!("Roblox launched in {}ms!", elapsed),
+                            }
+                        };
+                        s.finished = true;
+                        s.child_pid = result.child_pid;
+                    }
+                    wake_ui(&egui_ctx_slot);
+
+                    if !is_studio {
+                        if let Some(pid) = result.child_pid {
+                            if !crate::launcher::process::is_watcher_running(pid) {
+                                let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(
+                                    pid,
+                                    params.safe_mode,
+                                );
+                            }
+                        }
+                    } else if !crate::launcher::gpu_driver::is_test_harness_active()
+                        && config.enable_discord_rpc
+                        && config.discord_enable_studio_rpc
+                    {
+                        if let Some(pid) = result.child_pid {
+                            if !crate::launcher::process::is_watcher_running(pid) {
+                                let _ = crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher(pid);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !is_studio && auto_profile_applied {
+                        let _ = crate::profiles::ProfileManager::release_auto_profile_pid(None);
+                    }
+                    if let Ok(mut s) = state.lock() {
+                        for st in &mut s.stages {
+                            if *st == StageState::Active {
+                                *st = StageState::Failed;
+                            }
+                        }
+                        s.elapsed_ms = Some(elapsed);
+                        s.error = Some(err);
+                        s.finished = true;
+                    }
+                    wake_ui(&egui_ctx_slot);
+                }
+            }
+        });
+    }
+
+    fn run_internal(params: LaunchParams, mut config: AppConfig, preview_mode: bool) -> Result<(), eframe::Error> {
+        let is_studio = params.is_studio;
+        let safe_mode = params.safe_mode;
         // Windows OS Compatibility Advisory Check
         if !preview_mode {
             let os_info = crate::launcher::os_compat::OsInfo::detect();
@@ -91,10 +249,48 @@ impl SplashApp {
             }
         }
 
+        let auto_profile_applied = if !preview_mode && !is_studio && !safe_mode {
+            crate::profiles::ProfileManager::apply_place_profile_for_launch(
+                &mut config,
+                params.place_id,
+                is_studio,
+                safe_mode,
+            )
+        } else {
+            false
+        };
+
+        let pending_crash_guard = if !preview_mode && !safe_mode && !params.skip_crash_guard {
+            let flags_text = resolve_splash_crash_guard_flags(&config, is_studio, auto_profile_applied);
+            let critical = crate::launcher::crash_doctor::CrashDoctor::diagnose_prelaunch_critical_flags(
+                &config,
+                Some(&flags_text),
+            );
+            if critical.is_empty() {
+                None
+            } else {
+                Some(SplashCrashGuard {
+                    issues: critical,
+                    flags_text,
+                    params: params.clone(),
+                    auto_profile_applied,
+                })
+            }
+        } else {
+            None
+        };
+
         let handshake_summary = params.handshake_summary();
+        let initial_status = if pending_crash_guard.is_some() {
+            "Pre-launch Crash Doctor detected critical FastFlag risks.".to_string()
+        } else if safe_mode {
+            format!("SAFE MODE | {}...", handshake_summary)
+        } else {
+            format!("{}...", handshake_summary)
+        };
         let state = Arc::new(Mutex::new(SplashState {
             progress: 0.08,
-            status: format!("{}...", handshake_summary),
+            status: initial_status,
             handshake_info: handshake_summary,
             stages: [
                 StageState::Active,
@@ -114,107 +310,21 @@ impl SplashApp {
         // Warm emoji/symbol system font buffers concurrently with GL/Win32 window creation
         thread::spawn(crate::ui::style::StyleManager::prewarm_system_fonts);
 
-        if !preview_mode {
-            let egui_ctx_worker = Arc::clone(&egui_ctx_slot);
-            let state_clone = Arc::clone(&state);
-            let params_clone = params.clone();
-            let config_clone = config.clone();
-
-            // Spawn launch thread (wakes UI immediately on every stage telemetry transition)
-            thread::spawn(move || {
-                let wake_ui = |slot: &Arc<Mutex<Option<egui::Context>>>| {
-                    if let Ok(guard) = slot.lock() {
-                        if let Some(ref c) = *guard {
-                            c.request_repaint();
-                        }
-                    }
-                };
-
-                let res = if is_studio {
-                    FastLaunchEngine::launch_studio_with_telemetry(
-                        &params_clone,
-                        &config_clone,
-                        |pct, msg, stage_states| {
-                            if let Ok(mut s) = state_clone.lock() {
-                                s.progress = pct;
-                                s.status = msg.to_string();
-                                s.stages = stage_states;
-                            }
-                            wake_ui(&egui_ctx_worker);
-                        },
-                    )
-                } else {
-                    FastLaunchEngine::launch_with_telemetry(
-                        &params_clone,
-                        &config_clone,
-                        |pct, msg, stage_states| {
-                            if let Ok(mut s) = state_clone.lock() {
-                                s.progress = pct;
-                                s.status = msg.to_string();
-                                s.stages = stage_states;
-                            }
-                            wake_ui(&egui_ctx_worker);
-                        },
-                    )
-                };
-
-                let elapsed = start_time.elapsed().as_millis() as u64;
-                match res {
-                    Ok(result) => {
-                        if let Ok(mut s) = state_clone.lock() {
-                            s.progress = 1.0;
-                            // Preserve any Warned stages instead of overwriting non-fatal warnings as Done
-                            for st in &mut s.stages {
-                                if *st == StageState::Active || *st == StageState::Pending {
-                                    *st = StageState::Done;
-                                }
-                            }
-                            s.elapsed_ms = Some(elapsed);
-                            s.status = if is_studio {
-                                match result.child_pid {
-                                    Some(pid) => format!("Roblox Studio spawned (PID {}) in {}ms", pid, elapsed),
-                                    None => format!("Roblox Studio launched in {}ms!", elapsed),
-                                }
-                            } else {
-                                match result.child_pid {
-                                    Some(pid) => format!("Roblox client spawned (PID {}) in {}ms", pid, elapsed),
-                                    None => format!("Roblox launched in {}ms!", elapsed),
-                                }
-                            };
-                            s.finished = true;
-                            s.child_pid = result.child_pid;
-                        }
-                        wake_ui(&egui_ctx_worker);
-
-                        // Spawn detached background watcher if worker finished early without one
-                        if !is_studio {
-                            if let Some(pid) = result.child_pid {
-                                if !crate::launcher::process::is_watcher_running(pid) {
-                                    let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher(pid);
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if let Ok(mut s) = state_clone.lock() {
-                            // Attribute any still-active stage cleanly as Failed
-                            for st in &mut s.stages {
-                                if *st == StageState::Active {
-                                    *st = StageState::Failed;
-                                }
-                            }
-                            s.elapsed_ms = Some(elapsed);
-                            s.error = Some(err);
-                            s.finished = true;
-                        }
-                        wake_ui(&egui_ctx_worker);
-                    }
-                }
-            });
+        if !preview_mode && pending_crash_guard.is_none() {
+            Self::spawn_launch_worker(
+                Arc::clone(&state),
+                Arc::clone(&egui_ctx_slot),
+                params.clone(),
+                config.clone(),
+                start_time,
+                auto_profile_applied,
+            );
         }
 
         // Slight size distinction while staying in the exact OxideStrap design system
-        let (win_w, win_h) = if is_studio {
+        let (win_w, win_h) = if pending_crash_guard.is_some() {
+            (540.0_f32, 380.0_f32)
+        } else if is_studio {
             (526.0_f32, 290.0_f32)
         } else {
             (510.0_f32, 278.0_f32)
@@ -263,28 +373,44 @@ impl SplashApp {
         };
 
         let state_for_app = Arc::clone(&state);
+        let ctx_slot_for_app = Arc::clone(&egui_ctx_slot);
         eframe::run_native(
             title,
             options,
             Box::new(move |cc| {
                 crate::ui::style::StyleManager::setup_splash_fonts(&cc.egui_ctx);
                 crate::ui::style::StyleManager::apply_theme_variant(&cc.egui_ctx, config.ui_theme);
-                if let Ok(mut guard) = egui_ctx_slot.lock() {
+                if let Ok(mut guard) = ctx_slot_for_app.lock() {
                     *guard = Some(cc.egui_ctx.clone());
                 }
                 Ok(Box::new(SplashApp {
                     state: state_for_app,
                     config,
                     is_studio,
+                    safe_mode,
                     preview_mode,
+                    auto_profile_applied,
                     start_time,
                     first_painted_at: None,
                     rendered_frames: 0,
                     icon_tex: None,
                     is_closing: false,
+                    pending_crash_guard,
+                    egui_ctx_slot: ctx_slot_for_app,
                 }))
             }),
         )
+    }
+
+    fn cancel_launch(&mut self, ctx: &egui::Context) {
+        let mut should_release = self.auto_profile_applied;
+        if let Some(guard) = self.pending_crash_guard.take() {
+            should_release = guard.auto_profile_applied;
+        }
+        if should_release {
+            let _ = crate::profiles::ProfileManager::release_auto_profile_pid(None);
+        }
+        self.begin_fast_close(ctx);
     }
 
     fn begin_fast_close(&mut self, ctx: &egui::Context) {
@@ -355,7 +481,7 @@ impl SplashApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
-            self.begin_fast_close(ctx);
+            self.cancel_launch(ctx);
             return;
         }
 
@@ -447,14 +573,16 @@ impl SplashApp {
         };
 
         // Auto-close promptly once splash has genuinely rendered and held visibly for at least min_visible_time
-        if splash_ready_to_auto_close(
-            self.preview_mode,
-            self.rendered_frames,
-            finished,
-            error.is_some(),
-            visible_elapsed,
-            min_visible_time,
-        ) {
+        if self.pending_crash_guard.is_none()
+            && splash_ready_to_auto_close(
+                self.preview_mode,
+                self.rendered_frames,
+                finished,
+                error.is_some(),
+                visible_elapsed,
+                min_visible_time,
+            )
+        {
             self.begin_fast_close(ctx);
             return;
         }
@@ -462,7 +590,9 @@ impl SplashApp {
         // Worker wakes UI immediately via request_repaint(); keep pumping frames until min_visible_time passes
         if self.preview_mode {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        } else if !finished || self.rendered_frames < 2 || visible_elapsed < min_visible_time {
+        } else if self.pending_crash_guard.is_none()
+            && (!finished || self.rendered_frames < 2 || visible_elapsed < min_visible_time)
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
         }
 
@@ -528,11 +658,18 @@ impl SplashApp {
                         crate::config::RenderingApi::Automatic => "Automatic",
                     };
                     let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
-                    let profile_prefix = if self.is_studio { "Studio Profile" } else { "Profile" };
-                    ui.colored_label(
-                        palette.accent_primary,
-                        egui::RichText::new(format!("{}: {} | {}", profile_prefix, fps_text, api_str)).size(11.5),
-                    );
+                    if self.safe_mode {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 200, 80),
+                            egui::RichText::new("Safe Mode: Zero Custom FastFlags | Mods Disabled").size(11.5),
+                        );
+                    } else {
+                        let profile_prefix = if self.is_studio { "Studio Profile" } else { "Profile" };
+                        ui.colored_label(
+                            palette.accent_primary,
+                            egui::RichText::new(format!("{}: {} | {}", profile_prefix, fps_text, api_str)).size(11.5),
+                        );
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -543,7 +680,7 @@ impl SplashApp {
                             )
                             .clicked()
                         {
-                            self.begin_fast_close(ctx);
+                            self.cancel_launch(ctx);
                             return;
                         }
                         ui.add_space(6.0);
@@ -559,7 +696,7 @@ impl SplashApp {
             });
     }
 
-    /// Unified themed pill badge ("EARLY TESTING v0.1.0 | <arch>" or mode tag).
+    /// Unified themed pill badge ("EARLY TESTING v0.3.0 | <arch>" or mode tag).
     fn render_menu_blue_pill(
         ui: &mut egui::Ui,
         label: &str,
@@ -651,10 +788,13 @@ impl SplashApp {
                     &format!("EARLY TESTING v{} | {}", env!("CARGO_PKG_VERSION"), arch_label),
                     &palette,
                 );
+                if self.safe_mode {
+                    Self::render_menu_blue_pill(ui, "SAFE MODE", &palette);
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Self::render_btn(ui, false).clicked() {
-                        self.begin_fast_close(ctx);
+                        self.cancel_launch(ctx);
                         return;
                     }
                     if Self::render_btn(ui, true).clicked() {
@@ -671,7 +811,125 @@ impl SplashApp {
             ui.separator();
             ui.add_space(8.0);
 
-            if let Some(err) = error {
+            if let Some(mut guard) = self.pending_crash_guard.take() {
+                let mut action_taken = false;
+                ui.group(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 110, 110),
+                        egui::RichText::new("Pre-Launch Crash Doctor Guard: Critical Flag Risk Detected")
+                            .size(13.5)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(135.0)
+                        .show(ui, |ui| {
+                            for issue in &guard.issues {
+                                ui.label(
+                                    egui::RichText::new(format!("- {}", issue.title))
+                                        .strong()
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(255, 200, 90)),
+                                );
+                                ui.label(egui::RichText::new(&issue.description).size(11.0).color(palette.text_muted));
+                                if !issue.affected_keys.is_empty() {
+                                    ui.weak(format!("Keys: {}", issue.affected_keys.join(", ")));
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new("Auto-Repair & Launch")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(80, 235, 145)),
+                            )
+                            .clicked()
+                        {
+                            let _ = crate::launcher::crash_doctor::CrashDoctor::auto_repair(
+                                &mut self.config,
+                                &mut guard.flags_text,
+                            );
+                            if self.is_studio {
+                                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                                    &crate::fastflags::manager::FastFlagManager::strip_json_comments(&guard.flags_text),
+                                ) {
+                                    crate::fastflags::manager::FastFlagManager::sanitize_studio_flags_map(&mut parsed);
+                                    guard.flags_text = crate::fastflags::manager::FastFlagManager::format_flags_map_categorized(&parsed);
+                                }
+                                if !guard.auto_profile_applied {
+                                    let _ = crate::fastflags::manager::FastFlagManager::save_studio_from_json(
+                                        &guard.flags_text,
+                                        &mut self.config,
+                                        None,
+                                    );
+                                }
+                            } else if !guard.auto_profile_applied {
+                                let _ = crate::fastflags::manager::FastFlagManager::save_from_json(
+                                    &guard.flags_text,
+                                    &mut self.config,
+                                    None,
+                                );
+                                let _ = self.config.save();
+                            } else {
+                                if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                                    &crate::fastflags::manager::FastFlagManager::strip_json_comments(&guard.flags_text),
+                                ) {
+                                    crate::fastflags::manager::FastFlagManager::sync_config_from_flags_map(
+                                        &map,
+                                        &mut self.config,
+                                    );
+                                }
+                                let _ = self.config.save();
+                            }
+                            if let Ok(mut s) = self.state.lock() {
+                                s.status = "Crash Doctor repaired flags; launching Roblox...".to_string();
+                            }
+                            Self::spawn_launch_worker(
+                                Arc::clone(&self.state),
+                                Arc::clone(&self.egui_ctx_slot),
+                                guard.params.clone(),
+                                self.config.clone(),
+                                self.start_time,
+                                guard.auto_profile_applied,
+                            );
+                            action_taken = true;
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new("Launch Anyway")
+                                    .color(egui::Color32::from_rgb(255, 200, 100)),
+                            )
+                            .clicked()
+                        {
+                            if let Ok(mut s) = self.state.lock() {
+                                s.status = "Launching despite Crash Doctor warning...".to_string();
+                            }
+                            Self::spawn_launch_worker(
+                                Arc::clone(&self.state),
+                                Arc::clone(&self.egui_ctx_slot),
+                                guard.params.clone(),
+                                self.config.clone(),
+                                self.start_time,
+                                guard.auto_profile_applied,
+                            );
+                            action_taken = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            if guard.auto_profile_applied {
+                                let _ = crate::profiles::ProfileManager::release_auto_profile_pid(None);
+                            }
+                            self.begin_fast_close(ctx);
+                            action_taken = true;
+                        }
+                    });
+                });
+                if !action_taken {
+                    self.pending_crash_guard = Some(guard);
+                }
+            } else if let Some(err) = error {
                 ui.group(|ui| {
                     let prefix = if self.is_studio { "Studio Launch Error" } else { "Launch Error" };
                     ui.colored_label(egui::Color32::from_rgb(255, 90, 90), format!("{}: {}", prefix, err));
@@ -841,12 +1099,16 @@ mod tests {
                 state,
                 config: AppConfig::default(),
                 is_studio,
+                safe_mode: false,
                 preview_mode: false,
+                auto_profile_applied: false,
                 start_time: std::time::Instant::now() - std::time::Duration::from_secs(2),
                 first_painted_at: None,
                 rendered_frames: 0,
                 icon_tex: None,
                 is_closing: false,
+                pending_crash_guard: None,
+                egui_ctx_slot: Arc::new(Mutex::new(None)),
             };
             let ctx = egui::Context::default();
             crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
@@ -875,5 +1137,175 @@ mod tests {
             assert!(splash.is_closing);
             assert!(out3.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn test_splash_crash_guard_renders_and_cancel_restores_auto_profile() {
+        struct GuardDir(std::path::PathBuf);
+        impl Drop for GuardDir {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_splash_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let _g = GuardDir(temp_dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+
+        let mut pvp = AppConfig::default();
+        pvp.target_fps = 9999;
+        crate::profiles::ProfileManager::save_profile("PvP", &pvp).unwrap();
+
+        let mut def = AppConfig::default();
+        def.target_fps = 240;
+        def.place_profile_rules.insert(1818, "PvP".to_string());
+        def.save().unwrap();
+
+        let mut active_cfg = AppConfig::load();
+        assert!(crate::profiles::ProfileManager::apply_place_profile_for_launch(
+            &mut active_cfg,
+            Some(1818),
+            false,
+            false
+        ));
+        assert_eq!(AppConfig::load().target_fps, 9999);
+
+        let flags_text = r#"{"FFlagDebugGraphicsPreferVulkan":"True","FFlagDebugGraphicsPreferD3D11":"True"}"#.to_string();
+        let issues = crate::launcher::crash_doctor::CrashDoctor::diagnose_prelaunch_critical_flags(
+            &active_cfg,
+            Some(&flags_text),
+        );
+        assert!(!issues.is_empty());
+
+        let state = Arc::new(Mutex::new(SplashState {
+            progress: 0.08,
+            status: "Pre-launch Crash Doctor detected critical FastFlag risks.".to_string(),
+            handshake_info: "Place #1818".to_string(),
+            stages: [
+                StageState::Active,
+                StageState::Pending,
+                StageState::Pending,
+                StageState::Pending,
+            ],
+            elapsed_ms: None,
+            finished: false,
+            error: None,
+            child_pid: None,
+        }));
+        let mut splash = SplashApp {
+            state,
+            config: active_cfg,
+            is_studio: false,
+            safe_mode: false,
+            preview_mode: false,
+            auto_profile_applied: true,
+            start_time: std::time::Instant::now() - std::time::Duration::from_secs(2),
+            first_painted_at: Some(std::time::Instant::now() - std::time::Duration::from_secs(2)),
+            rendered_frames: 3,
+            icon_tex: None,
+            is_closing: false,
+            pending_crash_guard: Some(SplashCrashGuard {
+                issues,
+                flags_text,
+                params: LaunchParams::parse("roblox://experiences/start?placeId=1818"),
+                auto_profile_applied: true,
+            }),
+            egui_ctx_slot: Arc::new(Mutex::new(None)),
+        };
+
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            splash.update_ui(ctx);
+        });
+        assert!(!out.shapes.is_empty());
+        assert!(!splash.is_closing, "Splash with pending crash guard must NOT auto-close");
+        assert!(splash.pending_crash_guard.is_some());
+
+        splash.cancel_launch(&ctx);
+        assert!(splash.is_closing);
+        assert_eq!(AppConfig::load().target_fps, 240);
+        assert!(crate::config::AppState::load_raw().auto_profile_restore.is_none());
+    }
+
+    #[test]
+    fn test_concurrent_unbound_launch_crash_guard_uses_config_not_disk_bound_flags() {
+        struct GuardDir(std::path::PathBuf);
+        impl Drop for GuardDir {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_roblox_versions_dir(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_splash_unbound_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let versions_dir = temp_dir.join("Versions");
+        let v_dir = versions_dir.join("version-abc");
+        std::fs::create_dir_all(v_dir.join("ClientSettings")).unwrap();
+        std::fs::write(v_dir.join("RobloxPlayerBeta.exe"), b"MZ").unwrap();
+        // Disk ClientAppSettings.json holds another session's bound profile with conflicting flags
+        std::fs::write(
+            v_dir.join("ClientSettings").join("ClientAppSettings.json"),
+            r#"{"FFlagDebugGraphicsPreferVulkan":"True","FFlagDebugGraphicsPreferD3D11":"True"}"#,
+        )
+        .unwrap();
+
+        let _g = GuardDir(temp_dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        crate::config::Paths::set_test_roblox_versions_dir(Some(versions_dir));
+
+        let mut bound = AppConfig::default();
+        bound.rendering_api = crate::config::RenderingApi::Vulkan;
+        bound.custom_flags.insert(
+            "FFlagDebugGraphicsPreferD3D11".to_string(),
+            serde_json::json!("True"),
+        );
+        crate::profiles::ProfileManager::save_profile("ConflictBound", &bound).unwrap();
+
+        let mut def = AppConfig::default();
+        def.rendering_api = crate::config::RenderingApi::Direct3D11;
+        def.target_fps = 144;
+        def.place_profile_rules.insert(1818, "ConflictBound".to_string());
+        def.save().unwrap();
+
+        // Instance 1 is running bound Place 1818
+        let mut cfg1 = AppConfig::load();
+        assert!(crate::profiles::ProfileManager::apply_place_profile_for_launch(
+            &mut cfg1,
+            Some(1818),
+            false,
+            false
+        ));
+
+        // Instance 2 launches an unbound Place 9999 -> auto_profile_applied = false, cfg2 = original_config (clean D3D11)
+        let mut cfg2 = AppConfig::load();
+        let applied2 = crate::profiles::ProfileManager::apply_place_profile_for_launch(
+            &mut cfg2,
+            Some(9999),
+            false,
+            false
+        );
+        assert!(!applied2);
+        assert_eq!(cfg2.rendering_api, crate::config::RenderingApi::Direct3D11);
+
+        let flags_text = resolve_splash_crash_guard_flags(&cfg2, false, applied2);
+        let issues = crate::launcher::crash_doctor::CrashDoctor::diagnose_prelaunch_critical_flags(
+            &cfg2,
+            Some(&flags_text),
+        );
+        assert!(
+            issues.is_empty(),
+            "Concurrent unbound launch must inspect original_config rather than active bound profile's ClientAppSettings.json on disk, got: {:?}",
+            issues
+        );
     }
 }

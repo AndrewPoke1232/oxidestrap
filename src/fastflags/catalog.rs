@@ -747,6 +747,9 @@ impl FlagCatalog {
     }
 
     pub fn default_local_cache_path() -> PathBuf {
+        if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+            return Self::cache_path();
+        }
         crate::config::Paths::local_app_data().join("OxideStrap").join(Self::CACHE_FILE_NAME)
     }
 
@@ -1291,8 +1294,7 @@ impl OnlineFlagCatalog {
 
         let cache_file = Self::cache_path();
         let _ = Self::save_cache_to_path(&cache, &cache_file);
-        #[cfg(not(test))]
-        {
+        if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
             let default_cache = Self::default_local_cache_path();
             if default_cache != cache_file {
                 let _ = Self::save_cache_to_path(&cache, &default_cache);
@@ -1311,8 +1313,7 @@ impl OnlineFlagCatalog {
             }
         }
 
-        #[cfg(not(test))]
-        {
+        if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
             let default_cache = Self::default_local_cache_path();
             if default_cache != cache_file && default_cache.exists() {
                 if let Ok(items) = Self::load_cache_from_path(&default_cache) {
@@ -1534,8 +1535,16 @@ mod tests {
 
     #[test]
     fn test_online_catalog_cdn_fetch_and_cache() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_test_cdn_{}", std::process::id()));
         let _ = fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
         crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
 
         // Ensure no pre-existing cache exists in the isolated test dir
@@ -1565,10 +1574,6 @@ mod tests {
         // Verify loaded cache from the isolated file
         let loaded = OnlineFlagCatalog::load_cached().expect("Must load cached flags from test dir");
         assert_eq!(loaded.len(), items.len(), "Loaded cache item count must match fetched items");
-
-        // Cleanup
-        crate::config::Paths::set_test_oxidestrap_dir(None);
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

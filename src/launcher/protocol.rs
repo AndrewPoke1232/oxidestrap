@@ -9,6 +9,8 @@ pub struct LaunchParams {
     pub launch_time: Option<String>,
     pub is_studio: bool,
     pub local_place_file: Option<String>,
+    pub safe_mode: bool,
+    pub skip_crash_guard: bool,
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -357,6 +359,23 @@ impl LaunchParams {
         }
     }
 
+    fn validate_quick_join_job_id(raw: &str) -> Result<String, String> {
+        let jid = raw.trim();
+        if jid.is_empty() {
+            return Err("Job ID cannot be empty.".to_string());
+        }
+        if !jid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err(
+                "Invalid Job ID: only ASCII letters, digits, '-', '_', and '.' are allowed."
+                    .to_string(),
+            );
+        }
+        Ok(jid.to_string())
+    }
+
     /// Parses a Dashboard Direct-Join input (`placeId`, `placeId:jobId`, `roblox.com/games/<id>/...`,
     /// or `roblox://` / `roblox-player:` URI) into a launchable `roblox://` protocol URI.
     pub fn parse_quick_join_input(target: &str, optional_job_id: Option<&str>) -> Result<String, String> {
@@ -364,10 +383,10 @@ impl LaunchParams {
         if trimmed.is_empty() {
             return Err("Enter a Place ID, roblox.com URL, or roblox:// link.".to_string());
         }
-        let job_override = optional_job_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+        let job_override = match optional_job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(jid) => Some(Self::validate_quick_join_job_id(jid)?),
+            None => None,
+        };
 
         if Self::is_supported_uri_arg(trimmed) {
             if let Some(ref jid) = job_override {
@@ -384,10 +403,11 @@ impl LaunchParams {
         // Support `123456:job-uuid` shorthand
         let (left_part, inline_job) = if let Some((id_part, j_part)) = trimmed.split_once(':') {
             if id_part.trim().chars().all(|c| c.is_ascii_digit()) && !id_part.trim().is_empty() {
-                (
-                    id_part.trim(),
-                    Some(j_part.trim().to_string()).filter(|s| !s.is_empty()),
-                )
+                let parsed_inline = match Some(j_part.trim()).filter(|s| !s.is_empty()) {
+                    Some(jid) => Some(Self::validate_quick_join_job_id(jid)?),
+                    None => None,
+                };
+                (id_part.trim(), parsed_inline)
             } else {
                 (trimmed, None)
             }

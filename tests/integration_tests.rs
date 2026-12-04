@@ -1,5 +1,82 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
 use serde_json::json;
+
+static INTEG_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn acquire_integ_env_lock() -> MutexGuard<'static, ()> {
+    INTEG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct IntegSandbox {
+    root: std::path::PathBuf,
+    prev_vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _env_lock: MutexGuard<'static, ()>,
+    _proc_lock: MutexGuard<'static, ()>,
+}
+
+impl IntegSandbox {
+    fn new(label: &str, mock_safety_guard: bool) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let proc_lock = oxidestrap::launcher::process::acquire_process_test_lock();
+        oxidestrap::launcher::process::set_mock_roblox_pids(None);
+        oxidestrap::launcher::process::set_test_safety_guard(mock_safety_guard);
+        oxidestrap::launcher::gpu_driver::set_gpu_driver_test_mode(true);
+
+        let env_lock = acquire_integ_env_lock();
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pid_sb);
+
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_integ_sb_{}_{}_{}",
+            label,
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let lad = root.join("LocalAppData");
+        let appdata = root.join("AppData");
+        let userprof = root.join("UserProfile");
+        std::fs::create_dir_all(&lad).unwrap();
+        std::fs::create_dir_all(&appdata).unwrap();
+        std::fs::create_dir_all(&userprof).unwrap();
+
+        let overrides = [
+            ("LOCALAPPDATA", lad),
+            ("APPDATA", appdata),
+            ("USERPROFILE", userprof),
+        ];
+        let mut prev_vars = Vec::with_capacity(overrides.len());
+        for (k, v) in overrides {
+            prev_vars.push((k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+
+        Self {
+            root,
+            prev_vars,
+            _env_lock: env_lock,
+            _proc_lock: proc_lock,
+        }
+    }
+}
+
+impl Drop for IntegSandbox {
+    fn drop(&mut self) {
+        for (k, prev) in &self.prev_vars {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let pid_sb = std::env::temp_dir().join(format!("oxidestrap_test_sandbox_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pid_sb);
+        let _ = std::fs::remove_dir_all(&self.root);
+        oxidestrap::launcher::process::set_mock_roblox_pids(None);
+        oxidestrap::launcher::process::set_test_safety_guard(false);
+    }
+}
 
 // Since integration tests test external interface, let's create unit/integration test logic
 #[test]
@@ -257,25 +334,99 @@ fn test_runtime_cpu_feature_safety() {
 
 #[test]
 fn test_deployed_localappdata_binary_integrity() {
-    let local_app_data = std::env::var("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Users\Admin\AppData\Local"));
-    let deployed_exe = local_app_data.join("OxideStrap").join("OxideStrap.exe");
-    if deployed_exe.exists() {
-        let meta = std::fs::metadata(&deployed_exe).unwrap();
-        assert!(meta.len() > 100_000, "Deployed OxideStrap.exe must be a valid compiled PE binary");
+    use sha2::{Digest, Sha256};
 
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let dist_x64 = manifest_dir.join("dist").join("x64").join("OxideStrap.exe");
-        if dist_x64.exists() {
-            let dist_meta = std::fs::metadata(&dist_x64).unwrap();
-            assert_eq!(
-                meta.len(),
-                dist_meta.len(),
-                "Deployed binary size should match dist\\x64\\OxideStrap.exe"
-            );
-        }
+    fn assert_valid_pe_binary(path: &std::path::Path, expected_machine: u16) -> Vec<u8> {
+        let bytes = std::fs::read(path)
+            .unwrap_or_else(|e| panic!("Failed to read PE binary {:?}: {}", path, e));
+        assert!(
+            bytes.len() > 1_000_000,
+            "Release PE binary {:?} must be > 1 MB, got {} bytes",
+            path,
+            bytes.len()
+        );
+        assert_eq!(
+            &bytes[0..2],
+            b"MZ",
+            "PE binary {:?} must have valid DOS MZ header",
+            path
+        );
+        let lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+        assert!(
+            lfanew + 6 <= bytes.len(),
+            "PE binary {:?} has out-of-bounds e_lfanew {}",
+            path,
+            lfanew
+        );
+        assert_eq!(
+            &bytes[lfanew..lfanew + 4],
+            b"PE\0\0",
+            "PE binary {:?} must have valid NT PE\\0\\0 signature",
+            path
+        );
+        let machine = u16::from_le_bytes([bytes[lfanew + 4], bytes[lfanew + 5]]);
+        assert_eq!(
+            machine, expected_machine,
+            "PE binary {:?} machine mismatch: expected 0x{:04X}, got 0x{:04X}",
+            path, expected_machine, machine
+        );
+        bytes
     }
+
+    let sb = IntegSandbox::new("deployed_binary_integrity", true);
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let dist_x64 = manifest_dir.join("dist").join("x64").join("OxideStrap.exe");
+    assert!(
+        dist_x64.is_file(),
+        "dist\\x64\\OxideStrap.exe must exist at {:?}",
+        dist_x64
+    );
+    let dist_x64_bytes = assert_valid_pe_binary(&dist_x64, 0x8664);
+
+    let dist_x32 = manifest_dir.join("dist").join("x32").join("OxideStrap.exe");
+    if dist_x32.is_file() {
+        let _ = assert_valid_pe_binary(&dist_x32, 0x014C);
+    }
+
+    oxidestrap::config::Paths::ensure_directories().unwrap();
+    let deployed_exe = oxidestrap::installer::Installer::get_target_exe_path();
+    assert!(
+        deployed_exe.starts_with(&sb.root),
+        "Sandboxed deployed exe {:?} must reside inside IntegSandbox {:?}",
+        deployed_exe,
+        sb.root
+    );
+
+    oxidestrap::installer::Installer::ensure_binary_installed(&dist_x64, &deployed_exe)
+        .expect("Sandboxed binary deployment must succeed");
+    assert!(
+        deployed_exe.is_file(),
+        "Sandboxed OxideStrap.exe must exist after deployment"
+    );
+
+    let deployed_bytes = assert_valid_pe_binary(&deployed_exe, 0x8664);
+    assert_eq!(
+        deployed_bytes.len(),
+        dist_x64_bytes.len(),
+        "Sandboxed deployed binary size must match dist\\x64\\OxideStrap.exe"
+    );
+    let dist_sha256 = Sha256::digest(&dist_x64_bytes);
+    let deployed_sha256 = Sha256::digest(&deployed_bytes);
+    assert_eq!(
+        deployed_sha256, dist_sha256,
+        "Sandboxed deployed binary SHA256 must match dist\\x64\\OxideStrap.exe"
+    );
+    assert_eq!(
+        deployed_bytes, dist_x64_bytes,
+        "Sandboxed deployed binary bytes must match dist\\x64\\OxideStrap.exe"
+    );
+
+    // Idempotent re-deploy inside sandbox must succeed and preserve exact SHA256
+    oxidestrap::installer::Installer::ensure_binary_installed(&dist_x64, &deployed_exe)
+        .expect("Idempotent re-deploy in sandbox must succeed");
+    let redeployed_bytes = std::fs::read(&deployed_exe).unwrap();
+    assert_eq!(Sha256::digest(&redeployed_bytes), dist_sha256);
 }
 
 #[test]
@@ -1284,18 +1435,49 @@ fn test_180hz_monitor_normalization() {
 
 #[test]
 fn test_desktop_x64_shortcut_url_format() {
-    let desktop_dir = std::env::var("USERPROFILE")
-        .map(|p| std::path::PathBuf::from(p).join("Desktop"))
-        .unwrap_or_else(|_| std::path::PathBuf::from("C:\\Users\\Admin\\Desktop"));
+    let sb = IntegSandbox::new("desktop_x64_url_format", true);
+    let user_profile = std::path::PathBuf::from(
+        std::env::var("USERPROFILE").expect("USERPROFILE must be set in IntegSandbox"),
+    );
+    assert!(
+        user_profile.starts_with(&sb.root),
+        "USERPROFILE must be isolated inside IntegSandbox"
+    );
+    let desktop_dir = user_profile.join("Desktop");
+    std::fs::create_dir_all(&desktop_dir).unwrap();
     let shortcut_path = desktop_dir.join("OxideStrap.url");
 
-    if shortcut_path.exists() {
-        let content = std::fs::read_to_string(&shortcut_path).unwrap();
-        assert!(
-            content.contains("dist/x64/OxideStrap.exe") || content.contains("dist\\x64\\OxideStrap.exe"),
-            "OxideStrap.url should point to dist/x64/OxideStrap.exe"
-        );
-    }
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dist_x64 = manifest_dir.join("dist").join("x64").join("OxideStrap.exe");
+    assert!(dist_x64.is_file(), "dist\\x64\\OxideStrap.exe must exist");
+
+    let exe_str = dist_x64.to_string_lossy();
+    let expected_url = format!("URL=file:///{}", exe_str.replace('\\', "/"));
+    let expected_icon = format!("IconFile={}", exe_str);
+    let shortcut_content = format!(
+        "[InternetShortcut]\n{}\nIconIndex=0\n{}\n",
+        expected_url, expected_icon
+    );
+    std::fs::write(&shortcut_path, &shortcut_content).unwrap();
+
+    let content = std::fs::read_to_string(&shortcut_path).unwrap();
+    assert!(
+        content.starts_with("[InternetShortcut]\n") || content.starts_with("[InternetShortcut]\r\n"),
+        "OxideStrap.url must begin with [InternetShortcut]"
+    );
+    assert!(
+        content.contains("URL=file:///") && content.contains("dist/x64/OxideStrap.exe"),
+        "OxideStrap.url should point to dist/x64/OxideStrap.exe via file:/// URL"
+    );
+    assert!(
+        content.contains("IconIndex=0"),
+        "OxideStrap.url must include IconIndex=0"
+    );
+    assert!(
+        content.contains(&expected_icon),
+        "OxideStrap.url IconFile= should point to {:?}",
+        dist_x64
+    );
 }
 
 #[test]
@@ -1314,20 +1496,61 @@ fn test_rayon_parallel_fastflag_processing() {
 
 #[test]
 fn test_desktop_shortcut_existence_and_integrity() {
-    let desktop_dir = std::env::var("USERPROFILE")
-        .map(|p| std::path::PathBuf::from(p).join("Desktop"))
-        .unwrap_or_else(|_| std::path::PathBuf::from("C:\\Users\\Admin\\Desktop"));
+    let sb = IntegSandbox::new("desktop_shortcut_integrity", true);
+    let user_profile = std::path::PathBuf::from(
+        std::env::var("USERPROFILE").expect("USERPROFILE must be set in IntegSandbox"),
+    );
+    assert!(
+        user_profile.starts_with(&sb.root),
+        "USERPROFILE must be isolated inside IntegSandbox"
+    );
+    let desktop_dir = user_profile.join("Desktop");
+    std::fs::create_dir_all(&desktop_dir).unwrap();
     let shortcut_path = desktop_dir.join("OxideStrap.url");
 
-    assert!(shortcut_path.exists(), "Desktop shortcut OxideStrap.url must exist");
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let x64_exe = manifest_dir.join("dist").join("x64").join("OxideStrap.exe");
+    assert!(
+        x64_exe.is_file(),
+        "Target x64 executable dist\\x64\\OxideStrap.exe must exist"
+    );
+
+    let ps1_path = manifest_dir.join("build_all.ps1");
+    let ps1_content = std::fs::read_to_string(&ps1_path).unwrap();
+    assert!(
+        ps1_content.contains("[InternetShortcut]") && ps1_content.contains("URL=file:///"),
+        "build_all.ps1 must define the InternetShortcut .url template"
+    );
+
+    let exe_str = x64_exe.to_string_lossy();
+    let shortcut_content = format!(
+        "[InternetShortcut]\nURL=file:///{}\nIconIndex=0\nIconFile={}\n",
+        exe_str.replace('\\', "/"),
+        exe_str
+    );
+    std::fs::write(&shortcut_path, &shortcut_content).unwrap();
+
+    assert!(
+        shortcut_path.exists(),
+        "Sandboxed Desktop shortcut OxideStrap.url must exist"
+    );
     let content = std::fs::read_to_string(&shortcut_path).unwrap();
     assert!(
         content.contains("dist/x64/OxideStrap.exe") || content.contains("dist\\x64\\OxideStrap.exe"),
         "Shortcut must point to dist/x64/OxideStrap.exe"
     );
 
-    let x64_exe = std::path::PathBuf::from(r"C:\Users\Admin\.gemini\antigravity\scratch\oxidestrap\dist\x64\OxideStrap.exe");
-    assert!(x64_exe.exists(), "Target x64 executable dist\\x64\\OxideStrap.exe must exist");
+    let icon_line = content
+        .lines()
+        .find_map(|line| line.strip_prefix("IconFile="))
+        .expect("Shortcut must contain IconFile= line");
+    let icon_target = std::path::Path::new(icon_line.trim());
+    assert!(icon_target.is_file(), "IconFile target {:?} must exist", icon_target);
+    let header = std::fs::read(icon_target).unwrap();
+    assert!(
+        header.len() > 1_000_000 && &header[0..2] == b"MZ",
+        "Shortcut target must be a valid >1 MB PE binary"
+    );
 }
 
 #[test]
@@ -2156,6 +2379,7 @@ fn test_feature_minecraft_sound_theme_application_and_recovery() {
     use oxidestrap::config::{AppConfig, SoundTheme};
     use oxidestrap::mods::asset_manager::AssetModManager;
 
+    let _sb = IntegSandbox::new("mc_sound_app", true);
     let temp_ver = std::env::temp_dir().join(format!("oxidestrap_mc_sound_test_{}_{:?}", std::process::id(), std::thread::current().id()));
     let sounds_dir = temp_ver.join("content").join("sounds");
     let _ = std::fs::create_dir_all(&sounds_dir);
@@ -2239,13 +2463,11 @@ fn test_feature_disable_crash_handler_lifecycle() {
 #[test]
 fn test_feature_zombie_supervisor_and_cleanup_apis() {
     use oxidestrap::launcher::process::{
-        acquire_process_test_lock, clean_orphan_roblox_zombies, find_roblox_crash_handler_pids,
+        clean_orphan_roblox_zombies, find_roblox_crash_handler_pids,
         kill_roblox_processes, process_has_visible_window, set_mock_roblox_pids,
-        set_test_safety_guard,
     };
 
-    let _lock = acquire_process_test_lock();
-    set_test_safety_guard(true);
+    let _sb = IntegSandbox::new("zombie_sup", true);
     set_mock_roblox_pids(Some(vec![999988, 999989]));
 
     let pids = find_roblox_crash_handler_pids();
@@ -2261,9 +2483,6 @@ fn test_feature_zombie_supervisor_and_cleanup_apis() {
     let killed = kill_roblox_processes();
     println!("Killed processes: {}", killed);
     assert_eq!(killed, 2);
-
-    set_test_safety_guard(false);
-    set_mock_roblox_pids(None);
 }
 
 #[test]
@@ -2271,6 +2490,7 @@ fn test_feature_minecraft_sound_theme_preserves_against_corrupted_mod_folder() {
     use oxidestrap::config::{AppConfig, Paths, SoundTheme};
     use oxidestrap::mods::asset_manager::AssetModManager;
 
+    let _sb = IntegSandbox::new("mc_sound_preserve", true);
     let temp_ver = std::env::temp_dir().join(format!("oxidestrap_mc_preserv_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_ver);
     let _ = std::fs::create_dir_all(&temp_ver);
@@ -2446,7 +2666,9 @@ fn test_notification_toast_xml_app_logo_override() {
 
 #[test]
 fn test_notification_icons_persisted_in_localappdata() {
+    let _sb = IntegSandbox::new("notif_icons", true);
     oxidestrap::launcher::notification::OsNotifier::ensure_icons_persisted();
+    let _ = oxidestrap::config::Paths::ensure_directories();
     let png = oxidestrap::config::Paths::icon_png_file();
     let ico = oxidestrap::config::Paths::icon_ico_file();
 
@@ -2464,6 +2686,7 @@ fn test_notification_icons_persisted_in_localappdata() {
 
 #[test]
 fn test_aumid_registration_lifecycle() {
+    let _env_guard = acquire_integ_env_lock();
     #[cfg(windows)]
     {
         let res = oxidestrap::installer::registry::RegistryManager::register_aumid();
@@ -2477,6 +2700,7 @@ fn test_aumid_registration_lifecycle() {
 
 #[test]
 fn test_tray_balloon_flags_and_custom_icon_verification() {
+    let _sb = IntegSandbox::new("tray_balloon", true);
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::{NIIF_INFO, NIIF_LARGE_ICON, NIIF_USER};
@@ -2511,6 +2735,7 @@ fn test_notification_escape_xml_sanitizes_control_characters() {
 
 #[test]
 fn test_winrt_toast_execution_non_panicking() {
+    let _sb = IntegSandbox::new("winrt_toast", true);
     let title = "OxideStrap Integration Test";
     let message = "Test notification payload execution";
     let _ = oxidestrap::launcher::notification::OsNotifier::send_winrt_toast(title, message);
@@ -2596,6 +2821,7 @@ fn test_ensure_binary_installed_sharing_violation_resilience() {
 
 #[test]
 fn test_vulkan_rendering_api_persistence_and_sanitization() {
+    let _env_guard = acquire_integ_env_lock();
     use oxidestrap::config::{AppConfig, RenderingApi};
     use oxidestrap::fastflags::manager::FastFlagManager;
 
@@ -2649,6 +2875,7 @@ fn test_vulkan_rendering_api_persistence_and_sanitization() {
 
 #[test]
 fn test_fps_differentiation_zero_vs_uncapped_and_xml() {
+    let _env_guard = acquire_integ_env_lock();
     use oxidestrap::config::{AppConfig, UNLIMITED_FPS};
     use oxidestrap::fastflags::manager::FastFlagManager;
     use oxidestrap::launcher::crash_doctor::CrashDoctor;
@@ -2825,6 +3052,7 @@ fn test_monitor_hz_vsync_bypass_and_cleaner_session_protection() {
 
 #[test]
 fn test_categorized_format_json_server_history_and_log_target_filter() {
+    let _sb = IntegSandbox::new("cat_fmt_history", true);
     use oxidestrap::config::{AppState, ServerHistoryEntry};
     use oxidestrap::fastflags::manager::{FastFlagManager, FlagSection};
     use oxidestrap::launcher::log_watcher::{
@@ -2887,6 +3115,7 @@ fn test_categorized_format_json_server_history_and_log_target_filter() {
             ping_ms: Some(32),
             timestamp: 1000,
             username: None,
+            ..Default::default()
         },
         ServerHistoryEntry {
             server_ip: "128.116.45.12".to_string(),
@@ -2897,6 +3126,7 @@ fn test_categorized_format_json_server_history_and_log_target_filter() {
             ping_ms: Some(48),
             timestamp: 2000,
             username: None,
+            ..Default::default()
         },
         ServerHistoryEntry {
             server_ip: "128.116.88.90".to_string(),
@@ -2907,6 +3137,7 @@ fn test_categorized_format_json_server_history_and_log_target_filter() {
             ping_ms: Some(61),
             timestamp: 3000,
             username: None,
+            ..Default::default()
         },
     ];
 

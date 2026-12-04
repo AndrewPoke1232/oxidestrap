@@ -45,6 +45,28 @@ impl CrashDoctor {
         Self::diagnose_with_cached_log_crash(config, live_flags_text, log_crash)
     }
 
+    /// Evaluates active FastFlags before launch and returns only flag-level `CriticalCrashRisk`
+    /// issues (excluding historical log-only crash signatures that `auto_repair` does not delete).
+    pub fn diagnose_prelaunch_critical_flags(
+        config: &AppConfig,
+        live_flags_text: Option<&str>,
+    ) -> Vec<DiagnosticIssue> {
+        Self::diagnose_with_cached_log_crash(config, live_flags_text, None)
+            .issues
+            .into_iter()
+            .filter_map(|mut issue| {
+                if issue.severity == DiagnosticSeverity::CriticalCrashRisk {
+                    Some(issue)
+                } else if issue.title == "Invalid Type for DFIntTaskSchedulerTargetFps" {
+                    issue.severity = DiagnosticSeverity::CriticalCrashRisk;
+                    Some(issue)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Scans flags using a caller-supplied cached log crash string so UI frames never block on disk log scans.
     pub fn diagnose_with_cached_log_crash(
         config: &AppConfig,
@@ -87,68 +109,157 @@ impl CrashDoctor {
         report
     }
 
+    fn has_true_flag_ci<'a, I>(entries: I, target: &str) -> bool
+    where
+        I: IntoIterator<Item = (&'a String, &'a Value)>,
+    {
+        entries.into_iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case(target)
+                && v.as_str()
+                    .map(|s| s.eq_ignore_ascii_case("true"))
+                    .or_else(|| v.as_bool())
+                    .unwrap_or(false)
+        })
+    }
+
+    fn collect_matching_keys_ci<'a, I>(entries: I, target: &str) -> Vec<String>
+    where
+        I: IntoIterator<Item = (&'a String, &'a Value)>,
+    {
+        entries
+            .into_iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn remove_keys_ci_with_report(
+        map: &mut serde_json::Map<String, Value>,
+        target: &str,
+        report: &mut RepairReport,
+    ) -> usize {
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(target))
+            .cloned()
+            .collect();
+        let count = keys.len();
+        for key in keys {
+            if map.remove(&key).is_some() {
+                report.removed_keys.push(key);
+            }
+        }
+        count
+    }
+
     fn check_graphics_conflicts(flags: &HashMap<String, Value>, issues: &mut Vec<DiagnosticIssue>) {
-        let vulkan_prefer = flags.get("FFlagDebugGraphicsPreferVulkan")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
+        let vulkan_prefer = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsPreferVulkan");
+        let d3d11_prefer = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsPreferD3D11");
+        let d3d11_fl10_prefer = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsPreferD3D11FL10");
+        let d3d12_prefer = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsPreferD3D12");
+        let vulkan_disable = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsDisableVulkan");
+        let d3d11_disable = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsDisableDirect3D11");
 
-        let d3d11_prefer = flags.get("FFlagDebugGraphicsPreferD3D11")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
-
-        let d3d11_fl10_prefer = flags.get("FFlagDebugGraphicsPreferD3D11FL10")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
-
-        let d3d12_prefer = flags.get("FFlagDebugGraphicsPreferD3D12")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
-
-        let vulkan_disable = flags.get("FFlagDebugGraphicsDisableVulkan")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
+        let push_unique_keys = |dst: &mut Vec<String>, canonical: &str| {
+            let mut matched = Self::collect_matching_keys_ci(flags.iter(), canonical);
+            matched.sort();
+            for k in matched {
+                if !dst.contains(&k) {
+                    dst.push(k);
+                }
+            }
+            if !dst.iter().any(|k| k == canonical) {
+                dst.push(canonical.to_string());
+            }
+        };
 
         // Vulkan + Direct3D 11 / 12 conflict
         if vulkan_prefer && (d3d11_prefer || d3d11_fl10_prefer || d3d12_prefer) {
             let other_api = if d3d12_prefer { "Direct3D 12" } else { "Direct3D 11" };
-            let other_key = if d3d12_prefer { "FFlagDebugGraphicsPreferD3D12" } else { "FFlagDebugGraphicsPreferD3D11" };
+            let mut affected_keys = Vec::new();
+            push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferVulkan");
+            if d3d12_prefer {
+                push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferD3D12");
+            } else if d3d11_prefer {
+                push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferD3D11");
+            } else {
+                push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferD3D11FL10");
+            }
             issues.push(DiagnosticIssue {
                 severity: DiagnosticSeverity::CriticalCrashRisk,
                 title: format!("Conflicting Graphics APIs (Vulkan & {} both forced)", other_api),
                 description: format!("Both Vulkan and {} are set to true simultaneously, causing client crash on startup.", other_api),
-                affected_keys: vec![
-                    "FFlagDebugGraphicsPreferVulkan".to_string(),
-                    other_key.to_string(),
-                ],
+                affected_keys,
                 recommended_action: "Reset rendering backend to Direct3D 11 (Automatic / Default).".to_string(),
             });
         }
 
         // Direct3D 11 + Direct3D 12 conflict
         if (d3d11_prefer || d3d11_fl10_prefer) && d3d12_prefer {
+            let mut affected_keys = Vec::new();
+            if d3d11_prefer {
+                push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferD3D11");
+            }
+            if d3d11_fl10_prefer {
+                push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferD3D11FL10");
+            }
+            push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferD3D12");
             issues.push(DiagnosticIssue {
                 severity: DiagnosticSeverity::CriticalCrashRisk,
                 title: "Conflicting Graphics APIs (Direct3D 11 & Direct3D 12 both forced)".to_string(),
                 description: "Both Direct3D 11 and Direct3D 12 are forced simultaneously, leading to undefined graphics driver state.".to_string(),
-                affected_keys: vec![
-                    "FFlagDebugGraphicsPreferD3D11".to_string(),
-                    "FFlagDebugGraphicsPreferD3D12".to_string(),
-                ],
+                affected_keys,
                 recommended_action: "Reset rendering backend to Direct3D 11 (Automatic / Default).".to_string(),
             });
         }
 
         // Vulkan enabled but disabled
         if vulkan_prefer && vulkan_disable {
+            let mut affected_keys = Vec::new();
+            push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferVulkan");
+            push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsDisableVulkan");
             issues.push(DiagnosticIssue {
                 severity: DiagnosticSeverity::CriticalCrashRisk,
                 title: "Contradictory Vulkan Flags (PreferVulkan & DisableVulkan both true)".to_string(),
                 description: "FFlagDebugGraphicsPreferVulkan and FFlagDebugGraphicsDisableVulkan are both true.".to_string(),
-                affected_keys: vec![
-                    "FFlagDebugGraphicsPreferVulkan".to_string(),
-                    "FFlagDebugGraphicsDisableVulkan".to_string(),
-                ],
+                affected_keys,
                 recommended_action: "Remove conflicting Vulkan flags.".to_string(),
+            });
+        }
+
+        // Direct3D 11 / 10 enabled but Direct3D 11 disabled
+        if (d3d11_prefer || d3d11_fl10_prefer) && d3d11_disable {
+            let mut affected_keys = Vec::new();
+            if d3d11_prefer {
+                push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferD3D11");
+            }
+            if d3d11_fl10_prefer {
+                push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsPreferD3D11FL10");
+            }
+            push_unique_keys(&mut affected_keys, "FFlagDebugGraphicsDisableDirect3D11");
+            let prefer_label = if d3d11_prefer && d3d11_fl10_prefer {
+                "PreferD3D11 / PreferD3D11FL10"
+            } else if d3d11_fl10_prefer {
+                "PreferD3D11FL10"
+            } else {
+                "PreferD3D11"
+            };
+            issues.push(DiagnosticIssue {
+                severity: DiagnosticSeverity::CriticalCrashRisk,
+                title: format!(
+                    "Contradictory Direct3D 11 Flags ({} & DisableDirect3D11 both true)",
+                    prefer_label
+                ),
+                description: format!(
+                    "{} and FFlagDebugGraphicsDisableDirect3D11 are both true.",
+                    if d3d11_fl10_prefer && !d3d11_prefer {
+                        "FFlagDebugGraphicsPreferD3D11FL10"
+                    } else {
+                        "FFlagDebugGraphicsPreferD3D11"
+                    }
+                ),
+                affected_keys,
+                recommended_action: "Remove FFlagDebugGraphicsDisableDirect3D11 or switch rendering backend.".to_string(),
             });
         }
     }
@@ -161,12 +272,17 @@ impl CrashDoctor {
         ];
 
         for (key, reason) in deprecated_keys {
-            if flags.contains_key(key) {
+            let matched = Self::collect_matching_keys_ci(flags.iter(), key);
+            if !matched.is_empty() {
+                let mut affected_keys = matched;
+                if !affected_keys.iter().any(|k| k == key) {
+                    affected_keys.push(key.to_string());
+                }
                 issues.push(DiagnosticIssue {
                     severity: DiagnosticSeverity::CriticalCrashRisk,
                     title: format!("Deprecated / Crash-Prone Flag: {}", key),
                     description: reason.to_string(),
-                    affected_keys: vec![key.to_string()],
+                    affected_keys,
                     recommended_action: format!("Remove '{}' from ClientAppSettings.json.", key),
                 });
             }
@@ -174,10 +290,13 @@ impl CrashDoctor {
     }
 
     fn check_task_scheduler(flags: &HashMap<String, Value>, issues: &mut Vec<DiagnosticIssue>) {
-        if let Some(val) = flags.get("DFIntTaskSchedulerTargetFps") {
+        if let Some((_, val)) = flags
+            .get_key_value("DFIntTaskSchedulerTargetFps")
+            .or_else(|| flags.iter().find(|(k, _)| k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps")))
+        {
             let num_opt = match val {
                 Value::Number(n) => n.as_i64(),
-                Value::String(s) => s.parse::<i64>().ok(),
+                Value::String(s) => s.trim().parse::<i64>().ok(),
                 _ => None,
             };
 
@@ -361,70 +480,106 @@ impl CrashDoctor {
         let mut report = RepairReport::default();
         let mut map: serde_json::Map<String, Value> = Self::parse_or_recover_flags(live_flags_text, config);
 
-        // 1. Resolve conflicting graphics flags
-        let vulkan_prefer = map.get("FFlagDebugGraphicsPreferVulkan")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
-        let d3d11_prefer = map.get("FFlagDebugGraphicsPreferD3D11")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
-        let d3d11_fl10_prefer = map.get("FFlagDebugGraphicsPreferD3D11FL10")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
-        let d3d12_prefer = map.get("FFlagDebugGraphicsPreferD3D12")
-            .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).or_else(|| v.as_bool()))
-            .unwrap_or(false);
+        // 1. Resolve conflicting graphics flags (case-insensitively)
+        let vulkan_prefer = Self::has_true_flag_ci(map.iter(), "FFlagDebugGraphicsPreferVulkan");
+        let d3d11_prefer = Self::has_true_flag_ci(map.iter(), "FFlagDebugGraphicsPreferD3D11");
+        let d3d11_fl10_prefer = Self::has_true_flag_ci(map.iter(), "FFlagDebugGraphicsPreferD3D11FL10");
+        let d3d12_prefer = Self::has_true_flag_ci(map.iter(), "FFlagDebugGraphicsPreferD3D12");
 
         let has_graphics_conflict = (vulkan_prefer && (d3d11_prefer || d3d11_fl10_prefer || d3d12_prefer))
             || ((d3d11_prefer || d3d11_fl10_prefer) && d3d12_prefer);
 
         if has_graphics_conflict {
             if config.rendering_api == RenderingApi::Vulkan {
-                map.remove("FFlagDebugGraphicsPreferD3D11");
-                map.remove("FFlagDebugGraphicsPreferD3D11FL10");
-                map.remove("FFlagDebugGraphicsPreferD3D12");
+                for key in [
+                    "FFlagDebugGraphicsPreferD3D11",
+                    "FFlagDebugGraphicsPreferD3D11FL10",
+                    "FFlagDebugGraphicsPreferD3D12",
+                    "FFlagDebugGraphicsPreferVulkan",
+                    "FFlagDebugGraphicsDisableVulkan",
+                ] {
+                    Self::remove_keys_ci_with_report(&mut map, key, &mut report);
+                }
                 map.insert("FFlagDebugGraphicsPreferVulkan".to_string(), Value::String("True".to_string()));
                 map.insert("FFlagDebugGraphicsDisableVulkan".to_string(), Value::String("False".to_string()));
-                report.removed_keys.push("FFlagDebugGraphicsPreferD3D11".to_string());
-                if d3d12_prefer {
-                    report.removed_keys.push("FFlagDebugGraphicsPreferD3D12".to_string());
-                }
                 report.details.push("Resolved Graphics API conflict: Preserved Vulkan and removed conflicting DirectX flags.".to_string());
                 report.repaired_issues += 1;
             } else {
                 // Revert rendering backend to Direct3D 11 safe default
-                map.remove("FFlagDebugGraphicsPreferVulkan");
-                map.remove("FFlagDebugGraphicsDisableVulkan");
-                map.remove("FFlagDebugGraphicsPreferD3D12");
+                for key in [
+                    "FFlagDebugGraphicsPreferVulkan",
+                    "FFlagDebugGraphicsPreferD3D11FL10",
+                    "FFlagDebugGraphicsPreferD3D12",
+                    "FFlagDebugGraphicsDisableVulkan",
+                    "FFlagDebugGraphicsPreferD3D11",
+                ] {
+                    Self::remove_keys_ci_with_report(&mut map, key, &mut report);
+                }
                 map.insert("FFlagDebugGraphicsPreferD3D11".to_string(), Value::String("True".to_string()));
                 config.rendering_api = RenderingApi::Direct3D11;
-                report.removed_keys.push("FFlagDebugGraphicsPreferVulkan".to_string());
-                if d3d12_prefer {
-                    report.removed_keys.push("FFlagDebugGraphicsPreferD3D12".to_string());
-                }
                 report.details.push("Resolved Graphics API conflict: Reset to Direct3D 11 safe baseline.".to_string());
                 report.repaired_issues += 1;
             }
         }
 
-        // 2. Remove contradictory Vulkan flags
-        if map.get("FFlagDebugGraphicsPreferVulkan").is_some() && map.get("FFlagDebugGraphicsDisableVulkan").is_some() {
-            let disable = map.get("FFlagDebugGraphicsDisableVulkan").and_then(|v| v.as_str()).unwrap_or("");
-            if disable.eq_ignore_ascii_case("true") {
-                if config.rendering_api == RenderingApi::Vulkan {
-                    map.insert("FFlagDebugGraphicsDisableVulkan".to_string(), Value::String("False".to_string()));
-                    report.details.push("Resolved contradictory Vulkan flags: Set DisableVulkan to False.".to_string());
-                    report.repaired_issues += 1;
-                } else {
-                    map.remove("FFlagDebugGraphicsPreferVulkan");
+        // 2. Remove contradictory Vulkan flags (case-insensitively)
+        let vulkan_prefer_now = Self::has_true_flag_ci(map.iter(), "FFlagDebugGraphicsPreferVulkan");
+        let vulkan_disable_now = Self::has_true_flag_ci(map.iter(), "FFlagDebugGraphicsDisableVulkan");
+        if vulkan_prefer_now && vulkan_disable_now {
+            if config.rendering_api == RenderingApi::Vulkan {
+                Self::remove_keys_ci_with_report(&mut map, "FFlagDebugGraphicsDisableVulkan", &mut report);
+                map.insert("FFlagDebugGraphicsDisableVulkan".to_string(), Value::String("False".to_string()));
+                report.details.push("Resolved contradictory Vulkan flags: Set DisableVulkan to False.".to_string());
+                report.repaired_issues += 1;
+            } else {
+                Self::remove_keys_ci_with_report(&mut map, "FFlagDebugGraphicsPreferVulkan", &mut report);
+                if !report.removed_keys.iter().any(|k| k == "FFlagDebugGraphicsPreferVulkan") {
                     report.removed_keys.push("FFlagDebugGraphicsPreferVulkan".to_string());
-                    report.details.push("Removed contradictory PreferVulkan flag.".to_string());
-                    report.repaired_issues += 1;
                 }
+                report.details.push("Removed contradictory PreferVulkan flag.".to_string());
+                report.repaired_issues += 1;
             }
         }
 
-        // 3. Remove deprecated crash-inducing flags
+        // 2b. Remove contradictory Direct3D 11 / 10 flags (case-insensitively)
+        let d3d11_prefer_now = Self::has_true_flag_ci(map.iter(), "FFlagDebugGraphicsPreferD3D11");
+        let d3d11_fl10_prefer_now = Self::has_true_flag_ci(map.iter(), "FFlagDebugGraphicsPreferD3D11FL10");
+        let d3d11_disable_keys: Vec<String> = map
+            .iter()
+            .filter(|(k, v)| {
+                k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+                    && v.as_str()
+                        .map(|s| s.eq_ignore_ascii_case("true"))
+                        .or_else(|| v.as_bool())
+                        .unwrap_or(false)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        if (d3d11_prefer_now || d3d11_fl10_prefer_now) && !d3d11_disable_keys.is_empty() {
+            if config.rendering_api == RenderingApi::Vulkan {
+                let mut removed_any = false;
+                for key in ["FFlagDebugGraphicsPreferD3D11", "FFlagDebugGraphicsPreferD3D11FL10"] {
+                    if Self::remove_keys_ci_with_report(&mut map, key, &mut report) > 0 {
+                        removed_any = true;
+                    }
+                }
+                if removed_any {
+                    report.details.push("Removed contradictory Direct3D 11 preference flags under Vulkan backend.".to_string());
+                    report.repaired_issues += 1;
+                }
+            } else {
+                for key in d3d11_disable_keys {
+                    if map.remove(&key).is_some() {
+                        report.removed_keys.push(key);
+                    }
+                }
+                report.details.push("Resolved contradictory Direct3D 11 flags: Removed FFlagDebugGraphicsDisableDirect3D11.".to_string());
+                report.repaired_issues += 1;
+            }
+        }
+
+        // 3. Remove deprecated crash-inducing flags (case-insensitively)
         let deprecated = [
             "FFlagDebugGraphicsPreferOpenGL",
             "FFlagDebugDisableGpuCrashHandling",
@@ -432,18 +587,28 @@ impl CrashDoctor {
         ];
 
         for key in deprecated {
-            if map.remove(key).is_some() {
-                report.removed_keys.push(key.to_string());
+            if Self::remove_keys_ci_with_report(&mut map, key, &mut report) > 0 {
                 report.details.push(format!("Removed deprecated crash-prone flag: {}", key));
                 report.repaired_issues += 1;
             }
         }
 
         // 4. Validate and preserve TaskScheduler FPS target
-        if let Some(val) = map.get("DFIntTaskSchedulerTargetFps") {
-            let num_opt = match val {
+        if let Some((fps_key, val)) = map
+            .get("DFIntTaskSchedulerTargetFps")
+            .map(|v| ("DFIntTaskSchedulerTargetFps".to_string(), v.clone()))
+            .or_else(|| {
+                map.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+            })
+        {
+            if fps_key != "DFIntTaskSchedulerTargetFps" {
+                map.remove(&fps_key);
+            }
+            let num_opt = match &val {
                 Value::Number(n) => n.as_i64(),
-                Value::String(s) => s.parse::<i64>().ok(),
+                Value::String(s) => s.trim().parse::<i64>().ok(),
                 _ => None,
             };
 
@@ -480,7 +645,7 @@ impl CrashDoctor {
 
         // 5. Update custom_flags map inside config
         for key in &report.removed_keys {
-            config.custom_flags.remove(key);
+            config.custom_flags.retain(|k, _| !k.eq_ignore_ascii_case(key));
         }
 
         // 6. Serialize cleaned flags back to live editor text
@@ -574,5 +739,104 @@ mod tests {
         assert!(hang_diag.contains("Hang Past Timeout"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_diagnose_prelaunch_critical_flags_and_bool_auto_repair() {
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 165;
+
+        // 1. Conflicting graphics flags + JSON boolean DisableVulkan trigger prelaunch critical guard
+        let mut bool_conflict = serde_json::json!({
+            "DFIntTaskSchedulerTargetFps": 165,
+            "FFlagDebugGraphicsPreferVulkan": "True",
+            "FFlagDebugGraphicsDisableVulkan": true
+        })
+        .to_string();
+        let critical = CrashDoctor::diagnose_prelaunch_critical_flags(&cfg, Some(&bool_conflict));
+        assert!(!critical.is_empty());
+
+        // 2. Auto-repair resolves JSON bool DisableVulkan conflict & preserves FPS
+        let repair = CrashDoctor::auto_repair(&mut cfg, &mut bool_conflict);
+        assert!(repair.repaired_issues >= 1);
+        assert_eq!(cfg.target_fps, 165);
+        assert!(CrashDoctor::diagnose_prelaunch_critical_flags(&cfg, Some(&bool_conflict)).is_empty());
+
+        // 3. Stale log crash signature does NOT trigger flag-level prelaunch guard
+        let clean_flags = serde_json::json!({
+            "DFIntTaskSchedulerTargetFps": 165,
+            "FFlagDebugGraphicsPreferD3D11": "True"
+        })
+        .to_string();
+        let with_cached_log = CrashDoctor::diagnose_with_cached_log_crash(
+            &cfg,
+            Some(&clean_flags),
+            Some("Access Violation (0xC0000005)".to_string()),
+        );
+        assert!(with_cached_log
+            .issues
+            .iter()
+            .any(|i| i.severity == DiagnosticSeverity::CriticalCrashRisk));
+        assert!(CrashDoctor::diagnose_prelaunch_critical_flags(&cfg, Some(&clean_flags)).is_empty());
+    }
+
+    #[test]
+    fn test_auto_repair_cleans_d3d11_fl10_from_flags_and_custom_flags() {
+        // 1. Vulkan mode with conflicting FFlagDebugGraphicsPreferD3D11FL10
+        let mut vulkan_cfg = AppConfig::default();
+        vulkan_cfg.rendering_api = RenderingApi::Vulkan;
+        vulkan_cfg.custom_flags.insert(
+            "FFlagDebugGraphicsPreferD3D11FL10".to_string(),
+            Value::String("True".to_string()),
+        );
+        let mut vulkan_flags = serde_json::json!({
+            "FFlagDebugGraphicsPreferVulkan": "True",
+            "FFlagDebugGraphicsPreferD3D11FL10": "True"
+        })
+        .to_string();
+
+        let vk_report = CrashDoctor::auto_repair(&mut vulkan_cfg, &mut vulkan_flags);
+        assert!(vk_report.repaired_issues >= 1);
+        assert!(vk_report
+            .removed_keys
+            .iter()
+            .any(|k| k == "FFlagDebugGraphicsPreferD3D11FL10"));
+        assert!(!vk_report
+            .removed_keys
+            .iter()
+            .any(|k| k == "FFlagDebugGraphicsPreferD3D11"));
+        assert!(!vulkan_flags.contains("FFlagDebugGraphicsPreferD3D11FL10"));
+        assert!(!vulkan_cfg
+            .custom_flags
+            .contains_key("FFlagDebugGraphicsPreferD3D11FL10"));
+
+        // 2. Non-Vulkan mode with conflicting D3D11FL10 + D3D12
+        let mut d3d_cfg = AppConfig::default();
+        d3d_cfg.rendering_api = RenderingApi::Automatic;
+        d3d_cfg.custom_flags.insert(
+            "FFlagDebugGraphicsPreferD3D11FL10".to_string(),
+            Value::String("True".to_string()),
+        );
+        d3d_cfg.custom_flags.insert(
+            "FFlagDebugGraphicsPreferD3D12".to_string(),
+            Value::String("True".to_string()),
+        );
+        let mut d3d_flags = serde_json::json!({
+            "FFlagDebugGraphicsPreferD3D11FL10": "True",
+            "FFlagDebugGraphicsPreferD3D12": "True"
+        })
+        .to_string();
+
+        let d3d_report = CrashDoctor::auto_repair(&mut d3d_cfg, &mut d3d_flags);
+        assert!(d3d_report.repaired_issues >= 1);
+        assert!(!d3d_flags.contains("FFlagDebugGraphicsPreferD3D11FL10"));
+        assert!(!d3d_flags.contains("FFlagDebugGraphicsPreferD3D12"));
+        assert!(!d3d_cfg
+            .custom_flags
+            .contains_key("FFlagDebugGraphicsPreferD3D11FL10"));
+        assert!(!d3d_cfg
+            .custom_flags
+            .contains_key("FFlagDebugGraphicsPreferD3D12"));
+        assert_eq!(d3d_cfg.rendering_api, RenderingApi::Direct3D11);
     }
 }

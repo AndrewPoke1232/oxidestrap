@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod backup;
 pub mod config;
 pub mod fastflags;
 pub mod installer;

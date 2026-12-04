@@ -2,6 +2,8 @@ use std::time::Instant;
 
 use eframe::egui;
 
+use crate::installer::registry::RegistryManager;
+use crate::installer::Installer;
 use crate::launcher::cleaner::RobloxCleaner;
 use crate::launcher::updater::RobloxUpdater;
 use crate::tray::TrayCompanion;
@@ -56,11 +58,27 @@ impl MainWindow {
         ));
 
         ui.add_space(8.0);
+        if ui
+            .checkbox(
+                &mut self.config.auto_pin_on_update,
+                "Auto-retain previous Player build for 1-click rollback on update",
+            )
+            .on_hover_text(
+                "Automatically keeps the prior working Roblox Player build reference when Player updates so you can roll back in 1 click (never affects Roblox Studio).",
+            )
+            .changed()
+            && self.config.autosave_enabled
+        {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+        }
+
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Prune Unused Old Player Builds")
                 .on_hover_text(
-                    "Deletes superseded old Roblox Player folders inside %LocalAppData%\\Roblox\\Versions to reclaim disk space. Strictly preserves the newest build, any Pinned build, and all Roblox Studio builds.",
+                    "Deletes superseded old Roblox Player folders inside %LocalAppData%\\Roblox\\Versions to reclaim disk space. Strictly preserves the newest build, any Pinned build, the Previous Rollback target, and all Roblox Studio builds.",
                 )
                 .clicked()
             {
@@ -81,7 +99,7 @@ impl MainWindow {
                             ));
                         } else {
                             self.status_msg = Some((
-                                "No removable old Player builds found (newest and pinned versions preserved).".to_string(),
+                                "No removable old Player builds found (newest, pinned, and rollback versions preserved).".to_string(),
                                 false,
                                 Instant::now(),
                             ));
@@ -167,6 +185,40 @@ impl MainWindow {
             {
                 let _ = self.config.save();
                 self.last_saved_config = self.config.clone();
+            }
+
+            let mut start_with_windows = *self.qol.cached_tray_startup_enabled.get_or_insert_with(|| {
+                if crate::launcher::gpu_driver::is_test_harness_active() {
+                    false
+                } else {
+                    RegistryManager::is_tray_startup_enabled()
+                }
+            });
+            if ui
+                .checkbox(
+                    &mut start_with_windows,
+                    "Start Tray Companion automatically with Windows (Sign-in)",
+                )
+                .on_hover_text(
+                    r"Registers OxideStrapTray under HKCU\Software\Microsoft\Windows\CurrentVersion\Run to launch with --tray when you sign into Windows.",
+                )
+                .changed()
+            {
+                let target_exe = Installer::resolve_shortcut_target_exe();
+                match RegistryManager::set_tray_startup_enabled(start_with_windows, &target_exe) {
+                    Ok(()) => {
+                        self.qol.cached_tray_startup_enabled = Some(start_with_windows);
+                        let msg = if start_with_windows {
+                            "Enabled Start Tray Companion with Windows sign-in."
+                        } else {
+                            "Disabled Start Tray Companion with Windows sign-in."
+                        };
+                        self.status_msg = Some((msg.to_string(), false, Instant::now()));
+                    }
+                    Err(e) => {
+                        self.status_msg = Some((e, true, Instant::now()));
+                    }
+                }
             }
         });
     }

@@ -1,7 +1,41 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use crate::config::Paths;
+use crate::config::{AppConfig, Paths};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanOptions {
+    pub clean_logs: bool,
+    pub clean_http_cache: bool,
+    pub clean_crash_dumps: bool,
+    pub log_retention_days: u32,
+}
+
+impl Default for CleanOptions {
+    fn default() -> Self {
+        Self {
+            clean_logs: true,
+            clean_http_cache: true,
+            clean_crash_dumps: true,
+            log_retention_days: 1,
+        }
+    }
+}
+
+impl CleanOptions {
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            clean_logs: config.clean_logs,
+            clean_http_cache: config.clean_http_cache,
+            clean_crash_dumps: config.clean_crash_dumps,
+            log_retention_days: config.log_retention_days,
+        }
+    }
+
+    pub fn log_max_age(&self) -> Duration {
+        Duration::from_secs((self.log_retention_days as u64).saturating_mul(86_400))
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -103,25 +137,35 @@ impl RobloxCleaner {
     /// Scans Roblox directory and calculates disk space reclaimable from temporary caches
     #[allow(dead_code)]
     pub fn analyze_cache(base_dir: Option<&Path>) -> CleanerReport {
+        Self::analyze_selective(base_dir, CleanOptions::default())
+    }
+
+    pub fn analyze_cache_with_config(base_dir: Option<&Path>, config: &AppConfig) -> CleanerReport {
+        Self::analyze_selective(base_dir, CleanOptions::from_config(config))
+    }
+
+    pub fn analyze_selective(base_dir: Option<&Path>, opts: CleanOptions) -> CleanerReport {
         let roblox_root = base_dir.map(PathBuf::from).unwrap_or_else(Paths::roblox_dir);
         let mut report = CleanerReport::default();
-        let max_log_age = Duration::from_secs(24 * 3600); // 24 hours
+        let max_log_age = opts.log_max_age();
 
-        // 1. Logs directory
-        let logs_dirs = [
-            roblox_root.join("logs"),
-            Paths::local_app_data().join("Bloxstrap").join("Logs"),
-        ];
+        // 1. Logs directory (only touch host Bloxstrap\Logs when base_dir is None)
+        if opts.clean_logs {
+            let mut logs_dirs = vec![roblox_root.join("logs")];
+            if base_dir.is_none() {
+                logs_dirs.push(Paths::local_app_data().join("Bloxstrap").join("Logs"));
+            }
 
-        for logs_dir in &logs_dirs {
-            if logs_dir.exists() {
-                if let Ok(entries) = fs::read_dir(logs_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file() && Self::is_stale_log(&path, max_log_age) {
-                            if let Ok(meta) = entry.metadata() {
-                                report.stale_log_bytes += meta.len();
-                                report.stale_log_count += 1;
+            for logs_dir in &logs_dirs {
+                if logs_dir.exists() {
+                    if let Ok(entries) = fs::read_dir(logs_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.is_file() && Self::is_stale_log(&path, max_log_age) {
+                                if let Ok(meta) = entry.metadata() {
+                                    report.stale_log_bytes += meta.len();
+                                    report.stale_log_count += 1;
+                                }
                             }
                         }
                     }
@@ -130,21 +174,25 @@ impl RobloxCleaner {
         }
 
         // 2. HTTP and texture cache directories
-        let cache_dirs = [
-            roblox_root.join("http"),
-            roblox_root.join("rbx-storage"),
-            roblox_root.join("Downloads"),
-            roblox_root.join("LocalStorage"),
-        ];
+        if opts.clean_http_cache {
+            let cache_dirs = [
+                roblox_root.join("http"),
+                roblox_root.join("rbx-storage"),
+                roblox_root.join("Downloads"),
+                roblox_root.join("LocalStorage"),
+            ];
 
-        for cache_dir in &cache_dirs {
-            if cache_dir.exists() {
-                Self::accumulate_dir_size(cache_dir, &mut report.http_cache_bytes, &mut report.http_cache_count);
+            for cache_dir in &cache_dirs {
+                if cache_dir.exists() {
+                    Self::accumulate_dir_size(cache_dir, &mut report.http_cache_bytes, &mut report.http_cache_count);
+                }
             }
         }
 
         // 3. Crash dumps (*.dmp, *.mdmp)
-        Self::scan_crash_dumps(&roblox_root, &mut report.crash_dump_bytes, &mut report.crash_dump_count);
+        if opts.clean_crash_dumps {
+            Self::scan_crash_dumps(&roblox_root, &mut report.crash_dump_bytes, &mut report.crash_dump_count);
+        }
 
         report.total_bytes = report.stale_log_bytes + report.http_cache_bytes + report.crash_dump_bytes;
         report.total_files = report.stale_log_count + report.http_cache_count + report.crash_dump_count;
@@ -197,34 +245,82 @@ impl RobloxCleaner {
 
     /// Safely cleans stale logs, cache files, and crash dumps.
     /// Handles locked files gracefully by skipping them without interrupting the clean operation.
+    #[allow(dead_code)]
     pub fn clean(base_dir: Option<&Path>) -> CleanerResult {
-        Self::clean_with_age(base_dir, Duration::from_secs(24 * 3600))
+        Self::clean_selective(base_dir, CleanOptions::default())
     }
 
     /// Cleans cache and logs older than the specified max_log_age threshold
+    #[allow(dead_code)]
     pub fn clean_with_age(base_dir: Option<&Path>, max_log_age: Duration) -> CleanerResult {
+        Self::clean_with_age_selective(base_dir, max_log_age, true, true, true)
+    }
+
+    pub fn clean_with_config(base_dir: Option<&Path>, config: &AppConfig) -> CleanerResult {
+        Self::clean_selective(base_dir, CleanOptions::from_config(config))
+    }
+
+    pub fn clean_selective(base_dir: Option<&Path>, opts: CleanOptions) -> CleanerResult {
+        Self::clean_with_age_selective(
+            base_dir,
+            opts.log_max_age(),
+            opts.clean_logs,
+            opts.clean_http_cache,
+            opts.clean_crash_dumps,
+        )
+    }
+
+    pub fn run_auto_clean_on_launch(base_dir: Option<&Path>, config: &AppConfig) -> Option<CleanerResult> {
+        if !config.auto_clean_on_launch {
+            return None;
+        }
+        if base_dir.is_none() && crate::launcher::gpu_driver::is_test_harness_active() {
+            return None;
+        }
+        Some(Self::clean_with_config(base_dir, config))
+    }
+
+    pub fn run_auto_clean_on_exit(base_dir: Option<&Path>, config: &AppConfig) -> Option<CleanerResult> {
+        if !config.auto_clean_on_exit {
+            return None;
+        }
+        if base_dir.is_none() && crate::launcher::gpu_driver::is_test_harness_active() {
+            return None;
+        }
+        Some(Self::clean_with_config(base_dir, config))
+    }
+
+    fn clean_with_age_selective(
+        base_dir: Option<&Path>,
+        max_log_age: Duration,
+        clean_logs: bool,
+        clean_http_cache: bool,
+        clean_crash_dumps: bool,
+    ) -> CleanerResult {
         let roblox_root = base_dir.map(PathBuf::from).unwrap_or_else(Paths::roblox_dir);
         let mut result = CleanerResult::default();
 
-        // 1. Clean Stale Logs
-        let logs_dirs = [
-            roblox_root.join("logs"),
-            Paths::local_app_data().join("Bloxstrap").join("Logs"),
-        ];
+        // 1. Clean Stale Logs (only touch host Bloxstrap\Logs when base_dir is None)
+        if clean_logs {
+            let mut logs_dirs = vec![roblox_root.join("logs")];
+            if base_dir.is_none() {
+                logs_dirs.push(Paths::local_app_data().join("Bloxstrap").join("Logs"));
+            }
 
-        for logs_dir in &logs_dirs {
-            if logs_dir.exists() {
-                if let Ok(entries) = fs::read_dir(logs_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file() && Self::is_stale_log(&path, max_log_age) {
-                            if let Ok(meta) = entry.metadata() {
-                                let size = meta.len();
-                                if fs::remove_file(&path).is_ok() {
-                                    result.bytes_freed += size;
-                                    result.files_deleted += 1;
-                                } else {
-                                    result.skipped_files += 1;
+            for logs_dir in &logs_dirs {
+                if logs_dir.exists() {
+                    if let Ok(entries) = fs::read_dir(logs_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.is_file() && Self::is_stale_log(&path, max_log_age) {
+                                if let Ok(meta) = entry.metadata() {
+                                    let size = meta.len();
+                                    if fs::remove_file(&path).is_ok() {
+                                        result.bytes_freed += size;
+                                        result.files_deleted += 1;
+                                    } else {
+                                        result.skipped_files += 1;
+                                    }
                                 }
                             }
                         }
@@ -234,21 +330,25 @@ impl RobloxCleaner {
         }
 
         // 2. Clean HTTP texture/asset cache
-        let cache_dirs = [
-            roblox_root.join("http"),
-            roblox_root.join("rbx-storage"),
-            roblox_root.join("Downloads"),
-            roblox_root.join("LocalStorage"),
-        ];
+        if clean_http_cache {
+            let cache_dirs = [
+                roblox_root.join("http"),
+                roblox_root.join("rbx-storage"),
+                roblox_root.join("Downloads"),
+                roblox_root.join("LocalStorage"),
+            ];
 
-        for cache_dir in &cache_dirs {
-            if cache_dir.exists() {
-                Self::clean_dir_contents(cache_dir, &mut result);
+            for cache_dir in &cache_dirs {
+                if cache_dir.exists() {
+                    Self::clean_dir_contents(cache_dir, &mut result);
+                }
             }
         }
 
         // 3. Clean Crash Dumps
-        Self::clean_crash_dumps(&roblox_root, &mut result);
+        if clean_crash_dumps {
+            Self::clean_crash_dumps(&roblox_root, &mut result);
+        }
 
         result
     }
@@ -374,6 +474,78 @@ mod tests {
 
         // Cleaned files should be gone
         assert!(!dmp_file.exists());
+        assert!(!cache_file.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_clean_selective_categories_and_retention_age() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_cleaner_selective_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let logs_dir = temp_dir.join("logs");
+        let http_dir = temp_dir.join("http");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&http_dir).unwrap();
+
+        let log_file = logs_dir.join("fresh.log");
+        let cache_file = http_dir.join("asset.bin");
+        let dmp_file = temp_dir.join("crash.dmp");
+        fs::write(&log_file, b"logdata").unwrap();
+        fs::write(&cache_file, b"cachedata").unwrap();
+        fs::write(&dmp_file, b"dumpdata").unwrap();
+
+        // Overflow safety on log_max_age
+        let max_opts = CleanOptions {
+            log_retention_days: u32::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            max_opts.log_max_age(),
+            Duration::from_secs((u32::MAX as u64) * 86_400)
+        );
+
+        // Clean only crash dumps first
+        let only_dumps = CleanOptions {
+            clean_logs: false,
+            clean_http_cache: false,
+            clean_crash_dumps: true,
+            log_retention_days: 0,
+        };
+        let rep = RobloxCleaner::analyze_selective(Some(&temp_dir), only_dumps);
+        assert_eq!(rep.crash_dump_count, 1);
+        assert_eq!(rep.http_cache_count, 0);
+        assert_eq!(rep.stale_log_count, 0);
+
+        let res = RobloxCleaner::clean_selective(Some(&temp_dir), only_dumps);
+        assert_eq!(res.files_deleted, 1);
+        assert!(!dmp_file.exists());
+        assert!(cache_file.exists());
+        assert!(log_file.exists());
+
+        // Clean only logs with retention 0d
+        let only_logs_0d = CleanOptions {
+            clean_logs: true,
+            clean_http_cache: false,
+            clean_crash_dumps: false,
+            log_retention_days: 0,
+        };
+        let res_logs = RobloxCleaner::clean_selective(Some(&temp_dir), only_logs_0d);
+        assert_eq!(res_logs.files_deleted, 1);
+        assert!(!log_file.exists());
+        assert!(cache_file.exists());
+
+        // Auto-clean respects flags & None safety guard under test harness
+        let mut cfg = AppConfig::default();
+        cfg.auto_clean_on_launch = true;
+        cfg.auto_clean_on_exit = true;
+        assert!(RobloxCleaner::run_auto_clean_on_launch(None, &cfg).is_none());
+        assert!(RobloxCleaner::run_auto_clean_on_exit(None, &cfg).is_none());
+        let res_sb = RobloxCleaner::run_auto_clean_on_exit(Some(&temp_dir), &cfg).unwrap();
+        assert_eq!(res_sb.files_deleted, 1);
         assert!(!cache_file.exists());
 
         let _ = fs::remove_dir_all(&temp_dir);

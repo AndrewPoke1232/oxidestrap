@@ -22,6 +22,18 @@ pub struct RobloxStudioInfo {
     pub version_name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerRollbackOutcome {
+    SwitchedLocal {
+        rolled_back_to: String,
+        version_dir: PathBuf,
+        superseded_version: Option<String>,
+    },
+    NeedsDownload {
+        target_version: String,
+    },
+}
+
 /// Parses an executable path from a shell command string (e.g., `"C:\path\to\exe" %1` or `C:\path\to\exe args`).
 #[allow(dead_code)]
 pub fn extract_exe_from_command(cmd: &str) -> Option<PathBuf> {
@@ -365,16 +377,15 @@ impl RobloxUpdater {
 
     /// Returns all local directories containing a valid `RobloxPlayerBeta.exe` installation
     pub fn get_all_installed_version_dirs() -> Vec<PathBuf> {
-        let mut candidate_dirs = vec![
-            Paths::roblox_versions_dir(),
-            Paths::bloxstrap_versions_dir(),
-        ];
-
-        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-            candidate_dirs.push(PathBuf::from(pf86).join("Roblox").join("Versions"));
-        }
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            candidate_dirs.push(PathBuf::from(pf).join("Roblox").join("Versions"));
+        let mut candidate_dirs = vec![Paths::roblox_versions_dir()];
+        if !Paths::has_test_roblox_versions_dir() {
+            candidate_dirs.push(Paths::bloxstrap_versions_dir());
+            if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+                candidate_dirs.push(PathBuf::from(pf86).join("Roblox").join("Versions"));
+            }
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                candidate_dirs.push(PathBuf::from(pf).join("Roblox").join("Versions"));
+            }
         }
 
         let mut results = Vec::new();
@@ -514,16 +525,15 @@ impl RobloxUpdater {
     pub fn find_local_installed_version() -> Option<(String, PathBuf)> {
         let versions_dir_main = Paths::roblox_versions_dir();
         let versions_mtime = Self::dir_mtime_ms(&versions_dir_main);
-        let mut candidate_dirs = vec![
-            versions_dir_main,
-            Paths::bloxstrap_versions_dir(),
-        ];
-
-        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-            candidate_dirs.push(PathBuf::from(pf86).join("Roblox").join("Versions"));
-        }
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            candidate_dirs.push(PathBuf::from(pf).join("Roblox").join("Versions"));
+        let mut candidate_dirs = vec![versions_dir_main];
+        if !Paths::has_test_roblox_versions_dir() {
+            candidate_dirs.push(Paths::bloxstrap_versions_dir());
+            if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+                candidate_dirs.push(PathBuf::from(pf86).join("Roblox").join("Versions"));
+            }
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                candidate_dirs.push(PathBuf::from(pf).join("Roblox").join("Versions"));
+            }
         }
 
         let mut candidate = None;
@@ -565,6 +575,25 @@ impl RobloxUpdater {
                 || state.cached_version_guid.as_ref() != Some(folder_name)
                 || state.cached_versions_dir_mtime_ms != versions_mtime
             {
+                if let Some(old_guid) = state.cached_version_guid.clone() {
+                    if !old_guid.eq_ignore_ascii_case(folder_name) {
+                        let old_dir = state
+                            .cached_version_dir
+                            .clone()
+                            .unwrap_or_else(|| Paths::roblox_versions_dir().join(&old_guid));
+                        if old_dir.join("RobloxPlayerBeta.exe").is_file()
+                            && !old_dir.join("RobloxStudioBeta.exe").is_file()
+                        {
+                            let auto_retain = crate::config::AppConfig::load().auto_pin_on_update;
+                            Self::record_previous_player_version_on_update(
+                                &mut state,
+                                Some(&old_guid),
+                                folder_name,
+                                auto_retain,
+                            );
+                        }
+                    }
+                }
                 state.cached_version_dir = Some(path.clone());
                 state.cached_version_guid = Some(folder_name.clone());
                 state.cached_versions_dir_mtime_ms = versions_mtime;
@@ -630,6 +659,8 @@ impl RobloxUpdater {
 
         // 3. Registry checks
         #[cfg(windows)]
+        if !(crate::launcher::gpu_driver::is_test_harness_active()
+            && std::env::var_os("OXIDESTRAP_TEST_NO_HOST_STUDIO").is_some())
         {
             let reg_keys: [(&str, Option<&str>); 4] = [
                 (r"Software\Classes\roblox-studio\shell\open\command", None),
@@ -917,7 +948,33 @@ impl RobloxUpdater {
 
         progress_cb(1.0, "Roblox installation completed!");
         let _ = Self::ensure_app_settings_xml(&target_dir);
+        let auto_retain = crate::config::AppConfig::load().auto_pin_on_update;
         let mut state = AppState::load_raw();
+        let prior_guid = state
+            .cached_version_guid
+            .clone()
+            .filter(|g| {
+                !g.trim().is_empty()
+                    && !g.eq_ignore_ascii_case(version_hash)
+                    && state.cached_version_dir.as_ref().map_or(true, |d| {
+                        !d.join("RobloxStudioBeta.exe").is_file() || d.join("RobloxPlayerBeta.exe").is_file()
+                    })
+            })
+            .or_else(|| {
+                Self::list_installed_player_versions()
+                    .into_iter()
+                    .find(|v| {
+                        !v.version_guid.eq_ignore_ascii_case(version_hash)
+                            && !v.path.join("RobloxStudioBeta.exe").is_file()
+                    })
+                    .map(|v| v.version_guid)
+            });
+        Self::record_previous_player_version_on_update(
+            &mut state,
+            prior_guid.as_deref(),
+            version_hash,
+            auto_retain,
+        );
         state.cached_version_dir = Some(target_dir.clone());
         state.cached_version_guid = Some(version_hash.to_string());
         state.last_notified_roblox_version = None;
@@ -975,12 +1032,52 @@ impl RobloxUpdater {
         total
     }
 
+    /// Records the prior working Roblox Player build reference when updating to a different Player build.
+    /// Strictly Player-only; never touches Studio.
+    pub fn record_previous_player_version_on_update(
+        state: &mut AppState,
+        previous_guid: Option<&str>,
+        new_guid: &str,
+        auto_retain: bool,
+    ) {
+        if !auto_retain {
+            return;
+        }
+        let new_trimmed = new_guid.trim();
+        if new_trimmed.is_empty() {
+            return;
+        }
+        if let Some(prev) = previous_guid.map(str::trim).filter(|s| !s.is_empty()) {
+            if !prev.eq_ignore_ascii_case(new_trimmed) {
+                state.previous_player_version = Some(prev.to_string());
+            }
+        }
+    }
+
     /// Removes superseded `RobloxPlayerBeta.exe` directories in `versions_root` while strictly
     /// preserving the newest build, any pinned build, any active `cached_version_guid`, and all Studio directories.
+    #[allow(dead_code)]
     pub fn prune_old_player_versions_in(
         versions_root: &std::path::Path,
         pinned_version: Option<&str>,
         cached_latest_guid: Option<&str>,
+    ) -> Result<(usize, u64), String> {
+        Self::prune_old_player_versions_preserving_in(
+            versions_root,
+            pinned_version,
+            cached_latest_guid,
+            None,
+        )
+    }
+
+    /// Removes superseded `RobloxPlayerBeta.exe` directories in `versions_root` while strictly
+    /// preserving the newest build, any pinned build, any active `cached_version_guid`,
+    /// any `previous_version` rollback target, and all Studio directories.
+    pub fn prune_old_player_versions_preserving_in(
+        versions_root: &std::path::Path,
+        pinned_version: Option<&str>,
+        cached_latest_guid: Option<&str>,
+        previous_version: Option<&str>,
     ) -> Result<(usize, u64), String> {
         if !versions_root.is_dir() {
             return Ok((0, 0));
@@ -1018,7 +1115,9 @@ impl RobloxUpdater {
             let is_newest = newest_guid.as_deref().map_or(false, |n| n.eq_ignore_ascii_case(&guid));
             let is_pinned = pinned_version.map_or(false, |p| !p.trim().is_empty() && p.trim().eq_ignore_ascii_case(&guid));
             let is_cached = cached_latest_guid.map_or(false, |c| c.eq_ignore_ascii_case(&guid));
-            if is_newest || is_pinned || is_cached {
+            let is_previous = previous_version
+                .map_or(false, |p| !p.trim().is_empty() && p.trim().eq_ignore_ascii_case(&guid));
+            if is_newest || is_pinned || is_cached || is_previous {
                 continue;
             }
 
@@ -1039,11 +1138,172 @@ impl RobloxUpdater {
 
     pub fn prune_old_player_versions(pinned_version: Option<&str>) -> Result<(usize, u64), String> {
         let state = AppState::load_raw();
-        Self::prune_old_player_versions_in(
+        Self::prune_old_player_versions_preserving_in(
             &Paths::roblox_versions_dir(),
             pinned_version,
             state.cached_version_guid.as_deref(),
+            state.previous_player_version.as_deref(),
         )
+    }
+
+    pub fn rollback_to_previous_player_version(
+        config: &mut crate::config::AppConfig,
+        state: &mut AppState,
+    ) -> Result<PlayerRollbackOutcome, String> {
+        let outcome = Self::rollback_to_previous_player_version_in(
+            &Paths::roblox_versions_dir(),
+            config,
+            state,
+            false,
+        )?;
+        match outcome {
+            PlayerRollbackOutcome::SwitchedLocal { .. } => {
+                config
+                    .save()
+                    .map_err(|e| format!("Failed to save rollback config: {}", e))?;
+                state
+                    .save()
+                    .map_err(|e| format!("Failed to save rollback state: {}", e))?;
+                Ok(outcome)
+            }
+            PlayerRollbackOutcome::NeedsDownload { ref target_version } => {
+                // Also check secondary installed Player roots (e.g., Bloxstrap / ProgramFiles)
+                for dir in Self::get_all_installed_version_dirs() {
+                    let folder_name = dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if folder_name.eq_ignore_ascii_case(target_version)
+                        && dir.join("RobloxPlayerBeta.exe").is_file()
+                        && !dir.join("RobloxStudioBeta.exe").is_file()
+                    {
+                        let current_active = config
+                            .pinned_player_version
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                state
+                                    .cached_version_guid
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
+                        let _ = Self::ensure_app_settings_xml(&dir);
+                        config.pinned_player_version = Some(folder_name.clone());
+                        state.cached_version_guid = Some(folder_name.clone());
+                        state.cached_version_dir = Some(dir.clone());
+                        if let Some(ref cur) = current_active {
+                            if !cur.eq_ignore_ascii_case(&folder_name) {
+                                state.previous_player_version = Some(cur.clone());
+                            }
+                        }
+                        config
+                            .save()
+                            .map_err(|e| format!("Failed to save rollback config: {}", e))?;
+                        state
+                            .save()
+                            .map_err(|e| format!("Failed to save rollback state: {}", e))?;
+                        return Ok(PlayerRollbackOutcome::SwitchedLocal {
+                            rolled_back_to: folder_name,
+                            version_dir: dir,
+                            superseded_version: current_active,
+                        });
+                    }
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    pub fn rollback_to_previous_player_version_in(
+        versions_root: &std::path::Path,
+        config: &mut crate::config::AppConfig,
+        state: &mut AppState,
+        persist: bool,
+    ) -> Result<PlayerRollbackOutcome, String> {
+        let prev_guid = state
+            .previous_player_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "No previous Roblox Player build is recorded yet.".to_string())?
+            .to_string();
+
+        let current_active = config
+            .pinned_player_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                state
+                    .cached_version_guid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+
+        let mut matched_dir: Option<(String, PathBuf)> = None;
+        let direct = versions_root.join(&prev_guid);
+        if direct.is_dir() {
+            matched_dir = Some((prev_guid.clone(), direct));
+        } else if versions_root.is_dir() {
+            if let Ok(entries) = fs::read_dir(versions_root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.eq_ignore_ascii_case(&prev_guid) {
+                            matched_dir = Some((name, p));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((canonical_guid, dir)) = matched_dir {
+            let player_exe = dir.join("RobloxPlayerBeta.exe");
+            let studio_exe = dir.join("RobloxStudioBeta.exe");
+            if studio_exe.is_file() && !player_exe.is_file() {
+                return Err(format!(
+                    "Version directory '{}' is a Roblox Studio build and cannot be used for Player rollback.",
+                    canonical_guid
+                ));
+            }
+            if player_exe.is_file() && !studio_exe.is_file() {
+                let _ = Self::ensure_app_settings_xml(&dir);
+                config.pinned_player_version = Some(canonical_guid.clone());
+                state.cached_version_guid = Some(canonical_guid.clone());
+                state.cached_version_dir = Some(dir.clone());
+                if let Some(ref cur) = current_active {
+                    if !cur.eq_ignore_ascii_case(&canonical_guid) {
+                        state.previous_player_version = Some(cur.clone());
+                    }
+                }
+                if persist {
+                    config
+                        .save()
+                        .map_err(|e| format!("Failed to save rollback config: {}", e))?;
+                    state
+                        .save()
+                        .map_err(|e| format!("Failed to save rollback state: {}", e))?;
+                }
+                return Ok(PlayerRollbackOutcome::SwitchedLocal {
+                    rolled_back_to: canonical_guid,
+                    version_dir: dir,
+                    superseded_version: current_active,
+                });
+            }
+        }
+
+        Ok(PlayerRollbackOutcome::NeedsDownload {
+            target_version: prev_guid,
+        })
     }
 }
 
@@ -1963,8 +2223,33 @@ impl OxideStrapUpdater {
 mod tests {
     use super::*;
 
+    struct UpdaterOxideGuard(PathBuf);
+    impl UpdaterOxideGuard {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "oxidestrap_updater_ox_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::create_dir_all(&dir);
+            Paths::set_test_oxidestrap_dir(Some(dir.clone()));
+            Self(dir)
+        }
+    }
+    impl Drop for UpdaterOxideGuard {
+        fn drop(&mut self) {
+            Paths::set_test_oxidestrap_dir(None);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn test_local_version_detection() {
+        let _ox_guard = UpdaterOxideGuard::new("local_ver");
         let version = RobloxUpdater::find_local_installed_version();
         if let Some((name, path)) = version {
             assert!(path.join("RobloxPlayerBeta.exe").is_file());
@@ -1974,6 +2259,7 @@ mod tests {
 
     #[test]
     fn test_fetch_latest_version() {
+        let _ox_guard = UpdaterOxideGuard::new("fetch_latest");
         let res = RobloxUpdater::fetch_latest_version();
         println!("fetch_latest_version result: {:?}", res);
     }
@@ -2226,8 +2512,16 @@ mod tests {
 
     #[test]
     fn test_find_local_studio_in_isolated_dir() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_roblox_studio_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("test_studio_isolated_{}", std::process::id()));
         let _ = fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
         let fake_studio_exe = temp_dir.join("RobloxStudioBeta.exe");
         fs::write(&fake_studio_exe, b"MZfake_studio").unwrap();
 
@@ -2239,13 +2533,11 @@ mod tests {
         assert_eq!(studio.version_dir, temp_dir);
         assert_eq!(studio.exe_path, fake_studio_exe);
         assert!(temp_dir.join("AppSettings.xml").is_file(), "AppSettings.xml must be ensured");
-
-        Paths::set_test_roblox_studio_dir(None);
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_find_local_studio_system_live() {
+        let _ox_guard = UpdaterOxideGuard::new("studio_live");
         // Test discovery on actual system if installed
         if let Some(studio) = RobloxUpdater::find_local_studio() {
             assert!(studio.exe_path.is_file(), "Studio executable must exist");
@@ -2358,9 +2650,17 @@ mod tests {
 
     #[test]
     fn test_updater_dir_mtime_app_settings_and_studio_override() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_roblox_studio_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let temp_dir = std::env::temp_dir().join(format!("oxidestrap_updater_fast_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
+        let _guard = Guard(temp_dir.clone());
 
         let mt1 = RobloxUpdater::dir_mtime_ms(&temp_dir);
         assert!(mt1.is_some());
@@ -2381,9 +2681,6 @@ mod tests {
         let found = RobloxUpdater::find_local_studio().expect("Studio test override must resolve");
         assert_eq!(found.version_dir, temp_dir);
         assert_eq!(found.exe_path, fake_exe);
-
-        Paths::set_test_roblox_studio_dir(None);
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -2472,6 +2769,135 @@ mod tests {
         assert!(v_pinned.exists(), "Pinned Player build must be preserved");
         assert!(v_newest.exists(), "Newest Player build must be preserved");
         assert!(v_studio.exists(), "Roblox Studio folder must NEVER be touched");
+
+        let _ = fs::remove_dir_all(&temp_versions);
+    }
+
+    #[test]
+    fn test_previous_player_version_retention_pruner_and_rollback() {
+        let mut state = AppState::default();
+        RobloxUpdater::record_previous_player_version_on_update(&mut state, None, "version-aaa", true);
+        assert_eq!(state.previous_player_version, None);
+
+        RobloxUpdater::record_previous_player_version_on_update(
+            &mut state,
+            Some("version-aaa"),
+            "version-bbb",
+            true,
+        );
+        assert_eq!(state.previous_player_version.as_deref(), Some("version-aaa"));
+
+        // Reinstalling same build must NOT overwrite previous_player_version
+        RobloxUpdater::record_previous_player_version_on_update(
+            &mut state,
+            Some("version-bbb"),
+            "version-bbb",
+            true,
+        );
+        assert_eq!(state.previous_player_version.as_deref(), Some("version-aaa"));
+
+        // auto_pin_on_update = false must NOT overwrite
+        RobloxUpdater::record_previous_player_version_on_update(
+            &mut state,
+            Some("version-bbb"),
+            "version-ccc",
+            false,
+        );
+        assert_eq!(state.previous_player_version.as_deref(), Some("version-aaa"));
+
+        let temp_versions = std::env::temp_dir().join(format!(
+            "oxidestrap_rollback_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_versions);
+
+        let v_oldest = temp_versions.join("version-oldest-000");
+        let v_prev = temp_versions.join("version-prev-001");
+        let v_pinned = temp_versions.join("version-pinned-002");
+        let v_newest = temp_versions.join("version-newest-003");
+        let v_studio = temp_versions.join("version-studio-999");
+
+        for dir in [&v_oldest, &v_prev, &v_pinned, &v_newest, &v_studio] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(v_oldest.join("RobloxPlayerBeta.exe"), vec![1u8; 512]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(v_prev.join("RobloxPlayerBeta.exe"), vec![2u8; 512]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(v_pinned.join("RobloxPlayerBeta.exe"), vec![3u8; 512]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(v_newest.join("RobloxPlayerBeta.exe"), vec![4u8; 512]).unwrap();
+        fs::write(v_studio.join("RobloxStudioBeta.exe"), vec![5u8; 512]).unwrap();
+
+        let (removed, _) = RobloxUpdater::prune_old_player_versions_preserving_in(
+            &temp_versions,
+            Some("version-pinned-002"),
+            Some("version-newest-003"),
+            Some("version-prev-001"),
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!v_oldest.exists());
+        assert!(v_prev.exists());
+        assert!(v_pinned.exists());
+        assert!(v_newest.exists());
+        assert!(v_studio.exists());
+
+        // Local rollback succeeds cleanly
+        let mut cfg = crate::config::AppConfig::default();
+        let mut st = AppState::default();
+        st.cached_version_guid = Some("version-newest-003".to_string());
+        st.previous_player_version = Some("version-prev-001".to_string());
+
+        let outcome = RobloxUpdater::rollback_to_previous_player_version_in(
+            &temp_versions,
+            &mut cfg,
+            &mut st,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            PlayerRollbackOutcome::SwitchedLocal {
+                rolled_back_to: "version-prev-001".to_string(),
+                version_dir: v_prev.clone(),
+                superseded_version: Some("version-newest-003".to_string()),
+            }
+        );
+        assert_eq!(cfg.pinned_player_version.as_deref(), Some("version-prev-001"));
+        assert_eq!(st.cached_version_guid.as_deref(), Some("version-prev-001"));
+        assert_eq!(st.previous_player_version.as_deref(), Some("version-newest-003"));
+        assert!(v_prev.join("AppSettings.xml").is_file());
+
+        // Missing version returns NeedsDownload without corrupting pinned_player_version
+        let mut cfg2 = crate::config::AppConfig::default();
+        let mut st2 = AppState::default();
+        st2.previous_player_version = Some("version-missing-404".to_string());
+        let missing_outcome = RobloxUpdater::rollback_to_previous_player_version_in(
+            &temp_versions,
+            &mut cfg2,
+            &mut st2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            missing_outcome,
+            PlayerRollbackOutcome::NeedsDownload {
+                target_version: "version-missing-404".to_string(),
+            }
+        );
+        assert_eq!(cfg2.pinned_player_version, None);
+
+        // Studio-only directory is strictly rejected
+        let mut st_studio = AppState::default();
+        st_studio.previous_player_version = Some("version-studio-999".to_string());
+        assert!(RobloxUpdater::rollback_to_previous_player_version_in(
+            &temp_versions,
+            &mut cfg2,
+            &mut st_studio,
+            false,
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&temp_versions);
     }

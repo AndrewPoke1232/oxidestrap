@@ -1,7 +1,14 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::config::{AppConfig, CursorTheme, FontTheme, Paths};
+
+const MAX_PACK_ENTRIES: usize = 10_000;
+const MAX_PACK_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PACK_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+static PACK_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModPackInfo {
@@ -19,9 +26,59 @@ pub struct ModConflict {
     pub packs: Vec<String>,
 }
 
+impl ModConflict {
+    /// Highest-priority enabled pack that wins for `rel_path`.
+    pub fn winner(&self) -> Option<&str> {
+        self.packs.first().map(String::as_str)
+    }
+}
+
+struct PackStagingGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl PackStagingGuard {
+    fn new(path: PathBuf) -> std::io::Result<Self> {
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)?;
+        Ok(Self { path, active: true })
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PackStagingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct ModDeployManifest {
+    overwritten: Vec<String>,
+    added: Vec<String>,
+}
+
 pub struct AssetModManager;
 
 impl AssetModManager {
+    fn clear_readonly_if_set(path: &Path) -> std::io::Result<()> {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(path, perms)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Target font filenames in Roblox client content/fonts directory that define the core UI typography
     pub const TARGET_FONT_FILES: &'static [&'static str] = &[
         "BuilderSans-Regular.otf",
@@ -113,6 +170,7 @@ impl AssetModManager {
                         let same = fs::metadata(dst).ok().map(|m| m.len()) == Some(src_bytes.len() as u64)
                             && fs::read(dst).ok().as_deref() == Some(src_bytes.as_slice());
                         if !same {
+                            let _ = Self::clear_readonly_if_set(dst);
                             let _ = fs::write(dst, &src_bytes);
                         }
                     }
@@ -149,17 +207,26 @@ impl AssetModManager {
                 for file_name in Self::TARGET_FONT_FILES {
                     let src_file = fonts_dir.join(file_name);
                     if src_file.exists() {
-                        let _ = fs::copy(&src_file, backup_dir.join(file_name));
+                        let backup_dst = backup_dir.join(file_name);
+                        if fs::copy(&src_file, &backup_dst).is_ok() {
+                            let _ = Self::clear_readonly_if_set(&backup_dst);
+                        }
                     }
                 }
                 if families_dir.exists() {
                     let bs_json = families_dir.join("BuilderSans.json");
                     if bs_json.exists() {
-                        let _ = fs::copy(&bs_json, backup_families.join("BuilderSans.json"));
+                        let backup_dst = backup_families.join("BuilderSans.json");
+                        if fs::copy(&bs_json, &backup_dst).is_ok() {
+                            let _ = Self::clear_readonly_if_set(&backup_dst);
+                        }
                     }
                     let ssp_json = families_dir.join("SourceSansPro.json");
                     if ssp_json.exists() {
-                        let _ = fs::copy(&ssp_json, backup_families.join("SourceSansPro.json"));
+                        let backup_dst = backup_families.join("SourceSansPro.json");
+                        if fs::copy(&ssp_json, &backup_dst).is_ok() {
+                            let _ = Self::clear_readonly_if_set(&backup_dst);
+                        }
                     }
                 }
             }
@@ -172,13 +239,17 @@ impl AssetModManager {
                     let already_matches = fs::metadata(&dst_path).ok().map(|m| m.len()) == Some(expected_len)
                         && fs::read(&dst_path).ok().as_deref() == Some(font_bytes.as_slice());
                     if !already_matches {
+                        let _ = Self::clear_readonly_if_set(&dst_path);
                         let _ = fs::write(&dst_path, &font_bytes);
                     }
                 }
             } else {
                 for file_name in Self::TARGET_FONT_FILES {
                     let dst_path = fonts_dir.join(file_name);
-                    let _ = fs::copy(&font_source, dst_path);
+                    let _ = Self::clear_readonly_if_set(&dst_path);
+                    if fs::copy(&font_source, &dst_path).is_ok() {
+                        let _ = Self::clear_readonly_if_set(&dst_path);
+                    }
                 }
             }
 
@@ -363,12 +434,18 @@ impl AssetModManager {
                 }
             }
             match fs::copy(src, dst) {
-                Ok(_) => Ok(()),
+                Ok(_) => {
+                    let _ = Self::clear_readonly_if_set(dst);
+                    Ok(())
+                }
                 Err(_) => {
                     let old_tmp = dst.with_extension("ogg.old");
                     let _ = fs::remove_file(&old_tmp);
                     let _ = fs::rename(dst, &old_tmp);
                     let res = fs::copy(src, dst).map(|_| ());
+                    if res.is_ok() {
+                        let _ = Self::clear_readonly_if_set(dst);
+                    }
                     let _ = fs::remove_file(&old_tmp);
                     res
                 }
@@ -819,7 +896,10 @@ impl AssetModManager {
                     let b = backup_dir.join(file_name);
                     let dst = cursors_dir.join(file_name);
                     if b.is_file() {
-                        let _ = fs::copy(&b, &dst);
+                        let _ = Self::clear_readonly_if_set(&dst);
+                        if fs::copy(&b, &dst).is_ok() {
+                            let _ = Self::clear_readonly_if_set(&dst);
+                        }
                     }
                 }
             }
@@ -847,13 +927,16 @@ impl AssetModManager {
                     let orig = cursors_dir.join(file_name);
                     let b = backup_dir.join(file_name);
                     if orig.is_file() && !b.exists() {
-                        let _ = fs::copy(&orig, &b);
+                        if fs::copy(&orig, &b).is_ok() {
+                            let _ = Self::clear_readonly_if_set(&b);
+                        }
                     }
                 }
             }
             for file_name in Self::TARGET_CURSOR_FILES {
                 let dst = cursors_dir.join(file_name);
                 if fs::read(&dst).ok().as_deref() != Some(png_bytes.as_slice()) {
+                    let _ = Self::clear_readonly_if_set(&dst);
                     let _ = fs::write(&dst, &png_bytes);
                 }
             }
@@ -873,6 +956,109 @@ impl AssetModManager {
             }
         }
         Ok(())
+    }
+
+    /// Reconciles `configured_order` against `discovered_names`:
+    /// - preserves configured entries matching an on-disk pack (case-insensitively, deduplicated)
+    /// - appends newly discovered packs sorted alphabetically (`to_ascii_lowercase`)
+    /// Index `0` represents the highest-priority pack.
+    pub fn reconcile_mod_pack_order(
+        discovered_names: &[String],
+        configured_order: &[String],
+    ) -> Vec<String> {
+        let mut sorted_discovered: Vec<String> = discovered_names.to_vec();
+        sorted_discovered.sort_by_key(|n| n.to_ascii_lowercase());
+
+        let mut canonical_by_lower: HashMap<String, String> = HashMap::new();
+        for name in &sorted_discovered {
+            canonical_by_lower
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| name.clone());
+        }
+
+        let mut result = Vec::with_capacity(sorted_discovered.len());
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for cfg_name in configured_order {
+            let lower = cfg_name.to_ascii_lowercase();
+            if let Some(canonical) = canonical_by_lower.get(&lower) {
+                if seen.insert(lower) {
+                    result.push(canonical.clone());
+                }
+            }
+        }
+
+        for name in sorted_discovered {
+            let lower = name.to_ascii_lowercase();
+            if seen.insert(lower) {
+                result.push(name);
+            }
+        }
+
+        result
+    }
+
+    pub fn sync_mod_pack_order(config: &mut AppConfig) -> bool {
+        Self::sync_mod_pack_order_in(&Paths::mod_packs_dir(), config)
+    }
+
+    pub fn sync_mod_pack_order_in(packs_dir: &Path, config: &mut AppConfig) -> bool {
+        let mut discovered_names = Vec::new();
+        if let Ok(entries) = fs::read_dir(packs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                discovered_names.push(name);
+            }
+        }
+        let reconciled = Self::reconcile_mod_pack_order(&discovered_names, &config.mod_pack_order);
+        if config.mod_pack_order != reconciled {
+            config.mod_pack_order = reconciled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_mod_pack(config: &mut AppConfig, pack_name: &str, delta: isize) -> bool {
+        Self::move_mod_pack_in(&Paths::mod_packs_dir(), config, pack_name, delta)
+    }
+
+    pub fn move_mod_pack_in(
+        packs_dir: &Path,
+        config: &mut AppConfig,
+        pack_name: &str,
+        delta: isize,
+    ) -> bool {
+        Self::sync_mod_pack_order_in(packs_dir, config);
+        if delta == 0 || config.mod_pack_order.len() < 2 {
+            return false;
+        }
+        let Some(idx) = config
+            .mod_pack_order
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(pack_name))
+        else {
+            return false;
+        };
+        let len = config.mod_pack_order.len();
+        let target = if delta < 0 {
+            idx.saturating_sub(delta.unsigned_abs())
+        } else {
+            idx.saturating_add(delta as usize).min(len - 1)
+        };
+        if target == idx {
+            return false;
+        }
+        let item = config.mod_pack_order.remove(idx);
+        config.mod_pack_order.insert(target, item);
+        true
     }
 
     pub fn scan_mod_packs(config: &AppConfig) -> (Vec<ModPackInfo>, Vec<ModConflict>) {
@@ -897,17 +1083,13 @@ impl AssetModManager {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
                 let enabled = !disabled.contains(&name.to_ascii_lowercase());
                 let mut rel_paths = Vec::new();
                 let mut total_bytes = 0u64;
-
-                let walk_root = if path.join("content").is_dir() {
-                    path.join("content")
-                } else {
-                    path.clone()
-                };
-                Self::collect_pack_rel_paths(&walk_root, &walk_root, &mut rel_paths, &mut total_bytes);
-                rel_paths.sort();
+                Self::collect_pack_dir_assets(&path, &mut rel_paths, &mut total_bytes);
 
                 packs.push(ModPackInfo {
                     name,
@@ -920,9 +1102,21 @@ impl AssetModManager {
             }
         }
 
-        packs.sort_by_key(|p| p.name.to_ascii_lowercase());
+        let discovered_names: Vec<String> = packs.iter().map(|p| p.name.clone()).collect();
+        let ordered_names = Self::reconcile_mod_pack_order(&discovered_names, &config.mod_pack_order);
+        let rank_by_lower: HashMap<String, usize> = ordered_names
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_ascii_lowercase(), i))
+            .collect();
+        packs.sort_by_key(|p| {
+            rank_by_lower
+                .get(&p.name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
 
-        // Detect file-path conflicts across enabled packs
+        // Detect file-path conflicts across enabled packs (index 0 = Conflict Winner)
         let mut by_rel: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for p in &packs {
             if !p.enabled {
@@ -968,11 +1162,582 @@ impl AssetModManager {
 
     pub fn create_mod_pack(name: &str) -> Result<PathBuf, String> {
         let sanitized = crate::profiles::ProfileManager::sanitize_profile_name(name)
+            .filter(|n| !crate::backup::BackupManager::is_windows_reserved_name(n))
             .ok_or_else(|| "Enter a valid pack name (letters/numbers).".to_string())?;
         let pack_dir = Paths::mod_packs_dir().join(&sanitized);
         fs::create_dir_all(pack_dir.join("content").join("textures"))
             .map_err(|e| format!("Failed to create mod pack folder: {}", e))?;
         Ok(pack_dir)
+    }
+
+    pub fn sanitize_mod_pack_name(raw: &str) -> String {
+        crate::profiles::ProfileManager::sanitize_profile_name(raw)
+            .filter(|n| !crate::backup::BackupManager::is_windows_reserved_name(n))
+            .unwrap_or_else(|| "ImportedPack".to_string())
+    }
+
+    fn resolve_unique_pack_dir(packs_dir: &Path, base_name: &str) -> (String, PathBuf) {
+        let mut existing_lower: HashSet<String> = HashSet::new();
+        if let Ok(entries) = fs::read_dir(packs_dir) {
+            for entry in entries.flatten() {
+                existing_lower.insert(entry.file_name().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+        if !existing_lower.contains(&base_name.to_ascii_lowercase()) {
+            return (base_name.to_string(), packs_dir.join(base_name));
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{}_{}", base_name, n);
+            if !existing_lower.contains(&candidate.to_ascii_lowercase()) {
+                return (candidate.clone(), packs_dir.join(candidate));
+            }
+            n += 1;
+        }
+    }
+
+    fn is_ignored_pack_junk(rel: &Path) -> bool {
+        let mut comps = rel.components();
+        if let Some(Component::Normal(first)) = comps.next() {
+            if first.to_string_lossy().eq_ignore_ascii_case("__MACOSX") {
+                return true;
+            }
+        }
+        let file_name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        file_name.eq_ignore_ascii_case(".DS_Store") || file_name.eq_ignore_ascii_case("Thumbs.db")
+    }
+
+    fn is_recognized_content_root(seg: &str) -> bool {
+        matches!(
+            seg.to_ascii_lowercase().as_str(),
+            "content"
+                | "textures"
+                | "sounds"
+                | "fonts"
+                | "shaders"
+                | "sky"
+                | "particles"
+                | "models"
+                | "scripts"
+                | "avatar"
+                | "luapackages"
+                | "extracontent"
+                | "platformcontent"
+        )
+    }
+
+    /// Normalizes a list of relative file paths for installation into `mods/packs/<Name>/`:
+    /// - strips a single common top-level wrapper folder when it is not a recognized Roblox content root
+    /// - ensures assets live under `content/...`
+    fn normalize_mod_pack_rel_paths<T>(entries: Vec<(T, PathBuf)>) -> Vec<(T, PathBuf)> {
+        if entries.is_empty() {
+            return entries;
+        }
+
+        // Check if every file has >= 2 segments and shares the same first segment (case-insensitive)
+        let mut common_first: Option<String> = None;
+        let mut can_strip_wrapper = true;
+        for (_, rel) in &entries {
+            let comps: Vec<_> = rel.components().collect();
+            if comps.len() < 2 {
+                can_strip_wrapper = false;
+                break;
+            }
+            if let Component::Normal(seg) = comps[0] {
+                let seg_str = seg.to_string_lossy().to_string();
+                if Self::is_recognized_content_root(&seg_str) {
+                    can_strip_wrapper = false;
+                    break;
+                }
+                match &common_first {
+                    None => common_first = Some(seg_str),
+                    Some(prev) if prev.eq_ignore_ascii_case(&seg_str) => {}
+                    _ => {
+                        can_strip_wrapper = false;
+                        break;
+                    }
+                }
+            } else {
+                can_strip_wrapper = false;
+                break;
+            }
+        }
+
+        let stripped: Vec<(T, PathBuf)> = if can_strip_wrapper {
+            entries
+                .into_iter()
+                .map(|(meta, rel)| {
+                    let mut comps = rel.components();
+                    let first = comps.next();
+                    let next_rel = if let Some(Component::Normal(prefix)) = first {
+                        rel.strip_prefix(prefix)
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|_| comps.as_path().to_path_buf())
+                    } else {
+                        rel
+                    };
+                    (meta, next_rel)
+                })
+                .collect()
+        } else {
+            entries
+        };
+
+        let any_has_content_root = stripped.iter().any(|(_, rel)| {
+            rel.components().next().map_or(false, |c| match c {
+                Component::Normal(s) => s.to_string_lossy().eq_ignore_ascii_case("content"),
+                _ => false,
+            })
+        });
+
+        stripped
+            .into_iter()
+            .map(|(meta, rel)| {
+                let norm_rel = if any_has_content_root {
+                    let mut comps = rel.components();
+                    match comps.next() {
+                        Some(Component::Normal(first))
+                            if first.to_string_lossy().eq_ignore_ascii_case("content") =>
+                        {
+                            let mut out = PathBuf::from("content");
+                            for c in comps {
+                                out.push(c.as_os_str());
+                            }
+                            out
+                        }
+                        _ => Path::new("content").join(rel),
+                    }
+                } else {
+                    Path::new("content").join(rel)
+                };
+                (meta, norm_rel)
+            })
+            .collect()
+    }
+
+    fn collect_pack_dir_assets(pack_dir: &Path, rel_paths: &mut Vec<String>, total_bytes: &mut u64) {
+        let content_dir = pack_dir.join("content");
+        if content_dir.is_dir() {
+            Self::collect_pack_rel_paths(&content_dir, &content_dir, rel_paths, total_bytes);
+            if let Ok(entries) = fs::read_dir(pack_dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if fname.starts_with('.')
+                        || fname.eq_ignore_ascii_case("content")
+                        || fname.eq_ignore_ascii_case("__MACOSX")
+                    {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if p.is_dir() {
+                        Self::collect_pack_rel_paths(pack_dir, &p, rel_paths, total_bytes);
+                    } else if p.is_file() && !Self::is_corrupt_placeholder(&p) {
+                        *total_bytes = total_bytes
+                            .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                        if let Ok(rel) = p.strip_prefix(pack_dir) {
+                            rel_paths.push(rel.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
+            }
+        } else {
+            Self::collect_pack_rel_paths(pack_dir, pack_dir, rel_paths, total_bytes);
+        }
+        rel_paths.sort();
+        rel_paths.dedup();
+    }
+
+    fn build_single_pack_info(name: &str, pack_dir: &Path) -> ModPackInfo {
+        let mut rel_paths = Vec::new();
+        let mut total_bytes = 0u64;
+        Self::collect_pack_dir_assets(pack_dir, &mut rel_paths, &mut total_bytes);
+        ModPackInfo {
+            name: name.to_string(),
+            path: pack_dir.to_path_buf(),
+            enabled: true,
+            file_count: rel_paths.len(),
+            total_bytes,
+            rel_paths,
+        }
+    }
+
+    /// Imports a `.zip` mod pack into `Paths::mod_packs_dir()` with strict Zip-Slip, symlink,
+    /// Windows reserved-name, binary, and size-bomb validation plus root/`content/` normalization.
+    pub fn import_mod_pack_from_zip(zip_path: &Path) -> Result<ModPackInfo, String> {
+        Self::import_mod_pack_from_zip_in(&Paths::mod_packs_dir(), zip_path)
+    }
+
+    pub fn import_mod_pack_from_zip_in(
+        packs_dir: &Path,
+        zip_path: &Path,
+    ) -> Result<ModPackInfo, String> {
+        if !zip_path.is_file() {
+            return Err(format!("Mod pack archive not found: {}", zip_path.display()));
+        }
+
+        let file = fs::File::open(zip_path)
+            .map_err(|e| format!("Failed to open zip archive '{}': {}", zip_path.display(), e))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| format!("Invalid zip archive '{}': {}", zip_path.display(), e))?;
+
+        if archive.len() > MAX_PACK_ENTRIES {
+            return Err(format!(
+                "Mod pack archive exceeds maximum entry count ({}).",
+                MAX_PACK_ENTRIES
+            ));
+        }
+
+        // Phase 1: Validate every entry with ZERO disk writes
+        let mut declared_total: u64 = 0;
+        let mut file_entries: Vec<(usize, PathBuf)> = Vec::new();
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Failed to inspect zip entry {}: {}", i, e))?;
+            let raw_name = entry.name().to_string();
+            let unix_mode = entry.unix_mode();
+            let entry_size = entry.size();
+            let is_dir = entry.is_dir();
+            let enclosed = entry.enclosed_name().map(|p| p.to_path_buf());
+
+            if entry_size > MAX_PACK_ENTRY_BYTES {
+                return Err(format!(
+                    "Archive entry '{}' exceeds maximum single-file size.",
+                    raw_name
+                ));
+            }
+            declared_total = declared_total.saturating_add(entry_size);
+            if declared_total > MAX_PACK_TOTAL_BYTES {
+                return Err(
+                    "Mod pack archive exceeds maximum uncompressed size limit (512 MB)."
+                        .to_string(),
+                );
+            }
+
+            let validated_rel = crate::backup::BackupManager::validate_zip_entry_basics(
+                &raw_name,
+                unix_mode,
+                enclosed.as_deref(),
+            )?;
+
+            if !is_dir && !Self::is_ignored_pack_junk(&validated_rel) {
+                file_entries.push((i, validated_rel));
+            }
+        }
+
+        if file_entries.is_empty() {
+            return Err("Mod pack zip archive contains no importable asset files.".to_string());
+        }
+
+        let normalized_entries = Self::normalize_mod_pack_rel_paths(file_entries);
+
+        fs::create_dir_all(packs_dir)
+            .map_err(|e| format!("Failed to create mod packs directory: {}", e))?;
+
+        let seq = PACK_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut staging_guard = PackStagingGuard::new(packs_dir.join(format!(
+            ".import_staging_{}_{}",
+            std::process::id(),
+            seq
+        )))
+        .map_err(|e| format!("Failed to create mod pack staging directory: {}", e))?;
+        let staging_dir = staging_guard.path.clone();
+
+        // Phase 2: Bounded extraction into staging_dir
+        let mut extracted_total: u64 = 0;
+        for (idx, norm_rel) in normalized_entries {
+            let entry = archive
+                .by_index(idx)
+                .map_err(|e| format!("Failed to read zip entry {}: {}", idx, e))?;
+            let out_path = staging_dir.join(&norm_rel);
+            if !out_path.starts_with(&staging_dir) {
+                return Err(format!("Path traversal blocked for entry {:?}", norm_rel));
+            }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create pack directory {:?}: {}", parent, e))?;
+            }
+            let mut limited = entry.take(MAX_PACK_ENTRY_BYTES + 1);
+            let mut buf = Vec::new();
+            limited
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed to extract archive entry {:?}: {}", norm_rel, e))?;
+            if buf.len() as u64 > MAX_PACK_ENTRY_BYTES {
+                return Err(format!(
+                    "Archive entry {:?} exceeded size limit during decompression.",
+                    norm_rel
+                ));
+            }
+            extracted_total = extracted_total.saturating_add(buf.len() as u64);
+            if extracted_total > MAX_PACK_TOTAL_BYTES {
+                return Err(
+                    "Mod pack archive exceeded total uncompressed size limit during extraction."
+                        .to_string(),
+                );
+            }
+            fs::write(&out_path, &buf)
+                .map_err(|e| format!("Failed to write staged pack file {:?}: {}", norm_rel, e))?;
+        }
+
+        let _ = fs::create_dir_all(staging_dir.join("content"));
+
+        let raw_stem = zip_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ImportedPack");
+        let base_name = Self::sanitize_mod_pack_name(raw_stem);
+        let (final_name, final_dir) = Self::resolve_unique_pack_dir(packs_dir, &base_name);
+
+        fs::rename(&staging_dir, &final_dir)
+            .map_err(|e| format!("Failed to finalize mod pack '{}': {}", final_name, e))?;
+        staging_guard.disarm();
+
+        Ok(Self::build_single_pack_info(&final_name, &final_dir))
+    }
+
+    pub fn import_mod_pack_from_dir(src_dir: &Path) -> Result<ModPackInfo, String> {
+        Self::import_mod_pack_from_dir_in(&Paths::mod_packs_dir(), src_dir)
+    }
+
+    pub fn import_mod_pack_from_dir_in(
+        packs_dir: &Path,
+        src_dir: &Path,
+    ) -> Result<ModPackInfo, String> {
+        if !src_dir.is_dir() {
+            return Err(format!("Source mod pack folder not found: {}", src_dir.display()));
+        }
+
+        let mut collected: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        Self::collect_import_dir_files(src_dir, src_dir, &mut collected, &mut total_bytes)?;
+        if collected.is_empty() {
+            return Err(format!(
+                "Folder '{}' contains no importable mod files.",
+                src_dir.display()
+            ));
+        }
+
+        let has_content_dir = src_dir.join("content").is_dir();
+        let normalized_entries: Vec<(PathBuf, PathBuf)> = if has_content_dir {
+            collected
+                .into_iter()
+                .map(|(src_file, rel)| {
+                    let mut comps = rel.components();
+                    let norm_rel = match comps.next() {
+                        Some(Component::Normal(first))
+                            if first.to_string_lossy().eq_ignore_ascii_case("content") =>
+                        {
+                            let mut out = PathBuf::from("content");
+                            for c in comps {
+                                out.push(c.as_os_str());
+                            }
+                            out
+                        }
+                        _ => Path::new("content").join(rel),
+                    };
+                    (src_file, norm_rel)
+                })
+                .collect()
+        } else {
+            Self::normalize_mod_pack_rel_paths(collected)
+        };
+
+        fs::create_dir_all(packs_dir)
+            .map_err(|e| format!("Failed to create mod packs directory: {}", e))?;
+
+        let seq = PACK_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut staging_guard = PackStagingGuard::new(packs_dir.join(format!(
+            ".import_staging_{}_{}",
+            std::process::id(),
+            seq
+        )))
+        .map_err(|e| format!("Failed to create mod pack staging directory: {}", e))?;
+        let staging_dir = staging_guard.path.clone();
+
+        for (src_file, norm_rel) in normalized_entries {
+            let out_path = staging_dir.join(&norm_rel);
+            if !out_path.starts_with(&staging_dir) {
+                return Err(format!("Path traversal blocked for entry {:?}", norm_rel));
+            }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create pack directory {:?}: {}", parent, e))?;
+            }
+            fs::copy(&src_file, &out_path)
+                .map_err(|e| format!("Failed to copy mod file {:?}: {}", src_file, e))?;
+            Self::clear_readonly_if_set(&out_path)
+                .map_err(|e| format!("Failed to clear read-only attribute on {:?}: {}", out_path, e))?;
+        }
+        let _ = fs::create_dir_all(staging_dir.join("content"));
+
+        let raw_name = src_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ImportedFolderPack");
+        let base_name = Self::sanitize_mod_pack_name(raw_name);
+        let (final_name, final_dir) = Self::resolve_unique_pack_dir(packs_dir, &base_name);
+
+        fs::rename(&staging_dir, &final_dir)
+            .map_err(|e| format!("Failed to finalize mod pack '{}': {}", final_name, e))?;
+        staging_guard.disarm();
+
+        Ok(Self::build_single_pack_info(&final_name, &final_dir))
+    }
+
+    fn collect_import_dir_files(
+        root: &Path,
+        cur: &Path,
+        out: &mut Vec<(PathBuf, PathBuf)>,
+        total_bytes: &mut u64,
+    ) -> Result<(), String> {
+        let entries = fs::read_dir(cur)
+            .map_err(|e| format!("Failed to read directory '{}': {}", cur.display(), e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("Failed to inspect '{}': {}", path.display(), e))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.starts_with('.') {
+                continue;
+            }
+            if meta.is_dir() {
+                if fname.eq_ignore_ascii_case("__MACOSX") {
+                    continue;
+                }
+                Self::collect_import_dir_files(root, &path, out, total_bytes)?;
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| format!("Invalid relative path for '{}'", path.display()))?;
+                if Self::is_ignored_pack_junk(rel) {
+                    continue;
+                }
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let validated_rel = crate::backup::BackupManager::validate_archive_subpath(&rel_str)?;
+                if out.len() >= MAX_PACK_ENTRIES {
+                    return Err(format!(
+                        "Mod pack folder exceeds maximum file count ({}).",
+                        MAX_PACK_ENTRIES
+                    ));
+                }
+                if meta.len() > MAX_PACK_ENTRY_BYTES {
+                    return Err(format!(
+                        "File '{}' exceeds maximum single-file size.",
+                        path.display()
+                    ));
+                }
+                *total_bytes = total_bytes.saturating_add(meta.len());
+                if *total_bytes > MAX_PACK_TOTAL_BYTES {
+                    return Err("Mod pack folder exceeds maximum total size (512 MB).".to_string());
+                }
+                out.push((path, validated_rel));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn import_mod_files_as_pack(files: &[PathBuf]) -> Result<ModPackInfo, String> {
+        Self::import_mod_files_as_pack_in(&Paths::mod_packs_dir(), files)
+    }
+
+    pub fn import_mod_files_as_pack_in(
+        packs_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<ModPackInfo, String> {
+        let mut staged_items: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        for file in files {
+            let meta = fs::symlink_metadata(file)
+                .map_err(|e| format!("Failed to inspect '{}': {}", file.display(), e))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if crate::backup::BackupManager::is_blocked_binary_ext(file) {
+                return Err(format!(
+                    "Executable binary '{}' cannot be imported as a mod asset.",
+                    file.display()
+                ));
+            }
+            let fname = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("Invalid filename for '{}'", file.display()))?;
+            if crate::backup::BackupManager::is_windows_reserved_name(fname) {
+                return Err(format!("Reserved Windows filename blocked: '{}'", fname));
+            }
+            if meta.len() > MAX_PACK_ENTRY_BYTES {
+                return Err(format!("File '{}' exceeds maximum single-file size.", fname));
+            }
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if total_bytes > MAX_PACK_TOTAL_BYTES {
+                return Err("Dropped files exceed maximum pack size limit (512 MB).".to_string());
+            }
+
+            let ext = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let rel_dest = match ext.as_str() {
+                "ogg" | "mp3" | "wav" => PathBuf::from("content").join("sounds").join(fname),
+                "ttf" | "otf" => PathBuf::from("content").join("fonts").join(fname),
+                "png" | "jpg" | "jpeg" | "dds" | "tga" | "bmp" => {
+                    PathBuf::from("content").join("textures").join(fname)
+                }
+                _ => PathBuf::from("content").join(fname),
+            };
+            staged_items.push((file.clone(), rel_dest));
+        }
+
+        if staged_items.is_empty() {
+            return Err("No valid asset files were provided to import.".to_string());
+        }
+
+        fs::create_dir_all(packs_dir)
+            .map_err(|e| format!("Failed to create mod packs directory: {}", e))?;
+
+        let seq = PACK_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut staging_guard = PackStagingGuard::new(packs_dir.join(format!(
+            ".import_staging_{}_{}",
+            std::process::id(),
+            seq
+        )))
+        .map_err(|e| format!("Failed to create mod pack staging directory: {}", e))?;
+        let staging_dir = staging_guard.path.clone();
+
+        for (src, rel_dest) in &staged_items {
+            let out_path = staging_dir.join(rel_dest);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create pack directory {:?}: {}", parent, e))?;
+            }
+            fs::copy(src, &out_path)
+                .map_err(|e| format!("Failed to copy dropped file {:?}: {}", src, e))?;
+            Self::clear_readonly_if_set(&out_path)
+                .map_err(|e| format!("Failed to clear read-only attribute on {:?}: {}", out_path, e))?;
+        }
+
+        let raw_base = if staged_items.len() == 1 {
+            staged_items[0]
+                .0
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("DroppedModPack")
+        } else {
+            "DroppedModPack"
+        };
+        let base_name = Self::sanitize_mod_pack_name(raw_base);
+        let (final_name, final_dir) = Self::resolve_unique_pack_dir(packs_dir, &base_name);
+
+        fs::rename(&staging_dir, &final_dir)
+            .map_err(|e| format!("Failed to finalize mod pack '{}': {}", final_name, e))?;
+        staging_guard.disarm();
+
+        Ok(Self::build_single_pack_info(&final_name, &final_dir))
     }
 
     /// Returns true if either a custom sound, font, or cursor theme is selected in configuration
@@ -1024,27 +1789,107 @@ impl AssetModManager {
         // 1. Purge any corrupt placeholders from mods directory
         Self::clean_corrupt_placeholders();
 
-        let target_content = version_dir.join("content");
+        // Restore/clean any previously deployed mod files before applying active packs
+        // so disabling or deleting a pack cleanly reverts vanilla assets and removes added files.
+        Self::restore_tracked_manifest_files(version_dir)?;
 
-        // 2. Apply enabled Mod Packs in alphabetical order first
+        let target_content = version_dir.join("content");
+        let manifest_path = version_dir.join(".oxidestrap_mod_manifest.json");
+        let vanilla_backup_dir = version_dir.join(".oxidestrap_vanilla_backup");
+        let mut manifest = ModDeployManifest::default();
+
+        let mut deploy_res: std::io::Result<()> = Ok(());
+
+        // 2. Apply enabled Mod Packs in reverse priority order so index 0 (highest priority) writes last and wins
         let (packs, _) = Self::scan_mod_packs(config);
-        for pack in packs {
+        for pack in packs.into_iter().rev() {
             if !pack.enabled || pack.file_count == 0 {
                 continue;
             }
-            let pack_src = if pack.path.join("content").is_dir() {
-                pack.path.join("content")
-            } else {
-                pack.path.clone()
-            };
-            let _ = Self::copy_recursive_parallel(&pack_src, &target_content, config);
+            let pack_content = pack.path.join("content");
+            if pack_content.is_dir() {
+                if let Ok(entries) = fs::read_dir(&pack.path) {
+                    let mut siblings: Vec<(String, PathBuf)> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            let fname = e.file_name().to_string_lossy().to_string();
+                            if fname.starts_with('.')
+                                || fname.eq_ignore_ascii_case("content")
+                                || fname.eq_ignore_ascii_case("__MACOSX")
+                            {
+                                None
+                            } else {
+                                Some((fname, e.path()))
+                            }
+                        })
+                        .collect();
+                    siblings.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (fname, sib_path) in siblings {
+                        let dst_sub = target_content.join(&fname);
+                        if let Err(e) = Self::copy_recursive_parallel_tracked(
+                            &sib_path,
+                            &dst_sub,
+                            &target_content,
+                            config,
+                            &vanilla_backup_dir,
+                            &mut manifest,
+                        ) {
+                            deploy_res = Err(e);
+                            break;
+                        }
+                    }
+                }
+                if deploy_res.is_err() {
+                    break;
+                }
+                if let Err(e) = Self::copy_recursive_parallel_tracked(
+                    &pack_content,
+                    &target_content,
+                    &target_content,
+                    config,
+                    &vanilla_backup_dir,
+                    &mut manifest,
+                ) {
+                    deploy_res = Err(e);
+                    break;
+                }
+            } else if let Err(e) = Self::copy_recursive_parallel_tracked(
+                &pack.path,
+                &target_content,
+                &target_content,
+                config,
+                &vanilla_backup_dir,
+                &mut manifest,
+            ) {
+                deploy_res = Err(e);
+                break;
+            }
         }
 
         // 3. Mirror loose user asset files from OxideStrap mods/content directory
-        let source_content = Paths::mods_dir().join("content");
-        if source_content.exists() && Self::has_custom_mod_files() {
-            Self::copy_recursive_parallel(&source_content, &target_content, config)?;
+        if deploy_res.is_ok() {
+            let source_content = Paths::mods_dir().join("content");
+            if source_content.exists() && Self::has_custom_mod_files() {
+                if let Err(e) = Self::copy_recursive_parallel_tracked(
+                    &source_content,
+                    &target_content,
+                    &target_content,
+                    config,
+                    &vanilla_backup_dir,
+                    &mut manifest,
+                ) {
+                    deploy_res = Err(e);
+                }
+            }
         }
+
+        if !manifest.overwritten.is_empty() || !manifest.added.is_empty() {
+            if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+                let _ = crate::config::atomic_write_file(&manifest_path, &json);
+            }
+        }
+
+        deploy_res?;
 
         // 4. Apply or restore font theme
         let _ = Self::apply_font_theme(version_dir, config);
@@ -1057,6 +1902,264 @@ impl AssetModManager {
         let _ = Self::apply_cursor_theme(version_dir, config);
 
         Ok(())
+    }
+
+    fn is_protected_binary_path(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map_or(false, |ext| {
+                ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll")
+            })
+    }
+
+    fn sanitize_rel_content_path(rel: &str) -> Option<PathBuf> {
+        let trimmed = rel.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains(':') {
+            return None;
+        }
+        let mut out = PathBuf::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                std::path::Component::Normal(seg) => out.push(seg),
+                _ => return None,
+            }
+        }
+        if out.as_os_str().is_empty() || Self::is_protected_binary_path(&out) {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn prune_empty_parent_dirs(start_dir: Option<&Path>, stop_at: &Path) {
+        let mut cur = start_dir;
+        while let Some(dir) = cur {
+            if dir == stop_at || !dir.starts_with(stop_at) {
+                break;
+            }
+            let is_empty = fs::read_dir(dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+            if !is_empty || fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
+    fn restore_tracked_manifest_files(version_dir: &Path) -> std::io::Result<()> {
+        let target_content = version_dir.join("content");
+        let manifest_path = version_dir.join(".oxidestrap_mod_manifest.json");
+        let vanilla_backup_dir = version_dir.join(".oxidestrap_vanilla_backup");
+
+        if !manifest_path.is_file() {
+            return Ok(());
+        }
+
+        let mut restore_err: Option<std::io::Error> = None;
+        match fs::read_to_string(&manifest_path) {
+            Ok(raw) => match serde_json::from_str::<ModDeployManifest>(&raw) {
+                Ok(manifest) => {
+                    for rel in &manifest.overwritten {
+                        if let Some(rel_path) = Self::sanitize_rel_content_path(rel) {
+                            let backup_file = vanilla_backup_dir.join(&rel_path);
+                            let dest_file = target_content.join(&rel_path);
+                            if !Self::is_protected_binary_path(&dest_file) {
+                                if !backup_file.is_file() {
+                                    eprintln!(
+                                        "[OxideStrap] Missing vanilla backup file {:?} for overwritten mod target {:?}",
+                                        backup_file, dest_file
+                                    );
+                                    if restore_err.is_none() {
+                                        restore_err = Some(std::io::Error::new(
+                                            std::io::ErrorKind::NotFound,
+                                            format!(
+                                                "Missing vanilla backup file {:?} for overwritten mod target {:?}",
+                                                backup_file, dest_file
+                                            ),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                if let Some(parent) = dest_file.parent() {
+                                    if let Err(e) = fs::create_dir_all(parent) {
+                                        eprintln!(
+                                            "[OxideStrap] Failed to create parent dir for {:?}: {}",
+                                            dest_file, e
+                                        );
+                                        if restore_err.is_none() {
+                                            restore_err = Some(e);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if let Err(e) = Self::clear_readonly_if_set(&dest_file) {
+                                    eprintln!(
+                                        "[OxideStrap] Failed to clear read-only on {:?}: {}",
+                                        dest_file, e
+                                    );
+                                    if restore_err.is_none() {
+                                        restore_err = Some(e);
+                                    }
+                                    continue;
+                                }
+                                match fs::copy(&backup_file, &dest_file) {
+                                    Ok(_) => {
+                                        let _ = Self::clear_readonly_if_set(&dest_file);
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[OxideStrap] Failed to restore {:?} from {:?}: {}",
+                                            dest_file, backup_file, e
+                                        );
+                                        if restore_err.is_none() {
+                                            restore_err = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for rel in &manifest.added {
+                        if let Some(rel_path) = Self::sanitize_rel_content_path(rel) {
+                            let dest_file = target_content.join(&rel_path);
+                            if dest_file.is_file() && !Self::is_protected_binary_path(&dest_file) {
+                                let _ = Self::clear_readonly_if_set(&dest_file);
+                                if fs::remove_file(&dest_file).is_ok() {
+                                    Self::prune_empty_parent_dirs(dest_file.parent(), &target_content);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    restore_err = Some(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Failed to parse mod deploy manifest {:?}: {}", manifest_path, e),
+                    ));
+                }
+            },
+            Err(e) => {
+                restore_err = Some(e);
+            }
+        }
+        if let Some(err) = restore_err {
+            return Err(err);
+        }
+        let _ = fs::remove_file(&manifest_path);
+        if vanilla_backup_dir.exists() {
+            let _ = fs::remove_dir_all(&vanilla_backup_dir);
+        }
+        Ok(())
+    }
+
+    /// Restores vanilla fonts, death sounds, cursors, and removes/restores deployed mod files
+    /// inside `version_dir` for Safe Mode without modifying `mods/`, `config.json`, or any `.exe`.
+    pub fn strip_mods_for_safe_mode(version_dir: &Path) -> std::io::Result<()> {
+        let vanilla_cfg = AppConfig::default();
+        let _ = Self::apply_font_theme(version_dir, &vanilla_cfg);
+        let _ = Self::apply_sound_theme(version_dir, &vanilla_cfg);
+        let _ = Self::apply_cursor_theme(version_dir, &vanilla_cfg);
+
+        let target_content = version_dir.join("content");
+        let vanilla_backup_dir = version_dir.join(".oxidestrap_vanilla_backup");
+
+        Self::restore_tracked_manifest_files(version_dir)?;
+        if vanilla_backup_dir.exists() {
+            let _ = fs::remove_dir_all(&vanilla_backup_dir);
+        }
+
+        // Pre-manifest fallback sweep: remove loose or pack mod files that match bytes in `mods/`
+        if target_content.is_dir() {
+            let mut mod_sources: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let packs_dir = Paths::mod_packs_dir();
+            if packs_dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(&packs_dir) {
+                    for entry in entries.flatten() {
+                        let pack_path = entry.path();
+                        if !pack_path.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
+                            continue;
+                        }
+                        let content_sub = pack_path.join("content");
+                        if content_sub.is_dir() {
+                            Self::collect_sweep_sources(&content_sub, &content_sub, &mut mod_sources);
+                            if let Ok(sib_entries) = fs::read_dir(&pack_path) {
+                                for sib in sib_entries.flatten() {
+                                    let fname = sib.file_name().to_string_lossy().to_string();
+                                    if fname.starts_with('.')
+                                        || fname.eq_ignore_ascii_case("content")
+                                        || fname.eq_ignore_ascii_case("__MACOSX")
+                                    {
+                                        continue;
+                                    }
+                                    let p = sib.path();
+                                    if p.is_dir() {
+                                        Self::collect_sweep_sources(&pack_path, &p, &mut mod_sources);
+                                    } else if p.is_file() && !Self::is_corrupt_placeholder(&p) {
+                                        if let Ok(rel) = p.strip_prefix(&pack_path) {
+                                            mod_sources.push((rel.to_path_buf(), p));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Self::collect_sweep_sources(&pack_path, &pack_path, &mut mod_sources);
+                        }
+                    }
+                }
+            }
+            let loose_content = Paths::mods_dir().join("content");
+            if loose_content.is_dir() {
+                Self::collect_sweep_sources(&loose_content, &loose_content, &mut mod_sources);
+            }
+
+            for (rel_path, src_path) in mod_sources {
+                if Self::is_protected_binary_path(&rel_path) {
+                    continue;
+                }
+                let rel_norm = rel_path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                if rel_norm.starts_with("fonts/")
+                    || rel_norm.starts_with("sounds/")
+                    || rel_norm.starts_with("textures/cursors/keyboardmouse/")
+                {
+                    continue;
+                }
+                let dest = target_content.join(&rel_path);
+                if dest.is_file() && !Self::is_protected_binary_path(&dest) {
+                    let same_len = fs::metadata(&dest).ok().map(|m| m.len())
+                        == fs::metadata(&src_path).ok().map(|m| m.len());
+                    if same_len {
+                        if let (Ok(db), Ok(sb)) = (fs::read(&dest), fs::read(&src_path)) {
+                            if db == sb {
+                                let _ = Self::clear_readonly_if_set(&dest);
+                                if fs::remove_file(&dest).is_ok() {
+                                    Self::prune_empty_parent_dirs(dest.parent(), &target_content);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn collect_sweep_sources(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    Self::collect_sweep_sources(base, &p, out);
+                } else if p.is_file() && !Self::is_corrupt_placeholder(&p) {
+                    if let Ok(rel) = p.strip_prefix(base) {
+                        out.push((rel.to_path_buf(), p));
+                    }
+                }
+            }
+        }
     }
 
     fn collect_files(
@@ -1107,6 +2210,85 @@ impl AssetModManager {
         Ok(())
     }
 
+    fn copy_recursive_parallel_tracked(
+        src: &Path,
+        dst: &Path,
+        manifest_root: &Path,
+        config: &AppConfig,
+        vanilla_backup_dir: &Path,
+        manifest: &mut ModDeployManifest,
+    ) -> std::io::Result<()> {
+        use rayon::prelude::*;
+
+        let mut files = Vec::new();
+        Self::collect_files(src, dst, &mut files, config)?;
+        files.retain(|(_, dest_path)| !Self::is_protected_binary_path(dest_path));
+
+        // Pre-create all unique destination directories sequentially to eliminate directory lock contention
+        let mut dirs: Vec<_> = files.iter().filter_map(|(_, d)| d.parent()).collect();
+        dirs.sort();
+        dirs.dedup();
+        for dir in dirs {
+            let _ = fs::create_dir_all(dir);
+        }
+
+        let mut known_overwritten: HashSet<String> = manifest.overwritten.iter().cloned().collect();
+        let mut known_added: HashSet<String> = manifest.added.iter().cloned().collect();
+        let mut pending_overwritten: Vec<String> = Vec::new();
+        let mut pending_added: Vec<String> = Vec::new();
+
+        for (_, dest_path) in &files {
+            if let Ok(rel) = dest_path.strip_prefix(manifest_root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if known_overwritten.contains(&rel_str) || known_added.contains(&rel_str) {
+                    continue;
+                }
+                if dest_path.is_file() {
+                    let backup_target = vanilla_backup_dir.join(rel);
+                    if !backup_target.is_file() {
+                        if let Some(parent) = backup_target.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::copy(dest_path, &backup_target)?;
+                        Self::clear_readonly_if_set(&backup_target)?;
+                    }
+                    pending_overwritten.push(rel_str.clone());
+                    known_overwritten.insert(rel_str);
+                } else {
+                    pending_added.push(rel_str.clone());
+                    known_added.insert(rel_str);
+                }
+            }
+        }
+
+        manifest.overwritten.extend(pending_overwritten);
+        manifest.added.extend(pending_added);
+
+        files.par_iter().try_for_each(|(src_path, dest_path)| {
+            Self::copy_file_overwrite_if_changed(src_path, dest_path)
+        })
+    }
+
+    fn copy_file_overwrite_if_changed(src_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+        if let Ok(dst_meta) = fs::metadata(dest_path) {
+            if let Ok(src_meta) = fs::metadata(src_path) {
+                if src_meta.len() == dst_meta.len() {
+                    if let (Ok(sb), Ok(db)) = (fs::read(src_path), fs::read(dest_path)) {
+                        if sb == db {
+                            Self::clear_readonly_if_set(dest_path)?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Self::clear_readonly_if_set(dest_path)?;
+        }
+        fs::copy(src_path, dest_path)?;
+        Self::clear_readonly_if_set(dest_path)?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     fn copy_recursive_parallel(src: &Path, dst: &Path, config: &AppConfig) -> std::io::Result<()> {
         use rayon::prelude::*;
 
@@ -1122,13 +2304,7 @@ impl AssetModManager {
         }
 
         files.par_iter().try_for_each(|(src_path, dest_path)| {
-            fs::copy(src_path, dest_path).map(|_| ()).or_else(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })
+            Self::copy_file_overwrite_if_changed(src_path, dest_path)
         })
     }
 
@@ -1145,6 +2321,18 @@ mod tests {
 
     #[test]
     fn test_asset_mod_manager_directories() {
+        struct OxideDirGuard(PathBuf);
+        impl Drop for OxideDirGuard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_ox = std::env::temp_dir().join(format!("oxidestrap_mod_dirs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_ox);
+        let _guard = OxideDirGuard(temp_ox.clone());
+        Paths::set_test_oxidestrap_dir(Some(temp_ox));
+
         let res = AssetModManager::ensure_mod_directories();
         assert!(res.is_ok());
         let sounds = Paths::mods_dir().join("content").join("sounds");
@@ -1153,8 +2341,9 @@ mod tests {
 
     #[test]
     fn test_parallel_mod_copy() {
-        let temp_src = std::env::temp_dir().join("oxidestrap_mod_test_src");
-        let temp_dst = std::env::temp_dir().join("oxidestrap_mod_test_dst");
+        let pid = std::process::id();
+        let temp_src = std::env::temp_dir().join(format!("oxidestrap_mod_test_src_{}", pid));
+        let temp_dst = std::env::temp_dir().join(format!("oxidestrap_mod_test_dst_{}", pid));
         let _ = fs::remove_dir_all(&temp_src);
         let _ = fs::remove_dir_all(&temp_dst);
 
@@ -1365,6 +2554,416 @@ mod tests {
         assert_eq!(fs::read(cursors_dir.join("ArrowCursor.png")).unwrap(), b"vanilla_arrow");
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    struct TestOxideDirGuard {
+        root: PathBuf,
+    }
+
+    impl TestOxideDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = PACK_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "oxidestrap_m4_unit_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("mods").join("packs")).unwrap();
+            Paths::set_test_oxidestrap_dir(Some(root.clone()));
+            Self { root }
+        }
+    }
+
+    impl Drop for TestOxideDirGuard {
+        fn drop(&mut self) {
+            Paths::set_test_oxidestrap_dir(None);
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn test_mod_pack_priority_reconcile_move_and_overwrite_including_readonly_and_safe_mode() {
+        let guard = TestOxideDirGuard::new("priority_overwrite");
+        let packs_dir = Paths::mod_packs_dir();
+
+        let pack_a = packs_dir.join("Alpha").join("content").join("textures");
+        let pack_b = packs_dir.join("Beta").join("content").join("textures");
+        fs::create_dir_all(&pack_a).unwrap();
+        fs::create_dir_all(&pack_b).unwrap();
+        fs::write(pack_a.join("sky.png"), b"ALPHA_SKY").unwrap();
+        fs::write(pack_a.join("alpha_only.png"), b"ALPHA_ONLY").unwrap();
+        fs::write(pack_b.join("sky.png"), b"BETA_SKY").unwrap();
+        fs::write(pack_b.join("beta_only.png"), b"BETA_ONLY").unwrap();
+
+        let reconciled = AssetModManager::reconcile_mod_pack_order(
+            &["Beta".into(), "Alpha".into(), "Gamma".into()],
+            &["beta".into(), "MissingPack".into()],
+        );
+        assert_eq!(reconciled, vec!["Beta", "Alpha", "Gamma"]);
+
+        let mut cfg = AppConfig::default();
+        cfg.mod_pack_order = vec!["Beta".into(), "Alpha".into()];
+        let (packs, conflicts) = AssetModManager::scan_mod_packs_in(&packs_dir, &cfg);
+        assert_eq!(
+            packs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["Beta", "Alpha"]
+        );
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].winner(), Some("Beta"));
+        assert_eq!(conflicts[0].packs, vec!["Beta".to_string(), "Alpha".to_string()]);
+
+        // Prepare fake version dir with read-only vanilla sky.png
+        let version_dir = guard.root.join("version");
+        let ver_tex = version_dir.join("content").join("textures");
+        fs::create_dir_all(&ver_tex).unwrap();
+        let target_sky = ver_tex.join("sky.png");
+        fs::write(&target_sky, b"VANILLA_SKY").unwrap();
+        let mut perms = fs::metadata(&target_sky).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target_sky, perms).unwrap();
+
+        // Beta is #1 -> Beta wins on disk
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&target_sky).unwrap(), b"BETA_SKY");
+        assert_eq!(fs::read(ver_tex.join("alpha_only.png")).unwrap(), b"ALPHA_ONLY");
+        assert_eq!(fs::read(ver_tex.join("beta_only.png")).unwrap(), b"BETA_ONLY");
+
+        // Mark target read-only again, then Move Alpha Up to #1 -> Alpha must overwrite Beta!
+        let mut perms2 = fs::metadata(&target_sky).unwrap().permissions();
+        perms2.set_readonly(true);
+        fs::set_permissions(&target_sky, perms2).unwrap();
+        assert!(AssetModManager::move_mod_pack_in(&packs_dir, &mut cfg, "Alpha", -1));
+        assert_eq!(cfg.mod_pack_order, vec!["Alpha", "Beta"]);
+        assert!(!AssetModManager::move_mod_pack_in(&packs_dir, &mut cfg, "Alpha", -1));
+
+        let (_, conflicts2) = AssetModManager::scan_mod_packs_in(&packs_dir, &cfg);
+        assert_eq!(conflicts2[0].winner(), Some("Alpha"));
+
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&target_sky).unwrap(), b"ALPHA_SKY");
+
+        // Safe Mode restores original vanilla sky.png and removes added files
+        AssetModManager::strip_mods_for_safe_mode(&version_dir).unwrap();
+        assert_eq!(fs::read(&target_sky).unwrap(), b"VANILLA_SKY");
+        assert!(!ver_tex.join("alpha_only.png").exists());
+        assert!(!ver_tex.join("beta_only.png").exists());
+    }
+
+    fn write_test_zip(zip_path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let file = fs::File::create(zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn test_zip_mod_pack_importer_root_normalization_and_collisions() {
+        let guard = TestOxideDirGuard::new("zip_norm");
+        let packs_dir = Paths::mod_packs_dir();
+
+        // 1. Direct content/...
+        let z1 = guard.root.join("DirectPack.zip");
+        write_test_zip(&z1, &[("content/textures/a.png", b"A")]);
+        let p1 = AssetModManager::import_mod_pack_from_zip_in(&packs_dir, &z1).unwrap();
+        assert_eq!(p1.name, "DirectPack");
+        assert_eq!(p1.rel_paths, vec!["textures/a.png"]);
+
+        // 2. Collision -> DirectPack_2
+        let p1_dup = AssetModManager::import_mod_pack_from_zip_in(&packs_dir, &z1).unwrap();
+        assert_eq!(p1_dup.name, "DirectPack_2");
+
+        // 3. Single wrapper + content/ + __MACOSX ignored
+        let z2 = guard.root.join("WrappedPack.zip");
+        write_test_zip(
+            &z2,
+            &[
+                ("SomeWrapper/Content/textures/ui.png", b"UI"),
+                ("__MACOSX/._ui.png", b"JUNK"),
+            ],
+        );
+        let p2 = AssetModManager::import_mod_pack_from_zip_in(&packs_dir, &z2).unwrap();
+        assert_eq!(p2.name, "WrappedPack");
+        assert!(packs_dir.join("WrappedPack/content/textures/ui.png").is_file());
+        assert!(!packs_dir.join("WrappedPack/content/__MACOSX").exists());
+
+        // 4. Single wrapper without content/ -> MyPack/textures/sky.png -> content/textures/sky.png
+        let z3 = guard.root.join("NoContentWrapper.zip");
+        write_test_zip(&z3, &[("Outer/textures/sky.png", b"SKY")]);
+        let p3 = AssetModManager::import_mod_pack_from_zip_in(&packs_dir, &z3).unwrap();
+        assert_eq!(p3.rel_paths, vec!["textures/sky.png"]);
+
+        // 5. Root textures/... (recognized Roblox content root must NOT be stripped)
+        let z4 = guard.root.join("RootTextures.zip");
+        write_test_zip(&z4, &[("textures/hud.png", b"HUD")]);
+        let p4 = AssetModManager::import_mod_pack_from_zip_in(&packs_dir, &z4).unwrap();
+        assert_eq!(p4.rel_paths, vec!["textures/hud.png"]);
+
+        // 6. Windows reserved zip filename falls back to ImportedPack
+        let z5 = guard.root.join("CON.zip");
+        write_test_zip(&z5, &[("content/textures/c.png", b"C")]);
+        let p5 = AssetModManager::import_mod_pack_from_zip_in(&packs_dir, &z5).unwrap();
+        assert_eq!(p5.name, "ImportedPack");
+        assert_eq!(AssetModManager::sanitize_mod_pack_name("AUX"), "ImportedPack");
+    }
+
+    #[test]
+    fn test_zip_mod_pack_importer_rejects_security_hazards() {
+        let guard = TestOxideDirGuard::new("zip_sec");
+        let packs_dir = Paths::mod_packs_dir();
+
+        let bad_names = [
+            "../evil.txt",
+            "..\\evil.txt",
+            "/abs.txt",
+            "C:\\evil.txt",
+            "\\\\unc\\share\\bad.txt",
+            "content/textures/file.png:ads",
+            "content/NUL.png",
+            "content/textures/trailing.",
+            "content/textures/trailing ",
+            "content/malware.exe",
+            "content/hook.dll",
+        ];
+
+        for (idx, bad) in bad_names.iter().enumerate() {
+            let z = guard.root.join(format!("bad_{}.zip", idx));
+            write_test_zip(&z, &[(bad, b"BAD"), ("content/textures/ok.png", b"OK")]);
+            let res = AssetModManager::import_mod_pack_from_zip_in(&packs_dir, &z);
+            assert!(res.is_err(), "Expected rejection for '{}'", bad);
+        }
+
+        // Symlink entry must also be rejected
+        let z_sym = guard.root.join("bad_symlink.zip");
+        {
+            let file = fs::File::create(&z_sym).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .add_symlink("content/textures/link.png", "../target.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(AssetModManager::import_mod_pack_from_zip_in(&packs_dir, &z_sym).is_err());
+
+        // Zero leftover pack directories or staging directories in packs_dir
+        let remaining: Vec<_> = fs::read_dir(&packs_dir).unwrap().flatten().collect();
+        assert!(remaining.is_empty(), "No packs/staging dirs should remain: {:?}", remaining);
+    }
+
+    #[test]
+    fn test_import_mod_pack_from_dir_and_loose_files() {
+        let guard = TestOxideDirGuard::new("dir_loose");
+        let packs_dir = Paths::mod_packs_dir();
+
+        let folder = guard.root.join("Cool Folder!");
+        fs::create_dir_all(folder.join("textures")).unwrap();
+        fs::write(folder.join("textures").join("crosshair.png"), b"PNG").unwrap();
+        let dir_pack = AssetModManager::import_mod_pack_from_dir_in(&packs_dir, &folder).unwrap();
+        assert_eq!(dir_pack.name, "Cool_Folder");
+        assert_eq!(dir_pack.rel_paths, vec!["textures/crosshair.png"]);
+
+        let ogg = guard.root.join("custom_ouch.ogg");
+        let ttf = guard.root.join("custom_font.ttf");
+        let png = guard.root.join("custom_tex.png");
+        fs::write(&ogg, crate::assets::SOUND_CLASSIC_OOF).unwrap();
+        fs::write(&ttf, b"TTF_BYTES").unwrap();
+        fs::write(&png, b"PNG_BYTES").unwrap();
+        let loose_pack = AssetModManager::import_mod_files_as_pack_in(
+            &packs_dir,
+            &[ogg, ttf, png],
+        )
+        .unwrap();
+        assert_eq!(
+            loose_pack.rel_paths,
+            vec![
+                "fonts/custom_font.ttf".to_string(),
+                "sounds/custom_ouch.ogg".to_string(),
+                "textures/custom_tex.png".to_string(),
+            ]
+        );
+
+        let exe = guard.root.join("bad.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        assert!(AssetModManager::import_mod_files_as_pack_in(&packs_dir, &[exe]).is_err());
+    }
+
+    #[test]
+    fn test_readonly_mod_pack_files_apply_import_and_safe_mode_restore_vanilla() {
+        let guard = TestOxideDirGuard::new("readonly_safe_mode");
+        let packs_dir = Paths::mod_packs_dir();
+
+        // 1. Direct ReadOnlyPack with readonly = true source files (overwriting + added)
+        let ro_pack_tex = packs_dir.join("ReadOnlyPack").join("content").join("textures");
+        fs::create_dir_all(&ro_pack_tex).unwrap();
+        let src_sky = ro_pack_tex.join("sky.png");
+        let src_added = ro_pack_tex.join("added_ro.png");
+        fs::write(&src_sky, b"RO_PACK_SKY").unwrap();
+        fs::write(&src_added, b"RO_PACK_ADDED").unwrap();
+        for p in [&src_sky, &src_added] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(p, perms).unwrap();
+        }
+
+        // 2. Imported folder & loose files with readonly = true must not stay readonly in mods/packs/
+        let drop_src_dir = guard.root.join("DropReadOnlyFolder");
+        fs::create_dir_all(drop_src_dir.join("textures")).unwrap();
+        let drop_dir_file = drop_src_dir.join("textures").join("drop_tex.png");
+        fs::write(&drop_dir_file, b"DROP_RO_TEX").unwrap();
+        let mut dir_perms = fs::metadata(&drop_dir_file).unwrap().permissions();
+        dir_perms.set_readonly(true);
+        fs::set_permissions(&drop_dir_file, dir_perms).unwrap();
+        let imported_dir_pack =
+            AssetModManager::import_mod_pack_from_dir_in(&packs_dir, &drop_src_dir).unwrap();
+        assert!(
+            !fs::metadata(imported_dir_pack.path.join("content/textures/drop_tex.png"))
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "imported folder mod file should have readonly cleared"
+        );
+
+        let loose_ro = guard.root.join("loose_ro.png");
+        fs::write(&loose_ro, b"LOOSE_RO").unwrap();
+        let mut loose_perms = fs::metadata(&loose_ro).unwrap().permissions();
+        loose_perms.set_readonly(true);
+        fs::set_permissions(&loose_ro, loose_perms).unwrap();
+        let imported_loose_pack =
+            AssetModManager::import_mod_files_as_pack_in(&packs_dir, &[loose_ro.clone()]).unwrap();
+        assert!(
+            !fs::metadata(imported_loose_pack.path.join("content/textures/loose_ro.png"))
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "imported loose mod file should have readonly cleared"
+        );
+
+        // 3. Vanilla version_dir with sky.png
+        let version_dir = guard.root.join("version");
+        let ver_tex = version_dir.join("content").join("textures");
+        fs::create_dir_all(&ver_tex).unwrap();
+        let dst_sky = ver_tex.join("sky.png");
+        let dst_added = ver_tex.join("added_ro.png");
+        fs::write(&dst_sky, b"VANILLA_SKY").unwrap();
+
+        let cfg = AppConfig::default();
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&dst_sky).unwrap(), b"RO_PACK_SKY");
+        assert_eq!(fs::read(&dst_added).unwrap(), b"RO_PACK_ADDED");
+        assert!(
+            !fs::metadata(&dst_sky).unwrap().permissions().readonly(),
+            "apply_mods must not propagate readonly onto version_dir/content/sky.png"
+        );
+        assert!(
+            !fs::metadata(&dst_added).unwrap().permissions().readonly(),
+            "apply_mods must not propagate readonly onto version_dir/content/added_ro.png"
+        );
+
+        // Even if targets are later marked readonly externally, Safe Mode must restore vanilla & remove added
+        for p in [&dst_sky, &dst_added] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(p, perms).unwrap();
+        }
+        AssetModManager::strip_mods_for_safe_mode(&version_dir).unwrap();
+        assert!(dst_sky.is_file(), "vanilla sky.png must NOT be deleted");
+        assert_eq!(fs::read(&dst_sky).unwrap(), b"VANILLA_SKY");
+        assert!(!fs::metadata(&dst_sky).unwrap().permissions().readonly());
+        assert!(!dst_added.exists(), "added readonly mod file must be removed");
+
+        // 4. If restoration of an overwritten file fails, backup & manifest must NOT be destroyed
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        fs::remove_file(&dst_sky).unwrap();
+        fs::create_dir_all(&dst_sky).unwrap(); // make dest_file a directory so fs::copy fails
+        let fail_res = AssetModManager::strip_mods_for_safe_mode(&version_dir);
+        assert!(fail_res.is_err());
+        assert!(version_dir.join(".oxidestrap_vanilla_backup/textures/sky.png").is_file());
+        assert!(version_dir.join(".oxidestrap_mod_manifest.json").is_file());
+
+        // Clean up readonly flags on source files so TestOxideDirGuard drops cleanly
+        let _ = fs::remove_dir_all(&dst_sky);
+        for p in [&src_sky, &src_added, &drop_dir_file, &loose_ro] {
+            let _ = AssetModManager::clear_readonly_if_set(p);
+        }
+    }
+
+    #[test]
+    fn test_safe_mode_missing_backup_returns_err_and_preserves_manifest_and_asset() {
+        let guard = TestOxideDirGuard::new("missing_backup_safe_mode");
+        let packs_dir = Paths::mod_packs_dir();
+        let pack_tex = packs_dir.join("FailPack").join("content").join("textures");
+        fs::create_dir_all(&pack_tex).unwrap();
+        fs::write(pack_tex.join("sky.png"), b"MOD_SKY").unwrap();
+        fs::write(pack_tex.join("other.png"), b"MOD_OTHER").unwrap();
+
+        let version_dir = guard.root.join("version");
+        let ver_tex = version_dir.join("content").join("textures");
+        fs::create_dir_all(&ver_tex).unwrap();
+        let dst_sky = ver_tex.join("sky.png");
+        let dst_other = ver_tex.join("other.png");
+        fs::write(&dst_sky, b"VANILLA_SKY_B").unwrap();
+        fs::write(&dst_other, b"VANILLA_OTHER").unwrap();
+
+        AssetModManager::apply_mods(&version_dir, &AppConfig::default()).unwrap();
+        assert_eq!(fs::read(&dst_sky).unwrap(), b"MOD_SKY");
+
+        let backup_dir = version_dir.join(".oxidestrap_vanilla_backup");
+        let manifest_path = version_dir.join(".oxidestrap_mod_manifest.json");
+        fs::remove_file(backup_dir.join("textures").join("sky.png")).unwrap();
+
+        let res = AssetModManager::strip_mods_for_safe_mode(&version_dir);
+        assert!(res.is_err(), "strip_mods_for_safe_mode must fail when a vanilla backup file is missing");
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(backup_dir.is_dir(), ".oxidestrap_vanilla_backup must be preserved on missing-backup failure");
+        assert!(
+            backup_dir.join("textures").join("other.png").is_file(),
+            "other intact vanilla backups must be preserved"
+        );
+        assert!(manifest_path.is_file(), ".oxidestrap_mod_manifest.json must be preserved");
+        assert!(dst_sky.is_file(), "un-restored sky.png must NOT be deleted by fallback sweep");
+    }
+
+    #[test]
+    fn test_apply_mods_backup_failure_propagates_err_without_overwriting() {
+        let guard = TestOxideDirGuard::new("backup_failure_propagation");
+        let packs_dir = Paths::mod_packs_dir();
+        let pack_tex = packs_dir.join("PackA").join("content").join("textures");
+        fs::create_dir_all(&pack_tex).unwrap();
+        fs::write(pack_tex.join("sky.png"), b"MOD_SKY").unwrap();
+
+        // Case 1: blocking regular file at .oxidestrap_vanilla_backup
+        let version_dir_1 = guard.root.join("version_1");
+        let ver_tex_1 = version_dir_1.join("content").join("textures");
+        fs::create_dir_all(&ver_tex_1).unwrap();
+        let dst_sky_1 = ver_tex_1.join("sky.png");
+        fs::write(&dst_sky_1, b"VANILLA_SKY").unwrap();
+        fs::write(version_dir_1.join(".oxidestrap_vanilla_backup"), b"BLOCKING_FILE").unwrap();
+
+        let res_1 = AssetModManager::apply_mods(&version_dir_1, &AppConfig::default());
+        assert!(res_1.is_err(), "apply_mods must fail when .oxidestrap_vanilla_backup cannot be created");
+        assert_eq!(fs::read(&dst_sky_1).unwrap(), b"VANILLA_SKY", "vanilla file must not be overwritten without backup");
+        assert!(!version_dir_1.join(".oxidestrap_mod_manifest.json").exists());
+
+        // Case 2: blocking regular file at .oxidestrap_vanilla_backup/textures
+        let version_dir_2 = guard.root.join("version_2");
+        let ver_tex_2 = version_dir_2.join("content").join("textures");
+        fs::create_dir_all(&ver_tex_2).unwrap();
+        let dst_sky_2 = ver_tex_2.join("sky.png");
+        fs::write(&dst_sky_2, b"VANILLA_SKY").unwrap();
+        let backup_dir_2 = version_dir_2.join(".oxidestrap_vanilla_backup");
+        fs::create_dir_all(&backup_dir_2).unwrap();
+        fs::write(backup_dir_2.join("textures"), b"BLOCKING_SUBDIR_FILE").unwrap();
+
+        let res_2 = AssetModManager::apply_mods(&version_dir_2, &AppConfig::default());
+        assert!(res_2.is_err(), "apply_mods must fail when backup subdir cannot be created");
+        assert_eq!(fs::read(&dst_sky_2).unwrap(), b"VANILLA_SKY", "vanilla file must not be overwritten without backup");
+        assert!(!version_dir_2.join(".oxidestrap_mod_manifest.json").exists());
     }
 }
 
