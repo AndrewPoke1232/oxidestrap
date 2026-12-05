@@ -12,3 +12,9 @@ pub const ICON_PNG: &'static [u8] = include_bytes!("../../assets/icon.png");
 
 /// Embedded application icon ICO for Windows Shell tray balloons and Win32 icon loading
 pub const ICON_ICO: &'static [u8] = include_bytes!("../../assets/icon.ico");
+
+/// Authentic Classic 2006 Roblox cursor PNGs (80x80 RGBA, center-aligned hotspot)
+pub const CURSOR_2006_ARROW_PNG: &'static [u8] =
+    include_bytes!("cursors/from2006/ArrowCursor.png");
+pub const CURSOR_2006_ARROW_FAR_PNG: &'static [u8] =
+    include_bytes!("cursors/from2006/ArrowFarCursor.png");

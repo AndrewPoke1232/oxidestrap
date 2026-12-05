@@ -663,67 +663,18 @@ impl AssetModManager {
         }
     }
 
-    /// Generates raw RGBA pixels `(width, height, rgba_bytes)` for built-in cursor presets at 64x64 native resolution
-    /// with the active hotspot centered at `(32, 32)` to match Roblox's engine cursor alignment.
+    /// Generates raw RGBA pixels `(width, height, rgba_bytes)` for built-in cursor presets.
+    /// `Classic2006` decodes the authentic 80x80 2006 Roblox arrow PNG (`ArrowCursor.png`);
+    /// `Crosshair` renders a crisp 64x64 reticle centered at `(32, 32)`.
     pub fn generate_builtin_cursor_rgba(theme: &CursorTheme) -> Option<(u32, u32, Vec<u8>)> {
         const SIZE: usize = 64;
-        let mut buf = vec![0u8; SIZE * SIZE * 4];
 
         match theme {
             CursorTheme::Classic2006 => {
-                // Classic pointed arrow whose tip begins cleanly at center (32, 32)
-                let ox = 32isize;
-                let oy = 32isize;
-                for dy in 0..=21isize {
-                    let max_dx = if dy <= 14 { dy } else { 14 - (dy - 14) };
-                    for dx in 0..=max_dx {
-                        Self::set_rgba_px(&mut buf, SIZE, ox + dx, oy + dy, 255, 255, 255, 255);
-                    }
-                }
-                for dy in 13..=25isize {
-                    let sx = ox + 6 + (dy - 13) / 2;
-                    Self::set_rgba_px(&mut buf, SIZE, sx, oy + dy, 255, 255, 255, 255);
-                    Self::set_rgba_px(&mut buf, SIZE, sx + 1, oy + dy, 255, 255, 255, 255);
-                    Self::set_rgba_px(&mut buf, SIZE, sx + 2, oy + dy, 255, 255, 255, 255);
-                }
-                // Crisp 1px dark outline + subtle 1px outer AA fringe
-                let snapshot = buf.clone();
-                for y in 0..SIZE as isize {
-                    for x in 0..SIZE as isize {
-                        let idx = (y as usize * SIZE + x as usize) * 4;
-                        if snapshot[idx + 3] == 0 {
-                            let mut card_adj = false;
-                            let mut diag_adj = false;
-                            for dy in -1..=1isize {
-                                for dx in -1..=1isize {
-                                    if dx == 0 && dy == 0 {
-                                        continue;
-                                    }
-                                    let nx = x + dx;
-                                    let ny = y + dy;
-                                    if nx >= 0 && ny >= 0 && (nx as usize) < SIZE && (ny as usize) < SIZE {
-                                        let nidx = (ny as usize * SIZE + nx as usize) * 4;
-                                        if snapshot[nidx + 3] == 255 {
-                                            if dx == 0 || dy == 0 {
-                                                card_adj = true;
-                                            } else {
-                                                diag_adj = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if card_adj {
-                                Self::set_rgba_px(&mut buf, SIZE, x, y, 16, 18, 24, 255);
-                            } else if diag_adj {
-                                Self::set_rgba_px(&mut buf, SIZE, x, y, 16, 18, 24, 150);
-                            }
-                        }
-                    }
-                }
-                Some((SIZE as u32, SIZE as u32, buf))
+                Self::decode_png_rgba(crate::assets::CURSOR_2006_ARROW_PNG).ok()
             }
             CursorTheme::Crosshair => {
+                let mut buf = vec![0u8; SIZE * SIZE * 4];
                 // Crisp 64x64 reticle centered identically at (32, 32)
                 let c = 32isize;
                 for d in [-10isize, -9, -8, -7, -6, -5, -4, 4, 5, 6, 7, 8, 9, 10] {
@@ -748,8 +699,11 @@ impl AssetModManager {
         }
     }
 
-    /// Generates procedural RGBA PNG bytes for built-in cursor presets.
+    /// Generates RGBA PNG bytes for built-in cursor presets.
     pub fn generate_builtin_cursor_png(theme: &CursorTheme) -> Option<Vec<u8>> {
+        if *theme == CursorTheme::Classic2006 {
+            return Some(crate::assets::CURSOR_2006_ARROW_PNG.to_vec());
+        }
         let (w, h, rgba) = Self::generate_builtin_cursor_rgba(theme)?;
         Some(Self::encode_rgba_png(w, h, &rgba))
     }
@@ -808,8 +762,8 @@ impl AssetModManager {
         match config.cursor_theme {
             CursorTheme::Classic2006 => {
                 let (w, h, rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Classic2006)
-                    .ok_or_else(|| "Failed to build Classic 2006 preview".to_string())?;
-                Ok((w, h, rgba, "Classic 2006 Built-in Cursor".to_string()))
+                    .ok_or_else(|| "Failed to decode authentic Classic 2006 cursor".to_string())?;
+                Ok((w, h, rgba, "Classic 2006 Authentic Roblox Cursor".to_string()))
             }
             CursorTheme::Crosshair => {
                 let (w, h, rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Crosshair)
@@ -906,21 +860,25 @@ impl AssetModManager {
             return Ok(());
         }
 
-        let payload = match config.cursor_theme {
-            CursorTheme::Classic2006 | CursorTheme::Crosshair => {
-                Self::generate_builtin_cursor_png(&config.cursor_theme)
-            }
+        let per_file_payloads: Option<[(&str, Vec<u8>); 2]> = match config.cursor_theme {
+            CursorTheme::Classic2006 => Some([
+                ("ArrowCursor.png", crate::assets::CURSOR_2006_ARROW_PNG.to_vec()),
+                ("ArrowFarCursor.png", crate::assets::CURSOR_2006_ARROW_FAR_PNG.to_vec()),
+            ]),
+            CursorTheme::Crosshair => Self::generate_builtin_cursor_png(&CursorTheme::Crosshair)
+                .map(|bytes| [("ArrowCursor.png", bytes.clone()), ("ArrowFarCursor.png", bytes)]),
             CursorTheme::Custom => config
                 .custom_cursor_path
                 .as_deref()
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
                 .and_then(|p| fs::read(&p).ok())
-                .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+                .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+                .map(|bytes| [("ArrowCursor.png", bytes.clone()), ("ArrowFarCursor.png", bytes)]),
             CursorTheme::Default => None,
         };
 
-        if let Some(png_bytes) = payload {
+        if let Some(entries) = per_file_payloads {
             if !backup_dir.exists() {
                 let _ = fs::create_dir_all(&backup_dir);
                 for file_name in Self::TARGET_CURSOR_FILES {
@@ -933,7 +891,7 @@ impl AssetModManager {
                     }
                 }
             }
-            for file_name in Self::TARGET_CURSOR_FILES {
+            for (file_name, png_bytes) in entries {
                 let dst = cursors_dir.join(file_name);
                 if fs::read(&dst).ok().as_deref() != Some(png_bytes.as_slice()) {
                     let _ = Self::clear_readonly_if_set(&dst);

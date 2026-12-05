@@ -160,6 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         duration_secs,
                         position,
                         ui_theme: cfg.ui_theme,
+                        custom_theme: cfg.active_custom_theme().cloned(),
                         theme_ambient_effects: cfg.theme_ambient_effects,
                         high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
                     }
@@ -168,6 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         duration_secs: cfg.overlay_duration_secs,
                         position: cfg.overlay_position,
                         ui_theme: cfg.ui_theme,
+                        custom_theme: cfg.active_custom_theme().cloned(),
                         theme_ambient_effects: cfg.theme_ambient_effects,
                         high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
                     }

@@ -1230,7 +1230,7 @@ impl MainWindow {
                     *guard = Some(cc.egui_ctx.clone());
                 }
                 crate::ui::style::StyleManager::setup_fonts_for_config(&cc.egui_ctx, &config_for_creator);
-                crate::ui::style::StyleManager::apply_theme_variant(&cc.egui_ctx, config_for_creator.ui_theme);
+                crate::ui::style::StyleManager::apply_theme_for_config(&cc.egui_ctx, &config_for_creator);
                 crate::ui::style::StyleManager::apply_ui_scale_and_density(
                     &cc.egui_ctx,
                     config_for_creator.ui_scale,
@@ -2972,7 +2972,7 @@ impl MainWindow {
             );
 
         // Active OxideStrap UI theme palette
-        let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+        let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let menu_bg = palette.window_bg;
         let container_bg = palette.card_bg;
         let border_subtle = palette.card_border;
@@ -3558,13 +3558,15 @@ impl MainWindow {
     fn render_smart_fps_card(&mut self, ui: &mut egui::Ui) {
         let mut do_maximize = false;
         let mut do_restore = false;
-        let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
-        let headline_color = if self.config.ui_theme == crate::config::UiTheme::OxideMidnight {
+        let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+        let is_default_midnight = self.config.active_custom_theme().is_none()
+            && self.config.ui_theme == crate::config::UiTheme::OxideMidnight;
+        let headline_color = if is_default_midnight {
             egui::Color32::from_rgb(80, 245, 190)
         } else {
             palette.accent_primary
         };
-        let cta_fill = if self.config.ui_theme == crate::config::UiTheme::OxideMidnight {
+        let cta_fill = if is_default_midnight {
             egui::Color32::from_rgb(75, 238, 155)
         } else {
             palette.accent_primary
@@ -3693,7 +3695,7 @@ impl MainWindow {
                 req = Some((false, true));
             }
 
-            let sc_palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+            let sc_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
             if ui
                 .button(
                     egui::RichText::new("Send to Both (Desktop & Taskbar)")
@@ -5244,9 +5246,13 @@ impl MainWindow {
             }
 
         // Sync egui visuals, UI scale, and compact density immediately whenever config changes
-        if self.active_ui_theme != self.config.ui_theme {
+        let cur_theme_sig = self.compute_active_theme_signature();
+        if self.active_ui_theme != self.config.ui_theme
+            || self.qol.active_theme_visual_sig != cur_theme_sig
+        {
             self.active_ui_theme = self.config.ui_theme;
-            crate::ui::style::StyleManager::apply_theme_variant(ctx, self.active_ui_theme);
+            self.qol.active_theme_visual_sig = cur_theme_sig;
+            crate::ui::style::StyleManager::apply_theme_for_config(ctx, &self.config);
         }
         let target_scale = crate::config::sanitize_ui_scale(self.config.ui_scale);
         if (self.active_ui_scale - target_scale).abs() > 1e-4
@@ -5289,25 +5295,36 @@ impl MainWindow {
                 self.persist_window_ergonomics(true);
             }
         }
-        let theme_palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let ui_time_secs = ctx.input(|i| i.time);
+
+        // --- Custom Framed Window Rendering ---
+        // Paint the outer window background, active theme ambient artwork (or custom GIF/image), and unclipped 1px border across all four edges and corners.
+        let needs_theme_repaint = crate::ui::style::StyleManager::paint_window_outer_frame_for_config(
+            ctx,
+            self.is_maximized,
+            &self.config,
+            ui_time_secs,
+        );
+        let themes_tab_animating = self.current_tab == ActiveTab::Themes
+            && (self.config.theme_ambient_effects
+                || self
+                    .qol
+                    .custom_theme_draft
+                    .as_ref()
+                    .and_then(|d| d.background_media.as_ref())
+                    .is_some()
+                || self
+                    .config
+                    .custom_themes
+                    .iter()
+                    .any(|t| t.background_media.is_some()));
         if !is_minimized
-            && self.config.theme_ambient_effects
             && !crate::launcher::gpu_driver::is_test_harness_active()
-            && crate::ui::themes::ThemePalette::is_animated(self.config.ui_theme)
+            && (needs_theme_repaint || themes_tab_animating)
         {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-
-        // --- Custom Framed Window Rendering ---
-        // Paint the outer window background, active theme ambient artwork, and unclipped 1px border across all four edges and corners.
-        crate::ui::style::StyleManager::paint_window_outer_frame_themed(
-            ctx,
-            self.is_maximized,
-            self.config.ui_theme,
-            self.config.theme_ambient_effects,
-            ui_time_secs,
-        );
 
         // --- Docked Bottom Status Bar Panel ---
         // Pinned to the bottom of the window using TopBottomPanel::bottom.
@@ -6078,7 +6095,7 @@ impl MainWindow {
                 "aarch64" => "ARM64 (Snapdragon / Surface ARM)",
                 other => other,
             };
-            let dash_palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+            let dash_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
             ui.colored_label(dash_palette.accent_primary, format!("{}", arch_detail));
             ui.end_row();
 

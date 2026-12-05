@@ -25,6 +25,7 @@ pub struct BackupPaths {
     pub studio_flags_file: PathBuf,
     pub profiles_dir: PathBuf,
     pub mods_dir: PathBuf,
+    pub themes_dir: PathBuf,
 }
 
 impl BackupPaths {
@@ -37,6 +38,7 @@ impl BackupPaths {
             studio_flags_file: Paths::studio_flags_file(),
             profiles_dir: Paths::profiles_dir(),
             mods_dir: Paths::mods_dir(),
+            themes_dir: Paths::themes_dir(),
         }
     }
 
@@ -50,6 +52,7 @@ impl BackupPaths {
             studio_flags_file: root.join("studio_flags.json"),
             profiles_dir: root.join("profiles"),
             mods_dir: root.join("mods"),
+            themes_dir: root.join("themes"),
         }
     }
 }
@@ -300,6 +303,18 @@ impl BackupManager {
             )?;
         }
 
+        // 5b. themes/ (custom theme background images & animated GIFs)
+        if paths.themes_dir.is_dir() {
+            Self::export_themes_tree(
+                &mut writer,
+                options,
+                &paths.themes_dir,
+                &paths.themes_dir,
+                &mut written_entries,
+                &mut summary.custom_assets_count,
+            )?;
+        }
+
         // 6. backup_manifest.json
         let manifest_json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| format!("Failed to serialize backup manifest: {}", e))?;
@@ -426,6 +441,48 @@ impl BackupManager {
                         .map_err(|e| format!("Failed to read mod file {:?}: {}", path, e))?;
                     Self::zip_write_bytes(writer, options, &entry_name, &bytes, written_entries)?;
                     *mod_files_count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn export_themes_tree(
+        writer: &mut ZipWriter<File>,
+        options: SimpleFileOptions,
+        themes_root: &Path,
+        current_dir: &Path,
+        written_entries: &mut HashSet<String>,
+        theme_files_count: &mut usize,
+    ) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = fs::read_dir(current_dir)
+            .map_err(|e| format!("Failed to scan themes dir {:?}: {}", current_dir, e))?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            if path.is_dir() {
+                Self::export_themes_tree(
+                    writer,
+                    options,
+                    themes_root,
+                    &path,
+                    written_entries,
+                    theme_files_count,
+                )?;
+            } else if path.is_file() {
+                if Self::is_blocked_binary_ext(&path) {
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(themes_root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let entry_name = format!("themes/{}", rel_str);
+                    let bytes = fs::read(&path)
+                        .map_err(|e| format!("Failed to read theme file {:?}: {}", path, e))?;
+                    Self::zip_write_bytes(writer, options, &entry_name, &bytes, written_entries)?;
+                    *theme_files_count += 1;
                 }
             }
         }
@@ -633,7 +690,8 @@ impl BackupManager {
 
         let staged_mods_dir = staging_dir.join("mods");
         let mod_files_count = Self::count_files_recursive(&staged_mods_dir);
-        let custom_assets_count = Self::count_files_recursive(&staging_dir.join("assets").join("custom"));
+        let custom_assets_count = Self::count_files_recursive(&staging_dir.join("assets").join("custom"))
+            + Self::count_files_recursive(&staging_dir.join("themes"));
 
         // Merge portable user state onto existing host AppState (preserving machine-local caches)
         let mut restored_state = Self::load_state_from_path(&paths.state_file);
@@ -748,6 +806,13 @@ impl BackupManager {
         cfg.custom_font_path = resolve(&cfg.custom_font_path, &manifest.custom_assets.font);
         cfg.custom_sound_path = resolve(&cfg.custom_sound_path, &manifest.custom_assets.sound);
         cfg.custom_cursor_path = resolve(&cfg.custom_cursor_path, &manifest.custom_assets.cursor);
+        for ct in &mut cfg.custom_themes {
+            if let Some(ref raw) = ct.background_media {
+                if Self::is_unc_or_absolute_foreign_path(raw) {
+                    ct.background_media = None;
+                }
+            }
+        }
     }
 
     fn load_state_from_path(path: &Path) -> AppState {
@@ -797,6 +862,9 @@ impl BackupManager {
         }
         if paths.mods_dir.is_dir() {
             Self::copy_dir_recursive(&paths.mods_dir, &rollback_dir.join("mods"))?;
+        }
+        if paths.themes_dir.is_dir() {
+            Self::copy_dir_recursive(&paths.themes_dir, &rollback_dir.join("themes"))?;
         }
         let live_custom_assets = paths.oxidestrap_dir.join("assets").join("custom");
         if live_custom_assets.is_dir() {
@@ -851,6 +919,17 @@ impl BackupManager {
         let staged_custom_assets = staging_dir.join("assets").join("custom");
         if staged_custom_assets.is_dir() {
             Self::copy_dir_recursive(&staged_custom_assets, &live_custom_assets)
+                .map_err(|e| e.to_string())?;
+        }
+
+        // 3b. Replace themes/
+        if paths.themes_dir.exists() {
+            fs::remove_dir_all(&paths.themes_dir).map_err(|e| e.to_string())?;
+        }
+        fs::create_dir_all(&paths.themes_dir).map_err(|e| e.to_string())?;
+        let staged_themes = staging_dir.join("themes");
+        if staged_themes.is_dir() {
+            Self::copy_dir_recursive(&staged_themes, &paths.themes_dir)
                 .map_err(|e| e.to_string())?;
         }
 
@@ -942,6 +1021,16 @@ impl BackupManager {
         if rollback_dir.join("mods").is_dir() {
             record_err(
                 Self::copy_dir_recursive(&rollback_dir.join("mods"), &paths.mods_dir)
+                    .map_err(|e| e.to_string()),
+            );
+        }
+
+        if paths.themes_dir.exists() {
+            let _ = fs::remove_dir_all(&paths.themes_dir);
+        }
+        if rollback_dir.join("themes").is_dir() {
+            record_err(
+                Self::copy_dir_recursive(&rollback_dir.join("themes"), &paths.themes_dir)
                     .map_err(|e| e.to_string()),
             );
         }
@@ -1105,6 +1194,8 @@ impl BackupManager {
             || norm_lower.starts_with("profiles/")
             || norm_lower == "mods"
             || norm_lower.starts_with("mods/")
+            || norm_lower == "themes"
+            || norm_lower.starts_with("themes/")
             || norm_lower == "assets"
             || norm_lower == "assets/custom"
             || norm_lower.starts_with("assets/custom/");
@@ -1503,5 +1594,50 @@ mod tests {
             Some("Keep me")
         );
         assert_eq!(restored_state.server_history.len(), 1);
+    }
+
+    #[test]
+    fn test_backup_roundtrip_preserves_custom_themes_and_gif_media() {
+        let (root_a, _ga) = make_sandbox("themes_src");
+        let (root_b, _gb) = make_sandbox("themes_dst");
+        let paths_a = BackupPaths::for_sandbox_dir(&root_a);
+        let paths_b = BackupPaths::for_sandbox_dir(&root_b);
+        fs::create_dir_all(&paths_a.themes_dir).unwrap();
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+        fs::write(paths_a.themes_dir.join("nebula_01.gif"), gif_bytes).unwrap();
+
+        let mut ct = crate::config::CustomTheme::from_preset(
+            "nebula_live".to_string(),
+            "Nebula Live".to_string(),
+            crate::config::UiTheme::StarGazer,
+            777_4242,
+        );
+        ct.background_media = Some("nebula_01.gif".to_string());
+        let ct_id = ct.id.clone();
+
+        let mut cfg_a = AppConfig::default();
+        cfg_a.custom_themes.push(ct);
+        cfg_a.active_custom_theme_id = Some(ct_id.clone());
+
+        let zip_path = root_a.join("themes_backup.zip");
+        let export_sum =
+            BackupManager::export_full_backup_in(&paths_a, &cfg_a, &AppState::default(), &zip_path)
+                .unwrap();
+        assert_eq!(export_sum.custom_assets_count, 1);
+
+        let (restored_cfg, _, import_sum) =
+            BackupManager::import_full_backup_in(&paths_b, &AppConfig::default(), &zip_path)
+                .unwrap();
+        assert_eq!(import_sum.custom_assets_count, 1);
+        assert_eq!(restored_cfg.active_custom_theme_id.as_deref(), Some(ct_id.as_str()));
+        assert_eq!(restored_cfg.custom_themes.len(), 1);
+        assert_eq!(
+            restored_cfg.custom_themes[0].background_media.as_deref(),
+            Some("nebula_01.gif")
+        );
+        assert_eq!(
+            fs::read(paths_b.themes_dir.join("nebula_01.gif")).unwrap(),
+            gif_bytes
+        );
     }
 }

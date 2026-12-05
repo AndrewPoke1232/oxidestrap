@@ -379,7 +379,7 @@ impl SplashApp {
             options,
             Box::new(move |cc| {
                 crate::ui::style::StyleManager::setup_splash_fonts(&cc.egui_ctx);
-                crate::ui::style::StyleManager::apply_theme_variant(&cc.egui_ctx, config.ui_theme);
+                crate::ui::style::StyleManager::apply_theme_for_config(&cc.egui_ctx, &config);
                 if let Ok(mut guard) = ctx_slot_for_app.lock() {
                     *guard = Some(cc.egui_ctx.clone());
                 }
@@ -614,11 +614,10 @@ impl SplashApp {
 
     /// Unified OxideStrap outer frame matching both the main menu and HUD notification overlay.
     fn paint_outer_frame(&self, ctx: &egui::Context) {
-        crate::ui::style::StyleManager::paint_window_outer_frame_themed(
+        let _ = crate::ui::style::StyleManager::paint_window_outer_frame_for_config(
             ctx,
             false,
-            self.config.ui_theme,
-            self.config.theme_ambient_effects,
+            &self.config,
             self.start_time.elapsed().as_secs_f64(),
         );
     }
@@ -657,7 +656,7 @@ impl SplashApp {
                         crate::config::RenderingApi::Direct3D10 => "Direct3D 10",
                         crate::config::RenderingApi::Automatic => "Automatic",
                     };
-                    let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+                    let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
                     if self.safe_mode {
                         ui.colored_label(
                             egui::Color32::from_rgb(255, 200, 80),
@@ -764,7 +763,7 @@ impl SplashApp {
                 })
                 .id();
 
-            let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+            let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
 
             ui.horizontal(|ui| {
                 ui.add_space(2.0);

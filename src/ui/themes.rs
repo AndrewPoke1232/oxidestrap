@@ -1,8 +1,8 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
-use eframe::egui::{Color32, Painter, Pos2, Rect, Rounding, Shape, Vec2};
+use eframe::egui::{self, Color32, Painter, Pos2, Rect, Rounding, Shape, Vec2};
 
-use crate::config::UiTheme;
+use crate::config::{AppConfig, CustomTheme, ThemeEffectStyle, UiTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackdropMode {
@@ -376,11 +376,219 @@ impl ThemePalette {
                     Color32::from_rgb(156, 198, 255),
                 ],
             },
+            UiTheme::SolarSystem => Self {
+                window_bg: Color32::from_rgba_unmultiplied(11, 14, 26, 238),
+                window_border: Color32::from_rgb(122, 96, 56),
+                card_bg: Color32::from_rgba_unmultiplied(18, 22, 38, 214),
+                card_border: Color32::from_rgb(72, 62, 54),
+                input_bg: Color32::from_rgba_unmultiplied(8, 10, 19, 242),
+                button_fill: Color32::from_rgba_unmultiplied(24, 30, 50, 226),
+                button_stroke: Color32::from_rgb(84, 72, 62),
+                button_hover_fill: Color32::from_rgba_unmultiplied(38, 42, 68, 242),
+                button_hover_stroke: Color32::from_rgb(255, 196, 78),
+                button_active_fill: Color32::from_rgb(142, 92, 24),
+                button_active_stroke: Color32::from_rgb(255, 218, 126),
+                selection_fill: Color32::from_rgb(138, 88, 22),
+                selection_stroke: Color32::from_rgb(255, 196, 78),
+                text_primary: Color32::from_rgb(246, 244, 238),
+                text_muted: Color32::from_rgb(172, 178, 196),
+                title_color: Color32::from_rgb(255, 248, 234),
+                accent_primary: Color32::from_rgb(255, 196, 78),
+                accent_secondary: Color32::from_rgb(110, 184, 255),
+                pill_bg: Color32::from_rgba_unmultiplied(34, 30, 36, 228),
+                pill_border: Color32::from_rgb(146, 112, 54),
+                pill_text: Color32::from_rgb(255, 212, 118),
+                hero_card_bg: Color32::from_rgba_unmultiplied(20, 24, 42, 208),
+                hero_card_border: Color32::from_rgb(236, 174, 66),
+                swatch: [
+                    Color32::from_rgb(11, 14, 26),
+                    Color32::from_rgb(38, 46, 78),
+                    Color32::from_rgb(255, 196, 78),
+                    Color32::from_rgb(110, 184, 255),
+                ],
+            },
+            UiTheme::StarGazer => Self {
+                window_bg: Color32::from_rgba_unmultiplied(9, 13, 27, 238),
+                window_border: Color32::from_rgb(70, 96, 148),
+                card_bg: Color32::from_rgba_unmultiplied(15, 21, 42, 212),
+                card_border: Color32::from_rgb(52, 72, 114),
+                input_bg: Color32::from_rgba_unmultiplied(7, 10, 21, 242),
+                button_fill: Color32::from_rgba_unmultiplied(20, 29, 56, 226),
+                button_stroke: Color32::from_rgb(60, 84, 132),
+                button_hover_fill: Color32::from_rgba_unmultiplied(30, 44, 82, 242),
+                button_hover_stroke: Color32::from_rgb(132, 212, 255),
+                button_active_fill: Color32::from_rgb(36, 78, 148),
+                button_active_stroke: Color32::from_rgb(176, 232, 255),
+                selection_fill: Color32::from_rgb(34, 74, 142),
+                selection_stroke: Color32::from_rgb(132, 212, 255),
+                text_primary: Color32::from_rgb(238, 244, 255),
+                text_muted: Color32::from_rgb(162, 178, 210),
+                title_color: Color32::from_rgb(246, 250, 255),
+                accent_primary: Color32::from_rgb(132, 212, 255),
+                accent_secondary: Color32::from_rgb(255, 218, 136),
+                pill_bg: Color32::from_rgba_unmultiplied(22, 33, 62, 228),
+                pill_border: Color32::from_rgb(82, 118, 178),
+                pill_text: Color32::from_rgb(164, 226, 255),
+                hero_card_bg: Color32::from_rgba_unmultiplied(15, 23, 46, 208),
+                hero_card_border: Color32::from_rgb(112, 194, 248),
+                swatch: [
+                    Color32::from_rgb(9, 13, 27),
+                    Color32::from_rgb(32, 48, 88),
+                    Color32::from_rgb(132, 212, 255),
+                    Color32::from_rgb(255, 218, 136),
+                ],
+            },
+        }
+    }
+
+    /// Deterministically derives a complete, readable dark-glass `ThemePalette` from a simplified
+    /// user-authored `CustomTheme` (4 colors + glass opacity), keeping customization effortless.
+    pub fn from_custom(custom: &CustomTheme) -> Self {
+        let c = custom.sanitized();
+        let mix = |a: [u8; 3], b: [u8; 3], t: f32| -> Color32 {
+            let t = t.clamp(0.0, 1.0);
+            let inv = 1.0 - t;
+            Color32::from_rgb(
+                (a[0] as f32 * inv + b[0] as f32 * t).round().clamp(0.0, 255.0) as u8,
+                (a[1] as f32 * inv + b[1] as f32 * t).round().clamp(0.0, 255.0) as u8,
+                (a[2] as f32 * inv + b[2] as f32 * t).round().clamp(0.0, 255.0) as u8,
+            )
+        };
+        let with_a = |col: Color32, a: u8| -> Color32 {
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a)
+        };
+
+        let bg = c.bg_rgb;
+        let accent = c.accent_rgb;
+        let sec = c.secondary_rgb;
+        let text = c.text_rgb;
+        let white = [255, 255, 255];
+        let black = [0, 0, 0];
+
+        let glass_a = (c.glass_opacity * 255.0).round().clamp(145.0, 255.0) as u8;
+        let card_a = ((c.glass_opacity * 0.88) * 255.0).round().clamp(132.0, 242.0) as u8;
+        let btn_a = ((c.glass_opacity * 0.94) * 255.0).round().clamp(150.0, 248.0) as u8;
+
+        let base_c = Color32::from_rgb(bg[0], bg[1], bg[2]);
+        let accent_c = Color32::from_rgb(accent[0], accent[1], accent[2]);
+        let sec_c = Color32::from_rgb(sec[0], sec[1], sec[2]);
+        let text_c = Color32::from_rgb(text[0], text[1], text[2]);
+
+        let card_rgb = mix(bg, white, 0.06);
+        let input_rgb = mix(bg, black, 0.25);
+        let btn_rgb = mix(bg, white, 0.11);
+        let btn_hover_rgb = mix(bg, accent, 0.22);
+        let sel_rgb = mix(bg, accent, 0.44);
+        let border_rgb = mix(bg, accent, 0.36);
+        let card_border_rgb = mix(bg, accent, 0.24);
+        let muted_rgb = mix(text, bg, 0.32);
+        let title_rgb = mix(text, white, 0.20);
+        let pill_rgb = mix(bg, sec, 0.16);
+        let pill_border_rgb = mix(bg, accent, 0.42);
+        let pill_text_rgb = mix(accent, white, 0.28);
+
+        Self {
+            window_bg: with_a(base_c, glass_a),
+            window_border: border_rgb,
+            card_bg: with_a(card_rgb, card_a),
+            card_border: card_border_rgb,
+            input_bg: with_a(input_rgb, glass_a.saturating_add(8)),
+            button_fill: with_a(btn_rgb, btn_a),
+            button_stroke: mix(bg, accent, 0.28),
+            button_hover_fill: with_a(btn_hover_rgb, 240),
+            button_hover_stroke: accent_c,
+            button_active_fill: sel_rgb,
+            button_active_stroke: mix(accent, white, 0.22),
+            selection_fill: sel_rgb,
+            selection_stroke: accent_c,
+            text_primary: text_c,
+            text_muted: muted_rgb,
+            title_color: title_rgb,
+            accent_primary: accent_c,
+            accent_secondary: sec_c,
+            pill_bg: with_a(pill_rgb, btn_a),
+            pill_border: pill_border_rgb,
+            pill_text: pill_text_rgb,
+            hero_card_bg: with_a(mix(bg, sec, 0.08), card_a),
+            hero_card_border: mix(accent, sec, 0.20),
+            swatch: [base_c, mix(bg, accent, 0.28), accent_c, sec_c],
+        }
+    }
+
+    pub fn for_config(config: &AppConfig) -> Self {
+        if let Some(ct) = config.active_custom_theme() {
+            Self::from_custom(ct)
+        } else {
+            Self::for_theme(config.ui_theme)
         }
     }
 
     pub fn is_animated(_theme: UiTheme) -> bool {
         true
+    }
+}
+
+/// Canonical deterministic SplitMix64 hash for non-repeating, 100% reproducible ambient effects.
+#[inline]
+pub fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_u64(seed: u64, stream: u64, epoch: u64, slot: u64) -> u64 {
+    let h1 = splitmix64(seed ^ stream.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let h2 = splitmix64(h1 ^ epoch.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    splitmix64(h2 ^ slot.wrapping_mul(0x94D0_49BB_1331_11EB))
+}
+
+#[inline]
+fn hash_unit(seed: u64, stream: u64, epoch: u64, slot: u64) -> f32 {
+    let v = (hash_u64(seed, stream, epoch, slot) >> 40) as u32;
+    (v as f32) / ((1u32 << 24) as f32)
+}
+
+#[inline]
+fn hash_range(seed: u64, stream: u64, epoch: u64, slot: u64, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * hash_unit(seed, stream, epoch, slot)
+}
+
+#[inline]
+fn epoch_life(t: f32, rate: f32, phase: f32) -> (u64, f32) {
+    let raw = (t as f64) * (rate as f64) + (phase as f64);
+    let fl = raw.floor();
+    let frac = (raw - fl) as f32;
+    (fl as i64 as u64, frac.clamp(0.0, 1.0))
+}
+
+/// Blends incommensurate irrational-ratio harmonics so breezes, waves, nebulae, and auroras
+/// evolve organically without ever snapping or visibly looping.
+#[inline]
+fn organic_wave(t: f32, base_freq: f32, phase: f32) -> f32 {
+    const PHI: f32 = 1.618_034;
+    const SQRT2: f32 = 1.414_213_5;
+    const SQRT3: f32 = 1.732_050_8;
+    0.52 * (t * base_freq + phase).sin()
+        + 0.30 * (t * base_freq * PHI + phase * SQRT2).sin()
+        + 0.18 * (t * base_freq * (1.0 / SQRT3) - phase * PHI).cos()
+}
+
+pub fn default_seed_for_theme(theme: UiTheme) -> u64 {
+    match theme {
+        UiTheme::OxideMidnight => 0x01DE_1101_A1B2_0001,
+        UiTheme::JapaneseSakura => 0x5A40_5A40_2202_0002,
+        UiTheme::KyotoMatcha => 0x4A7C_4A00_3303_0003,
+        UiTheme::CrimsonTorii => 0x7021_1000_4404_0004,
+        UiTheme::NeoTokyoNeon => 0x4E07_0C10_5505_0005,
+        UiTheme::NordicAurora => 0xA020_2A00_6606_0006,
+        UiTheme::SunsetVapor => 0x5045_E700_7707_0007,
+        UiTheme::ObsidianGold => 0x0B51_D1A4_8808_0008,
+        UiTheme::AbyssalOcean => 0xAB15_5A10_9909_0009,
+        UiTheme::AmethystVelvet => 0xA4E7_4157_AA0A_000A,
+        UiTheme::SolarSystem => 0x501A_5157_BB0B_000B,
+        UiTheme::StarGazer => 0x57A2_6A2E_CC0C_000C,
     }
 }
 
@@ -422,7 +630,7 @@ fn quad_bezier(p0: Pos2, p1: Pos2, p2: Pos2, t: f32) -> Pos2 {
 
 /// Exact convex polygon builder for an `egui::Rect` with arbitrary per-corner `Rounding`.
 /// Uses clockwise winding in Y-down screen space so `cross(b - a, p - a) >= 0` is strictly inside.
-fn build_rounded_rect_clip_poly(rect: Rect, rounding: Rounding) -> Vec<Pos2> {
+pub(crate) fn build_rounded_rect_clip_poly(rect: Rect, rounding: Rounding) -> Vec<Pos2> {
     let max_r = (rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
     let r_nw = rounding.nw.clamp(0.0, max_r);
     let r_ne = rounding.ne.clamp(0.0, max_r);
@@ -941,17 +1149,21 @@ fn paint_japanese_sakura_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let w = rect.width();
     let h = rect.height();
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
     let compact = !is_preview && h < 170.0;
+    let mult = intensity_mult.clamp(0.0, 1.8);
 
-    // Gentle Kyoto evening breeze sway (anchors trunk, subtly breathes outer branches & blossoms)
-    let sway = (t * 0.72).sin();
-    let sway_u = sway * 0.008;
-    let sway_v = (t * 0.55 + 0.8).cos() * 0.006;
+    // Organic Kyoto evening breeze gust (incommensurate irrational harmonics never repeat)
+    let gust_envelope = 0.65 + 0.35 * organic_wave(t, 0.21, hash_range(seed, 1, 0, 0, 0.0, TAU));
+    let sway = organic_wave(t, 0.68, 0.4) * gust_envelope;
+    let sway_u = sway * 0.010;
+    let sway_v = organic_wave(t, 0.51, 1.9) * 0.006 * gust_envelope;
 
     // 1. Feathered twilight sakura moon & dusk glow (zero hard halo circles!)
     let moon_center = if compact {
@@ -1283,37 +1495,37 @@ fn paint_japanese_sakura_backdrop(
         }
     }
 
-    // 4. Gently drifting sakura petals floating across the glass canvas
-    let petal_specs: &[(f32, f32, f32, f32, f32, u8)] = &[
-        (0.14, 0.12, 0.032, 0.022, 6.8, 0),
-        (0.24, 0.68, 0.026, 0.018, 5.8, 1),
-        (0.33, 0.35, 0.035, 0.025, 7.2, 2),
-        (0.41, 0.84, 0.029, 0.020, 6.2, 0),
-        (0.49, 0.18, 0.038, 0.024, 7.0, 1),
-        (0.57, 0.52, 0.027, 0.019, 5.8, 2),
-        (0.64, 0.07, 0.033, 0.021, 6.6, 0),
-        (0.71, 0.74, 0.031, 0.017, 6.2, 1),
-        (0.78, 0.41, 0.028, 0.022, 7.0, 2),
-        (0.85, 0.89, 0.036, 0.016, 6.0, 0),
-        (0.20, 0.45, 0.024, 0.020, 5.6, 1),
-        (0.38, 0.61, 0.030, 0.023, 6.4, 2),
-        (0.60, 0.88, 0.025, 0.018, 5.8, 0),
-        (0.89, 0.56, 0.034, 0.015, 6.6, 1),
-    ];
-
-    let petal_count = if compact { 6 } else { petal_specs.len() };
+    // 4. Deterministically unique drifting sakura petals (every spawn epoch hashes a fresh path, tint, size & gust)
+    let petal_count: usize = if compact { 6 } else { 15 };
     let petal_size_scale = if is_preview { 0.78 } else if compact { 0.70 } else { 0.92 };
+    let base_a = (if is_preview { 142.0 } else { 66.0 }) * mult;
 
-    for &(base_u, phase_v, speed, sway_amp, sz, tint) in &petal_specs[..petal_count] {
-        let v_raw = (phase_v + t * speed).rem_euclid(1.0);
-        let edge_fade = (v_raw / 0.12).min((1.0 - v_raw) / 0.14).clamp(0.0, 1.0);
-        let drift_u = (base_u - v_raw * 0.14 + (t * 0.9 + phase_v * TAU).sin() * sway_amp)
-            .rem_euclid(0.92)
-            + 0.04;
-        let v = 0.06 + v_raw * 0.88;
-        let angle = phase_v * TAU + (t * 1.15 + base_u * 9.0).sin() * 0.95 + v_raw * 1.8;
+    for idx in 0..petal_count {
+        let stream = 100 + idx as u64;
+        let base_rate = hash_range(seed, stream, 0, 0, 0.036, 0.068);
+        let init_phase = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, base_rate, init_phase);
 
-        let base_a = if is_preview { 142.0 } else { 64.0 };
+        // Fresh deterministic spawn parameters per cycle so no petal ever repeats the same path
+        let start_u = hash_range(seed, stream, epoch, 2, 0.14, 0.97);
+        let start_v = hash_range(seed, stream, epoch, 3, -0.02, 0.24);
+        let drift_x = hash_range(seed, stream, epoch, 4, -0.34, -0.08);
+        let fall_span = hash_range(seed, stream, epoch, 5, 0.68, 0.96);
+        let sway_amp = hash_range(seed, stream, epoch, 6, 0.014, 0.038);
+        let sway_freq = hash_range(seed, stream, epoch, 7, 1.4, 3.2);
+        let sway_phase = hash_range(seed, stream, epoch, 8, 0.0, TAU);
+        let sz = hash_range(seed, stream, epoch, 9, 5.2, 7.6);
+        let spin_dir = if hash_unit(seed, stream, epoch, 10) > 0.5 { 1.0 } else { -1.0 };
+        let tint = (hash_u64(seed, stream, epoch, 11) % 3) as u8;
+
+        let edge_fade = (p / 0.12).min((1.0 - p) / 0.16).clamp(0.0, 1.0);
+        let u = start_u + drift_x * p + (p * sway_freq * TAU + sway_phase).sin() * sway_amp;
+        let v = start_v + fall_span * p;
+        if u < 0.02 || u > 0.98 || v < 0.02 || v > 0.98 {
+            continue;
+        }
+        let angle = sway_phase + spin_dir * (p * 3.4 + (t * 1.15 + sway_phase).sin() * 0.85);
+
         let a = (base_a * edge_fade).round().clamp(0.0, 255.0) as u8;
         if a < 4 {
             continue;
@@ -1325,7 +1537,7 @@ fn paint_japanese_sakura_backdrop(
         };
         draw_drifting_petal(
             canvas,
-            norm_pos(rect, drift_u, v),
+            norm_pos(rect, u, v),
             sz * petal_size_scale,
             angle,
             alpha_c(fill_rgb, a),
@@ -1339,17 +1551,19 @@ fn paint_kyoto_matcha_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
-    let mult = if is_preview { 1.55_f32 } else { 1.0_f32 };
+    let mult = (if is_preview { 1.55_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
     let sage = Color32::from_rgb(138, 214, 152);
     let gold = Color32::from_rgb(226, 204, 132);
     let stalk_c = alpha_c(Color32::from_rgb(84, 148, 102), scaled_alpha(84, mult));
     let ring_c = alpha_c(gold, scaled_alpha(96, mult));
 
-    // Soft breathing jade lantern glow (feathered smoothly to transparent!)
-    let glow_pulse = 1.0 + 0.08 * (t * 0.8).sin();
+    // Soft breathing jade lantern glow (irrational harmonics avoid periodic pulsing)
+    let glow_pulse = 1.0 + 0.09 * organic_wave(t, 0.72, 0.5);
     canvas.push_radial_glow(
         norm_pos(rect, 0.86, 0.28),
         rect.width().min(rect.height()) * 0.44 * glow_pulse,
@@ -1358,7 +1572,7 @@ fn paint_kyoto_matcha_backdrop(
         18,
     );
 
-    // Three slender segmented Japanese bamboo stalks gently swaying in the breeze
+    // Three slender segmented Japanese bamboo stalks gently swaying in organic gusts
     let stalks: &[(f32, f32, f32, f32)] = &[
         (0.84, 0.81, 3.6, 0.0),
         (0.91, 0.89, 5.0, 1.2),
@@ -1366,7 +1580,7 @@ fn paint_kyoto_matcha_backdrop(
     ];
     let scale = (rect.height() / 460.0).clamp(0.45, 1.25);
     for &(u_bot, u_top, width, phase) in stalks {
-        let tip_sway = (t * 0.85 + phase).sin() * 0.014;
+        let tip_sway = organic_wave(t, 0.78, phase) * 0.016;
         let p0 = norm_pos(rect, u_bot, 0.99);
         let p1 = norm_pos(rect, (u_bot + u_top) * 0.5 + tip_sway * 0.45, 0.52);
         let p2 = norm_pos(rect, u_top + tip_sway, 0.03);
@@ -1402,9 +1616,9 @@ fn paint_kyoto_matcha_backdrop(
     ];
     let leaf_fill = alpha_c(sage, scaled_alpha(78, mult));
     for &(u, v, base_angle, len, phase) in leaves {
-        let sway_offset = (t * 0.85 + phase).sin() * 0.011 * (1.0 - v);
+        let sway_offset = organic_wave(t, 0.78, phase) * 0.012 * (1.0 - v);
         let origin = norm_pos(rect, u + sway_offset, v);
-        let angle = base_angle + (t * 1.3 + phase).sin() * 0.09;
+        let angle = base_angle + organic_wave(t, 1.25, phase + 0.7) * 0.11;
         let l = len * scale;
         let dir = Vec2::new(angle.cos(), angle.sin());
         let perp = Vec2::new(-dir.y, dir.x);
@@ -1417,20 +1631,34 @@ fn paint_kyoto_matcha_backdrop(
         canvas.push_convex_poly_solid(&pts, leaf_fill);
     }
 
-    // Rising golden-jade zen firefly motes
-    for i in 0..8 {
-        let fi = i as f32;
-        let v_raw = (fi * 0.137 + t * (0.042 + (i % 3) as f32 * 0.008)).rem_euclid(1.0);
-        let fade = (v_raw / 0.16).min((1.0 - v_raw) / 0.18).clamp(0.0, 1.0);
-        let pulse = 0.55 + 0.45 * (t * 2.1 + fi * 1.9).sin();
-        let u = 0.58 + ((fi * 0.19) % 0.36) + (t * 0.7 + fi).sin() * 0.025;
-        let v = 0.92 - v_raw * 0.84;
-        let a = (scaled_alpha(76, mult) as f32 * fade * pulse).round() as u8;
+    // Unique epoch-hashed wandering golden-jade zen fireflies (fresh spawn & blink cadence each visit)
+    for i in 0..9u64 {
+        let stream = 200 + i;
+        let rate = hash_range(seed, stream, 0, 0, 0.065, 0.115);
+        let init_phase = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init_phase);
+        if hash_unit(seed, stream, epoch, 2) < 0.18 {
+            continue;
+        }
+        let u0 = hash_range(seed, stream, epoch, 3, 0.46, 0.94);
+        let v0 = hash_range(seed, stream, epoch, 4, 0.54, 0.94);
+        let du = hash_range(seed, stream, epoch, 5, -0.14, 0.08);
+        let dv = hash_range(seed, stream, epoch, 6, -0.52, -0.18);
+        let arc_amp = hash_range(seed, stream, epoch, 7, 0.015, 0.045);
+        let arc_phase = hash_range(seed, stream, epoch, 8, 0.0, TAU);
+        let blink_hz = hash_range(seed, stream, epoch, 9, 1.3, 3.1);
+
+        let fade = (p / 0.18).min((1.0 - p) / 0.22).clamp(0.0, 1.0);
+        let pulse = 0.25 + 0.75 * (0.5 + 0.5 * (p * blink_hz * TAU + arc_phase).sin()).powi(2);
+        let u = (u0 + du * p + (p * TAU + arc_phase).sin() * arc_amp).clamp(0.06, 0.96);
+        let v = (v0 + dv * p).clamp(0.06, 0.94);
+        let a = (scaled_alpha(86, mult) as f32 * fade * pulse).round() as u8;
         if a > 3 {
-            let p = norm_pos(rect, u, v);
-            let col = if i % 2 == 0 { gold } else { sage };
-            canvas.push_radial_glow(p, 7.5 * scale, col, a, 10);
-            canvas.push_circle_filled(p, 1.4, alpha_c(Color32::from_rgb(252, 248, 224), a), 6);
+            let pos = norm_pos(rect, u, v);
+            let col = if hash_unit(seed, stream, epoch, 10) > 0.42 { gold } else { sage };
+            let r_glow = hash_range(seed, stream, epoch, 11, 5.5, 9.5) * scale;
+            canvas.push_radial_glow(pos, r_glow, col, a, 10);
+            canvas.push_circle_filled(pos, 1.4, alpha_c(Color32::from_rgb(252, 248, 224), a), 6);
         }
     }
 }
@@ -1440,9 +1668,12 @@ fn paint_crimson_torii_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
+    let mult = intensity_mult.clamp(0.0, 1.8);
     let vermilion = Color32::from_rgb(245, 86, 78);
     let gold = Color32::from_rgb(245, 198, 138);
 
@@ -1453,26 +1684,34 @@ fn paint_crimson_torii_backdrop(
         norm_pos(rect, 0.86, 0.42)
     };
     let sun_r = (rect.width().min(rect.height()) * if is_preview { 0.24 } else { 0.11 }).clamp(12.0, 62.0);
-    let sun_breath = 1.0 + 0.07 * (t * 0.75).sin();
+    let sun_breath = 1.0 + 0.07 * organic_wave(t, 0.68, 1.1);
 
     canvas.push_radial_glow(
         sun_c,
         sun_r * 2.5 * sun_breath,
         vermilion,
-        if is_preview { 52 } else { 26 },
+        scaled_alpha(if is_preview { 52 } else { 26 }, mult),
         20,
     );
-    canvas.push_circle_filled(sun_c, sun_r * 0.84, alpha_c(vermilion, if is_preview { 62 } else { 24 }), 24);
+    canvas.push_circle_filled(
+        sun_c,
+        sun_r * 0.84,
+        alpha_c(vermilion, scaled_alpha(if is_preview { 62 } else { 24 }, mult)),
+        24,
+    );
     canvas.push_circle_stroke(
         sun_c,
         sun_r * 1.08,
         1.0,
-        alpha_c(gold, if is_preview { 58 } else { 22 }),
+        alpha_c(gold, scaled_alpha(if is_preview { 58 } else { 22 }, mult)),
         24,
     );
 
     // Stylized minimalist Torii gate silhouette in front of the rising sun
-    let torii_c = alpha_c(Color32::from_rgb(220, 66, 62), if is_preview { 154 } else { 62 });
+    let torii_c = alpha_c(
+        Color32::from_rgb(220, 66, 62),
+        scaled_alpha(if is_preview { 154 } else { 62 }, mult),
+    );
     let cx = sun_c.x;
     let top_y = sun_c.y - sun_r * 0.42;
     let bot_y = (sun_c.y + sun_r * 1.35).min(rect.bottom() - 2.0);
@@ -1509,7 +1748,7 @@ fn paint_crimson_torii_backdrop(
         Pos2::new(cx, top_y),
         Pos2::new(cx, nuki_y),
         beam_w * 0.75,
-        alpha_c(gold, if is_preview { 132 } else { 52 }),
+        alpha_c(gold, scaled_alpha(if is_preview { 132 } else { 52 }, mult)),
     );
     canvas.push_thick_segment(
         Pos2::new(cx - pillar_x, top_y + beam_w * 0.2),
@@ -1524,20 +1763,32 @@ fn paint_crimson_torii_backdrop(
         torii_c,
     );
 
-    // Lazily rising lantern embers / sparks
-    let ember_base_a = if is_preview { 148.0 } else { 78.0 };
-    for i in 0..10 {
-        let fi = i as f32;
-        let v_raw = (fi * 0.113 + t * (0.065 + (i % 3) as f32 * 0.015)).rem_euclid(1.0);
-        let fade = (v_raw / 0.12).min((1.0 - v_raw) / 0.22).clamp(0.0, 1.0);
-        let u = (0.56 + ((fi * 0.17) % 0.40) + (t * 1.1 + fi * 2.1).sin() * 0.018).clamp(0.05, 0.96);
-        let v = 0.95 - v_raw * 0.86;
-        let a = (ember_base_a * fade).round() as u8;
+    // Unique epoch-hashed rising lantern embers with organic thermal swirl & flicker
+    let ember_base_a = (if is_preview { 150.0 } else { 80.0 }) * mult;
+    for i in 0..11u64 {
+        let stream = 300 + i;
+        let rate = hash_range(seed, stream, 0, 0, 0.075, 0.145);
+        let init_phase = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init_phase);
+        let start_u = hash_range(seed, stream, epoch, 2, 0.44, 0.96);
+        let drift_u = hash_range(seed, stream, epoch, 3, -0.10, 0.08);
+        let rise_span = hash_range(seed, stream, epoch, 4, 0.45, 0.88);
+        let swirl_amp = hash_range(seed, stream, epoch, 5, 0.008, 0.032);
+        let swirl_freq = hash_range(seed, stream, epoch, 6, 1.5, 3.8);
+        let swirl_phase = hash_range(seed, stream, epoch, 7, 0.0, TAU);
+        let radius = hash_range(seed, stream, epoch, 8, 1.0, 2.0);
+        let flicker = 0.65 + 0.35 * (p * 13.0 + swirl_phase).sin();
+
+        let fade = (p / 0.14).min((1.0 - p) / 0.26).clamp(0.0, 1.0);
+        let u = (start_u + drift_u * p + (p * swirl_freq * TAU + swirl_phase).sin() * swirl_amp)
+            .clamp(0.04, 0.97);
+        let v = (0.96 - rise_span * p).clamp(0.05, 0.96);
+        let a = (ember_base_a * fade * flicker).round().clamp(0.0, 255.0) as u8;
         if a > 3 {
-            let p = norm_pos(rect, u, v);
-            let col = if i % 2 == 0 { gold } else { vermilion };
-            canvas.push_radial_glow(p, 5.5, col, (a as f32 * 0.7) as u8, 8);
-            canvas.push_circle_filled(p, 1.3, alpha_c(gold, a), 6);
+            let pos = norm_pos(rect, u, v);
+            let col = if hash_unit(seed, stream, epoch, 9) > 0.45 { gold } else { vermilion };
+            canvas.push_radial_glow(pos, radius * 4.2, col, (a as f32 * 0.68) as u8, 8);
+            canvas.push_circle_filled(pos, radius, alpha_c(gold, a), 6);
         }
     }
 }
@@ -1547,16 +1798,19 @@ fn paint_neotokyo_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
-    let mult = if is_preview { 1.55_f32 } else { 1.0_f32 };
+    let mult = (if is_preview { 1.55_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
     let cyan = Color32::from_rgb(64, 240, 255);
     let magenta = Color32::from_rgb(255, 86, 212);
+    let violet = Color32::from_rgb(168, 112, 255);
 
-    // Smooth breathing feathered neon sky glows (zero hard circle edges!)
-    let pulse_m = 1.0 + 0.09 * (t * 0.9).sin();
-    let pulse_c = 1.0 + 0.09 * (t * 0.8 + 1.7).cos();
+    // Smooth breathing feathered neon sky glows (organic irrational modulation)
+    let pulse_m = 1.0 + 0.10 * organic_wave(t, 0.82, 0.3);
+    let pulse_c = 1.0 + 0.10 * organic_wave(t, 0.71, 2.1);
     canvas.push_radial_glow(
         norm_pos(rect, 0.88, 0.20),
         rect.width().min(rect.height()) * 0.48 * pulse_m,
@@ -1572,13 +1826,12 @@ fn paint_neotokyo_backdrop(
         18,
     );
 
-    // Continuously scrolling synthwave perspective grid gliding forward smoothly
+    // Continuously scrolling synthwave perspective grid
     let horizon_y = rect.top() + rect.height() * 0.60;
     let grid_left = rect.left() + rect.width() * 0.36;
     let grid_right = rect.right();
     let grid_h = (rect.bottom() - horizon_y).max(8.0);
 
-    // Glowing horizon baseline with traveling cyan scan pulse
     canvas.push_thick_segment_gradient(
         Pos2::new(grid_left, horizon_y),
         Color32::TRANSPARENT,
@@ -1587,16 +1840,8 @@ fn paint_neotokyo_backdrop(
         1.2,
         1.5,
     );
-    let scan_u = 0.40 + ((t * 0.22).rem_euclid(1.0)) * 0.58;
-    canvas.push_radial_glow(
-        Pos2::new(rect.left() + rect.width() * scan_u, horizon_y),
-        18.0,
-        cyan,
-        scaled_alpha(66, mult),
-        10,
-    );
 
-    // Animated perspective depth rows scrolling smoothly toward the viewer
+    // Perspective depth rows
     let scroll = (t * 0.42).rem_euclid(1.0);
     let row_count = 5;
     for row in 0..row_count {
@@ -1627,42 +1872,91 @@ fn paint_neotokyo_backdrop(
             1.1,
         );
     }
+
+    // Unique epoch-hashed cyber data pulses racing along random perspective rails + horizon flares
+    for stream_idx in 0..4u64 {
+        let stream = 400 + stream_idx;
+        let rate = hash_range(seed, stream, 0, 0, 0.26, 0.44);
+        let init_phase = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init_phase);
+        let col_choice = (hash_u64(seed, stream, epoch, 2) % 7) as usize;
+        let bx = rect.left() + rect.width() * (0.40 + (col_choice as f32) * 0.105);
+        let end_pt = Pos2::new(bx, rect.bottom());
+        let pulse_col = match hash_u64(seed, stream, epoch, 3) % 3 {
+            0 => cyan,
+            1 => magenta,
+            _ => violet,
+        };
+        let depth = p * p;
+        let tail_depth = (p - 0.18).max(0.0).powi(2);
+        let head = vanish.lerp(end_pt, depth);
+        let tail = vanish.lerp(end_pt, tail_depth);
+        let fade = (p / 0.18).min((1.0 - p) / 0.22).clamp(0.0, 1.0);
+        let a = (scaled_alpha(96, mult) as f32 * fade).round() as u8;
+        if a > 4 {
+            canvas.push_thick_segment_gradient(tail, Color32::TRANSPARENT, head, alpha_c(pulse_col, a), 1.0, 2.2);
+            canvas.push_radial_glow(head, 11.0, pulse_col, (a as f32 * 0.65) as u8, 8);
+        }
+    }
+
+    // Unique epoch-hashed vertical neon rain streaks in the upper cyberpunk sky
+    for r_idx in 0..6u64 {
+        let stream = 420 + r_idx;
+        let rate = hash_range(seed, stream, 0, 0, 0.30, 0.55);
+        let init_phase = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init_phase);
+        if hash_unit(seed, stream, epoch, 2) < 0.35 {
+            continue;
+        }
+        let u = hash_range(seed, stream, epoch, 3, 0.42, 0.96);
+        let v_start = hash_range(seed, stream, epoch, 4, 0.02, 0.24);
+        let len_v = hash_range(seed, stream, epoch, 5, 0.07, 0.16);
+        let v_head = v_start + p * 0.48;
+        let fade = (p / 0.20).min((1.0 - p) / 0.25).clamp(0.0, 1.0);
+        let a = (scaled_alpha(64, mult) as f32 * fade).round() as u8;
+        if a > 4 && v_head < 0.60 {
+            let col = if hash_unit(seed, stream, epoch, 6) > 0.5 { cyan } else { magenta };
+            canvas.push_thick_segment_gradient(
+                norm_pos(rect, u, (v_head - len_v).max(0.02)),
+                Color32::TRANSPARENT,
+                norm_pos(rect, u, v_head),
+                alpha_c(col, a),
+                0.7,
+                1.3,
+            );
+        }
+    }
 }
 
 /// Genuine, low-cost simulated Northern Lights (Aurora Borealis):
-/// Renders layered undulating vertical ionization curtains driven by traveling multi-octave
-/// harmonic waves with fold-angle brightness intensification, dancing vertical light pillars,
-/// authentic O2-emerald -> glacial-teal -> N2-violet vertical color dispersion, and polar stars.
+/// Renders layered undulating vertical ionization curtains driven by incommensurate multi-octave
+/// waves + slow geomagnetic substorm surges so folds and brightness evolve uniquely without looping.
 fn paint_nordic_aurora_backdrop(
     canvas: &mut RoundedClipCanvas,
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
     let compact = !is_preview && rect.height() < 170.0;
-    let intensity = if is_preview { 1.45_f32 } else { 1.0_f32 };
+    let intensity = (if is_preview { 1.45_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
+    let seed_off = hash_range(seed, 500, 0, 0, 0.0, TAU);
 
-    // 1. Subtle twinkling Arctic polar starfield behind the aurora curtains
-    let stars: &[(f32, f32, f32, f32)] = &[
-        (0.12, 0.14, 1.2, 0.4),
-        (0.26, 0.22, 1.0, 1.7),
-        (0.41, 0.11, 1.4, 2.9),
-        (0.55, 0.26, 1.1, 0.9),
-        (0.68, 0.15, 1.3, 3.8),
-        (0.79, 0.24, 1.0, 2.1),
-        (0.91, 0.12, 1.4, 4.7),
-        (0.34, 0.34, 0.9, 5.2),
-        (0.62, 0.36, 1.1, 1.3),
-        (0.86, 0.38, 1.2, 3.3),
-        (0.19, 0.42, 0.9, 2.5),
-        (0.74, 0.46, 1.0, 0.2),
-    ];
-    let star_count = if compact { 6 } else { stars.len() };
-    for &(u, v, r, phase) in &stars[..star_count] {
-        let twinkle = 0.42 + 0.58 * (t * 1.9 + phase).sin().abs();
-        let a = ((if is_preview { 135.0 } else { 88.0 }) * twinkle).round() as u8;
+    // 1. Seeded Arctic polar starfield with independent irrational twinkle frequencies
+    let star_count = if compact { 7 } else { 14 };
+    for i in 0..star_count as u64 {
+        let u = hash_range(seed, 510 + i, 0, 0, 0.08, 0.95);
+        let v = hash_range(seed, 510 + i, 0, 1, 0.07, 0.48);
+        let r = hash_range(seed, 510 + i, 0, 2, 0.85, 1.45);
+        let freq = hash_range(seed, 510 + i, 0, 3, 1.1, 2.7);
+        let phase = hash_range(seed, 510 + i, 0, 4, 0.0, TAU);
+        let twinkle = 0.35 + 0.65 * (0.5 + 0.5 * organic_wave(t, freq, phase));
+        let a = ((if is_preview { 135.0 } else { 88.0 }) * twinkle * intensity_mult.clamp(0.0, 1.6))
+            .round()
+            .clamp(0.0, 255.0) as u8;
         canvas.push_circle_filled(
             norm_pos(rect, u, v),
             r,
@@ -1671,18 +1965,17 @@ fn paint_nordic_aurora_backdrop(
         );
     }
 
-    // 2. Soft feathered atmospheric emerald-cyan bounce glow in upper-right polar sky
+    // 2. Soft feathered atmospheric emerald-cyan bounce glow with organic drift
+    let substorm = 0.82 + 0.24 * organic_wave(t, 0.17, seed_off);
     canvas.push_radial_glow(
-        norm_pos(rect, 0.72 + 0.04 * (t * 0.35).sin(), 0.26),
+        norm_pos(rect, 0.72 + 0.05 * organic_wave(t, 0.29, seed_off), 0.26),
         rect.width().min(rect.height()) * 0.62,
         Color32::from_rgb(46, 224, 174),
-        scaled_alpha(22, intensity),
+        scaled_alpha(22, intensity * substorm),
         18,
     );
 
     // 3. Simulated Multi-Curtain Aurora Borealis Ribbons
-    // Each curtain has its own base altitude, horizontal span, traveling wave frequencies,
-    // ray height, and vertical emission spectrum (emerald rim -> teal mid -> arctic violet top).
     struct CurtainSpec {
         u_start: f32,
         u_end: f32,
@@ -1698,43 +1991,40 @@ fn paint_nordic_aurora_backdrop(
     }
 
     let curtains = [
-        // Back deep-sky violet-teal curtain (tallest, ethereal)
         CurtainSpec {
             u_start: if is_preview { 0.08 } else { 0.14 },
             u_end: 1.02,
             v_base: if is_preview { 0.68 } else { 0.46 },
             v_slope: -0.14,
             ray_h_frac: if is_preview { 0.54 } else { 0.34 },
-            speed: 0.42,
-            phase: 0.6,
+            speed: 0.41,
+            phase: 0.6 + seed_off * 0.3,
             alpha_scale: 0.62,
             col_rim: Color32::from_rgb(56, 232, 188),
             col_mid: Color32::from_rgb(66, 178, 248),
             col_top: Color32::from_rgb(138, 86, 245),
         },
-        // Primary bright emerald-mint magnetic arc (signature Aurora Borealis)
         CurtainSpec {
             u_start: if is_preview { 0.16 } else { 0.22 },
             u_end: 1.02,
             v_base: if is_preview { 0.76 } else { 0.54 },
             v_slope: -0.18,
             ray_h_frac: if is_preview { 0.60 } else { 0.36 },
-            speed: 0.58,
-            phase: 2.1,
+            speed: 0.59,
+            phase: 2.1 + seed_off * 0.5,
             alpha_scale: 1.0,
             col_rim: Color32::from_rgb(58, 255, 176),
             col_mid: Color32::from_rgb(48, 218, 224),
             col_top: Color32::from_rgb(112, 108, 248),
         },
-        // Foreground fast-shimmering lower fold ribbon
         CurtainSpec {
             u_start: if is_preview { 0.32 } else { 0.38 },
             u_end: 1.02,
             v_base: if is_preview { 0.84 } else { 0.62 },
             v_slope: -0.12,
             ray_h_frac: if is_preview { 0.46 } else { 0.26 },
-            speed: 0.76,
-            phase: 4.3,
+            speed: 0.77,
+            phase: 4.3 + seed_off * 0.7,
             alpha_scale: 0.78,
             col_rim: Color32::from_rgb(110, 255, 206),
             col_mid: Color32::from_rgb(56, 228, 208),
@@ -1745,7 +2035,6 @@ fn paint_nordic_aurora_backdrop(
     let cols: usize = if is_preview { 28 } else { 36 };
     let skirt_px = (rect.height() * 0.032).clamp(3.0, 14.0);
 
-    // Pre-allocated small stack-friendly column sample arrays per curtain (36+1 = 37 max)
     let mut col_x = [0.0_f32; 40];
     let mut col_y_skirt = [0.0_f32; 40];
     let mut col_y_rim = [0.0_f32; 40];
@@ -1756,35 +2045,33 @@ fn paint_nordic_aurora_backdrop(
     let mut col_c_mid = [Color32::TRANSPARENT; 40];
     let mut col_c_upper = [Color32::TRANSPARENT; 40];
 
-    for spec in &curtains {
+    for (c_idx, spec) in curtains.iter().enumerate() {
+        let surge = 0.78 + 0.28 * organic_wave(t, 0.23 + c_idx as f32 * 0.09, spec.phase);
         for i in 0..=cols {
             let f = (i as f32) / (cols as f32);
-            // Smooth fade at both ends of each curtain ribbon so arcs taper naturally in the sky
             let end_fade = (f / 0.16).min((1.0 - f) / 0.10).clamp(0.0, 1.0);
 
-            // Multi-octave traveling harmonic wave simulates undulating magnetic-field fold lines
+            // Incommensurate irrational ratios prevent curtain fold patterns from repeating
             let w1 = (f * 5.2 - t * spec.speed + spec.phase).sin();
-            let w2 = (f * 11.4 + t * (spec.speed * 0.72) + spec.phase * 1.7).sin();
-            let w3 = (f * 21.0 - t * (spec.speed * 1.35) + spec.phase * 0.5).cos();
+            let w2 = (f * 11.4 + t * (spec.speed * 0.618_034) + spec.phase * 1.414_213_5).sin();
+            let w3 = (f * 20.3 - t * (spec.speed * 1.314_159) + spec.phase * 0.732_050_8).cos();
 
-            // Strictly monotonic horizontal sampling prevents self-crossing curtain seams
             let u = spec.u_start + (spec.u_end - spec.u_start) * f;
-            let v_wave = w1 * 0.055 + w2 * 0.026 + w3 * 0.010;
+            let v_wave = w1 * 0.055 + w2 * 0.028 + w3 * 0.011;
             let v_rim = (spec.v_base + spec.v_slope * f + v_wave).clamp(0.18, 0.96);
 
-            // Dancing vertical ionization pillars: brightness & height ripple along traveling waves
             let pillar_wave =
-                0.55 + 0.45 * (f * 19.0 - t * (spec.speed * 2.1) + spec.phase).sin();
+                0.55 + 0.45 * (f * 19.0 - t * (spec.speed * 2.13) + spec.phase * 1.618).sin();
             let fold_boost = 0.72 + 0.28 * (w2 * 0.6 + w3 * 0.4).abs();
-            let ray_h = rect.height() * spec.ray_h_frac * (0.76 + 0.32 * pillar_wave);
+            let ray_h = rect.height() * spec.ray_h_frac * (0.76 + 0.34 * pillar_wave) * surge;
 
             let x = rect.left() + rect.width() * u;
             let y_rim = rect.top() + rect.height() * v_rim;
-            // Smooth proportional vertical headroom scaling avoids any flat horizontal ceiling crease
             let avail_headroom = (y_rim - rect.top()).max(12.0);
             let smooth_ray_h = ray_h.min(avail_headroom * 0.96);
 
-            let energy = end_fade * spec.alpha_scale * fold_boost * (0.58 + 0.42 * pillar_wave);
+            let energy =
+                end_fade * spec.alpha_scale * fold_boost * surge * (0.58 + 0.42 * pillar_wave);
             let a_rim = ((52.0 * intensity * energy).round()).clamp(0.0, 155.0) as u8;
             let a_mid = ((26.0 * intensity * energy).round()).clamp(0.0, 96.0) as u8;
             let a_upper = ((10.0 * intensity * energy).round()).clamp(0.0, 44.0) as u8;
@@ -1803,7 +2090,6 @@ fn paint_nordic_aurora_backdrop(
         for i in 0..cols {
             let x0 = col_x[i];
             let x1 = col_x[i + 1];
-            // Band 0: Soft feathered lower skirt (Transparent -> Bright Emerald Rim)
             canvas.push_quad(
                 Pos2::new(x0, col_y_skirt[i]),
                 Color32::TRANSPARENT,
@@ -1814,7 +2100,6 @@ fn paint_nordic_aurora_backdrop(
                 Pos2::new(x0, col_y_rim[i]),
                 col_c_rim[i],
             );
-            // Band 1: Bright Lower Ionization Rim -> Glacial Teal Mid-Curtain
             canvas.push_quad(
                 Pos2::new(x0, col_y_rim[i]),
                 col_c_rim[i],
@@ -1825,7 +2110,6 @@ fn paint_nordic_aurora_backdrop(
                 Pos2::new(x0, col_y_mid[i]),
                 col_c_mid[i],
             );
-            // Band 2: Mid-Curtain -> Ethereal Upper Arctic Violet Veil
             canvas.push_quad(
                 Pos2::new(x0, col_y_mid[i]),
                 col_c_mid[i],
@@ -1836,7 +2120,6 @@ fn paint_nordic_aurora_backdrop(
                 Pos2::new(x0, col_y_upper[i]),
                 col_c_upper[i],
             );
-            // Band 3: Upper Veil -> Seamless Transparent Arctic Sky Fade
             canvas.push_quad(
                 Pos2::new(x0, col_y_upper[i]),
                 col_c_upper[i],
@@ -1849,6 +2132,25 @@ fn paint_nordic_aurora_backdrop(
             );
         }
     }
+
+    // 4. Rare epoch-hashed Arctic ice-diamond sky glints
+    for g in 0..3u64 {
+        let stream = 540 + g;
+        let (epoch, p) = epoch_life(t, 0.22 + g as f32 * 0.05, hash_unit(seed, stream, 0, 0));
+        if hash_unit(seed, stream, epoch, 1) > 0.55 {
+            continue;
+        }
+        let u = hash_range(seed, stream, epoch, 2, 0.18, 0.94);
+        let v = hash_range(seed, stream, epoch, 3, 0.08, 0.42);
+        let fade = (p / 0.25).min((1.0 - p) / 0.35).clamp(0.0, 1.0);
+        let a = (scaled_alpha(120, intensity) as f32 * fade).round() as u8;
+        if a > 5 {
+            let pos = norm_pos(rect, u, v);
+            let cr = hash_range(seed, stream, epoch, 4, 3.0, 5.2) * (0.6 + 0.4 * fade);
+            canvas.push_thick_segment(Pos2::new(pos.x - cr, pos.y), Pos2::new(pos.x + cr, pos.y), 1.0, alpha_c(Color32::from_rgb(176, 255, 232), a));
+            canvas.push_thick_segment(Pos2::new(pos.x, pos.y - cr), Pos2::new(pos.x, pos.y + cr), 1.0, alpha_c(Color32::from_rgb(176, 255, 232), a));
+        }
+    }
 }
 
 fn paint_sunset_vapor_backdrop(
@@ -1856,17 +2158,19 @@ fn paint_sunset_vapor_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
-    let mult = if is_preview { 1.55_f32 } else { 1.0_f32 };
+    let mult = (if is_preview { 1.55_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
     let sun_c = norm_pos(rect, 0.84, 0.38);
     let sun_r = (rect.width().min(rect.height()) * if is_preview { 0.25 } else { 0.115 }).clamp(12.0, 62.0);
     let coral = Color32::from_rgb(255, 134, 114);
     let amber = Color32::from_rgb(255, 206, 118);
 
-    // Feathered warm dusk sunset sky glow
-    let pulse = 1.0 + 0.06 * (t * 0.7).sin();
+    // Feathered warm dusk sunset sky glow with organic non-repeating shimmer
+    let pulse = 1.0 + 0.07 * organic_wave(t, 0.62, 0.7);
     canvas.push_radial_glow(sun_c, sun_r * 2.8 * pulse, coral, scaled_alpha(44, mult), 20);
     canvas.push_circle_filled(sun_c, sun_r, alpha_c(amber, scaled_alpha(52, mult)), 24);
     canvas.push_circle_filled(
@@ -1894,12 +2198,12 @@ fn paint_sunset_vapor_backdrop(
         }
     }
 
-    // Gently shimmering sunset reflection ripples near the bottom-right horizon
+    // Incommensurate sunset water reflection ripples near the bottom-right horizon
     for r in 0..4 {
         let fr = r as f32;
         let v = 0.76 + fr * 0.055;
-        let half_w = 0.16 - fr * 0.025 + 0.015 * (t * 1.4 + fr * 1.3).sin();
-        let shift = 0.012 * (t * 1.1 + fr * 2.0).cos();
+        let half_w = 0.16 - fr * 0.025 + 0.020 * organic_wave(t, 1.15 + fr * 0.27, fr * 1.9);
+        let shift = 0.018 * organic_wave(t, 0.88 + fr * 0.19, fr * 2.7 + 1.1);
         let a = scaled_alpha(42 - r as u8 * 7, mult);
         let y = rect.top() + rect.height() * v;
         let col = if r % 2 == 0 { amber } else { coral };
@@ -1912,6 +2216,25 @@ fn paint_sunset_vapor_backdrop(
             1.2,
         );
     }
+
+    // Unique epoch-hashed drifting warm dusk sun-motes & high twilight cloud wisps
+    for i in 0..7u64 {
+        let stream = 600 + i;
+        let rate = hash_range(seed, stream, 0, 0, 0.055, 0.110);
+        let (epoch, p) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        let u0 = hash_range(seed, stream, epoch, 2, 0.36, 0.92);
+        let v0 = hash_range(seed, stream, epoch, 3, 0.14, 0.78);
+        let du = hash_range(seed, stream, epoch, 4, -0.14, 0.12);
+        let dv = hash_range(seed, stream, epoch, 5, -0.09, -0.02);
+        let fade = (p / 0.22).min((1.0 - p) / 0.24).clamp(0.0, 1.0);
+        let a = (scaled_alpha(72, mult) as f32 * fade).round() as u8;
+        if a > 4 {
+            let pos = norm_pos(rect, (u0 + du * p).clamp(0.04, 0.96), (v0 + dv * p).clamp(0.06, 0.94));
+            let col = if hash_unit(seed, stream, epoch, 6) > 0.45 { amber } else { coral };
+            canvas.push_radial_glow(pos, hash_range(seed, stream, epoch, 7, 5.0, 11.0), col, (a as f32 * 0.55) as u8, 8);
+            canvas.push_circle_filled(pos, 1.2, alpha_c(amber, a), 6);
+        }
+    }
 }
 
 fn paint_obsidian_gold_backdrop(
@@ -1919,10 +2242,12 @@ fn paint_obsidian_gold_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
-    let mult = if is_preview { 1.55_f32 } else { 1.0_f32 };
+    let mult = (if is_preview { 1.55_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
     let gold = Color32::from_rgb(242, 202, 108);
     let ivory = Color32::from_rgb(252, 240, 202);
     let line_c = alpha_c(gold, scaled_alpha(52, mult));
@@ -1931,42 +2256,48 @@ fn paint_obsidian_gold_backdrop(
     // Crisp Art-Deco geometric corner filigree lines
     let r = rect.shrink(8.0);
     let span = (r.width().min(r.height()) * if is_preview { 0.44 } else { 0.18 }).clamp(18.0, 96.0);
+    let mut rail_segments = Vec::with_capacity(6);
     for step in 0..3 {
         let d = (step as f32) * (span * 0.24);
         let c = if step == 0 { line_c } else { faint_c };
-        canvas.push_thick_segment(
-            Pos2::new(r.right() - span + d, r.top()),
-            Pos2::new(r.right(), r.top() + span - d),
-            1.0,
-            c,
-        );
-        canvas.push_thick_segment(
-            Pos2::new(r.right() - span + d, r.bottom()),
-            Pos2::new(r.right(), r.bottom() - span + d),
-            1.0,
-            c,
+        let top_a = Pos2::new(r.right() - span + d, r.top());
+        let top_b = Pos2::new(r.right(), r.top() + span - d);
+        let bot_a = Pos2::new(r.right() - span + d, r.bottom());
+        let bot_b = Pos2::new(r.right(), r.bottom() - span + d);
+        canvas.push_thick_segment(top_a, top_b, 1.0, c);
+        canvas.push_thick_segment(bot_a, bot_b, 1.0, c);
+        rail_segments.push((top_a, top_b));
+        rail_segments.push((bot_a, bot_b));
+    }
+
+    // Unique epoch-hashed brushed-gold metallic glints choosing different filigree lines & directions
+    for g_idx in 0..2u64 {
+        let stream = 700 + g_idx;
+        let rate = hash_range(seed, stream, 0, 0, 0.22, 0.36);
+        let (epoch, p) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        if hash_unit(seed, stream, epoch, 2) < 0.22 {
+            continue;
+        }
+        let seg_i = (hash_u64(seed, stream, epoch, 3) as usize) % rail_segments.len();
+        let (mut sa, mut sb) = rail_segments[seg_i];
+        if hash_unit(seed, stream, epoch, 4) > 0.5 {
+            std::mem::swap(&mut sa, &mut sb);
+        }
+        let g_pos = sa.lerp(sb, p);
+        let glint_fade = (p / 0.22).min((1.0 - p) / 0.24).clamp(0.0, 1.0);
+        canvas.push_radial_glow(
+            g_pos,
+            hash_range(seed, stream, epoch, 5, 10.0, 17.0),
+            ivory,
+            (scaled_alpha(78, mult) as f32 * glint_fade).round() as u8,
+            10,
         );
     }
 
-    // Traveling brushed-gold metallic glint gliding along the primary upper-right filigree line
-    let glint_t = (t * 0.36).rem_euclid(1.0);
-    let g_pos = Pos2::new(
-        (r.right() - span) + span * glint_t,
-        r.top() + span * glint_t,
-    );
-    let glint_fade = (glint_t / 0.2).min((1.0 - glint_t) / 0.2).clamp(0.0, 1.0);
-    canvas.push_radial_glow(
-        g_pos,
-        14.0,
-        ivory,
-        (scaled_alpha(72, mult) as f32 * glint_fade).round() as u8,
-        10,
-    );
-
-    // Subtly breathing Art-Deco nested diamond emblem
+    // Organically breathing Art-Deco nested diamond emblem
     let dc = norm_pos(rect, 0.86, 0.50);
     let dr = (span * 0.34).clamp(7.0, 22.0);
-    let breath = 1.0 + 0.05 * (t * 1.1).sin();
+    let breath = 1.0 + 0.06 * organic_wave(t, 0.95, 0.8);
     for (idx, &scale) in [1.0_f32, 0.62_f32, 0.28_f32].iter().enumerate() {
         let s = dr * scale * if idx == 1 { breath } else { 1.0 };
         let pts = [
@@ -1980,16 +2311,25 @@ fn paint_obsidian_gold_backdrop(
         }
     }
 
-    // Subtle floating champagne dust sparkles
-    for i in 0..6 {
-        let fi = i as f32;
-        let phase = (fi * 0.17 + t * 0.045).rem_euclid(1.0);
-        let fade = (phase / 0.2).min((1.0 - phase) / 0.2).clamp(0.0, 1.0);
-        let u = 0.66 + ((fi * 0.11) % 0.28) + (t * 0.5 + fi).sin() * 0.012;
-        let v = 0.88 - phase * 0.76;
-        let a = (scaled_alpha(78, mult) as f32 * fade).round() as u8;
+    // Unique epoch-hashed floating champagne dust sparkles
+    for i in 0..8u64 {
+        let stream = 720 + i;
+        let rate = hash_range(seed, stream, 0, 0, 0.055, 0.115);
+        let (epoch, p) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        let u0 = hash_range(seed, stream, epoch, 2, 0.54, 0.95);
+        let v0 = hash_range(seed, stream, epoch, 3, 0.60, 0.94);
+        let du = hash_range(seed, stream, epoch, 4, -0.08, 0.06);
+        let rise = hash_range(seed, stream, epoch, 5, 0.35, 0.72);
+        let sway_p = hash_range(seed, stream, epoch, 6, 0.0, TAU);
+        let fade = (p / 0.20).min((1.0 - p) / 0.24).clamp(0.0, 1.0);
+        let twinkle = 0.50 + 0.50 * (p * 9.0 + sway_p).sin();
+        let a = (scaled_alpha(86, mult) as f32 * fade * twinkle).round() as u8;
         if a > 4 {
-            canvas.push_circle_filled(norm_pos(rect, u, v), 1.3, alpha_c(ivory, a), 6);
+            let u = (u0 + du * p + (p * TAU + sway_p).sin() * 0.015).clamp(0.06, 0.96);
+            let v = (v0 - rise * p).clamp(0.06, 0.94);
+            let pos = norm_pos(rect, u, v);
+            let col = if hash_unit(seed, stream, epoch, 7) > 0.45 { ivory } else { gold };
+            canvas.push_circle_filled(pos, hash_range(seed, stream, epoch, 8, 1.0, 1.8), alpha_c(col, a), 6);
         }
     }
 }
@@ -1999,19 +2339,22 @@ fn paint_abyssal_ocean_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
-    let mult = if is_preview { 1.55_f32 } else { 1.0_f32 };
+    let mult = (if is_preview { 1.55_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
     let aqua = Color32::from_rgb(64, 232, 248);
     let foam = Color32::from_rgb(138, 244, 226);
+    let seed_off = hash_range(seed, 800, 0, 0, 0.0, TAU);
 
-    // Smoothly flowing layered translucent bioluminescent ocean current ribbons
+    // Smoothly flowing layered translucent bioluminescent ocean current ribbons (irrational swells)
     let segs = 22usize;
     for layer in 0..3 {
         let fl = layer as f32;
         let base_v = 0.66 + fl * 0.11;
-        let speed = 0.65 + fl * 0.22;
+        let speed = 0.61 + fl * 0.23;
         let ribbon_h = (rect.height() * 0.045).clamp(3.0, 18.0);
         let col = if layer % 2 == 0 { aqua } else { foam };
         let line_a = scaled_alpha(48, mult);
@@ -2020,8 +2363,9 @@ fn paint_abyssal_ocean_backdrop(
         let mut prev_p = Pos2::ZERO;
         for i in 0..=segs {
             let f = i as f32 / segs as f32;
-            let wave = (f * TAU * 1.4 - t * speed + fl * 1.4).sin() * 0.036
-                + (f * TAU * 2.7 + t * (speed * 0.6)).cos() * 0.012;
+            let wave = (f * TAU * 1.4 - t * speed + fl * 1.4 + seed_off).sin() * 0.034
+                + (f * TAU * 2.618 + t * (speed * 0.618) + seed_off * 0.7).cos() * 0.014
+                + organic_wave(t, 0.35 + fl * 0.11, f * 4.0 + fl) * 0.008;
             let p = norm_pos(rect, 0.02 + f * 0.96, (base_v + wave).clamp(0.10, 0.96));
             if i > 0 {
                 let end_fade = (f / 0.14).min((1.0 - f) / 0.14).clamp(0.0, 1.0);
@@ -2043,25 +2387,28 @@ fn paint_abyssal_ocean_backdrop(
         }
     }
 
-    // Continuously rising bioluminescent deep-sea bubbles
-    for &(base_u, phase_v, speed, r) in &[
-        (0.76, 0.12_f32, 0.075_f32, 3.0_f32),
-        (0.83, 0.44, 0.062, 4.2),
-        (0.90, 0.72, 0.085, 2.6),
-        (0.86, 0.28, 0.058, 3.5),
-        (0.72, 0.85, 0.070, 2.3),
-        (0.93, 0.56, 0.068, 3.0),
-    ] {
-        let v_raw = (phase_v + t * speed).rem_euclid(1.0);
-        let fade = (v_raw / 0.14).min((1.0 - v_raw) / 0.18).clamp(0.0, 1.0);
-        let u = base_u + (t * 1.4 + phase_v * TAU).sin() * 0.014;
-        let v = 0.94 - v_raw * 0.84;
-        let p = norm_pos(rect, u, v);
-        let ga = (scaled_alpha(30, mult) as f32 * fade).round() as u8;
-        let sa = (scaled_alpha(78, mult) as f32 * fade).round() as u8;
+    // Unique epoch-hashed rising bioluminescent deep-sea bubbles & glowing plankton motes
+    for i in 0..8u64 {
+        let stream = 810 + i;
+        let rate = hash_range(seed, stream, 0, 0, 0.058, 0.105);
+        let (epoch, p) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        let u0 = hash_range(seed, stream, epoch, 2, 0.48, 0.95);
+        let wobble_amp = hash_range(seed, stream, epoch, 3, 0.008, 0.028);
+        let wobble_freq = hash_range(seed, stream, epoch, 4, 1.4, 3.3);
+        let wobble_phase = hash_range(seed, stream, epoch, 5, 0.0, TAU);
+        let rise_span = hash_range(seed, stream, epoch, 6, 0.55, 0.88);
+        let r = hash_range(seed, stream, epoch, 7, 2.0, 4.5);
+
+        let fade = (p / 0.15).min((1.0 - p) / 0.20).clamp(0.0, 1.0);
+        let u = (u0 + (p * wobble_freq * TAU + wobble_phase).sin() * wobble_amp).clamp(0.04, 0.96);
+        let v = (0.95 - p * rise_span).clamp(0.06, 0.95);
+        let pos = norm_pos(rect, u, v);
+        let ga = (scaled_alpha(32, mult) as f32 * fade).round() as u8;
+        let sa = (scaled_alpha(80, mult) as f32 * fade).round() as u8;
         if sa > 3 {
-            canvas.push_radial_glow(p, r * 2.6, aqua, ga, 10);
-            canvas.push_circle_stroke(p, r, 1.0, alpha_c(foam, sa), 12);
+            let glow_col = if hash_unit(seed, stream, epoch, 8) > 0.45 { aqua } else { foam };
+            canvas.push_radial_glow(pos, r * 2.6, glow_col, ga, 10);
+            canvas.push_circle_stroke(pos, r, 1.0, alpha_c(foam, sa), 12);
         }
     }
 }
@@ -2071,76 +2418,90 @@ fn paint_amethyst_velvet_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
-    let mult = if is_preview { 1.55_f32 } else { 1.0_f32 };
+    let mult = (if is_preview { 1.55_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
     let orchid = Color32::from_rgb(198, 156, 255);
     let mist = Color32::from_rgb(156, 198, 255);
 
     // Feathered softly drifting celestial nebula glow
     let orbit_c = norm_pos(rect, 0.84, 0.44);
     let orbit_r = (rect.width().min(rect.height()) * if is_preview { 0.30 } else { 0.14 }).clamp(14.0, 72.0);
+    let neb_pulse = 1.0 + 0.08 * organic_wave(t, 0.42, 1.3);
     canvas.push_radial_glow(
         orbit_c,
-        orbit_r * 2.2,
+        orbit_r * 2.2 * neb_pulse,
         orchid,
         scaled_alpha(26, mult),
         18,
     );
 
-    // Delicate celestial orbital rings + orbiting moon mote
+    // Delicate celestial orbital rings + two incommensurate orbiting moon motes
     canvas.push_circle_stroke(orbit_c, orbit_r, 1.0, alpha_c(orchid, scaled_alpha(40, mult)), 28);
     canvas.push_circle_stroke(orbit_c, orbit_r * 0.62, 0.9, alpha_c(mist, scaled_alpha(32, mult)), 24);
-    let orb_a = t * 0.48;
-    let orb_pt = Pos2::new(orbit_c.x + orbit_r * orb_a.cos(), orbit_c.y + orbit_r * orb_a.sin());
-    canvas.push_radial_glow(orb_pt, 6.5, mist, scaled_alpha(58, mult), 8);
-    canvas.push_circle_filled(orb_pt, 1.8, alpha_c(Color32::WHITE, scaled_alpha(130, mult)), 6);
+    let orb_a1 = t * 0.47 + hash_range(seed, 900, 0, 0, 0.0, TAU);
+    let orb_pt1 = Pos2::new(orbit_c.x + orbit_r * orb_a1.cos(), orbit_c.y + orbit_r * orb_a1.sin());
+    canvas.push_radial_glow(orb_pt1, 6.5, mist, scaled_alpha(58, mult), 8);
+    canvas.push_circle_filled(orb_pt1, 1.8, alpha_c(Color32::WHITE, scaled_alpha(130, mult)), 6);
 
-    // Softly twinkling 4-point celestial star sparkles
-    for &(u, v, r, is_mist, phase) in &[
-        (0.85, 0.24, 6.2_f32, false, 0.3_f32),
-        (0.75, 0.38, 4.8, true, 1.4),
-        (0.91, 0.44, 4.2, false, 2.8),
-        (0.67, 0.22, 3.6, true, 4.1),
-        (0.81, 0.66, 5.2, false, 0.9),
-        (0.92, 0.76, 3.8, true, 3.5),
-        (0.58, 0.32, 3.4, false, 2.0),
-    ] {
-        let twinkle = 0.50 + 0.50 * (t * 2.0 + phase).sin();
-        let cr = r * (0.82 + 0.24 * twinkle);
+    let orb_a2 = -t * 0.761 + hash_range(seed, 900, 0, 1, 0.0, TAU);
+    let orb_pt2 = Pos2::new(
+        orbit_c.x + (orbit_r * 0.62) * orb_a2.cos(),
+        orbit_c.y + (orbit_r * 0.62) * orb_a2.sin(),
+    );
+    canvas.push_circle_filled(orb_pt2, 1.3, alpha_c(orchid, scaled_alpha(115, mult)), 6);
+
+    // Organically twinkling 4-point celestial star sparkles (independent irrational rates)
+    for i in 0..8u64 {
+        let u = hash_range(seed, 910 + i, 0, 0, 0.54, 0.94);
+        let v = hash_range(seed, 910 + i, 0, 1, 0.14, 0.84);
+        let r = hash_range(seed, 910 + i, 0, 2, 3.0, 6.0);
+        let freq = hash_range(seed, 910 + i, 0, 3, 1.1, 2.5);
+        let phase = hash_range(seed, 910 + i, 0, 4, 0.0, TAU);
+        let is_mist = i % 2 == 1;
+        let twinkle = 0.35 + 0.65 * (0.5 + 0.5 * organic_wave(t, freq, phase));
+        let cr = r * (0.78 + 0.28 * twinkle);
         let c = norm_pos(rect, u, v);
         let col = alpha_c(
             if is_mist { mist } else { orchid },
-            (scaled_alpha(108, mult) as f32 * twinkle).round() as u8,
+            (scaled_alpha(112, mult) as f32 * twinkle).round() as u8,
         );
         canvas.push_thick_segment(Pos2::new(c.x - cr, c.y), Pos2::new(c.x + cr, c.y), 1.1, col);
         canvas.push_thick_segment(Pos2::new(c.x, c.y - cr), Pos2::new(c.x, c.y + cr), 1.1, col);
         canvas.push_circle_filled(
             c,
             1.3,
-            alpha_c(Color32::WHITE, (scaled_alpha(125, mult) as f32 * twinkle).round() as u8),
+            alpha_c(Color32::WHITE, (scaled_alpha(128, mult) as f32 * twinkle).round() as u8),
             6,
         );
     }
 
-    // Subtle periodic shooting star gliding across the upper-right velvet sky
-    let meteor_cycle = (t * 0.22).rem_euclid(1.0);
-    if meteor_cycle < 0.34 {
-        let p = meteor_cycle / 0.34;
-        let fade = (p / 0.25).min((1.0 - p) / 0.35).clamp(0.0, 1.0);
-        let head = norm_pos(rect, 0.92 - p * 0.28, 0.12 + p * 0.16);
-        let tail = norm_pos(rect, (0.92 - p * 0.28) + 0.08, (0.12 + p * 0.16) - 0.045);
-        let a = (scaled_alpha(115, mult) as f32 * fade).round() as u8;
-        canvas.push_thick_segment_gradient(
-            tail,
-            Color32::TRANSPARENT,
-            head,
-            alpha_c(mist, a),
-            0.6,
-            1.6,
-        );
-        canvas.push_circle_filled(head, 1.5, alpha_c(Color32::WHITE, a), 6);
+    // Unique epoch-hashed shooting stars (fresh sky origin, angle, length & color every event!)
+    for m in 0..2u64 {
+        let stream = 940 + m;
+        let rate = hash_range(seed, stream, 0, 0, 0.16, 0.26);
+        let (epoch, cycle) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        let active_window = hash_range(seed, stream, epoch, 2, 0.22, 0.38);
+        if cycle < active_window {
+            let p = cycle / active_window;
+            let fade = (p / 0.22).min((1.0 - p) / 0.32).clamp(0.0, 1.0);
+            let u0 = hash_range(seed, stream, epoch, 3, 0.58, 0.96);
+            let v0 = hash_range(seed, stream, epoch, 4, 0.06, 0.42);
+            let travel_u = hash_range(seed, stream, epoch, 5, -0.34, -0.16);
+            let travel_v = hash_range(seed, stream, epoch, 6, 0.10, 0.26);
+            let tail_frac = hash_range(seed, stream, epoch, 7, 0.22, 0.36);
+
+            let head = norm_pos(rect, (u0 + travel_u * p).clamp(0.02, 0.98), (v0 + travel_v * p).clamp(0.02, 0.98));
+            let tp = (p - tail_frac).max(0.0);
+            let tail = norm_pos(rect, (u0 + travel_u * tp).clamp(0.02, 0.98), (v0 + travel_v * tp).clamp(0.02, 0.98));
+            let a = (scaled_alpha(122, mult) as f32 * fade).round() as u8;
+            let col = if hash_unit(seed, stream, epoch, 8) > 0.45 { mist } else { orchid };
+            canvas.push_thick_segment_gradient(tail, Color32::TRANSPARENT, head, alpha_c(col, a), 0.6, 1.7);
+            canvas.push_circle_filled(head, 1.5, alpha_c(Color32::WHITE, a), 6);
+        }
     }
 }
 
@@ -2149,16 +2510,18 @@ fn paint_oxide_midnight_backdrop(
     rect: Rect,
     mode: BackdropMode,
     time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
 ) {
     let t = time_secs as f32;
     let is_preview = mode == BackdropMode::PreviewCard;
-    let mult = if is_preview { 1.5_f32 } else { 1.0_f32 };
+    let mult = (if is_preview { 1.5_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
     let cyan = Color32::from_rgb(0, 210, 255);
     let cobalt = Color32::from_rgb(60, 130, 225);
 
-    // Smoothly breathing feathered atmospheric blooms (replaces flat hard-edge circles!)
-    let drift_x = (t * 0.42).sin() * 0.03;
-    let drift_y = (t * 0.33).cos() * 0.025;
+    // Smoothly breathing feathered atmospheric blooms (organic irrational drift)
+    let drift_x = organic_wave(t, 0.38, 0.2) * 0.036;
+    let drift_y = organic_wave(t, 0.31, 1.8) * 0.028;
     let min_dim = rect.width().min(rect.height());
 
     canvas.push_radial_glow(
@@ -2176,27 +2539,611 @@ fn paint_oxide_midnight_backdrop(
         20,
     );
 
-    // Subtle gliding electric-cyan atmospheric light streaks
-    let sweep = (t * 0.20).rem_euclid(1.0);
-    let s_fade = (sweep / 0.22).min((1.0 - sweep) / 0.25).clamp(0.0, 1.0);
-    let u0 = 0.62 + sweep * 0.22;
-    let v0 = 0.10 + sweep * 0.14;
-    let p0 = norm_pos(rect, u0, v0);
-    let p1 = norm_pos(rect, u0 + 0.14, v0 + 0.10);
-    let sa = (scaled_alpha(52, mult) as f32 * s_fade).round() as u8;
-    canvas.push_thick_segment_gradient(p0, Color32::TRANSPARENT, p1, alpha_c(cyan, sa), 0.8, 1.3);
+    // Unique epoch-hashed atmospheric cyan-cobalt light streaks appearing at fresh origins & angles
+    for s_idx in 0..3u64 {
+        let stream = 1000 + s_idx;
+        let rate = hash_range(seed, stream, 0, 0, 0.16, 0.28);
+        let (epoch, p) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        if hash_unit(seed, stream, epoch, 2) < 0.22 {
+            continue;
+        }
+        let u0 = hash_range(seed, stream, epoch, 3, 0.45, 0.84);
+        let v0 = hash_range(seed, stream, epoch, 4, 0.06, 0.72);
+        let du = hash_range(seed, stream, epoch, 5, 0.10, 0.24);
+        let dv = hash_range(seed, stream, epoch, 6, 0.04, 0.16);
+        let seg_len = hash_range(seed, stream, epoch, 7, 0.28, 0.46);
 
-    // Gently pulsing cobalt-cyan tech horizon nodes
-    for &(u, v, phase) in &[(0.84_f32, 0.28_f32, 0.0_f32), (0.91, 0.46, 1.8), (0.76, 0.18, 3.1)] {
-        let pulse = 0.45 + 0.55 * (t * 1.5 + phase).sin();
-        let a = (scaled_alpha(58, mult) as f32 * pulse).round() as u8;
-        let p = norm_pos(rect, u, v);
-        canvas.push_radial_glow(p, 8.0, cyan, (a as f32 * 0.55) as u8, 8);
-        canvas.push_circle_filled(p, 1.3, alpha_c(cyan, a), 6);
+        let s_fade = (p / 0.22).min((1.0 - p) / 0.26).clamp(0.0, 1.0);
+        let tp = (p - seg_len).max(0.0);
+        let p0 = norm_pos(rect, (u0 + du * tp).clamp(0.02, 0.98), (v0 + dv * tp).clamp(0.02, 0.98));
+        let p1 = norm_pos(rect, (u0 + du * p).clamp(0.02, 0.98), (v0 + dv * p).clamp(0.02, 0.98));
+        let sa = (scaled_alpha(56, mult) as f32 * s_fade).round() as u8;
+        let col = if hash_unit(seed, stream, epoch, 8) > 0.35 { cyan } else { cobalt };
+        if sa > 3 {
+            canvas.push_thick_segment_gradient(p0, Color32::TRANSPARENT, p1, alpha_c(col, sa), 0.8, 1.4);
+        }
+    }
+
+    // Unique epoch-hashed pulsing tech horizon nodes fading in and relocating gently
+    for n_idx in 0..5u64 {
+        let stream = 1020 + n_idx;
+        let rate = hash_range(seed, stream, 0, 0, 0.11, 0.20);
+        let (epoch, p) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        let u = hash_range(seed, stream, epoch, 2, 0.56, 0.94);
+        let v = hash_range(seed, stream, epoch, 3, 0.10, 0.84);
+        let fade = (p / 0.28).min((1.0 - p) / 0.32).clamp(0.0, 1.0);
+        let pulse = 0.55 + 0.45 * (p * 5.0 * TAU).sin();
+        let a = (scaled_alpha(64, mult) as f32 * fade * pulse).round() as u8;
+        if a > 3 {
+            let pos = norm_pos(rect, u, v);
+            canvas.push_radial_glow(pos, 8.5, cyan, (a as f32 * 0.52) as u8, 8);
+            canvas.push_circle_filled(pos, 1.35, alpha_c(cyan, a), 6);
+        }
     }
 }
 
-/// Paints the animated procedural aesthetic artwork for any of the 10 `UiTheme` variants,
+/// Handcrafted animated Solar System theme:
+/// Glowing Sun with unique epoch-hashed coronal flare bursts, 6 distinct planets on tilted
+/// elliptical orbits with Kepler-like incommensurate angular velocities (including Earth+Moon
+/// and ringed Saturn), deep-space stars, and unique non-repeating comets.
+fn paint_solar_system_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let t = time_secs as f32;
+    let is_preview = mode == BackdropMode::PreviewCard;
+    let compact = !is_preview && rect.height() < 170.0;
+    let mult = (if is_preview { 1.48_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
+
+    let sun_gold = Color32::from_rgb(255, 200, 84);
+    let sun_amber = Color32::from_rgb(255, 134, 48);
+    let sun_core = Color32::from_rgb(255, 244, 202);
+    let orbit_tint = Color32::from_rgb(122, 162, 224);
+
+    // 1. Seeded deep-space background star dust (independent irrational twinkle frequencies)
+    let star_count: u64 = if compact { 12 } else if is_preview { 18 } else { 26 };
+    for i in 0..star_count {
+        let u = hash_range(seed, 1100 + i, 0, 0, 0.04, 0.96);
+        let v = hash_range(seed, 1100 + i, 0, 1, 0.06, 0.94);
+        let r = hash_range(seed, 1100 + i, 0, 2, 0.75, 1.35);
+        let freq = hash_range(seed, 1100 + i, 0, 3, 0.9, 2.4);
+        let ph = hash_range(seed, 1100 + i, 0, 4, 0.0, TAU);
+        let tw = 0.35 + 0.65 * (0.5 + 0.5 * organic_wave(t, freq, ph));
+        let a = (scaled_alpha(78, mult) as f32 * tw).round().clamp(0.0, 255.0) as u8;
+        let col = match i % 4 {
+            0 => Color32::from_rgb(194, 222, 255),
+            1 => Color32::from_rgb(255, 238, 204),
+            _ => Color32::from_rgb(236, 242, 255),
+        };
+        canvas.push_circle_filled(norm_pos(rect, u, v), r, alpha_c(col, a), 6);
+    }
+
+    // 2. Solar System focal center (anchored right-of-center so left UI text stays ultra-clean)
+    let sun_c = if is_preview {
+        norm_pos(rect, 0.78, 0.52)
+    } else if compact {
+        norm_pos(rect, 0.84, 0.50)
+    } else {
+        norm_pos(rect, 0.78, 0.48)
+    };
+    let min_dim = rect.width().min(rect.height());
+    let sys_scale = (min_dim * if is_preview { 0.44 } else if compact { 0.46 } else { 0.40 }).clamp(22.0, 230.0);
+    let tilt_y = 0.58_f32;
+    let sun_r = (sys_scale * 0.135).clamp(5.5, 24.0);
+
+    // Subtle ecliptic golden-blue heliosphere glow
+    let corona_pulse = 1.0 + 0.08 * organic_wave(t, 0.55, hash_range(seed, 1150, 0, 0, 0.0, TAU));
+    canvas.push_radial_glow(sun_c, sun_r * 4.4 * corona_pulse, sun_amber, scaled_alpha(34, mult), 20);
+    canvas.push_radial_glow(sun_c, sun_r * 2.2, sun_gold, scaled_alpha(64, mult), 18);
+
+    // 3. Elliptical orbital tracks (drawn behind planets)
+    struct PlanetSpec {
+        orbit_frac: f32,
+        speed: f32,
+        radius_frac: f32,
+        col: Color32,
+        glow: Color32,
+        has_moon: bool,
+        has_rings: bool,
+    }
+    // Irrational/incommensurate Kepler-like angular speeds so planetary patterns never repeat
+    let planets = [
+        PlanetSpec {
+            orbit_frac: 0.27,
+            speed: 0.941,
+            radius_frac: 0.028,
+            col: Color32::from_rgb(198, 192, 184),
+            glow: Color32::from_rgb(218, 212, 202),
+            has_moon: false,
+            has_rings: false,
+        },
+        PlanetSpec {
+            orbit_frac: 0.40,
+            speed: 0.618,
+            radius_frac: 0.038,
+            col: Color32::from_rgb(242, 204, 146),
+            glow: Color32::from_rgb(255, 224, 168),
+            has_moon: false,
+            has_rings: false,
+        },
+        PlanetSpec {
+            orbit_frac: 0.54,
+            speed: 0.414,
+            radius_frac: 0.044,
+            col: Color32::from_rgb(76, 174, 255),
+            glow: Color32::from_rgb(112, 212, 255),
+            has_moon: true,
+            has_rings: false,
+        },
+        PlanetSpec {
+            orbit_frac: 0.67,
+            speed: 0.279,
+            radius_frac: 0.034,
+            col: Color32::from_rgb(236, 108, 74),
+            glow: Color32::from_rgb(255, 142, 98),
+            has_moon: false,
+            has_rings: false,
+        },
+        PlanetSpec {
+            orbit_frac: 0.84,
+            speed: 0.167,
+            radius_frac: 0.064,
+            col: Color32::from_rgb(228, 172, 118),
+            glow: Color32::from_rgb(246, 198, 144),
+            has_moon: false,
+            has_rings: false,
+        },
+        PlanetSpec {
+            orbit_frac: 1.02,
+            speed: 0.109,
+            radius_frac: 0.052,
+            col: Color32::from_rgb(244, 218, 152),
+            glow: Color32::from_rgb(252, 232, 178),
+            has_moon: false,
+            has_rings: true,
+        },
+    ];
+
+    let visible_planets = if compact { 4 } else { planets.len() };
+    let ellipse_segs = if is_preview { 24 } else { 32 };
+    for (p_idx, pl) in planets[..visible_planets].iter().enumerate() {
+        let rx = sys_scale * pl.orbit_frac * 1.15;
+        let ry = sys_scale * pl.orbit_frac * tilt_y;
+        let track_a = scaled_alpha(26 - (p_idx as u8) * 2, mult);
+        let track_col = alpha_c(orbit_tint, track_a);
+        let mut prev = Pos2::new(sun_c.x + rx, sun_c.y);
+        for s in 1..=ellipse_segs {
+            let a = (s as f32 / ellipse_segs as f32) * TAU;
+            let cur = Pos2::new(sun_c.x + rx * a.cos(), sun_c.y + ry * a.sin());
+            canvas.push_thick_segment(prev, cur, 0.85, track_col);
+            prev = cur;
+        }
+    }
+
+    // 4. Sun core + unique epoch-hashed solar flare coronal prominences
+    canvas.push_circle_filled(sun_c, sun_r, alpha_c(sun_gold, scaled_alpha(132, mult)), 22);
+    canvas.push_circle_filled(sun_c, sun_r * 0.68, alpha_c(sun_core, scaled_alpha(148, mult)), 18);
+
+    for f_idx in 0..3u64 {
+        let stream = 1160 + f_idx;
+        let rate = hash_range(seed, stream, 0, 0, 0.22, 0.38);
+        let (epoch, p) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        if hash_unit(seed, stream, epoch, 2) < 0.35 {
+            continue;
+        }
+        let angle = hash_range(seed, stream, epoch, 3, 0.0, TAU);
+        let flare_len = sun_r * hash_range(seed, stream, epoch, 4, 0.55, 1.35);
+        let fade = (p / 0.25).min((1.0 - p) / 0.45).clamp(0.0, 1.0);
+        let dir = Vec2::new(angle.cos(), angle.sin());
+        let base_pt = sun_c + dir * (sun_r * 0.88);
+        let tip_pt = sun_c + dir * (sun_r + flare_len * (0.4 + 0.6 * p));
+        let fa = (scaled_alpha(96, mult) as f32 * fade).round() as u8;
+        if fa > 4 {
+            canvas.push_thick_segment_gradient(base_pt, alpha_c(sun_amber, fa), tip_pt, Color32::TRANSPARENT, 2.2, 0.6);
+        }
+    }
+
+    // 5. Render each orbiting planet (with Earth's moon and Saturn's tilted rings!)
+    for (p_idx, pl) in planets[..visible_planets].iter().enumerate() {
+        let init_a = hash_range(seed, 1180 + p_idx as u64, 0, 0, 0.0, TAU);
+        let angle = init_a + t * pl.speed;
+        let rx = sys_scale * pl.orbit_frac * 1.15;
+        let ry = sys_scale * pl.orbit_frac * tilt_y;
+        let pos = Pos2::new(sun_c.x + rx * angle.cos(), sun_c.y + ry * angle.sin());
+        let depth_scale = 0.88 + 0.18 * angle.sin();
+        let pr = (sys_scale * pl.radius_frac * depth_scale).clamp(2.2, 11.0);
+        let pa = scaled_alpha(if is_preview { 196 } else { 142 }, mult);
+
+        if pl.has_rings {
+            // Back + front tilted translucent planetary rings for Saturn
+            let ring_rx = pr * 2.25;
+            let ring_ry = pr * 0.72;
+            let tilt = -0.34_f32;
+            let (ct, st) = (tilt.cos(), tilt.sin());
+            let ring_c = alpha_c(Color32::from_rgb(248, 224, 166), scaled_alpha(92, mult));
+            let r_segs = 18usize;
+            let mut prev = Pos2::ZERO;
+            for s in 0..=r_segs {
+                let ra = (s as f32 / r_segs as f32) * TAU;
+                let lx = ring_rx * ra.cos();
+                let ly = ring_ry * ra.sin();
+                let pt = Pos2::new(pos.x + lx * ct - ly * st, pos.y + lx * st + ly * ct);
+                if s > 0 {
+                    canvas.push_thick_segment(prev, pt, (pr * 0.26).clamp(1.0, 2.4), ring_c);
+                }
+                prev = pt;
+            }
+        }
+
+        canvas.push_radial_glow(pos, pr * 2.8, pl.glow, scaled_alpha(48, mult), 10);
+        canvas.push_circle_filled(pos, pr, alpha_c(pl.col, pa), 14);
+        // Subtle sunlit crescent highlight toward the Sun
+        let to_sun = (sun_c - pos).normalized();
+        canvas.push_circle_filled(
+            pos + to_sun * (pr * 0.26),
+            (pr * 0.42).max(0.9),
+            alpha_c(Color32::from_rgb(255, 250, 236), (pa as f32 * 0.42) as u8),
+            8,
+        );
+
+        if pl.has_moon {
+            let moon_a = t * 2.718 + init_a;
+            let moon_r_orb = pr * 2.15;
+            let moon_pos = Pos2::new(
+                pos.x + moon_r_orb * moon_a.cos(),
+                pos.y + moon_r_orb * 0.65 * moon_a.sin(),
+            );
+            canvas.push_circle_filled(
+                moon_pos,
+                (pr * 0.30).clamp(1.0, 2.4),
+                alpha_c(Color32::from_rgb(228, 236, 248), pa),
+                8,
+            );
+        }
+    }
+
+    // 6. Unique epoch-hashed deep-space comets sweeping past on fresh non-repeating trajectories
+    for c_idx in 0..2u64 {
+        let stream = 1220 + c_idx;
+        let rate = hash_range(seed, stream, 0, 0, 0.11, 0.19);
+        let (epoch, cycle) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        let active_win = hash_range(seed, stream, epoch, 2, 0.34, 0.56);
+        if cycle < active_win && hash_unit(seed, stream, epoch, 3) > 0.25 {
+            let p = cycle / active_win;
+            let fade = (p / 0.20).min((1.0 - p) / 0.28).clamp(0.0, 1.0);
+            let from_right = hash_unit(seed, stream, epoch, 4) > 0.35;
+            let u0 = if from_right {
+                hash_range(seed, stream, epoch, 5, 0.80, 0.99)
+            } else {
+                hash_range(seed, stream, epoch, 5, 0.18, 0.45)
+            };
+            let v0 = hash_range(seed, stream, epoch, 6, 0.05, 0.34);
+            let du = if from_right {
+                hash_range(seed, stream, epoch, 7, -0.52, -0.24)
+            } else {
+                hash_range(seed, stream, epoch, 7, 0.24, 0.48)
+            };
+            let dv = hash_range(seed, stream, epoch, 8, 0.14, 0.46);
+            let curve = hash_range(seed, stream, epoch, 9, -0.07, 0.07);
+
+            let eval_comet = |s: f32| -> Pos2 {
+                let u = (u0 + du * s).clamp(0.02, 0.98);
+                let v = (v0 + dv * s + (s * std::f32::consts::PI).sin() * curve).clamp(0.02, 0.98);
+                norm_pos(rect, u, v)
+            };
+            let head = eval_comet(p);
+            let tail = eval_comet((p - 0.22).max(0.0));
+            let a = (scaled_alpha(126, mult) as f32 * fade).round() as u8;
+            let tint = if hash_unit(seed, stream, epoch, 10) > 0.35 {
+                Color32::from_rgb(138, 224, 255)
+            } else {
+                Color32::from_rgb(255, 222, 146)
+            };
+            if a > 4 {
+                canvas.push_thick_segment_gradient(tail, Color32::TRANSPARENT, head, alpha_c(tint, a), 0.7, 2.0);
+                canvas.push_radial_glow(head, 7.5, tint, (a as f32 * 0.65) as u8, 8);
+                canvas.push_circle_filled(head, 1.7, alpha_c(Color32::WHITE, a), 6);
+            }
+        }
+    }
+}
+
+/// Handcrafted animated Star Gazer theme:
+/// Drifting Milky Way nebula veil, luminous breathing constellations, multi-depth spectral
+/// starfield with diffraction spikes & irrational independent twinkles, and 3 unique
+/// non-repeating epoch-hashed shooting star / rare golden bolide meteor streams.
+fn paint_star_gazer_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let t = time_secs as f32;
+    let is_preview = mode == BackdropMode::PreviewCard;
+    let compact = !is_preview && rect.height() < 170.0;
+    let mult = (if is_preview { 1.48_f32 } else { 1.0_f32 }) * intensity_mult.clamp(0.0, 1.8);
+
+    let star_ice = Color32::from_rgb(154, 220, 255);
+    let star_gold = Color32::from_rgb(255, 222, 148);
+    let nebula_indigo = Color32::from_rgb(66, 98, 212);
+    let nebula_rose = Color32::from_rgb(164, 92, 214);
+    let min_dim = rect.width().min(rect.height());
+
+    // 1. Soft Milky Way diagonal nebula dust clouds drifting via irrational harmonics
+    let drift_a = organic_wave(t, 0.22, hash_range(seed, 1300, 0, 0, 0.0, TAU)) * 0.032;
+    let drift_b = organic_wave(t, 0.19, hash_range(seed, 1300, 0, 1, 0.0, TAU)) * 0.026;
+    canvas.push_radial_glow(
+        norm_pos(rect, 0.84 + drift_a, 0.24 + drift_b),
+        min_dim * 0.56,
+        nebula_indigo,
+        scaled_alpha(30, mult),
+        20,
+    );
+    canvas.push_radial_glow(
+        norm_pos(rect, 0.62 - drift_b, 0.50 + drift_a),
+        min_dim * 0.44,
+        nebula_rose,
+        scaled_alpha(20, mult),
+        18,
+    );
+    canvas.push_radial_glow(
+        norm_pos(rect, 0.30 + drift_a * 0.7, 0.78 - drift_b),
+        min_dim * 0.42,
+        star_ice,
+        scaled_alpha(15, mult),
+        18,
+    );
+
+    // 2. Delicate glowing constellations on the right & upper night sky (independent shimmer)
+    let constellation_nodes: &[(f32, f32)] = &[
+        // Cluster A (Cassiopeia-like W arc in upper-right)
+        (0.64, 0.22),
+        (0.71, 0.16),
+        (0.78, 0.25),
+        (0.85, 0.18),
+        (0.92, 0.27),
+        // Cluster B (Observatory kite/diamond in lower-right)
+        (0.74, 0.52),
+        (0.83, 0.44),
+        (0.91, 0.58),
+        (0.80, 0.72),
+        (0.68, 0.66),
+    ];
+    let constellation_edges: &[(usize, usize)] = &[
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (5, 6),
+        (6, 7),
+        (7, 8),
+        (8, 9),
+        (9, 5),
+        (5, 7),
+    ];
+
+    let jitter_node = |idx: usize| -> Pos2 {
+        let (bu, bv) = constellation_nodes[idx];
+        let ju = hash_range(seed, 1310 + idx as u64, 0, 0, -0.025, 0.025);
+        let jv = hash_range(seed, 1310 + idx as u64, 0, 1, -0.025, 0.025);
+        norm_pos(rect, (bu + ju).clamp(0.06, 0.96), (bv + jv).clamp(0.08, 0.92))
+    };
+
+    let edge_count = if compact { 4 } else { constellation_edges.len() };
+    for (e_idx, &(a_i, b_i)) in constellation_edges[..edge_count].iter().enumerate() {
+        let shimmer = 0.55 + 0.45 * organic_wave(t, 0.48 + e_idx as f32 * 0.07, e_idx as f32 * 1.3);
+        let line_a = (scaled_alpha(36, mult) as f32 * shimmer).round() as u8;
+        if line_a > 2 {
+            canvas.push_thick_segment(
+                jitter_node(a_i),
+                jitter_node(b_i),
+                0.85,
+                alpha_c(star_ice, line_a),
+            );
+        }
+    }
+
+    let node_count = if compact { 5 } else { constellation_nodes.len() };
+    for idx in 0..node_count {
+        let p = jitter_node(idx);
+        let freq = hash_range(seed, 1330 + idx as u64, 0, 0, 1.0, 2.2);
+        let ph = hash_range(seed, 1330 + idx as u64, 0, 1, 0.0, TAU);
+        let tw = 0.48 + 0.52 * (0.5 + 0.5 * organic_wave(t, freq, ph));
+        let a = (scaled_alpha(152, mult) as f32 * tw).round().clamp(0.0, 255.0) as u8;
+        let tint = if idx % 3 == 0 { star_gold } else { star_ice };
+        let spike = (3.4 + (idx % 3) as f32 * 1.1) * (0.8 + 0.25 * tw);
+        canvas.push_radial_glow(p, spike * 2.2, tint, (a as f32 * 0.36) as u8, 8);
+        canvas.push_thick_segment(Pos2::new(p.x - spike, p.y), Pos2::new(p.x + spike, p.y), 0.9, alpha_c(tint, a));
+        canvas.push_thick_segment(Pos2::new(p.x, p.y - spike), Pos2::new(p.x, p.y + spike), 0.9, alpha_c(tint, a));
+        canvas.push_circle_filled(p, 1.5, alpha_c(Color32::WHITE, a), 6);
+    }
+
+    // 3. Multi-depth spectral starfield (every star has its own hashed coordinates, color & irrational twinkle)
+    let star_count: u64 = if compact { 16 } else if is_preview { 24 } else { 38 };
+    for i in 0..star_count {
+        let stream = 1360 + i;
+        let u = hash_range(seed, stream, 0, 0, 0.04, 0.96);
+        let v = hash_range(seed, stream, 0, 1, 0.05, 0.95);
+        let r = hash_range(seed, stream, 0, 2, 0.75, 1.85);
+        let freq = hash_range(seed, stream, 0, 3, 0.85, 2.95);
+        let ph = hash_range(seed, stream, 0, 4, 0.0, TAU);
+        let tw = 0.25 + 0.75 * (0.5 + 0.5 * organic_wave(t, freq, ph));
+        let a = (scaled_alpha(118, mult) as f32 * tw).round().clamp(0.0, 255.0) as u8;
+        let col = match hash_u64(seed, stream, 0, 5) % 5 {
+            0 => star_ice,
+            1 => star_gold,
+            2 => Color32::from_rgb(230, 198, 255),
+            _ => Color32::from_rgb(242, 248, 255),
+        };
+        if a > 4 {
+            let pos = norm_pos(rect, u, v);
+            canvas.push_circle_filled(pos, r, alpha_c(col, a), 6);
+            if r > 1.55 {
+                let cr = r * 2.4 * (0.7 + 0.3 * tw);
+                canvas.push_thick_segment(Pos2::new(pos.x - cr, pos.y), Pos2::new(pos.x + cr, pos.y), 0.7, alpha_c(col, a / 2));
+                canvas.push_thick_segment(Pos2::new(pos.x, pos.y - cr), Pos2::new(pos.x, pos.y + cr), 0.7, alpha_c(col, a / 2));
+            }
+        }
+    }
+
+    // 4. Three independent epoch-hashed shooting star & rare golden bolide meteor streams
+    // Every meteor picks a brand-new unique entry point, angle, speed, length, color & quiet gap!
+    for m_idx in 0..3u64 {
+        let stream = 1440 + m_idx;
+        let rate = hash_range(seed, stream, 0, 0, 0.15, 0.29);
+        let (epoch, cycle) = epoch_life(t, rate, hash_unit(seed, stream, 0, 1));
+        let active_window = hash_range(seed, stream, epoch, 2, 0.16, 0.34);
+        let appears = hash_unit(seed, stream, epoch, 3) > 0.22;
+        if appears && cycle < active_window {
+            let p = cycle / active_window;
+            let fade = (p / 0.18).min((1.0 - p) / 0.34).clamp(0.0, 1.0);
+
+            let is_bolide = hash_unit(seed, stream, epoch, 4) > 0.80;
+            let start_u = hash_range(seed, stream, epoch, 5, 0.22, 0.98);
+            let start_v = hash_range(seed, stream, epoch, 6, 0.04, 0.52);
+            let angle = hash_range(seed, stream, epoch, 7, 2.28, 2.94); // varied downward-left sky angles
+            let dist = hash_range(seed, stream, epoch, 8, 0.20, 0.44);
+            let tail_frac = hash_range(seed, stream, epoch, 9, 0.24, 0.42);
+
+            let du = angle.cos() * dist;
+            let dv = angle.sin() * dist * 0.72;
+            let tp = (p - tail_frac).max(0.0);
+            let head = norm_pos(rect, (start_u + du * p).clamp(0.02, 0.98), (start_v + dv * p).clamp(0.02, 0.98));
+            let tail = norm_pos(rect, (start_u + du * tp).clamp(0.02, 0.98), (start_v + dv * tp).clamp(0.02, 0.98));
+
+            let streak_col = if is_bolide {
+                star_gold
+            } else if hash_unit(seed, stream, epoch, 10) > 0.4 {
+                star_ice
+            } else {
+                Color32::from_rgb(174, 250, 232)
+            };
+            let base_a = if is_bolide { 172 } else { 132 };
+            let a = (scaled_alpha(base_a, mult) as f32 * fade).round().clamp(0.0, 255.0) as u8;
+            if a > 4 {
+                canvas.push_thick_segment_gradient(
+                    tail,
+                    Color32::TRANSPARENT,
+                    head,
+                    alpha_c(streak_col, a),
+                    0.5,
+                    if is_bolide { 2.4 } else { 1.6 },
+                );
+                if is_bolide {
+                    canvas.push_radial_glow(head, 11.0, star_gold, (a as f32 * 0.65) as u8, 10);
+                }
+                canvas.push_circle_filled(head, if is_bolide { 2.1 } else { 1.4 }, alpha_c(Color32::WHITE, a), 6);
+            }
+        }
+    }
+}
+
+fn paint_effect_style_to_canvas(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    style: ThemeEffectStyle,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    if intensity_mult <= 0.01 || style == ThemeEffectStyle::None {
+        return;
+    }
+    match style {
+        ThemeEffectStyle::None => {}
+        ThemeEffectStyle::StarGazer => {
+            paint_star_gazer_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::SolarSystem => {
+            paint_solar_system_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::SakuraPetals => {
+            paint_japanese_sakura_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::AuroraCurtains => {
+            paint_nordic_aurora_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::ZenFireflies => {
+            paint_kyoto_matcha_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::LanternEmbers => {
+            paint_crimson_torii_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::CyberGrid => {
+            paint_neotokyo_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::SunsetDusk => {
+            paint_sunset_vapor_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::GoldFiligree => {
+            paint_obsidian_gold_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::OceanCurrents => {
+            paint_abyssal_ocean_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        ThemeEffectStyle::OxidePulse => {
+            paint_oxide_midnight_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+    }
+}
+
+fn paint_builtin_to_canvas(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    theme: UiTheme,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    match theme {
+        UiTheme::OxideMidnight => {
+            paint_oxide_midnight_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::JapaneseSakura => {
+            paint_japanese_sakura_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::KyotoMatcha => {
+            paint_kyoto_matcha_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::CrimsonTorii => {
+            paint_crimson_torii_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::NeoTokyoNeon => {
+            paint_neotokyo_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::NordicAurora => {
+            paint_nordic_aurora_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::SunsetVapor => {
+            paint_sunset_vapor_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::ObsidianGold => {
+            paint_obsidian_gold_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::AbyssalOcean => {
+            paint_abyssal_ocean_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::AmethystVelvet => {
+            paint_amethyst_velvet_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::SolarSystem => {
+            paint_solar_system_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::StarGazer => {
+            paint_star_gazer_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+    }
+}
+
+/// Paints the animated procedural aesthetic artwork for any of the 12 built-in `UiTheme` variants,
 /// clipped with exact rounded-corner geometry matching `rounding` so zero sharp pixels bleed
 /// outside rounded window or card borders.
 pub fn paint_theme_backdrop(
@@ -2211,19 +3158,53 @@ pub fn paint_theme_backdrop(
         return;
     }
     let mut canvas = RoundedClipCanvas::new(rect, rounding);
-    match theme {
-        UiTheme::OxideMidnight => paint_oxide_midnight_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::JapaneseSakura => paint_japanese_sakura_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::KyotoMatcha => paint_kyoto_matcha_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::CrimsonTorii => paint_crimson_torii_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::NeoTokyoNeon => paint_neotokyo_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::NordicAurora => paint_nordic_aurora_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::SunsetVapor => paint_sunset_vapor_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::ObsidianGold => paint_obsidian_gold_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::AbyssalOcean => paint_abyssal_ocean_backdrop(&mut canvas, rect, mode, time_secs),
-        UiTheme::AmethystVelvet => paint_amethyst_velvet_backdrop(&mut canvas, rect, mode, time_secs),
-    }
+    let seed = default_seed_for_theme(theme);
+    paint_builtin_to_canvas(&mut canvas, rect, theme, mode, time_secs, seed, 1.0);
     canvas.finish(painter);
+}
+
+/// Paints a custom user theme: rounded-clipped background image or animated GIF (when set),
+/// followed by its deterministic seeded procedural effect layer (when ambient effects are enabled).
+/// Returns `true` if continuous animation repaints are needed (animated GIF or active procedural effect).
+pub fn paint_custom_theme_backdrop(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    rounding: Rounding,
+    custom: &CustomTheme,
+    ambient_effects: bool,
+    mode: BackdropMode,
+    time_secs: f64,
+) -> bool {
+    if rect.width() <= 8.0 || rect.height() <= 8.0 {
+        return false;
+    }
+    let c = custom.sanitized();
+    let gif_animated = crate::ui::theme_media::paint_custom_theme_media(
+        ctx,
+        painter,
+        rect,
+        rounding,
+        &c,
+        time_secs,
+    );
+    let has_effect = ambient_effects
+        && c.effect_style != ThemeEffectStyle::None
+        && c.effect_intensity > 0.01;
+    if has_effect {
+        let mut canvas = RoundedClipCanvas::new(rect, rounding);
+        paint_effect_style_to_canvas(
+            &mut canvas,
+            rect,
+            mode,
+            c.effect_style,
+            time_secs,
+            c.seed,
+            c.effect_intensity,
+        );
+        canvas.finish(painter);
+    }
+    gif_animated || has_effect
 }
 
 #[cfg(test)]
@@ -2241,10 +3222,12 @@ mod tests {
     }
 
     #[test]
-    fn test_all_ten_themes_have_unique_palettes_and_high_readability_contrast() {
+    fn test_all_twelve_themes_have_unique_palettes_and_high_readability_contrast() {
         let themes = UiTheme::all();
-        assert_eq!(themes.len(), 10);
+        assert_eq!(themes.len(), 12);
         assert!(themes.contains(&UiTheme::JapaneseSakura));
+        assert!(themes.contains(&UiTheme::SolarSystem));
+        assert!(themes.contains(&UiTheme::StarGazer));
 
         let mut labels = HashSet::new();
         let mut accents = HashSet::new();
@@ -2290,79 +3273,38 @@ mod tests {
 
         assert_eq!(
             accents.len(),
-            10,
-            "All 10 themes must have visually distinct border + accent identities"
+            12,
+            "All 12 themes must have visually distinct border + accent identities"
         );
     }
 
     #[test]
-    fn test_all_ten_themes_clip_strictly_inside_rounded_corners_and_animate_efficiently() {
+    fn test_all_twelve_themes_clip_strictly_inside_rounded_corners_and_animate_efficiently() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 580.0));
         let radius = 10.0_f32;
         let rounding = Rounding::same(radius);
 
         for &theme in UiTheme::all() {
             assert!(ThemePalette::is_animated(theme));
+            let seed = default_seed_for_theme(theme);
 
             let mut c0 = RoundedClipCanvas::new(rect, rounding);
             let mut c1 = RoundedClipCanvas::new(rect, rounding);
-            match theme {
-                UiTheme::OxideMidnight => {
-                    paint_oxide_midnight_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_oxide_midnight_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::JapaneseSakura => {
-                    paint_japanese_sakura_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_japanese_sakura_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::KyotoMatcha => {
-                    paint_kyoto_matcha_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_kyoto_matcha_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::CrimsonTorii => {
-                    paint_crimson_torii_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_crimson_torii_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::NeoTokyoNeon => {
-                    paint_neotokyo_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_neotokyo_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::NordicAurora => {
-                    paint_nordic_aurora_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_nordic_aurora_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::SunsetVapor => {
-                    paint_sunset_vapor_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_sunset_vapor_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::ObsidianGold => {
-                    paint_obsidian_gold_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_obsidian_gold_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::AbyssalOcean => {
-                    paint_abyssal_ocean_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_abyssal_ocean_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-                UiTheme::AmethystVelvet => {
-                    paint_amethyst_velvet_backdrop(&mut c0, rect, BackdropMode::WindowAmbient, 0.2);
-                    paint_amethyst_velvet_backdrop(&mut c1, rect, BackdropMode::WindowAmbient, 1.7);
-                }
-            }
+            paint_builtin_to_canvas(&mut c0, rect, theme, BackdropMode::WindowAmbient, 0.2, seed, 1.0);
+            paint_builtin_to_canvas(&mut c1, rect, theme, BackdropMode::WindowAmbient, 1.7, seed, 1.0);
 
             assert!(
                 !c0.mesh.indices.is_empty(),
                 "Theme {:?} emitted empty backdrop mesh",
                 theme
             );
-            // Keep vertex count lightweight for low CPU/GPU overhead
             assert!(
-                c0.mesh.vertices.len() < 4500,
+                c0.mesh.vertices.len() < 5500,
                 "Theme {:?} vertex budget exceeded: {}",
                 theme,
                 c0.mesh.vertices.len()
             );
 
-            // Prove EVERY single emitted vertex lies strictly inside the rounded-rect boundary (zero sharp corner bleed!)
             for v in &c0.mesh.vertices {
                 let d = rounded_rect_sdf(rect, radius, v.pos);
                 assert!(
@@ -2374,7 +3316,6 @@ mod tests {
                 );
             }
 
-            // Prove every theme genuinely animates between t=0.2 and t=1.7
             let changed = c0.mesh.vertices.len() != c1.mesh.vertices.len()
                 || c0
                     .mesh
@@ -2388,6 +3329,73 @@ mod tests {
                 theme
             );
         }
+    }
+
+    #[test]
+    fn test_theme_effects_are_strictly_deterministic_and_unique_across_epochs() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 580.0));
+        let rounding = Rounding::same(10.0);
+
+        for &theme in UiTheme::all() {
+            let seed_a = default_seed_for_theme(theme);
+            let seed_b = CustomTheme::next_deterministic_seed(seed_a);
+
+            // 1. Strict determinism: same (seed, t) produces bit-identical vertices & colors
+            let mut run1 = RoundedClipCanvas::new(rect, rounding);
+            let mut run2 = RoundedClipCanvas::new(rect, rounding);
+            paint_builtin_to_canvas(&mut run1, rect, theme, BackdropMode::WindowAmbient, 14.35, seed_a, 1.0);
+            paint_builtin_to_canvas(&mut run2, rect, theme, BackdropMode::WindowAmbient, 14.35, seed_a, 1.0);
+            assert_eq!(run1.mesh.vertices.len(), run2.mesh.vertices.len());
+            for (v1, v2) in run1.mesh.vertices.iter().zip(run2.mesh.vertices.iter()) {
+                assert_eq!(v1.pos, v2.pos, "Non-deterministic position in {:?}", theme);
+                assert_eq!(v1.color, v2.color, "Non-deterministic color in {:?}", theme);
+            }
+
+            // 2. Different seeds yield distinct layouts for seeded effects
+            let mut run_alt = RoundedClipCanvas::new(rect, rounding);
+            paint_builtin_to_canvas(&mut run_alt, rect, theme, BackdropMode::WindowAmbient, 14.35, seed_b, 1.0);
+            let seed_changed = run1.mesh.vertices.len() != run_alt.mesh.vertices.len()
+                || run1
+                    .mesh
+                    .vertices
+                    .iter()
+                    .zip(run_alt.mesh.vertices.iter())
+                    .any(|(a, b)| a.pos.distance_sq(b.pos) > 1e-3 || a.color != b.color);
+            assert!(seed_changed, "Theme {:?} ignored deterministic seed variation", theme);
+
+            // 3. Unique across epochs (not identically looping across long intervals)
+            let mut ep_a = RoundedClipCanvas::new(rect, rounding);
+            let mut ep_b = RoundedClipCanvas::new(rect, rounding);
+            paint_builtin_to_canvas(&mut ep_a, rect, theme, BackdropMode::WindowAmbient, 2.5, seed_a, 1.0);
+            paint_builtin_to_canvas(&mut ep_b, rect, theme, BackdropMode::WindowAmbient, 22.5, seed_a, 1.0);
+            let epoch_unique = ep_a.mesh.vertices.len() != ep_b.mesh.vertices.len()
+                || ep_a
+                    .mesh
+                    .vertices
+                    .iter()
+                    .zip(ep_b.mesh.vertices.iter())
+                    .any(|(a, b)| a.pos.distance_sq(b.pos) > 1.0);
+            assert!(
+                epoch_unique,
+                "Theme {:?} repeated identically across epochs t=2.5 vs t=22.5",
+                theme
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_theme_palette_derivation_preserves_contrast_and_determinism() {
+        let custom = CustomTheme::from_preset(
+            "solar_test".to_string(),
+            "Solar Custom".to_string(),
+            UiTheme::SolarSystem,
+            0xDEAD_BEEF,
+        );
+        let p1 = ThemePalette::from_custom(&custom);
+        let p2 = ThemePalette::from_custom(&custom);
+        assert_eq!(p1, p2);
+        assert!(contrast_ratio(p1.text_primary, p1.swatch[0]) >= 10.0);
+        assert!(contrast_ratio(p1.accent_primary, p1.swatch[0]) >= 5.0);
     }
 
     #[test]

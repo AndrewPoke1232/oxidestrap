@@ -9,7 +9,7 @@ use crate::ui::app::MainWindow;
 
 impl MainWindow {
     pub(in crate::ui) fn render_quick_join_bar(&mut self, ui: &mut egui::Ui) {
-        let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+        let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         egui::Frame::none()
             .fill(palette.card_bg)
             .stroke(egui::Stroke::new(1.0_f32, palette.card_border))

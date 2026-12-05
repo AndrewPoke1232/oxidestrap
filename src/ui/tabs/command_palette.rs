@@ -65,9 +65,9 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::SwitchTab(ActiveTab::Mods),
     },
     PaletteItem {
-        title: "Tab: Themes & Visual Appearance (10 Aesthetic Themes)",
-        subtitle: "Switch UI theme live: Japanese Sakura Tree, Kyoto Matcha, Crimson Torii, Neon & more",
-        keywords: "themes appearance skin color sakura japan tree aesthetic dark glass",
+        title: "Tab: Themes & Visual Appearance (12 Themes + Custom & GIFs)",
+        subtitle: "Switch built-in animated themes (Solar System, Star Gazer, Sakura) or create custom GIF themes",
+        keywords: "themes appearance skin color sakura solar system star gazer gif custom japan dark glass",
         action: PaletteAction::SwitchTab(ActiveTab::Themes),
     },
     PaletteItem {
@@ -129,6 +129,18 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         subtitle: "Royal plum-charcoal glass with luminous lavender mist & stardust",
         keywords: "theme amethyst velvet purple lavender orchid violet stars celestial",
         action: PaletteAction::SetUiTheme(UiTheme::AmethystVelvet),
+    },
+    PaletteItem {
+        title: "Theme: Solar System (Cosmos)",
+        subtitle: "Heliospheric obsidian glass with glowing sun, orbiting planets, ringed Saturn & comets",
+        keywords: "theme solar system cosmos planets sun saturn orbit space comets galaxy",
+        action: PaletteAction::SetUiTheme(UiTheme::SolarSystem),
+    },
+    PaletteItem {
+        title: "Theme: Star Gazer (Observatory)",
+        subtitle: "Deep indigo night sky with glowing constellations, nebulae & unique shooting stars",
+        keywords: "theme star gazer stargazer observatory stars constellations shooting meteor nebula night",
+        action: PaletteAction::SetUiTheme(UiTheme::StarGazer),
     },
     PaletteItem {
         title: "Tab: Integrations & HUD Notifications",
@@ -378,13 +390,14 @@ impl MainWindow {
         self.flags_syntax_error = None;
         crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
         crate::ui::style::StyleManager::apply_preview_font(ctx, &self.config);
-        crate::ui::style::StyleManager::apply_theme_variant(ctx, self.config.ui_theme);
+        crate::ui::style::StyleManager::apply_theme_for_config(ctx, &self.config);
         crate::ui::style::StyleManager::apply_ui_scale_and_density(
             ctx,
             self.config.ui_scale,
             self.config.compact_density,
         );
         self.active_ui_theme = self.config.ui_theme;
+        self.qol.active_theme_visual_sig = self.compute_active_theme_signature();
         self.active_ui_scale = crate::config::sanitize_ui_scale(self.config.ui_scale);
         self.active_compact_density = self.config.compact_density;
         self.active_preview_theme = Some(self.config.font_theme.clone());
@@ -694,25 +707,70 @@ impl MainWindow {
 
     pub(in crate::ui) fn render_command_palette_and_shortcuts_modals(&mut self, ctx: &egui::Context) {
         if self.qol.command_palette_open {
-            let matches = filter_palette_indices(&self.qol.command_palette_query);
-            if !matches.is_empty() && self.qol.command_palette_sel >= matches.len() {
+            let static_matches = filter_palette_indices(&self.qol.command_palette_query);
+            let q_lower = self.qol.command_palette_query.trim().to_ascii_lowercase();
+            let q_terms: Vec<&str> = q_lower.split_whitespace().collect();
+            let custom_matches: Vec<(String, String, String)> = self
+                .config
+                .custom_themes
+                .iter()
+                .filter(|ct| {
+                    if q_terms.is_empty() {
+                        return true;
+                    }
+                    let hay = format!(
+                        "custom theme gif {} {} {}",
+                        ct.name.to_ascii_lowercase(),
+                        ct.id.to_ascii_lowercase(),
+                        ct.effect_style.label().to_ascii_lowercase()
+                    );
+                    q_terms.iter().all(|t| hay.contains(t))
+                })
+                .map(|ct| {
+                    let media_tag = if ct.background_media.is_some() {
+                        "with media/GIF"
+                    } else {
+                        "procedural"
+                    };
+                    (
+                        ct.id.clone(),
+                        format!("Custom Theme: {}", ct.name),
+                        format!(
+                            "Deterministic custom theme ({}, effect: {}, seed: {})",
+                            media_tag,
+                            ct.effect_style.label(),
+                            ct.seed
+                        ),
+                    )
+                })
+                .collect();
+
+            let total_matches = static_matches.len() + custom_matches.len();
+            if total_matches > 0 && self.qol.command_palette_sel >= total_matches {
                 self.qol.command_palette_sel = 0;
             }
 
             let mut commit_action: Option<PaletteAction> = None;
+            let mut commit_custom_theme: Option<String> = None;
             ctx.input(|i| {
-                if !matches.is_empty() {
+                if total_matches > 0 {
                     if i.key_pressed(egui::Key::ArrowDown) {
                         self.qol.command_palette_sel =
-                            (self.qol.command_palette_sel + 1) % matches.len();
+                            (self.qol.command_palette_sel + 1) % total_matches;
                     }
                     if i.key_pressed(egui::Key::ArrowUp) {
                         self.qol.command_palette_sel =
-                            (self.qol.command_palette_sel + matches.len() - 1) % matches.len();
+                            (self.qol.command_palette_sel + total_matches - 1) % total_matches;
                     }
                     if i.key_pressed(egui::Key::Enter) {
-                        if let Some(&idx) = matches.get(self.qol.command_palette_sel) {
+                        if let Some(&idx) = static_matches.get(self.qol.command_palette_sel) {
                             commit_action = Some(PALETTE_ITEMS[idx].action);
+                        } else if let Some(rel) =
+                            self.qol.command_palette_sel.checked_sub(static_matches.len())
+                        {
+                            if let Some((id, _, _)) = custom_matches.get(rel) {
+                                commit_custom_theme = Some(id.clone());
+                            }
                         }
                     }
                 }
@@ -728,7 +786,7 @@ impl MainWindow {
                 .show(ctx, |ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.qol.command_palette_query)
-                            .hint_text("Type a tab, setting, preset, or action...")
+                            .hint_text("Type a tab, setting, theme, preset, or action...")
                             .desired_width(f32::INFINITY),
                     );
                     if self.qol.command_palette_just_opened {
@@ -745,11 +803,11 @@ impl MainWindow {
                         .auto_shrink([false, false])
                         .drag_to_scroll(false)
                         .show(ui, |ui| {
-                            if matches.is_empty() {
+                            if total_matches == 0 {
                                 ui.weak("No matching OxideStrap actions or settings found.");
                             } else {
-                                let palette = ThemePalette::for_theme(self.config.ui_theme);
-                                for (row_i, &item_idx) in matches.iter().enumerate() {
+                                let palette = ThemePalette::for_config(&self.config);
+                                for (row_i, &item_idx) in static_matches.iter().enumerate() {
                                     let item = &PALETTE_ITEMS[item_idx];
                                     let selected = row_i == self.qol.command_palette_sel;
                                     let fill = if selected {
@@ -786,6 +844,43 @@ impl MainWindow {
                                     }
                                     ui.add_space(3.0);
                                 }
+                                for (c_i, (cid, ctitle, csub)) in custom_matches.iter().enumerate() {
+                                    let row_i = static_matches.len() + c_i;
+                                    let selected = row_i == self.qol.command_palette_sel;
+                                    let fill = if selected {
+                                        palette.selection_fill
+                                    } else {
+                                        palette.card_bg
+                                    };
+                                    let stroke_c = if selected {
+                                        palette.accent_primary
+                                    } else {
+                                        palette.card_border
+                                    };
+                                    let frame_resp = egui::Frame::none()
+                                        .fill(fill)
+                                        .stroke(egui::Stroke::new(1.0_f32, stroke_c))
+                                        .rounding(5.0)
+                                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.label(
+                                                egui::RichText::new(ctitle)
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(palette.accent_primary),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(csub)
+                                                    .size(10.5)
+                                                    .color(palette.text_muted),
+                                            );
+                                        });
+                                    if frame_resp.response.interact(egui::Sense::click()).clicked() {
+                                        commit_custom_theme = Some(cid.clone());
+                                    }
+                                    ui.add_space(3.0);
+                                }
                             }
                         });
                 });
@@ -794,6 +889,9 @@ impl MainWindow {
             if let Some(act) = commit_action {
                 self.qol.command_palette_open = false;
                 self.execute_palette_action(ctx, act);
+            } else if let Some(cid) = commit_custom_theme {
+                self.qol.command_palette_open = false;
+                self.apply_custom_theme_selection(ctx, &cid);
             }
         }
 
@@ -810,9 +908,9 @@ impl MainWindow {
                         .num_columns(2)
                         .spacing([18.0, 6.0])
                         .show(ui, |ui| {
-                            let palette = ThemePalette::for_theme(self.config.ui_theme);
+                            let palette = ThemePalette::for_config(&self.config);
                             for (key_combo, desc) in [
-                                ("Ctrl + K", "Open Quick Command & Settings Palette (including 10 UI Themes)"),
+                                ("Ctrl + K", "Open Quick Command & Settings Palette (12 UI Themes + Custom)"),
                                 ("Ctrl + S", "Save Settings & Sync FastFlags Now"),
                                 ("Ctrl + 1 .. 8", "Switch directly between tabs 1..8"),
                                 ("Ctrl + F", "Focus search box on active tab"),

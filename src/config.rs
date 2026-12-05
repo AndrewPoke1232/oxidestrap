@@ -160,6 +160,8 @@ pub enum UiTheme {
     ObsidianGold,
     AbyssalOcean,
     AmethystVelvet,
+    SolarSystem,
+    StarGazer,
 }
 
 impl Default for UiTheme {
@@ -169,7 +171,7 @@ impl Default for UiTheme {
 }
 
 impl UiTheme {
-    pub const ALL: [UiTheme; 10] = [
+    pub const ALL: [UiTheme; 12] = [
         UiTheme::OxideMidnight,
         UiTheme::JapaneseSakura,
         UiTheme::KyotoMatcha,
@@ -180,6 +182,8 @@ impl UiTheme {
         UiTheme::ObsidianGold,
         UiTheme::AbyssalOcean,
         UiTheme::AmethystVelvet,
+        UiTheme::SolarSystem,
+        UiTheme::StarGazer,
     ];
 
     pub fn all() -> &'static [UiTheme] {
@@ -198,6 +202,8 @@ impl UiTheme {
             UiTheme::ObsidianGold => "Obsidian & Gold",
             UiTheme::AbyssalOcean => "Abyssal Deep Sea",
             UiTheme::AmethystVelvet => "Amethyst Velvet",
+            UiTheme::SolarSystem => "Solar System",
+            UiTheme::StarGazer => "Star Gazer",
         }
     }
 
@@ -213,6 +219,8 @@ impl UiTheme {
             UiTheme::ObsidianGold => "LUXURY",
             UiTheme::AbyssalOcean => "BIOLUMINESCENT",
             UiTheme::AmethystVelvet => "CELESTIAL",
+            UiTheme::SolarSystem => "COSMOS",
+            UiTheme::StarGazer => "OBSERVATORY",
         }
     }
 
@@ -222,31 +230,344 @@ impl UiTheme {
                 "Signature deep navy-slate glass with crisp electric cyan & cobalt accents."
             }
             UiTheme::JapaneseSakura => {
-                "Twilight Kyoto plum glass with an illustrated cherry-blossom tree & drifting petals."
+                "Twilight Kyoto plum glass with an illustrated cherry-blossom tree & unique drifting petals."
             }
             UiTheme::KyotoMatcha => {
-                "Serene cedar-charcoal glass with ceremonial matcha sage, bamboo stalks & soft gold."
+                "Serene cedar-charcoal glass with ceremonial matcha sage, bamboo stalks & wandering fireflies."
             }
             UiTheme::CrimsonTorii => {
-                "Sumi-ink lacquer glass framed by vermilion torii accents & a subtle rising sun halo."
+                "Sumi-ink lacquer glass framed by vermilion torii accents & rising shrine embers."
             }
             UiTheme::NeoTokyoNeon => {
-                "Electric midnight violet glass with synthwave cyan-magenta neon & cyber grid sheen."
+                "Electric midnight violet glass with synthwave cyan-magenta neon & live cyber pulses."
             }
             UiTheme::NordicAurora => {
-                "Polar night slate-blue glass illuminated by glacial emerald & northern-lights ribbons."
+                "Polar night slate-blue glass illuminated by glacial emerald & shifting northern lights."
             }
             UiTheme::SunsetVapor => {
-                "Warm twilight violet glass with coral-peach horizons, golden amber & retro sun stripes."
+                "Warm twilight violet glass with coral-peach horizons, golden amber & dusk shimmer."
             }
             UiTheme::ObsidianGold => {
                 "Matte carbon-black glass accented with brushed champagne gold & Art-Deco filigree."
             }
             UiTheme::AbyssalOcean => {
-                "Deep ocean trench teal-navy glass with bioluminescent aqua currents & seafoam mist."
+                "Deep ocean trench teal-navy glass with bioluminescent aqua currents & rising sea glow."
             }
             UiTheme::AmethystVelvet => {
                 "Plush royal plum-charcoal glass with luminous lavender mist & celestial stardust."
+            }
+            UiTheme::SolarSystem => {
+                "Deep heliospheric glass with a glowing golden sun, orbiting planets, ringed Saturn & comets."
+            }
+            UiTheme::StarGazer => {
+                "Midnight observatory indigo with constellations, drifting nebulae & unique shooting stars."
+            }
+        }
+    }
+
+    pub fn default_effect_style(&self) -> ThemeEffectStyle {
+        match self {
+            UiTheme::OxideMidnight => ThemeEffectStyle::OxidePulse,
+            UiTheme::JapaneseSakura => ThemeEffectStyle::SakuraPetals,
+            UiTheme::KyotoMatcha => ThemeEffectStyle::ZenFireflies,
+            UiTheme::CrimsonTorii => ThemeEffectStyle::LanternEmbers,
+            UiTheme::NeoTokyoNeon => ThemeEffectStyle::CyberGrid,
+            UiTheme::NordicAurora => ThemeEffectStyle::AuroraCurtains,
+            UiTheme::SunsetVapor => ThemeEffectStyle::SunsetDusk,
+            UiTheme::ObsidianGold => ThemeEffectStyle::GoldFiligree,
+            UiTheme::AbyssalOcean => ThemeEffectStyle::OceanCurrents,
+            UiTheme::AmethystVelvet => ThemeEffectStyle::StarGazer,
+            UiTheme::SolarSystem => ThemeEffectStyle::SolarSystem,
+            UiTheme::StarGazer => ThemeEffectStyle::StarGazer,
+        }
+    }
+
+    pub fn default_colors_rgb(&self) -> ([u8; 3], [u8; 3], [u8; 3], [u8; 3]) {
+        match self {
+            UiTheme::OxideMidnight => ([16, 18, 26], [0, 210, 255], [120, 185, 255], [230, 235, 245]),
+            UiTheme::JapaneseSakura => ([24, 17, 30], [255, 158, 198], [255, 210, 226], [252, 241, 246]),
+            UiTheme::KyotoMatcha => ([16, 24, 20], [144, 224, 158], [228, 206, 134], [236, 246, 238]),
+            UiTheme::CrimsonTorii => ([22, 15, 17], [255, 108, 98], [245, 198, 138], [248, 238, 238]),
+            UiTheme::NeoTokyoNeon => ([15, 13, 30], [64, 240, 255], [255, 92, 212], [238, 240, 255]),
+            UiTheme::NordicAurora => ([12, 20, 29], [82, 248, 196], [122, 216, 255], [234, 246, 250]),
+            UiTheme::SunsetVapor => ([26, 17, 34], [255, 154, 114], [255, 208, 122], [252, 240, 238]),
+            UiTheme::ObsidianGold => ([15, 15, 17], [242, 202, 108], [246, 232, 186], [246, 242, 232]),
+            UiTheme::AbyssalOcean => ([11, 22, 31], [64, 232, 248], [138, 244, 226], [232, 246, 252]),
+            UiTheme::AmethystVelvet => ([21, 16, 32], [198, 156, 255], [156, 198, 255], [242, 238, 252]),
+            UiTheme::SolarSystem => ([11, 14, 26], [255, 196, 78], [110, 184, 255], [246, 244, 238]),
+            UiTheme::StarGazer => ([9, 13, 27], [132, 212, 255], [255, 218, 136], [238, 244, 255]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum ThemeEffectStyle {
+    None,
+    StarGazer,
+    SolarSystem,
+    SakuraPetals,
+    AuroraCurtains,
+    ZenFireflies,
+    LanternEmbers,
+    CyberGrid,
+    SunsetDusk,
+    GoldFiligree,
+    OceanCurrents,
+    OxidePulse,
+}
+
+impl Default for ThemeEffectStyle {
+    fn default() -> Self {
+        ThemeEffectStyle::StarGazer
+    }
+}
+
+impl ThemeEffectStyle {
+    pub const ALL: [ThemeEffectStyle; 12] = [
+        ThemeEffectStyle::None,
+        ThemeEffectStyle::StarGazer,
+        ThemeEffectStyle::SolarSystem,
+        ThemeEffectStyle::SakuraPetals,
+        ThemeEffectStyle::AuroraCurtains,
+        ThemeEffectStyle::ZenFireflies,
+        ThemeEffectStyle::LanternEmbers,
+        ThemeEffectStyle::CyberGrid,
+        ThemeEffectStyle::SunsetDusk,
+        ThemeEffectStyle::GoldFiligree,
+        ThemeEffectStyle::OceanCurrents,
+        ThemeEffectStyle::OxidePulse,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ThemeEffectStyle::None => "None (Clean Background)",
+            ThemeEffectStyle::StarGazer => "Star Gazer & Meteors",
+            ThemeEffectStyle::SolarSystem => "Solar System Orbits",
+            ThemeEffectStyle::SakuraPetals => "Sakura Blossom Petals",
+            ThemeEffectStyle::AuroraCurtains => "Aurora Borealis Curtains",
+            ThemeEffectStyle::ZenFireflies => "Kyoto Bamboo & Fireflies",
+            ThemeEffectStyle::LanternEmbers => "Shrine Lantern Embers",
+            ThemeEffectStyle::CyberGrid => "Neo-Tokyo Cyber Grid",
+            ThemeEffectStyle::SunsetDusk => "Sunset Horizon Shimmer",
+            ThemeEffectStyle::GoldFiligree => "Gold Art-Deco Sparkles",
+            ThemeEffectStyle::OceanCurrents => "Bioluminescent Ocean",
+            ThemeEffectStyle::OxidePulse => "Oxide Tech Streaks",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum BackgroundFitMode {
+    Cover,
+    Contain,
+    Stretch,
+}
+
+impl Default for BackgroundFitMode {
+    fn default() -> Self {
+        BackgroundFitMode::Cover
+    }
+}
+
+impl BackgroundFitMode {
+    pub const ALL: [BackgroundFitMode; 3] = [
+        BackgroundFitMode::Cover,
+        BackgroundFitMode::Contain,
+        BackgroundFitMode::Stretch,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            BackgroundFitMode::Cover => "Fill (Crop)",
+            BackgroundFitMode::Contain => "Fit (Whole)",
+            BackgroundFitMode::Stretch => "Stretch",
+        }
+    }
+}
+
+fn default_glass_opacity() -> f32 {
+    0.90
+}
+
+fn default_media_opacity() -> f32 {
+    0.42
+}
+
+fn default_gif_speed() -> f32 {
+    1.0
+}
+
+fn default_effect_intensity() -> f32 {
+    1.0
+}
+
+fn default_theme_seed() -> u64 {
+    0x501A_57A2_0001
+}
+
+/// Simplified, fully deterministic user-authored custom theme supporting custom colors,
+/// static images or animated GIF backgrounds, and seeded non-repeating procedural effects.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CustomTheme {
+    pub id: String,
+    pub name: String,
+    pub base_preset: UiTheme,
+    pub bg_rgb: [u8; 3],
+    pub accent_rgb: [u8; 3],
+    pub secondary_rgb: [u8; 3],
+    pub text_rgb: [u8; 3],
+    #[serde(default = "default_glass_opacity")]
+    pub glass_opacity: f32,
+    pub background_media: Option<String>,
+    pub media_fit: BackgroundFitMode,
+    #[serde(default = "default_media_opacity")]
+    pub media_opacity: f32,
+    #[serde(default = "default_gif_speed")]
+    pub gif_speed: f32,
+    pub effect_style: ThemeEffectStyle,
+    #[serde(default = "default_effect_intensity")]
+    pub effect_intensity: f32,
+    #[serde(default = "default_theme_seed")]
+    pub seed: u64,
+}
+
+impl Default for CustomTheme {
+    fn default() -> Self {
+        Self::from_preset(
+            "custom_default".to_string(),
+            "My Custom Theme".to_string(),
+            UiTheme::StarGazer,
+            default_theme_seed(),
+        )
+    }
+}
+
+impl CustomTheme {
+    pub fn from_preset(id: String, name: String, preset: UiTheme, seed: u64) -> Self {
+        let (bg_rgb, accent_rgb, secondary_rgb, text_rgb) = preset.default_colors_rgb();
+        Self {
+            id: Self::sanitize_id(&id),
+            name: if name.trim().is_empty() {
+                "Custom Theme".to_string()
+            } else {
+                name.trim().to_string()
+            },
+            base_preset: preset,
+            bg_rgb,
+            accent_rgb,
+            secondary_rgb,
+            text_rgb,
+            glass_opacity: default_glass_opacity(),
+            background_media: None,
+            media_fit: BackgroundFitMode::Cover,
+            media_opacity: default_media_opacity(),
+            gif_speed: default_gif_speed(),
+            effect_style: preset.default_effect_style(),
+            effect_intensity: default_effect_intensity(),
+            seed: if seed == 0 { default_theme_seed() } else { seed },
+        }
+    }
+
+    pub fn sanitize_id(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len().max(8));
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                out.push(ch.to_ascii_lowercase());
+            } else if ch.is_whitespace() && !out.ends_with('_') {
+                out.push('_');
+            }
+        }
+        let trimmed = out.trim_matches(|c| c == '_' || c == '-').to_string();
+        if trimmed.is_empty() {
+            "custom_theme".to_string()
+        } else {
+            trimmed.chars().take(48).collect()
+        }
+    }
+
+    /// Deterministically advances `seed` using SplitMix64 mixing so clicking "Roll Seed"
+    /// yields a fresh, reproducible visual layout without relying on OS randomness.
+    pub fn next_deterministic_seed(current: u64) -> u64 {
+        let mut z = current.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let out = z ^ (z >> 31);
+        if out == 0 {
+            default_theme_seed()
+        } else {
+            out
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        let mut c = self.clone();
+        c.id = Self::sanitize_id(&c.id);
+        let trimmed_name = c.name.trim();
+        c.name = if trimmed_name.is_empty() {
+            "Custom Theme".to_string()
+        } else {
+            trimmed_name.chars().take(48).collect()
+        };
+        c.glass_opacity = if c.glass_opacity.is_finite() {
+            c.glass_opacity.clamp(0.55, 1.0)
+        } else {
+            default_glass_opacity()
+        };
+        c.media_opacity = if c.media_opacity.is_finite() {
+            c.media_opacity.clamp(0.05, 1.0)
+        } else {
+            default_media_opacity()
+        };
+        c.gif_speed = if c.gif_speed.is_finite() {
+            c.gif_speed.clamp(0.25, 2.5)
+        } else {
+            default_gif_speed()
+        };
+        c.effect_intensity = if c.effect_intensity.is_finite() {
+            c.effect_intensity.clamp(0.0, 1.6)
+        } else {
+            default_effect_intensity()
+        };
+        if c.seed == 0 {
+            c.seed = default_theme_seed();
+        }
+        c.background_media = c
+            .background_media
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        c
+    }
+
+    pub fn resolve_media_path(&self) -> Option<PathBuf> {
+        let raw = self.background_media.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            if p.is_file() {
+                return Some(p);
+            }
+            if let Some(name) = p.file_name() {
+                let fallback = Paths::themes_dir().join(name);
+                if fallback.is_file() {
+                    return Some(fallback);
+                }
+            }
+            None
+        } else {
+            // Prevent path traversal outside themes_dir
+            if raw.contains("..") {
+                return None;
+            }
+            let joined = Paths::themes_dir().join(raw);
+            if joined.is_file() {
+                Some(joined)
+            } else {
+                None
             }
         }
     }
@@ -543,9 +864,13 @@ pub struct AppConfig {
     pub overlay_position: OverlayPosition,
     pub close_to_tray: bool,
 
-    // UI Visual Theme & Ambient Artwork Effects
+    // UI Visual Theme, Custom Themes (GIF/Image + Deterministic Effects) & Ambient Artwork
     pub ui_theme: UiTheme,
     pub theme_ambient_effects: bool,
+    #[serde(default)]
+    pub custom_themes: Vec<CustomTheme>,
+    #[serde(default)]
+    pub active_custom_theme_id: Option<String>,
 
     // M1: Per-Game Auto-Profiles (PlaceId -> saved profile name) & Player Update Retention
     pub place_profile_rules: std::collections::BTreeMap<u64, String>,
@@ -673,6 +998,8 @@ impl Default for AppConfig {
             // UI Visual Theme & Ambient Artwork Effects
             ui_theme: UiTheme::OxideMidnight,
             theme_ambient_effects: true,
+            custom_themes: Vec::new(),
+            active_custom_theme_id: None,
 
             // M1: Per-Game Auto-Profiles & Player Update Retention
             place_profile_rules: std::collections::BTreeMap::new(),
@@ -1140,6 +1467,19 @@ impl Paths {
         Self::oxidestrap_dir().join("profiles")
     }
 
+    pub fn themes_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("themes");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Self::test_harness_sandbox_dir().join("themes");
+        }
+        Self::oxidestrap_dir().join("themes")
+    }
+
     pub fn roblox_dir() -> PathBuf {
         #[cfg(test)]
         {
@@ -1325,6 +1665,7 @@ impl Paths {
     pub fn ensure_directories() -> std::io::Result<()> {
         fs::create_dir_all(Self::oxidestrap_dir())?;
         fs::create_dir_all(Self::profiles_dir())?;
+        fs::create_dir_all(Self::themes_dir())?;
         fs::create_dir_all(Self::mods_dir())?;
         fs::create_dir_all(Self::mod_packs_dir())?;
         fs::create_dir_all(Self::mods_dir().join("content").join("sounds"))?;
@@ -1347,6 +1688,21 @@ impl Paths {
 }
 
 impl AppConfig {
+    /// Returns the currently active custom theme when `active_custom_theme_id` matches an entry in `custom_themes`.
+    pub fn active_custom_theme(&self) -> Option<&CustomTheme> {
+        let id = self.active_custom_theme_id.as_deref()?;
+        self.custom_themes.iter().find(|t| t.id == id)
+    }
+
+    /// Returns a display-friendly label for the active theme (built-in or custom).
+    pub fn active_theme_label(&self) -> String {
+        if let Some(ct) = self.active_custom_theme() {
+            ct.name.clone()
+        } else {
+            self.ui_theme.label().to_string()
+        }
+    }
+
     pub fn load() -> Self {
         let _lock = ConfigFileLock::acquire();
         Self::load_unlocked()
@@ -2447,16 +2803,20 @@ mod tests {
 
     #[test]
     fn test_ui_theme_serialization_and_legacy_config_defaults() {
-        assert_eq!(UiTheme::all().len(), 10);
+        assert_eq!(UiTheme::all().len(), 12);
         assert!(UiTheme::all().contains(&UiTheme::JapaneseSakura));
+        assert!(UiTheme::all().contains(&UiTheme::SolarSystem));
+        assert!(UiTheme::all().contains(&UiTheme::StarGazer));
 
-        // Legacy config JSON without ui_theme / theme_ambient_effects must cleanly default
+        // Legacy config JSON without ui_theme / custom_themes must cleanly default
         let legacy: AppConfig = serde_json::from_str(r#"{"target_fps": 144}"#).unwrap();
         assert_eq!(legacy.ui_theme, UiTheme::OxideMidnight);
         assert!(legacy.theme_ambient_effects);
+        assert!(legacy.custom_themes.is_empty());
+        assert_eq!(legacy.active_custom_theme_id, None);
         assert_eq!(legacy.target_fps, 144);
 
-        // Round-trip every one of the 10 themes cleanly through AppConfig JSON
+        // Round-trip every one of the 12 built-in themes cleanly through AppConfig JSON
         for &theme in UiTheme::all() {
             assert!(!theme.label().is_empty());
             assert!(!theme.badge().is_empty());
@@ -2469,6 +2829,30 @@ mod tests {
             assert_eq!(parsed.ui_theme, theme);
             assert_eq!(parsed.theme_ambient_effects, theme == UiTheme::JapaneseSakura);
         }
+
+        // Round-trip CustomTheme with GIF settings and deterministic seed
+        let mut custom = CustomTheme::from_preset(
+            "my_nebula".to_string(),
+            "My Nebula GIF".to_string(),
+            UiTheme::StarGazer,
+            987654321,
+        );
+        custom.background_media = Some("my_nebula_bg.gif".to_string());
+        custom.media_fit = BackgroundFitMode::Contain;
+        custom.media_opacity = 0.55;
+        custom.gif_speed = 1.25;
+        custom.effect_style = ThemeEffectStyle::SolarSystem;
+        let mut cfg = AppConfig::default();
+        cfg.custom_themes.push(custom.clone());
+        cfg.active_custom_theme_id = Some(custom.id.clone());
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.active_custom_theme().unwrap(), &custom);
+        assert_eq!(
+            CustomTheme::next_deterministic_seed(12345),
+            CustomTheme::next_deterministic_seed(12345)
+        );
+        assert_ne!(CustomTheme::next_deterministic_seed(12345), 12345);
     }
 
     #[test]

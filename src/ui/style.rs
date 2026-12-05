@@ -135,6 +135,90 @@ impl StyleManager {
         }
     }
 
+    /// Paints the window outer frame for a custom user theme (including rounded-clipped
+    /// background image/GIF and deterministic effects). Returns `true` if animation repaints are needed.
+    pub fn paint_window_outer_frame_custom(
+        ctx: &egui::Context,
+        is_maximized: bool,
+        custom: &crate::config::CustomTheme,
+        ambient_effects: bool,
+        time_secs: f64,
+    ) -> bool {
+        let window_rect = ctx.screen_rect();
+        if window_rect.width() <= 2.0 || window_rect.height() <= 2.0 {
+            return false;
+        }
+        let palette = crate::ui::themes::ThemePalette::from_custom(custom);
+        let bg_painter = ctx.layer_painter(egui::LayerId::background());
+        if is_maximized {
+            bg_painter.rect_filled(window_rect, Rounding::ZERO, palette.window_bg);
+            crate::ui::themes::paint_custom_theme_backdrop(
+                ctx,
+                &bg_painter,
+                window_rect,
+                Rounding::ZERO,
+                custom,
+                ambient_effects,
+                crate::ui::themes::BackdropMode::WindowAmbient,
+                time_secs,
+            )
+        } else {
+            let inset_rect = window_rect.shrink(Self::WINDOW_BORDER_INSET);
+            let rounding = Rounding::same(Self::WINDOW_ROUNDING);
+            bg_painter.rect_filled(inset_rect, rounding, palette.window_bg);
+            let inner_rect = inset_rect.shrink(0.5);
+            let inner_rounding = Rounding::same((Self::WINDOW_ROUNDING - 0.5).max(0.0));
+            let animated = crate::ui::themes::paint_custom_theme_backdrop(
+                ctx,
+                &bg_painter,
+                inner_rect,
+                inner_rounding,
+                custom,
+                ambient_effects,
+                crate::ui::themes::BackdropMode::WindowAmbient,
+                time_secs,
+            );
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("oxide_window_outer_border"),
+            ))
+            .rect_stroke(
+                inset_rect,
+                rounding,
+                Stroke::new(1.0_f32, palette.window_border),
+            );
+            animated
+        }
+    }
+
+    /// Unified window frame painter honoring either the active custom theme or built-in `ui_theme`.
+    /// Returns `true` when animation repaints (procedural effects or animated GIF) are active.
+    pub fn paint_window_outer_frame_for_config(
+        ctx: &egui::Context,
+        is_maximized: bool,
+        config: &crate::config::AppConfig,
+        time_secs: f64,
+    ) -> bool {
+        if let Some(custom) = config.active_custom_theme() {
+            Self::paint_window_outer_frame_custom(
+                ctx,
+                is_maximized,
+                custom,
+                config.theme_ambient_effects,
+                time_secs,
+            )
+        } else {
+            Self::paint_window_outer_frame_themed(
+                ctx,
+                is_maximized,
+                config.ui_theme,
+                config.theme_ambient_effects,
+                time_secs,
+            );
+            config.theme_ambient_effects && crate::ui::themes::ThemePalette::is_animated(config.ui_theme)
+        }
+    }
+
     /// Pre-loads Windows emoji/symbol fallback font buffers in parallel before GUI initialization.
     pub fn prewarm_system_fonts() {
         std::thread::scope(|s| {
@@ -260,9 +344,8 @@ impl StyleManager {
         Self::apply_theme_variant(ctx, crate::config::UiTheme::OxideMidnight);
     }
 
-    pub fn apply_theme_variant(ctx: &egui::Context, theme: crate::config::UiTheme) {
+    pub fn apply_palette(ctx: &egui::Context, p: crate::ui::themes::ThemePalette) {
         let mut visuals = Visuals::dark();
-        let p = crate::ui::themes::ThemePalette::for_theme(theme);
 
         // Translucent dark-glass palette (compatible with Windows 7 - Windows 11)
         visuals.override_text_color = Some(p.text_primary);
@@ -313,6 +396,14 @@ impl StyleManager {
             // while TextEdit boxes and explicit Sense::click() copy labels remain interactive.
             style.interaction.selectable_labels = false;
         });
+    }
+
+    pub fn apply_theme_variant(ctx: &egui::Context, theme: crate::config::UiTheme) {
+        Self::apply_palette(ctx, crate::ui::themes::ThemePalette::for_theme(theme));
+    }
+
+    pub fn apply_theme_for_config(ctx: &egui::Context, config: &crate::config::AppConfig) {
+        Self::apply_palette(ctx, crate::ui::themes::ThemePalette::for_config(config));
     }
 
     pub fn apply_ui_scale_and_density(

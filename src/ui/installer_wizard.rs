@@ -37,6 +37,7 @@ pub struct InstallerWizardApp {
     taskbar_already_exists: bool,
     pending_shortcut_confirm_launch: Option<bool>,
     ui_theme: crate::config::UiTheme,
+    custom_theme: Option<crate::config::CustomTheme>,
     theme_ambient_effects: bool,
 }
 
@@ -75,6 +76,7 @@ impl InstallerWizardApp {
 
         let cfg = crate::config::AppConfig::load();
         let ui_theme = cfg.ui_theme;
+        let custom_theme = cfg.active_custom_theme().cloned();
         let theme_ambient_effects = cfg.theme_ambient_effects;
 
         eframe::run_native(
@@ -82,7 +84,7 @@ impl InstallerWizardApp {
             options,
             Box::new(move |cc| {
                 style::StyleManager::setup_fonts(&cc.egui_ctx);
-                style::StyleManager::apply_theme_variant(&cc.egui_ctx, ui_theme);
+                style::StyleManager::apply_theme_for_config(&cc.egui_ctx, &cfg);
                 Ok(Box::new(Self {
                     report,
                     selected_binary,
@@ -98,6 +100,7 @@ impl InstallerWizardApp {
                     taskbar_already_exists,
                     pending_shortcut_confirm_launch: None,
                     ui_theme,
+                    custom_theme,
                     theme_ambient_effects,
                 }))
             }),
@@ -293,20 +296,44 @@ impl eframe::App for InstallerWizardApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        let palette = crate::ui::themes::ThemePalette::for_theme(self.ui_theme);
-        if self.theme_ambient_effects {
+        let palette = if let Some(ref ct) = self.custom_theme {
+            crate::ui::themes::ThemePalette::from_custom(ct)
+        } else {
+            crate::ui::themes::ThemePalette::for_theme(self.ui_theme)
+        };
+        let has_backdrop = self.theme_ambient_effects
+            || self
+                .custom_theme
+                .as_ref()
+                .and_then(|c| c.background_media.as_ref())
+                .is_some();
+        if has_backdrop {
             let screen = ctx.screen_rect();
             let bg_painter = ctx.layer_painter(egui::LayerId::background());
             bg_painter.rect_filled(screen, egui::Rounding::ZERO, palette.window_bg);
-            crate::ui::themes::paint_theme_backdrop(
-                &bg_painter,
-                screen,
-                egui::Rounding::ZERO,
-                self.ui_theme,
-                crate::ui::themes::BackdropMode::WindowAmbient,
-                elapsed as f64,
-            );
-            if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let animated = if let Some(ref ct) = self.custom_theme {
+                crate::ui::themes::paint_custom_theme_backdrop(
+                    ctx,
+                    &bg_painter,
+                    screen,
+                    egui::Rounding::ZERO,
+                    ct,
+                    self.theme_ambient_effects,
+                    crate::ui::themes::BackdropMode::WindowAmbient,
+                    elapsed as f64,
+                )
+            } else {
+                crate::ui::themes::paint_theme_backdrop(
+                    &bg_painter,
+                    screen,
+                    egui::Rounding::ZERO,
+                    self.ui_theme,
+                    crate::ui::themes::BackdropMode::WindowAmbient,
+                    elapsed as f64,
+                );
+                crate::ui::themes::ThemePalette::is_animated(self.ui_theme)
+            };
+            if animated && !crate::launcher::gpu_driver::is_test_harness_active() {
                 ctx.request_repaint_after(Duration::from_millis(33));
             }
         }
@@ -314,7 +341,7 @@ impl eframe::App for InstallerWizardApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(if self.theme_ambient_effects {
+                    .fill(if has_backdrop {
                         egui::Color32::TRANSPARENT
                     } else {
                         palette.window_bg

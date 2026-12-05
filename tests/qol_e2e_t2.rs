@@ -2131,7 +2131,7 @@ fn t2_f10_style_manager_theme_variants_preserve_drag_invariant() {
         );
         fills.push(ctx.style().visuals.panel_fill);
     }
-    assert_eq!(fills.len(), 10);
+    assert_eq!(fills.len(), 12);
 }
 
 // ============================================================================

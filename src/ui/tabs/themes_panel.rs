@@ -2,10 +2,15 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 
-use crate::config::{StartupTab, UiTheme, UI_SCALE_PRESETS};
+use crate::config::{
+    BackgroundFitMode, CustomTheme, StartupTab, ThemeEffectStyle, UiTheme, UI_SCALE_PRESETS,
+};
 use crate::ui::app::MainWindow;
 use crate::ui::style::StyleManager;
-use crate::ui::themes::{paint_theme_backdrop, BackdropMode, ThemePalette};
+use crate::ui::theme_media::{describe_custom_theme_media, import_media_file_for_theme};
+use crate::ui::themes::{
+    paint_custom_theme_backdrop, paint_theme_backdrop, BackdropMode, ThemePalette,
+};
 
 fn paint_swatch_dots(ui: &mut egui::Ui, swatches: [Color32; 4], dot_r: f32) {
     let total_w = (swatches.len() as f32) * (dot_r * 2.0 + 4.0) - 4.0;
@@ -20,6 +25,79 @@ fn paint_swatch_dots(ui: &mut egui::Ui, swatches: [Color32; 4], dot_r: f32) {
             dot_r,
             Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
         );
+    }
+}
+
+fn paint_mini_banner_chrome(
+    painter: &egui::Painter,
+    banner_rect: Rect,
+    p: &ThemePalette,
+    is_active: bool,
+    badge_label: &str,
+) {
+    // Mini simulated OxideStrap titlebar inside the preview banner (left-aligned so right artwork shines)
+    let mini_dot = Pos2::new(banner_rect.left() + 12.0, banner_rect.top() + 14.0);
+    painter.circle_filled(mini_dot, 3.6, p.accent_primary);
+    painter.text(
+        Pos2::new(banner_rect.left() + 21.0, banner_rect.top() + 14.0),
+        egui::Align2::LEFT_CENTER,
+        "OXIDESTRAP",
+        egui::FontId::proportional(9.5),
+        p.title_color,
+    );
+
+    // Mini accent pill bar & mock active tab pill inside the preview strip
+    let tab_rect = Rect::from_min_size(
+        Pos2::new(banner_rect.left() + 10.0, banner_rect.top() + 28.0),
+        Vec2::new(56.0, 12.0),
+    );
+    painter.rect_filled(tab_rect, Rounding::same(3.0), p.selection_fill);
+    painter.rect_stroke(
+        tab_rect,
+        Rounding::same(3.0),
+        Stroke::new(0.8_f32, p.selection_stroke),
+    );
+
+    let ghost_tab = Rect::from_min_size(
+        Pos2::new(tab_rect.right() + 5.0, tab_rect.top()),
+        Vec2::new(40.0, 12.0),
+    );
+    painter.rect_filled(ghost_tab, Rounding::same(3.0), p.button_fill);
+
+    // Subtle mini progress/accent bar at bottom of preview strip
+    let mini_bar = Rect::from_min_size(
+        Pos2::new(banner_rect.left() + 10.0, banner_rect.bottom() - 10.0),
+        Vec2::new(82.0, 3.0),
+    );
+    painter.rect_filled(mini_bar, Rounding::same(1.5), p.accent_primary);
+
+    // Edition badge pill in top-right corner of preview strip
+    let badge_text = if is_active { "ACTIVE" } else { badge_label };
+    let badge_galley = painter.layout_no_wrap(
+        badge_text.to_string(),
+        egui::FontId::proportional(9.0),
+        if is_active { p.window_bg } else { p.pill_text },
+    );
+    let badge_size = badge_galley.size() + Vec2::new(10.0, 4.0);
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(banner_rect.right() - badge_size.x - 7.0, banner_rect.top() + 6.0),
+        badge_size,
+    );
+    if is_active {
+        painter.rect_filled(badge_rect, Rounding::same(4.0), p.accent_primary);
+        painter.galley(
+            badge_rect.min + Vec2::new(5.0, 2.0),
+            badge_galley,
+            Color32::from_rgb(16, 16, 22),
+        );
+    } else {
+        painter.rect_filled(badge_rect, Rounding::same(4.0), p.pill_bg);
+        painter.rect_stroke(
+            badge_rect,
+            Rounding::same(4.0),
+            Stroke::new(0.9_f32, p.pill_border),
+        );
+        painter.galley(badge_rect.min + Vec2::new(5.0, 2.0), badge_galley, p.pill_text);
     }
 }
 
@@ -43,9 +121,14 @@ fn render_theme_card(
     } else {
         p.card_border
     };
-    let border_w = if is_active { 1.8_f32 } else if hovered { 1.3_f32 } else { 1.0_f32 };
+    let border_w = if is_active {
+        1.8_f32
+    } else if hovered {
+        1.3_f32
+    } else {
+        1.0_f32
+    };
 
-    // Top mini visual preview strip with each theme's bespoke procedural artwork
     let banner_h = 62.0_f32;
     let banner_rect = Rect::from_min_size(
         card_rect.min + Vec2::new(1.0, 1.0),
@@ -60,7 +143,6 @@ fn render_theme_card(
 
     {
         let painter = ui.painter();
-        // Outer card shell
         painter.rect_filled(card_rect, Rounding::same(8.0), p.card_bg);
         painter.rect_filled(banner_rect, banner_rounding, p.window_bg);
 
@@ -75,64 +157,8 @@ fn render_theme_card(
             );
         }
 
-        // Mini simulated OxideStrap titlebar inside the preview banner (left-aligned so right artwork shines)
-        let mini_dot = Pos2::new(banner_rect.left() + 12.0, banner_rect.top() + 14.0);
-        painter.circle_filled(mini_dot, 3.6, p.accent_primary);
-        painter.text(
-            Pos2::new(banner_rect.left() + 21.0, banner_rect.top() + 14.0),
-            egui::Align2::LEFT_CENTER,
-            "OXIDESTRAP",
-            egui::FontId::proportional(9.5),
-            p.title_color,
-        );
+        paint_mini_banner_chrome(painter, banner_rect, &p, is_active, theme.badge());
 
-        // Mini accent pill bar & mock active tab pill inside the preview strip
-        let tab_rect = Rect::from_min_size(
-            Pos2::new(banner_rect.left() + 10.0, banner_rect.top() + 28.0),
-            Vec2::new(56.0, 12.0),
-        );
-        painter.rect_filled(tab_rect, Rounding::same(3.0), p.selection_fill);
-        painter.rect_stroke(tab_rect, Rounding::same(3.0), Stroke::new(0.8_f32, p.selection_stroke));
-
-        let ghost_tab = Rect::from_min_size(
-            Pos2::new(tab_rect.right() + 5.0, tab_rect.top()),
-            Vec2::new(40.0, 12.0),
-        );
-        painter.rect_filled(ghost_tab, Rounding::same(3.0), p.button_fill);
-
-        // Subtle mini progress/accent bar at bottom of preview strip
-        let mini_bar = Rect::from_min_size(
-            Pos2::new(banner_rect.left() + 10.0, banner_rect.bottom() - 10.0),
-            Vec2::new(82.0, 3.0),
-        );
-        painter.rect_filled(mini_bar, Rounding::same(1.5), p.accent_primary);
-
-        // Edition badge pill in top-right corner of preview strip
-        let badge_text = if is_active { "ACTIVE" } else { theme.badge() };
-        let badge_galley = painter.layout_no_wrap(
-            badge_text.to_string(),
-            egui::FontId::proportional(9.0),
-            if is_active { p.window_bg } else { p.pill_text },
-        );
-        let badge_size = badge_galley.size() + Vec2::new(10.0, 4.0);
-        let badge_rect = Rect::from_min_size(
-            Pos2::new(banner_rect.right() - badge_size.x - 7.0, banner_rect.top() + 6.0),
-            badge_size,
-        );
-        if is_active {
-            painter.rect_filled(badge_rect, Rounding::same(4.0), p.accent_primary);
-            painter.galley(
-                badge_rect.min + Vec2::new(5.0, 2.0),
-                badge_galley,
-                Color32::from_rgb(16, 16, 22),
-            );
-        } else {
-            painter.rect_filled(badge_rect, Rounding::same(4.0), p.pill_bg);
-            painter.rect_stroke(badge_rect, Rounding::same(4.0), Stroke::new(0.9_f32, p.pill_border));
-            painter.galley(badge_rect.min + Vec2::new(5.0, 2.0), badge_galley, p.pill_text);
-        }
-
-        // Divider between artwork banner and metadata body
         painter.line_segment(
             [
                 Pos2::new(card_rect.left() + 1.0, banner_rect.bottom()),
@@ -142,7 +168,6 @@ fn render_theme_card(
         );
     }
 
-    // Card metadata body (theme label, swatches, and concise wrapped tagline)
     let body_rect = Rect::from_min_max(
         Pos2::new(card_rect.left() + 10.0, banner_rect.bottom() + 7.0),
         Pos2::new(card_rect.right() - 10.0, card_rect.bottom() - 6.0),
@@ -157,7 +182,11 @@ fn render_theme_card(
             egui::RichText::new(theme.label())
                 .strong()
                 .size(12.5)
-                .color(if is_active { p.accent_primary } else { p.title_color }),
+                .color(if is_active {
+                    p.accent_primary
+                } else {
+                    p.title_color
+                }),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             paint_swatch_dots(ui, p.swatch, 4.5);
@@ -173,19 +202,179 @@ fn render_theme_card(
         .wrap(),
     );
 
-    // Crisp outer card stroke drawn on top
     ui.painter()
         .rect_stroke(card_rect, Rounding::same(8.0), Stroke::new(border_w, border_col));
 
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.clicked()
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustomCardAction {
+    None,
+    Apply,
+    Edit,
+    Duplicate,
+    Delete,
+}
+
+fn render_custom_theme_card(
+    ui: &mut egui::Ui,
+    custom: &CustomTheme,
+    is_active: bool,
+    ambient_effects: bool,
+    card_w: f32,
+    time_secs: f64,
+) -> CustomCardAction {
+    let p = ThemePalette::from_custom(custom);
+    let card_h = 154.0_f32;
+    let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    let hovered = resp.hovered();
+
+    let border_col = if is_active {
+        p.accent_primary
+    } else if hovered {
+        p.button_hover_stroke
+    } else {
+        p.card_border
+    };
+    let border_w = if is_active {
+        1.8_f32
+    } else if hovered {
+        1.3_f32
+    } else {
+        1.0_f32
+    };
+
+    let banner_h = 62.0_f32;
+    let banner_rect = Rect::from_min_size(
+        card_rect.min + Vec2::new(1.0, 1.0),
+        Vec2::new((card_w - 2.0).max(10.0), banner_h),
+    );
+    let banner_rounding = Rounding {
+        nw: 7.0,
+        ne: 7.0,
+        sw: 0.0,
+        se: 0.0,
+    };
+
+    let has_gif = custom
+        .background_media
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase().ends_with(".gif"))
+        .unwrap_or(false);
+    let badge_str = if has_gif {
+        "CUSTOM GIF"
+    } else if custom.background_media.is_some() {
+        "CUSTOM IMG"
+    } else {
+        "CUSTOM"
+    };
+
+    {
+        let painter = ui.painter();
+        painter.rect_filled(card_rect, Rounding::same(8.0), p.card_bg);
+        painter.rect_filled(banner_rect, banner_rounding, p.window_bg);
+
+        let _ = paint_custom_theme_backdrop(
+            ui.ctx(),
+            painter,
+            banner_rect,
+            banner_rounding,
+            custom,
+            ambient_effects,
+            BackdropMode::PreviewCard,
+            time_secs,
+        );
+
+        paint_mini_banner_chrome(painter, banner_rect, &p, is_active, badge_str);
+
+        painter.line_segment(
+            [
+                Pos2::new(card_rect.left() + 1.0, banner_rect.bottom()),
+                Pos2::new(card_rect.right() - 1.0, banner_rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, p.card_border),
+        );
+    }
+
+    let mut action = if resp.clicked() {
+        CustomCardAction::Apply
+    } else {
+        CustomCardAction::None
+    };
+
+    let body_rect = Rect::from_min_max(
+        Pos2::new(card_rect.left() + 10.0, banner_rect.bottom() + 6.0),
+        Pos2::new(card_rect.right() - 10.0, card_rect.bottom() - 6.0),
+    );
+    let mut body_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(body_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    body_ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(&custom.name)
+                .strong()
+                .size(12.5)
+                .color(if is_active {
+                    p.accent_primary
+                } else {
+                    p.title_color
+                }),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            paint_swatch_dots(ui, p.swatch, 4.5);
+        });
+    });
+    body_ui.add_space(2.0);
+    let summary = format!(
+        "Effect: {} | Seed: {}",
+        custom.effect_style.label(),
+        custom.seed
+    );
+    body_ui.label(
+        egui::RichText::new(summary)
+            .size(10.0)
+            .color(p.text_muted),
+    );
+    body_ui.add_space(5.0);
+    body_ui.horizontal(|ui| {
+        if ui.small_button(if is_active { "Active" } else { "Apply" }).clicked() {
+            action = CustomCardAction::Apply;
+        }
+        if ui.small_button("Edit").clicked() {
+            action = CustomCardAction::Edit;
+        }
+        if ui.small_button("Duplicate").clicked() {
+            action = CustomCardAction::Duplicate;
+        }
+        if ui.small_button("Delete").clicked() {
+            action = CustomCardAction::Delete;
+        }
+    });
+
+    ui.painter()
+        .rect_stroke(card_rect, Rounding::same(8.0), Stroke::new(border_w, border_col));
+
+    action
 }
 
 impl MainWindow {
+    pub(in crate::ui) fn compute_active_theme_signature(&self) -> String {
+        if let Some(ct) = self.config.active_custom_theme() {
+            serde_json::to_string(ct).unwrap_or_else(|_| ct.id.clone())
+        } else {
+            format!("builtin:{:?}", self.config.ui_theme)
+        }
+    }
+
     pub(in crate::ui) fn apply_ui_theme_selection(&mut self, ctx: &egui::Context, theme: UiTheme) {
         self.config.ui_theme = theme;
+        self.config.active_custom_theme_id = None;
         self.active_ui_theme = theme;
-        crate::ui::style::StyleManager::apply_theme_variant(ctx, theme);
+        StyleManager::apply_theme_for_config(ctx, &self.config);
+        self.qol.active_theme_visual_sig = self.compute_active_theme_signature();
         if self.config.autosave_enabled {
             let _ = self.config.save();
             self.last_saved_config = self.config.clone();
@@ -206,16 +395,415 @@ impl MainWindow {
         }
     }
 
+    pub(in crate::ui) fn apply_custom_theme_selection(
+        &mut self,
+        ctx: &egui::Context,
+        custom_id: &str,
+    ) {
+        let Some(found_name) = self
+            .config
+            .custom_themes
+            .iter()
+            .find(|t| t.id == custom_id)
+            .map(|t| t.name.clone())
+        else {
+            return;
+        };
+        self.config.active_custom_theme_id = Some(custom_id.to_string());
+        StyleManager::apply_theme_for_config(ctx, &self.config);
+        self.qol.active_theme_visual_sig = self.compute_active_theme_signature();
+        if self.config.autosave_enabled {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+            self.status_msg = Some((
+                format!("Custom theme '{}' activated and saved!", found_name),
+                false,
+                Instant::now(),
+            ));
+        } else {
+            self.status_msg = Some((
+                format!(
+                    "Previewing custom theme '{}' (click Save Settings to persist).",
+                    found_name
+                ),
+                false,
+                Instant::now(),
+            ));
+        }
+    }
+
+    fn allocate_unique_custom_theme_id(&self, base_name: &str) -> String {
+        let base = CustomTheme::sanitize_id(base_name);
+        if !self.config.custom_themes.iter().any(|t| t.id == base) {
+            return base;
+        }
+        for n in 2..=9999 {
+            let cand = format!("{}_{}", base, n);
+            if !self.config.custom_themes.iter().any(|t| t.id == cand) {
+                return cand;
+            }
+        }
+        format!("{}_{}", base, self.config.custom_themes.len() + 1)
+    }
+
+    fn save_custom_theme_draft(&mut self, ctx: &egui::Context, activate: bool) {
+        let Some(raw_draft) = self.qol.custom_theme_draft.clone() else {
+            return;
+        };
+        let mut clean = raw_draft.sanitized();
+        if self.qol.custom_theme_draft_is_new {
+            clean.id = self.allocate_unique_custom_theme_id(&clean.name);
+            self.config.custom_themes.push(clean.clone());
+            self.qol.custom_theme_draft_is_new = false;
+        } else if let Some(slot) = self
+            .config
+            .custom_themes
+            .iter_mut()
+            .find(|t| t.id == clean.id)
+        {
+            *slot = clean.clone();
+        } else {
+            clean.id = self.allocate_unique_custom_theme_id(&clean.name);
+            self.config.custom_themes.push(clean.clone());
+        }
+        self.qol.custom_theme_draft = Some(clean.clone());
+        self.qol.custom_theme_seed_input = clean.seed.to_string();
+
+        if activate {
+            self.apply_custom_theme_selection(ctx, &clean.id);
+        } else {
+            if self.config.active_custom_theme_id.as_deref() == Some(clean.id.as_str()) {
+                StyleManager::apply_theme_for_config(ctx, &self.config);
+                self.qol.active_theme_visual_sig = self.compute_active_theme_signature();
+            }
+            if self.config.autosave_enabled {
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+            }
+            self.status_msg = Some((
+                format!("Saved custom theme '{}'.", clean.name),
+                false,
+                Instant::now(),
+            ));
+        }
+    }
+
+    fn render_custom_theme_studio(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ThemePalette,
+        time_secs: f64,
+    ) {
+        let Some(mut draft) = self.qol.custom_theme_draft.clone() else {
+            return;
+        };
+
+        // Support drag-and-drop of an image or animated GIF directly into the Theme Studio
+        let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        for dropped in &dropped_files {
+            if let Some(path) = dropped.path.as_ref() {
+                match import_media_file_for_theme(&draft.id, path) {
+                    Ok((rel_name, summary)) => {
+                        draft.background_media = Some(rel_name);
+                        self.status_msg = Some((
+                            format!("Attached theme background: {}", summary),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_msg = Some((e, true, Instant::now()));
+                    }
+                }
+            }
+        }
+
+        let mut close_editor = false;
+        let mut do_save_apply = false;
+        let mut do_save_only = false;
+
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Custom Theme Studio (Simplified & Deterministic)")
+                        .strong()
+                        .size(13.5)
+                        .color(palette.accent_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Close").clicked() {
+                        close_editor = true;
+                    }
+                });
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Pick a preset, tweak 4 core colors, drop any animated GIF or image, and lock a deterministic seed.",
+                )
+                .size(10.5)
+                .color(palette.text_muted),
+            );
+            ui.add_space(6.0);
+
+            // Live rounded-clipped preview of the draft theme (including animated GIF + seeded effects!)
+            let preview_p = ThemePalette::from_custom(&draft);
+            let prev_w = ui.available_width().max(260.0);
+            let prev_h = 84.0_f32;
+            let (prev_rect, _) =
+                ui.allocate_exact_size(Vec2::new(prev_w, prev_h), Sense::hover());
+            {
+                let painter = ui.painter();
+                painter.rect_filled(prev_rect, Rounding::same(8.0), preview_p.window_bg);
+                let animated = paint_custom_theme_backdrop(
+                    ui.ctx(),
+                    painter,
+                    prev_rect.shrink(0.5),
+                    Rounding::same(7.5),
+                    &draft,
+                    self.config.theme_ambient_effects,
+                    BackdropMode::PreviewCard,
+                    time_secs,
+                );
+                if animated && !crate::launcher::gpu_driver::is_test_harness_active() {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(33));
+                }
+                paint_mini_banner_chrome(painter, prev_rect, &preview_p, false, "LIVE PREVIEW");
+                painter.rect_stroke(
+                    prev_rect,
+                    Rounding::same(8.0),
+                    Stroke::new(1.2_f32, preview_p.accent_primary),
+                );
+            }
+            ui.add_space(8.0);
+
+            // 1. Name & Start-from-Preset
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Name:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.name)
+                        .desired_width(185.0)
+                        .hint_text("My Custom Theme"),
+                );
+
+                ui.separator();
+                ui.label("Base Preset:");
+                let mut preset_choice = draft.base_preset;
+                egui::ComboBox::from_id_salt("custom_theme_base_preset")
+                    .selected_text(preset_choice.label())
+                    .show_ui(ui, |ui| {
+                        for &t in UiTheme::all() {
+                            ui.selectable_value(&mut preset_choice, t, t.label());
+                        }
+                    });
+                if preset_choice != draft.base_preset {
+                    let (bg, acc, sec, txt) = preset_choice.default_colors_rgb();
+                    draft.base_preset = preset_choice;
+                    draft.bg_rgb = bg;
+                    draft.accent_rgb = acc;
+                    draft.secondary_rgb = sec;
+                    draft.text_rgb = txt;
+                    draft.effect_style = preset_choice.default_effect_style();
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 2. Simplified 4-Color Palette + Glass Opacity
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Base:");
+                ui.color_edit_button_srgb(&mut draft.bg_rgb);
+                ui.label("Accent:");
+                ui.color_edit_button_srgb(&mut draft.accent_rgb);
+                ui.label("Secondary:");
+                ui.color_edit_button_srgb(&mut draft.secondary_rgb);
+                ui.label("Text:");
+                ui.color_edit_button_srgb(&mut draft.text_rgb);
+                ui.separator();
+                ui.label("Glass:");
+                ui.add(
+                    egui::Slider::new(&mut draft.glass_opacity, 0.60..=1.00)
+                        .fixed_decimals(2)
+                        .show_value(true),
+                );
+            });
+
+            ui.add_space(6.0);
+
+            // 3. Background Image or Animated GIF
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Choose Image / GIF...")
+                    .on_hover_text("Select any .gif (animated or static), .png, .jpg, or .webp background -- or drag & drop one here")
+                    .clicked()
+                {
+                    if let Some(src) = super::pick_theme_media_file() {
+                        match import_media_file_for_theme(&draft.id, &src) {
+                            Ok((rel_name, summary)) => {
+                                draft.background_media = Some(rel_name);
+                                self.status_msg = Some((
+                                    format!("Loaded background media: {}", summary),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_msg = Some((e, true, Instant::now()));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(desc) = describe_custom_theme_media(&draft) {
+                    ui.label(
+                        egui::RichText::new(desc)
+                            .size(10.5)
+                            .color(palette.accent_primary),
+                    );
+                    if ui.small_button("Clear Media").clicked() {
+                        draft.background_media = None;
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("No image/GIF set (or drag & drop a .gif/.png here)")
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
+                }
+            });
+
+            if draft.background_media.is_some() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Fit:");
+                    egui::ComboBox::from_id_salt("custom_theme_media_fit")
+                        .selected_text(draft.media_fit.label())
+                        .show_ui(ui, |ui| {
+                            for &fit in &BackgroundFitMode::ALL {
+                                ui.selectable_value(&mut draft.media_fit, fit, fit.label());
+                            }
+                        });
+                    ui.separator();
+                    ui.label("Media Opacity:");
+                    ui.add(
+                        egui::Slider::new(&mut draft.media_opacity, 0.10..=1.00)
+                            .fixed_decimals(2),
+                    );
+                    ui.separator();
+                    ui.label("GIF Speed:");
+                    ui.add(
+                        egui::Slider::new(&mut draft.gif_speed, 0.25..=2.50)
+                            .suffix("x")
+                            .fixed_decimals(2),
+                    );
+                });
+            }
+
+            ui.add_space(6.0);
+
+            // 4. Deterministic Ambient Effect Layer + Seed
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Effect:");
+                egui::ComboBox::from_id_salt("custom_theme_effect_style")
+                    .selected_text(draft.effect_style.label())
+                    .show_ui(ui, |ui| {
+                        for &eff in &ThemeEffectStyle::ALL {
+                            ui.selectable_value(&mut draft.effect_style, eff, eff.label());
+                        }
+                    });
+                ui.separator();
+                ui.label("Intensity:");
+                ui.add(
+                    egui::Slider::new(&mut draft.effect_intensity, 0.0..=1.6)
+                        .fixed_decimals(2),
+                );
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Deterministic Seed:");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.qol.custom_theme_seed_input)
+                        .desired_width(145.0)
+                        .hint_text("Numeric seed"),
+                );
+                if resp.changed() {
+                    if let Ok(parsed) = self.qol.custom_theme_seed_input.trim().parse::<u64>() {
+                        if parsed != 0 {
+                            draft.seed = parsed;
+                        }
+                    }
+                }
+                if ui
+                    .button("Roll Deterministic Seed")
+                    .on_hover_text("Advances the seed deterministically via SplitMix64 for a fresh, reproducible star/particle layout")
+                    .clicked()
+                {
+                    draft.seed = CustomTheme::next_deterministic_seed(draft.seed);
+                    self.qol.custom_theme_seed_input = draft.seed.to_string();
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Save & Apply Theme").clicked() {
+                    do_save_apply = true;
+                }
+                if ui.button("Save Without Switching").clicked() {
+                    do_save_only = true;
+                }
+                if ui.button("Export Theme (.json)").clicked() {
+                    let fname = format!("{}.json", CustomTheme::sanitize_id(&draft.name));
+                    if let Some(dst) = super::pick_theme_json_save_file(&fname) {
+                        match serde_json::to_string_pretty(&draft.sanitized())
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| std::fs::write(&dst, s).map_err(|e| e.to_string()))
+                        {
+                            Ok(()) => {
+                                self.status_msg = Some((
+                                    format!("Exported custom theme to '{}'.", dst.display()),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_msg = Some((
+                                    format!("Failed to export theme: {}", e),
+                                    true,
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    close_editor = true;
+                }
+            });
+        });
+
+        self.qol.custom_theme_draft = Some(draft);
+        if do_save_apply {
+            self.save_custom_theme_draft(ui.ctx(), true);
+        } else if do_save_only {
+            self.save_custom_theme_draft(ui.ctx(), false);
+        }
+        if close_editor {
+            self.qol.custom_theme_draft = None;
+        }
+    }
+
     pub(in crate::ui) fn render_themes(&mut self, ui: &mut egui::Ui) {
+        let active_custom = self.config.active_custom_theme().cloned();
         let active_theme = self.config.ui_theme;
-        let palette = ThemePalette::for_theme(active_theme);
+        let palette = ThemePalette::for_config(&self.config);
         let time_secs = ui.ctx().input(|i| i.time);
 
         ui.heading("Themes & Visual Appearance");
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "Choose from 10 handcrafted aesthetic themes. Themes switch live across the Main Menu, Launch Splash HUD, Server Notification Banner, and Installer.",
+                "Choose from 12 handcrafted animated themes (including Solar System, Star Gazer & Japanese Sakura Tree) or create your own custom deterministic themes & animated GIFs.",
             )
             .size(11.5)
             .color(palette.text_muted),
@@ -229,7 +817,18 @@ impl MainWindow {
         {
             let painter = ui.painter();
             painter.rect_filled(hero_rect, Rounding::same(9.0), palette.window_bg);
-            if self.config.theme_ambient_effects {
+            if let Some(ref custom) = active_custom {
+                let _ = paint_custom_theme_backdrop(
+                    ui.ctx(),
+                    painter,
+                    hero_rect.shrink(0.5),
+                    Rounding::same(8.5),
+                    custom,
+                    self.config.theme_ambient_effects,
+                    BackdropMode::PreviewCard,
+                    time_secs,
+                );
+            } else if self.config.theme_ambient_effects {
                 paint_theme_backdrop(
                     painter,
                     hero_rect.shrink(0.5),
@@ -246,19 +845,38 @@ impl MainWindow {
             );
         }
 
-        // Left-aligned hero text so the right-hand artwork (Sakura Tree / Torii / Bamboo / Aurora) stays unobstructed
         let hero_text_rect = Rect::from_min_max(
             hero_rect.min + Vec2::new(14.0, 12.0),
-            Pos2::new(hero_rect.left() + (avail_w * 0.62).max(260.0), hero_rect.bottom() - 10.0),
+            Pos2::new(
+                hero_rect.left() + (avail_w * 0.62).max(260.0),
+                hero_rect.bottom() - 10.0,
+            ),
         );
         let mut hero_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(hero_text_rect)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
+        let (hero_name, hero_badge, hero_tagline) = if let Some(ref ct) = active_custom {
+            (
+                ct.name.clone(),
+                "CUSTOM THEME".to_string(),
+                format!(
+                    "Custom deterministic theme (Effect: {} | Seed: {}).",
+                    ct.effect_style.label(),
+                    ct.seed
+                ),
+            )
+        } else {
+            (
+                active_theme.label().to_string(),
+                active_theme.badge().to_string(),
+                active_theme.tagline().to_string(),
+            )
+        };
         hero_ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(format!("Active Theme: {}", active_theme.label()))
+                egui::RichText::new(format!("Active Theme: {}", hero_name))
                     .strong()
                     .size(15.0)
                     .color(palette.title_color),
@@ -270,7 +888,7 @@ impl MainWindow {
                 .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                 .show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(active_theme.badge())
+                        egui::RichText::new(hero_badge)
                             .size(10.0)
                             .strong()
                             .color(palette.pill_text),
@@ -280,7 +898,7 @@ impl MainWindow {
         hero_ui.add_space(4.0);
         hero_ui.add(
             egui::Label::new(
-                egui::RichText::new(active_theme.tagline())
+                egui::RichText::new(hero_tagline)
                     .size(11.5)
                     .color(palette.text_primary),
             )
@@ -306,7 +924,7 @@ impl MainWindow {
                 "Animated Theme Artwork & Ambient Effects",
             )
             .on_hover_text(
-                "Displays each theme's lightweight animated procedural artwork (simulated Northern Lights, Japanese Sakura Tree & petals, bamboo breeze, cyber grid, and more) clipped cleanly inside rounded glass panels",
+                "Displays each theme's lightweight, unique non-repeating animated artwork (Solar System, Star Gazer, Sakura Tree, Aurora, and custom effects) clipped cleanly inside rounded glass panels",
             );
 
             ui.separator();
@@ -316,7 +934,6 @@ impl MainWindow {
                 .on_hover_text("Shows a live server notification overlay styled in the currently active theme")
                 .clicked()
             {
-                // Persist active theme so the spawned overlay process reads it immediately
                 let _ = self.config.save();
                 if self.config.autosave_enabled {
                     self.last_saved_config = self.config.clone();
@@ -337,13 +954,15 @@ impl MainWindow {
                     true,
                 );
                 self.status_msg = Some((
-                    format!("Previewing '{}' Notification HUD!", active_theme.label()),
+                    format!("Previewing '{}' Notification HUD!", self.config.active_theme_label()),
                     false,
                     Instant::now(),
                 ));
             }
 
-            if active_theme != UiTheme::OxideMidnight && ui.button("Reset to Default").clicked() {
+            if (active_custom.is_some() || active_theme != UiTheme::OxideMidnight)
+                && ui.button("Reset to Default").clicked()
+            {
                 self.apply_ui_theme_selection(ui.ctx(), UiTheme::OxideMidnight);
             }
         });
@@ -382,7 +1001,9 @@ impl MainWindow {
                         &mut self.config.compact_density,
                         "Compact Density Mode (Tighter Padding & Spacing)",
                     )
-                    .on_hover_text("Reduces panel padding and vertical spacing to fit more controls on screen")
+                    .on_hover_text(
+                        "Reduces panel padding and vertical spacing to fit more controls on screen",
+                    )
                     .changed()
                 {
                     scale_or_density_changed = true;
@@ -423,12 +1044,15 @@ impl MainWindow {
                 ui.separator();
                 if ui
                     .button("Reset Window Position & Size")
-                    .on_hover_text("Clears saved window coordinates and dimensions so next launch re-centers at 780x580")
+                    .on_hover_text(
+                        "Clears saved window coordinates and dimensions so next launch re-centers at 780x580",
+                    )
                     .clicked()
                 {
                     self.reset_saved_window_geometry(ui.ctx());
                     self.status_msg = Some((
-                        "Cleared saved window position & size (next launch defaults to centered 780x580).".to_string(),
+                        "Cleared saved window position & size (next launch defaults to centered 780x580)."
+                            .to_string(),
                         false,
                         Instant::now(),
                     ));
@@ -438,19 +1062,180 @@ impl MainWindow {
 
         ui.add_space(10.0);
 
-        // --- 10 Aesthetic Themes 2-Column Visual Gallery ---
-        let mut clicked_theme: Option<UiTheme> = None;
+        // --- My Custom Themes & GIFs Section ---
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("My Custom Themes & GIFs")
+                    .strong()
+                    .size(13.5)
+                    .color(palette.title_color),
+            );
+            ui.add_space(6.0);
+            if ui.button("+ Create Custom Theme").clicked() {
+                let next_idx = self.config.custom_themes.len() + 1;
+                let seed = CustomTheme::next_deterministic_seed(
+                    0x501A_57A2_0001u64.wrapping_add(next_idx as u64),
+                );
+                let draft = CustomTheme::from_preset(
+                    format!("custom_theme_{}", next_idx),
+                    format!("Custom Theme {}", next_idx),
+                    active_theme,
+                    seed,
+                );
+                self.qol.custom_theme_seed_input = draft.seed.to_string();
+                self.qol.custom_theme_draft = Some(draft);
+                self.qol.custom_theme_draft_is_new = true;
+            }
+            if ui.button("Import Theme (.json)").clicked() {
+                if let Some(path) = super::pick_theme_json_open_file() {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| serde_json::from_str::<CustomTheme>(&s).map_err(|e| e.to_string()))
+                    {
+                        Ok(imported) => {
+                            let mut clean = imported.sanitized();
+                            clean.id = self.allocate_unique_custom_theme_id(&clean.name);
+                            let name = clean.name.clone();
+                            let id = clean.id.clone();
+                            self.config.custom_themes.push(clean);
+                            self.apply_custom_theme_selection(ui.ctx(), &id);
+                            self.status_msg = Some((
+                                format!("Imported and activated custom theme '{}'.", name),
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                        Err(e) => {
+                            self.status_msg = Some((
+                                format!("Could not import custom theme JSON: {}", e),
+                                true,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        if self.qol.custom_theme_draft.is_some() {
+            self.render_custom_theme_studio(ui, &palette, time_secs);
+            ui.add_space(8.0);
+        }
+
         let gap = 10.0_f32;
         let card_w = ((ui.available_width() - gap) * 0.5).max(240.0);
+
+        if !self.config.custom_themes.is_empty() {
+            let custom_snapshot = self.config.custom_themes.clone();
+            let active_id = self.config.active_custom_theme_id.clone();
+            let mut pending_apply: Option<String> = None;
+            let mut pending_edit: Option<CustomTheme> = None;
+            let mut pending_dup: Option<CustomTheme> = None;
+            let mut pending_delete: Option<String> = None;
+
+            for row in custom_snapshot.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for ct in row {
+                        let is_act = active_id.as_deref() == Some(ct.id.as_str());
+                        match render_custom_theme_card(
+                            ui,
+                            ct,
+                            is_act,
+                            self.config.theme_ambient_effects,
+                            card_w,
+                            time_secs,
+                        ) {
+                            CustomCardAction::Apply => pending_apply = Some(ct.id.clone()),
+                            CustomCardAction::Edit => pending_edit = Some(ct.clone()),
+                            CustomCardAction::Duplicate => pending_dup = Some(ct.clone()),
+                            CustomCardAction::Delete => pending_delete = Some(ct.id.clone()),
+                            CustomCardAction::None => {}
+                        }
+                    }
+                });
+                ui.add_space(gap);
+            }
+
+            if let Some(id) = pending_apply {
+                self.apply_custom_theme_selection(ui.ctx(), &id);
+            }
+            if let Some(ct) = pending_edit {
+                self.qol.custom_theme_seed_input = ct.seed.to_string();
+                self.qol.custom_theme_draft = Some(ct);
+                self.qol.custom_theme_draft_is_new = false;
+            }
+            if let Some(ct) = pending_dup {
+                let mut dup = ct.clone();
+                dup.name = format!("{} Copy", ct.name);
+                dup.id = self.allocate_unique_custom_theme_id(&dup.name);
+                dup.seed = CustomTheme::next_deterministic_seed(ct.seed);
+                let dup_name = dup.name.clone();
+                self.config.custom_themes.push(dup);
+                if self.config.autosave_enabled {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+                self.status_msg = Some((
+                    format!("Duplicated custom theme as '{}'.", dup_name),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            if let Some(del_id) = pending_delete {
+                self.config.custom_themes.retain(|t| t.id != del_id);
+                if self.config.active_custom_theme_id.as_deref() == Some(del_id.as_str()) {
+                    self.config.active_custom_theme_id = None;
+                    StyleManager::apply_theme_for_config(ui.ctx(), &self.config);
+                    self.qol.active_theme_visual_sig = self.compute_active_theme_signature();
+                }
+                if self
+                    .qol
+                    .custom_theme_draft
+                    .as_ref()
+                    .map_or(false, |d| d.id == del_id)
+                {
+                    self.qol.custom_theme_draft = None;
+                }
+                if self.config.autosave_enabled {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+                self.status_msg = Some(("Deleted custom theme.".to_string(), false, Instant::now()));
+            }
+        } else if self.qol.custom_theme_draft.is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "No custom themes yet - click '+ Create Custom Theme' to add your own palette, animated GIF, and deterministic effects.",
+                )
+                .size(10.5)
+                .color(palette.text_muted),
+            );
+            ui.add_space(6.0);
+        }
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Built-In Aesthetic Themes (12)")
+                .strong()
+                .size(13.5)
+                .color(palette.title_color),
+        );
+        ui.add_space(6.0);
+
+        // --- 12 Built-In Aesthetic Themes 2-Column Visual Gallery ---
+        let mut clicked_theme: Option<UiTheme> = None;
 
         for row in UiTheme::all().chunks(2) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for &theme in row {
+                    let is_active = active_custom.is_none() && theme == self.config.ui_theme;
                     if render_theme_card(
                         ui,
                         theme,
-                        theme == self.config.ui_theme,
+                        is_active,
                         self.config.theme_ambient_effects,
                         card_w,
                         time_secs,
@@ -469,7 +1254,7 @@ impl MainWindow {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "Tip: Press Ctrl+K from any tab and type a theme name (for example, 'sakura', 'matcha', 'gold', or 'aurora') to switch themes instantly.",
+                "Tip: Press Ctrl+K from any tab and type a theme name (for example, 'solar', 'star gazer', 'sakura', 'aurora', or any custom theme name) to switch instantly.",
             )
             .size(10.5)
             .color(palette.text_muted),
@@ -531,6 +1316,7 @@ mod tests {
 
         let mut win = MainWindow::new();
         win.config.ui_theme = theme;
+        win.config.active_custom_theme_id = None;
         win.config.theme_ambient_effects = true;
         win.active_ui_theme = theme;
         win.current_tab = tab;
@@ -553,7 +1339,6 @@ mod tests {
             soft.render_output_to_bgra(&ctx, out, width, height, &mut bgra);
         }
 
-        // Composite premultiplied BGRA over a neutral dark desktop surface (10, 12, 18)
         let mut rgba = vec![0u8; width * height * 4];
         for i in 0..(width * height) {
             let base = i * 4;
@@ -580,12 +1365,17 @@ mod tests {
             render_main_window_bgra_and_png(UiTheme::JapaneseSakura, ActiveTab::Dashboard, 780, 580);
         let (aurora_bgra, aurora_dash) =
             render_main_window_bgra_and_png(UiTheme::NordicAurora, ActiveTab::Dashboard, 780, 580);
+        let (solar_bgra, solar_dash) =
+            render_main_window_bgra_and_png(UiTheme::SolarSystem, ActiveTab::Dashboard, 780, 580);
+        let (star_bgra, star_dash) =
+            render_main_window_bgra_and_png(UiTheme::StarGazer, ActiveTab::Dashboard, 780, 580);
 
-        // Verify ALL 4 outer corner pixels outside the 10px rounded border arc stay 100% transparent (alpha == 0)
         for (name, buf) in [
             ("OxideMidnight", &oxide_bgra),
             ("JapaneseSakura", &sakura_gal_bgra),
             ("NordicAurora", &aurora_bgra),
+            ("SolarSystem", &solar_bgra),
+            ("StarGazer", &star_bgra),
         ] {
             for &(x, y) in &[
                 (0usize, 0usize),
@@ -610,7 +1400,6 @@ mod tests {
             }
         }
 
-        // Verify visible sakura-pink accent/blossom pixels in both Themes Gallery and Dashboard
         let count_sakura_pink = |img: &image::RgbaImage| -> usize {
             img.pixels()
                 .filter(|px| px[0] > 180 && px[2] > 130 && px[0] > px[1].saturating_add(25))
@@ -619,6 +1408,19 @@ mod tests {
         assert!(count_sakura_pink(&gallery_img) > 1500);
         assert!(count_sakura_pink(&dash_img) > 1200);
 
+        // Verify visible solar gold pixels on SolarSystem and starlight blue pixels on StarGazer
+        let solar_gold_px = solar_dash
+            .pixels()
+            .filter(|px| px[0] > 165 && px[1] > 120 && px[0] > px[2].saturating_add(45))
+            .count();
+        assert!(solar_gold_px > 600, "SolarSystem missing golden sun/accent pixels");
+
+        let star_blue_px = star_dash
+            .pixels()
+            .filter(|px| px[2] > 160 && px[1] > 120 && px[2] > px[0].saturating_add(25))
+            .count();
+        assert!(star_blue_px > 800, "StarGazer missing starlight blue pixels");
+
         if let Ok(dump_dir) = std::env::var("OXIDESTRAP_DUMP_THEME_PREVIEWS") {
             let dir = std::path::PathBuf::from(dump_dir);
             let _ = std::fs::create_dir_all(&dir);
@@ -626,9 +1428,11 @@ mod tests {
             let _ = dash_img.save(dir.join("preview_sakura_dashboard_v2.png"));
             let _ = oxide_img.save(dir.join("preview_oxide_midnight_corners_v2.png"));
             let _ = aurora_dash.save(dir.join("preview_aurora_dashboard_v2.png"));
-            let (_, aurora_gal) =
-                render_main_window_bgra_and_png(UiTheme::NordicAurora, ActiveTab::Themes, 780, 1080);
-            let _ = aurora_gal.save(dir.join("preview_aurora_all10_v2.png"));
+            let _ = solar_dash.save(dir.join("preview_solar_system_dashboard.png"));
+            let _ = star_dash.save(dir.join("preview_star_gazer_dashboard.png"));
+            let (_, all12_gal) =
+                render_main_window_bgra_and_png(UiTheme::StarGazer, ActiveTab::Themes, 780, 1460);
+            let _ = all12_gal.save(dir.join("preview_all12_themes_gallery.png"));
             let hud_img = render_banner_to_rgba_image_themed(
                 "OxideStrap - Connected to Server",
                 "Server Location: Oslo, Norway\nServer IP: 128.116.30.33 | Ping: 24 ms",
@@ -639,6 +1443,93 @@ mod tests {
             );
             let _ = hud_img.save(dir.join("preview_aurora_hud_v2.png"));
         }
+    }
+
+    #[test]
+    fn test_custom_theme_animated_gif_renders_rounded_clipped_and_advances_frames() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+
+        let sb = ThemesTestSandbox::new("custom_gif");
+        let themes_dir = crate::config::Paths::themes_dir();
+        std::fs::create_dir_all(&themes_dir).unwrap();
+
+        // Write a real 2-frame animated GIF (frame 0 = warm amber, frame 1 = bright cyan)
+        let gif_path = themes_dir.join("test_anim.gif");
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            let f0 = RgbaImage::from_pixel(64, 48, Rgba([230, 120, 40, 255]));
+            let f1 = RgbaImage::from_pixel(64, 48, Rgba([30, 210, 240, 255]));
+            enc.encode_frame(Frame::from_parts(f0, 0, 0, Delay::from_numer_denom_ms(100, 1)))
+                .unwrap();
+            enc.encode_frame(Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(100, 1)))
+                .unwrap();
+        }
+        std::fs::write(&gif_path, &gif_bytes).unwrap();
+
+        let mut custom = CustomTheme::from_preset(
+            "gif_custom".to_string(),
+            "Animated GIF Theme".to_string(),
+            UiTheme::StarGazer,
+            777_777,
+        );
+        custom.background_media = Some("test_anim.gif".to_string());
+        custom.media_opacity = 0.65;
+        custom.effect_style = ThemeEffectStyle::StarGazer;
+
+        let ctx = egui::Context::default();
+        StyleManager::setup_fonts(&ctx);
+
+        let mut win = MainWindow::new();
+        win.config.custom_themes.push(custom.clone());
+        win.config.active_custom_theme_id = Some(custom.id.clone());
+        win.config.theme_ambient_effects = true;
+        win.current_tab = ActiveTab::Dashboard;
+        StyleManager::apply_theme_for_config(&ctx, &win.config);
+
+        let (width, height) = (780usize, 580usize);
+        let mut soft = EguiSoftwareRenderer::new();
+        let mut bgra_f0 = Vec::with_capacity(width * height * 4);
+        let mut bgra_f1 = Vec::with_capacity(width * height * 4);
+
+        let render_at = |win: &mut MainWindow, soft: &mut EguiSoftwareRenderer, t: f64, buf: &mut Vec<u8>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(width as f32, height as f32),
+                )),
+                time: Some(t),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                win.update_ui(ctx);
+            });
+            soft.render_output_to_bgra(&ctx, out, width, height, buf);
+        };
+
+        render_at(&mut win, &mut soft, 0.04, &mut bgra_f0);
+        render_at(&mut win, &mut soft, 0.14, &mut bgra_f1);
+
+        // Verify ALL 4 outer corners remain strictly transparent (alpha == 0) even with full-bleed opaque GIF
+        for &(x, y) in &[(0usize, 0usize), (779, 0), (0, 579), (779, 579)] {
+            assert_eq!(bgra_f0[(y * width + x) * 4 + 3], 0);
+            assert_eq!(bgra_f1[(y * width + x) * 4 + 3], 0);
+        }
+
+        // Verify animated GIF frames visibly differ between t=0.04s and t=0.14s
+        let diff_px = bgra_f0
+            .chunks_exact(4)
+            .zip(bgra_f1.chunks_exact(4))
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 20 || a[2].abs_diff(b[2]) > 20)
+            .count();
+        assert!(
+            diff_px > 5000,
+            "Expected animated GIF frames to visibly advance across the window (diff_px={})",
+            diff_px
+        );
+
+        let _ = sb;
     }
 
     #[test]

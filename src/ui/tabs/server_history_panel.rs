@@ -702,7 +702,7 @@ impl MainWindow {
                                 format!("{}d ago", age_secs / 86400)
                             };
 
-                            let palette = crate::ui::themes::ThemePalette::for_theme(self.config.ui_theme);
+                            let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
                             let card_bg = if is_checked {
                                 palette.button_hover_fill
                             } else if is_fav {

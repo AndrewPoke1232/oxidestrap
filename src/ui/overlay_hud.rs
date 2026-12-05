@@ -15,11 +15,12 @@ const FADE_OUT_SECS: f32 = 0.36;
 const CLICK_FADE_OUT_SECS: f32 = 0.22;
 const MAX_WINDOW_ALPHA: u8 = 255;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OverlayOptions {
     pub duration_secs: f32,
     pub position: crate::config::OverlayPosition,
     pub ui_theme: crate::config::UiTheme,
+    pub custom_theme: Option<crate::config::CustomTheme>,
     pub theme_ambient_effects: bool,
     pub high_ping_alert_threshold_ms: u32,
 }
@@ -30,6 +31,7 @@ impl Default for OverlayOptions {
             duration_secs: HOLD_SECS,
             position: crate::config::OverlayPosition::TopRight,
             ui_theme: crate::config::UiTheme::OxideMidnight,
+            custom_theme: None,
             theme_ambient_effects: true,
             high_ping_alert_threshold_ms: 150,
         }
@@ -698,6 +700,7 @@ pub struct ServerOverlayApp {
     icon_tex: Option<egui::TextureHandle>,
     cached_icon_ppp: f32,
     ui_theme: crate::config::UiTheme,
+    custom_theme: Option<crate::config::CustomTheme>,
     theme_ambient_effects: bool,
     high_ping_alert_threshold_ms: u32,
 }
@@ -718,6 +721,7 @@ impl ServerOverlayApp {
             icon_tex: None,
             cached_icon_ppp: 0.0,
             ui_theme,
+            custom_theme: None,
             theme_ambient_effects,
             high_ping_alert_threshold_ms: 150,
         }
@@ -729,6 +733,7 @@ impl ServerOverlayApp {
             icon_tex: None,
             cached_icon_ppp: 0.0,
             ui_theme: options.ui_theme,
+            custom_theme: options.custom_theme,
             theme_ambient_effects: options.theme_ambient_effects,
             high_ping_alert_threshold_ms: options.high_ping_alert_threshold_ms,
         }
@@ -744,6 +749,7 @@ impl ServerOverlayApp {
                 duration_secs: cfg.overlay_duration_secs,
                 position: cfg.overlay_position,
                 ui_theme: cfg.ui_theme,
+                custom_theme: cfg.active_custom_theme().cloned(),
                 theme_ambient_effects: cfg.theme_ambient_effects,
                 high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
             },
@@ -873,7 +879,11 @@ impl ServerOverlayApp {
     }
 
     pub fn render_contents(&mut self, ctx: &egui::Context, remaining_ratio: f32, is_hovered: bool) {
-        let palette = crate::ui::themes::ThemePalette::for_theme(self.ui_theme);
+        let palette = if let Some(ref ct) = self.custom_theme {
+            crate::ui::themes::ThemePalette::from_custom(ct)
+        } else {
+            crate::ui::themes::ThemePalette::for_theme(self.ui_theme)
+        };
         let ppp = ctx.pixels_per_point();
         if self.icon_tex.is_none() || (self.cached_icon_ppp - ppp).abs() > 0.05 {
             self.cached_icon_ppp = ppp;
@@ -885,16 +895,26 @@ impl ServerOverlayApp {
         }
         let icon_id = self.icon_tex.as_ref().unwrap().id();
 
-        // Paint the exact same unified outer dark-glass background, active theme motif, & 4-edge
+        // Paint the exact same unified outer dark-glass background, active theme motif (or custom GIF/image), & 4-edge
         // foreground border used by MainWindow and SplashApp (with themed hover accent on cursor hover).
         let petal_phase = ((1.0 - remaining_ratio.clamp(0.0, 1.0)) * 3.0) as f64 + 0.6;
-        crate::ui::style::StyleManager::paint_window_outer_frame_themed(
-            ctx,
-            false,
-            self.ui_theme,
-            self.theme_ambient_effects,
-            petal_phase,
-        );
+        if let Some(ref ct) = self.custom_theme {
+            let _ = crate::ui::style::StyleManager::paint_window_outer_frame_custom(
+                ctx,
+                false,
+                ct,
+                self.theme_ambient_effects,
+                petal_phase,
+            );
+        } else {
+            crate::ui::style::StyleManager::paint_window_outer_frame_themed(
+                ctx,
+                false,
+                self.ui_theme,
+                self.theme_ambient_effects,
+                petal_phase,
+            );
+        }
         if is_hovered {
             let hover_rect = ctx.screen_rect().shrink(crate::ui::style::StyleManager::WINDOW_BORDER_INSET);
             ctx.layer_painter(egui::LayerId::new(
@@ -1163,7 +1183,14 @@ pub fn render_banner_to_rgba_image_with_options(
 
     let ctx = egui::Context::default();
     crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
-    crate::ui::style::StyleManager::apply_theme_variant(&ctx, options.ui_theme);
+    if let Some(ref ct) = options.custom_theme {
+        crate::ui::style::StyleManager::apply_palette(
+            &ctx,
+            crate::ui::themes::ThemePalette::from_custom(ct),
+        );
+    } else {
+        crate::ui::style::StyleManager::apply_theme_variant(&ctx, options.ui_theme);
+    }
 
     let mut app = ServerOverlayApp::new_with_options(
         ParsedOverlayBanner::parse(title, message),
@@ -1464,8 +1491,16 @@ fn run_win32_layered_egui_overlay(
 
         let ctx = egui::Context::default();
         crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
-        crate::ui::style::StyleManager::apply_theme_variant(&ctx, options.ui_theme);
+        if let Some(ref ct) = options.custom_theme {
+            crate::ui::style::StyleManager::apply_palette(
+                &ctx,
+                crate::ui::themes::ThemePalette::from_custom(ct),
+            );
+        } else {
+            crate::ui::style::StyleManager::apply_theme_variant(&ctx, options.ui_theme);
+        }
 
+        let duration_secs = options.duration_secs;
         let mut app = ServerOverlayApp::new_with_options(banner, options);
         let mut soft = EguiSoftwareRenderer::new();
         let mut bgra_buf = Vec::with_capacity((phys_w as usize) * (phys_h as usize) * 4);
@@ -1565,7 +1600,7 @@ fn run_win32_layered_egui_overlay(
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
 
-        let mut lifecycle = OverlayLifecycle::new(options.duration_secs);
+        let mut lifecycle = OverlayLifecycle::new(duration_secs);
         let mut last_tick = Instant::now();
         let mut last_topmost_refresh = Instant::now();
         let mut last_ratio_bucket: i32 = 1000;

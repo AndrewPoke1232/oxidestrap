@@ -76,6 +76,11 @@ pub(in crate::ui) struct QolUiState {
     pub studio_sync_filter_mode: FlagSyncFilterMode,
     pub studio_sync_search: String,
     pub studio_sync_selected_keys: BTreeSet<String>,
+    // Custom Theme & GIF Studio state
+    pub custom_theme_draft: Option<crate::config::CustomTheme>,
+    pub custom_theme_draft_is_new: bool,
+    pub custom_theme_seed_input: String,
+    pub active_theme_visual_sig: String,
 }
 
 impl Default for QolUiState {
@@ -122,6 +127,10 @@ impl Default for QolUiState {
             studio_sync_filter_mode: FlagSyncFilterMode::All,
             studio_sync_search: String::new(),
             studio_sync_selected_keys: BTreeSet::new(),
+            custom_theme_draft: None,
+            custom_theme_draft_is_new: false,
+            custom_theme_seed_input: String::new(),
+            active_theme_visual_sig: String::new(),
         }
     }
 }
@@ -198,6 +207,40 @@ pub fn pick_png_file() -> Option<PathBuf> {
         "PNG Images (*.png)\0*.png\0All Files (*.*)\0*.*\0\0",
         false,
     )
+}
+
+pub fn pick_theme_media_file() -> Option<PathBuf> {
+    pick_file_dialog(
+        "Select Theme Background Image or Animated GIF",
+        "Images & Animated GIFs (*.gif;*.png;*.jpg;*.jpeg;*.webp)\0*.gif;*.png;*.jpg;*.jpeg;*.webp\0Animated GIF (*.gif)\0*.gif\0All Files (*.*)\0*.*\0\0",
+        false,
+    )
+}
+
+pub fn pick_theme_json_open_file() -> Option<PathBuf> {
+    pick_file_dialog(
+        "Import Custom Theme (.json)",
+        "OxideStrap Theme JSON (*.json)\0*.json\0All Files (*.*)\0*.*\0\0",
+        false,
+    )
+}
+
+pub fn pick_theme_json_save_file(default_name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        pick_file_dialog_with_default(
+            "Export Custom Theme (.json)",
+            "OxideStrap Theme JSON (*.json)\0*.json\0All Files (*.*)\0*.*\0\0",
+            true,
+            default_name,
+            "json",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = default_name;
+        None
+    }
 }
 
 pub fn pick_config_open_file() -> Option<PathBuf> {

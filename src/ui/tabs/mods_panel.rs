@@ -658,7 +658,7 @@ mod tests {
             .as_ref()
             .expect("Cursor preview cache must populate");
         let (w, h, source, hotspot, _) = cached.1.as_ref().expect("Classic2006 preview must decode");
-        assert_eq!((*w, *h), (64, 64));
+        assert_eq!((*w, *h), (80, 80));
         assert_eq!(*hotspot, [0.5, 0.5]);
         assert!(source.contains("Classic 2006"));
     }
