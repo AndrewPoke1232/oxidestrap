@@ -1,6 +1,7 @@
 pub mod cleaner;
 pub mod cpu_features;
 pub mod crash_doctor;
+pub mod crash_reports;
 pub mod display;
 pub mod fast_launch;
 pub mod fps_optimizer;

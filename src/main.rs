@@ -135,6 +135,7 @@ fn prepare_player_launch_env(multi_instance_enabled: bool) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    crate::launcher::crash_reports::CrashReportManager::install_panic_hook();
     let args: Vec<String> = env::args().collect();
 
     // Fast-path headless / informational flags before any process scans or AppConfig locks

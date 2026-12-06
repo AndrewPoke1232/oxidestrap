@@ -1,4 +1,5 @@
 pub mod command_palette;
+pub mod crash_reports_panel;
 pub mod fastflags_inspector;
 pub mod installation_panel;
 pub mod mods_panel;
@@ -81,6 +82,10 @@ pub(in crate::ui) struct QolUiState {
     pub custom_theme_draft_is_new: bool,
     pub custom_theme_seed_input: String,
     pub active_theme_visual_sig: String,
+    // Crash Reports viewer & TTL cache
+    pub dev_console_show_crash_reports: bool,
+    pub cached_crash_reports: (Vec<crate::launcher::crash_reports::CrashReport>, Instant),
+    pub selected_crash_report_id: Option<String>,
 }
 
 impl Default for QolUiState {
@@ -131,6 +136,9 @@ impl Default for QolUiState {
             custom_theme_draft_is_new: false,
             custom_theme_seed_input: String::new(),
             active_theme_visual_sig: String::new(),
+            dev_console_show_crash_reports: false,
+            cached_crash_reports: (Vec::new(), expired),
+            selected_crash_report_id: None,
         }
     }
 }

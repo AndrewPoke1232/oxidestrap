@@ -964,6 +964,9 @@ pub struct AppConfig {
     // Experimental: Monitor-Hz Hardware-Paced Click-Through Cursor Overlay (Roblox Studio Only)
     #[serde(default)]
     pub monitor_hz_cursor_overlay: bool,
+    // Automatic local crash reports for Roblox Player, Roblox Studio, and OxideStrap panics
+    #[serde(default = "default_true")]
+    pub enable_crash_reports: bool,
 }
 
 impl Default for AppConfig {
@@ -1090,6 +1093,7 @@ impl Default for AppConfig {
             gpu_low_latency_enabled: true,
             enforce_dedicated_gpu: true,
             monitor_hz_cursor_overlay: false,
+            enable_crash_reports: true,
         }
     }
 }
@@ -1263,6 +1267,8 @@ pub struct AppState {
     pub power_mode_managed_by_oxidestrap: bool,
     #[serde(default)]
     pub saved_amd_adlx_snapshot: Option<AmdAdlxSessionSnapshot>,
+    #[serde(default)]
+    pub last_unread_crash_report_id: Option<String>,
     #[serde(skip)]
     pub last_server_ip: Option<String>,
     #[serde(skip)]
@@ -1549,6 +1555,19 @@ impl Paths {
         Self::oxidestrap_dir().join("themes")
     }
 
+    pub fn crash_reports_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("crash_reports");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Self::test_harness_sandbox_dir().join("crash_reports");
+        }
+        Self::oxidestrap_dir().join("crash_reports")
+    }
+
     pub fn roblox_dir() -> PathBuf {
         #[cfg(test)]
         {
@@ -1735,6 +1754,7 @@ impl Paths {
         fs::create_dir_all(Self::oxidestrap_dir())?;
         fs::create_dir_all(Self::profiles_dir())?;
         fs::create_dir_all(Self::themes_dir())?;
+        fs::create_dir_all(Self::crash_reports_dir())?;
         fs::create_dir_all(Self::mods_dir())?;
         fs::create_dir_all(Self::mod_packs_dir())?;
         fs::create_dir_all(Self::mods_dir().join("content").join("sounds"))?;

@@ -992,6 +992,7 @@ impl DiscordRpc {
         let mut exit_tracker = ClientExitTracker::default();
         let mut last_user_id: Option<u64> = None;
         let mut last_username: Option<String> = None;
+        let mut was_intentional_cleanup = false;
         let existing_pid_server_ip = crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
             .into_iter()
             .find(|s| s.pid == child_pid)
@@ -1455,6 +1456,7 @@ impl DiscordRpc {
                         child_pid
                     );
                     let _ = crate::launcher::process::terminate_process_by_pid(child_pid, 0);
+                    was_intentional_cleanup = true;
                     handoff_pid = None;
                     cleanup_zombies_on_exit();
                     break;
@@ -1512,6 +1514,13 @@ impl DiscordRpc {
         }
 
         #[cfg(windows)]
+        let exited_code = crate::launcher::crash_reports::CrashReportManager::query_exit_code_from_handle(
+            proc_wait_handle,
+        );
+        #[cfg(not(windows))]
+        let exited_code: Option<u32> = None;
+
+        #[cfg(windows)]
         if !proc_wait_handle.is_null() {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(proc_wait_handle) };
         }
@@ -1541,6 +1550,39 @@ impl DiscordRpc {
         }
         if config.high_res_timer_enabled {
             crate::launcher::process::disable_high_resolution_timer();
+        }
+        // Automatic crash report capture for Roblox Player (runs even if RobloxCrashHandler is disabled)
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let live_cfg = crate::config::AppConfig::load();
+            if live_cfg.enable_crash_reports {
+                thread::sleep(Duration::from_millis(250));
+                let ctx = crate::launcher::crash_reports::CrashCaptureContext {
+                    target: crate::launcher::crash_reports::CrashTarget::RobloxPlayer,
+                    pid: child_pid,
+                    exit_code: exited_code,
+                    session_start,
+                    was_intentional_cleanup: was_intentional_cleanup
+                        || exit_tracker.should_suppress_handoff(),
+                    safe_mode,
+                    place_id: last_detected_place_id,
+                    job_id: last_join_job_id.clone(),
+                };
+                if let Some(report) =
+                    crate::launcher::crash_reports::CrashReportManager::capture_if_crashed(
+                        &ctx,
+                        &live_cfg,
+                    )
+                {
+                    let msg = format!(
+                        "{} ({}) - Open OxideStrap -> Developer Console -> Crash Reports to inspect or report on GitHub.",
+                        report.crash_reason, report.exit_code_hex
+                    );
+                    crate::launcher::notification::OsNotifier::send_notification(
+                        "Roblox Player Crash Report Saved",
+                        &msg,
+                    );
+                }
+            }
         }
         let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
         let mut state = crate::config::AppState::load_raw();
@@ -1672,6 +1714,8 @@ impl DiscordRpc {
                 .unwrap_or_default()
                 .as_secs()
         });
+        let studio_session_start =
+            Self::get_process_creation_time(studio_pid).unwrap_or_else(SystemTime::now);
 
         let mut live_cfg = config.clone();
         let mut cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
@@ -1834,11 +1878,46 @@ impl DiscordRpc {
 
         drop(cursor_overlay);
         #[cfg(windows)]
+        let studio_exit_code =
+            crate::launcher::crash_reports::CrashReportManager::query_exit_code_from_handle(
+                proc_wait_handle,
+            );
+        #[cfg(not(windows))]
+        let studio_exit_code: Option<u32> = None;
+        #[cfg(windows)]
         if !proc_wait_handle.is_null() {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(proc_wait_handle) };
         }
         if timer_active {
             crate::launcher::process::disable_high_resolution_timer();
+        }
+        if !crate::launcher::gpu_driver::is_test_harness_active() && live_cfg.enable_crash_reports {
+            thread::sleep(Duration::from_millis(250));
+            let ctx = crate::launcher::crash_reports::CrashCaptureContext {
+                target: crate::launcher::crash_reports::CrashTarget::RobloxStudio,
+                pid: studio_pid,
+                exit_code: studio_exit_code,
+                session_start: studio_session_start,
+                was_intentional_cleanup: false,
+                safe_mode: false,
+                place_id: None,
+                job_id: None,
+            };
+            if let Some(report) =
+                crate::launcher::crash_reports::CrashReportManager::capture_if_crashed(
+                    &ctx,
+                    &live_cfg,
+                )
+            {
+                let msg = format!(
+                    "{} ({}) - Open OxideStrap -> Developer Console -> Crash Reports to inspect or report on GitHub.",
+                    report.crash_reason, report.exit_code_hex
+                );
+                crate::launcher::notification::OsNotifier::send_notification(
+                    "Roblox Studio Crash Report Saved",
+                    &msg,
+                );
+            }
         }
         if let Some(ref mut p) = pipe {
             Self::clear_activity(p, studio_pid);

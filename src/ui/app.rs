@@ -6059,6 +6059,8 @@ impl MainWindow {
         ui.heading("System & Launch Overview");
         ui.add_space(8.0);
 
+        self.render_dashboard_unread_crash_banner(ui);
+
         self.render_smart_fps_card(ui);
         ui.add_space(10.0);
 
@@ -8464,6 +8466,10 @@ impl MainWindow {
                         ui.output_mut(|o| o.copied_text = report);
                         self.status_msg = Some(("Sanitized diagnostic report copied to clipboard!".to_string(), false, Instant::now()));
                     }
+                    if ui.small_button("Open Crash Reports").on_hover_text("Open Developer Console -> Crash Reports to inspect saved Roblox/Studio crashes or report on GitHub").clicked() {
+                        self.qol.dev_console_show_crash_reports = true;
+                        self.current_tab = ActiveTab::DeveloperConsole;
+                    }
                 });
                 for issue in &diag.issues {
                     ui.label(
@@ -9892,8 +9898,45 @@ impl MainWindow {
     }
 
     fn render_developer_console(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Developer Console (Live Output & Logs)");
+        self.refresh_crash_reports_cache(false);
+        let crash_count = self.qol.cached_crash_reports.0.len();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Developer Console (Live Output & Logs)");
+            ui.add_space(10.0);
+            let live_sel = !self.qol.dev_console_show_crash_reports;
+            if ui
+                .selectable_label(live_sel, egui::RichText::new("[Live Log Stream]").strong())
+                .clicked()
+            {
+                self.qol.dev_console_show_crash_reports = false;
+            }
+            let crash_label = if crash_count > 0 {
+                format!("[Crash Reports ({})]", crash_count)
+            } else {
+                "[Crash Reports]".to_string()
+            };
+            if ui
+                .selectable_label(
+                    !live_sel,
+                    egui::RichText::new(crash_label).strong().color(if crash_count > 0 {
+                        egui::Color32::from_rgb(255, 145, 130)
+                    } else {
+                        egui::Color32::from_rgb(175, 190, 215)
+                    }),
+                )
+                .clicked()
+            {
+                self.qol.dev_console_show_crash_reports = true;
+                self.refresh_crash_reports_cache(true);
+            }
+        });
         ui.add_space(4.0);
+
+        if self.qol.dev_console_show_crash_reports {
+            self.render_crash_reports_view(ui);
+            return;
+        }
 
         let active_log = self.log_mirror.active_file();
         let source_type = self.log_mirror.active_source_type();
@@ -11323,6 +11366,19 @@ impl MainWindow {
                     }
                 });
         }
+
+        ui.add_space(8.0);
+        if ui
+            .checkbox(
+                &mut self.config.enable_crash_reports,
+                "Automatic Crash Reports (Roblox Player, Studio & OxideStrap Panics)",
+            )
+            .changed()
+        {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+        }
+        ui.label(egui::RichText::new("Saves privacy-redacted local crash reports (exit code, FastFlags, hardware, Crashpad dump metadata, and log tail) with 1-click GitHub Issue submission -- works even when RobloxCrashHandler.exe is disabled.").weak());
 
         ui.add_space(8.0);
         if ui.checkbox(&mut self.config.disable_crash_handler, "Disable Roblox Crash Handler (RobloxCrashHandler.exe)").changed() {
