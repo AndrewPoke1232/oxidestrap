@@ -76,8 +76,8 @@ fn main() {
         let rc_content = format!(
             r#"#pragma code_page(65001)
 1 VERSIONINFO
-FILEVERSION 0,3,0,0
-PRODUCTVERSION 0,3,0,0
+FILEVERSION 0,3,1,0
+PRODUCTVERSION 0,3,1,0
 FILEFLAGSMASK 0x3f
 FILEFLAGS 0x0
 FILEOS 0x40004
@@ -89,13 +89,13 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "OxideStrap"
-            VALUE "FileDescription", "OxideStrap Roblox Bootstrapper & Launcher (v0.3.0 Early Testing)"
-            VALUE "FileVersion", "0.3.0.0"
+            VALUE "FileDescription", "OxideStrap Roblox Bootstrapper & Launcher (v0.3.1 Early Testing)"
+            VALUE "FileVersion", "0.3.1.0"
             VALUE "InternalName", "OxideStrap.exe"
             VALUE "LegalCopyright", "Copyright (C) 2026 OxideStrap Contributors"
             VALUE "OriginalFilename", "OxideStrap.exe"
             VALUE "ProductName", "OxideStrap"
-            VALUE "ProductVersion", "0.3.0.0"
+            VALUE "ProductVersion", "0.3.1.0"
         END
     END
     BLOCK "VarFileInfo"
