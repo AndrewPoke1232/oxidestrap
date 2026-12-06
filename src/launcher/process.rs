@@ -454,24 +454,38 @@ extern "system" {
 
 static HIGH_RES_TIMER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Enables 1.0ms Windows timer precision (`timeBeginPeriod(1)`) while Roblox client is running.
-/// Ensures consistent frame pacing and eliminates micro-stutters.
+/// Enables high-resolution Windows timer precision (`timeBeginPeriod(1)` + optional `0.500ms`
+/// `NtSetTimerResolution` after opting the calling watcher out of Windows 11 `IGNORE_TIMER_RESOLUTION`).
+#[allow(dead_code)]
 pub fn enable_high_resolution_timer() {
+    enable_high_resolution_timer_with_mode(true);
+}
+
+pub fn enable_high_resolution_timer_with_mode(sub_ms: bool) {
     #[cfg(windows)]
     {
+        let _ = crate::launcher::perf_runtime::opt_out_current_process_timer_throttling();
         let prev = HIGH_RES_TIMER_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if prev == 0 {
             unsafe {
                 timeBeginPeriod(1);
             }
         }
+        if sub_ms {
+            let _ = crate::launcher::perf_runtime::enable_sub_ms_timer();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sub_ms;
     }
 }
 
-/// Disables high resolution timer precision (`timeEndPeriod(1)`) when all Roblox instances terminate.
+/// Disables high resolution timer precision (`timeEndPeriod(1)` + sub-ms release) when all Roblox/Studio instances terminate.
 pub fn disable_high_resolution_timer() {
     #[cfg(windows)]
     {
+        crate::launcher::perf_runtime::disable_sub_ms_timer();
         let _ = HIGH_RES_TIMER_COUNT.fetch_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
@@ -564,8 +578,78 @@ pub fn apply_process_qos(pid: u32, elevate_priority: bool) -> bool {
     }
 }
 
+/// Applies full zero-downgrade launch QoS to a target Player or Studio PID:
+/// - Optional `ABOVE_NORMAL_PRIORITY_CLASS` + foreground priority boost
+/// - Windows 11 Efficiency Mode (EcoQoS) & timer-coalescing opt-out
+/// - Working-set memory priority protection (`MEMORY_PRIORITY_NORMAL = 5`)
+/// - Hybrid CPU P-Core / asymmetric AMD X3D V-Cache CCD soft CPU Set pinning
+pub fn apply_lossless_process_qos(pid: u32, config: &crate::config::AppConfig) -> bool {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut any_ok = false;
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, SetPriorityClass, SetProcessPriorityBoost, ABOVE_NORMAL_PRIORITY_CLASS,
+            PROCESS_SET_INFORMATION,
+        };
+
+        let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            if config.high_priority_process {
+                if SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0 {
+                    any_ok = true;
+                }
+                let _ = SetProcessPriorityBoost(handle, 0);
+            }
+            if disable_power_throttling_on_handle(handle) {
+                any_ok = true;
+            }
+            if config.protect_memory_priority
+                && crate::launcher::perf_runtime::apply_memory_priority_normal_on_handle(handle)
+            {
+                any_ok = true;
+            }
+            CloseHandle(handle);
+        }
+    }
+    if crate::launcher::perf_runtime::apply_cpu_set_pinning_to_pid(pid, config.pin_p_cores_enabled) {
+        any_ok = true;
+    }
+    any_ok
+}
+
+/// Re-asserts HighQoS power-throttling opt-out, working-set memory priority, and soft P-core pinning
+/// across active Roblox Player and/or Studio processes so Windows 11 does not demote unfocused
+/// windows into EcoQoS / standby memory trimming.
+pub fn maintain_lossless_qos_for_targets(
+    primary_pid: Option<u32>,
+    include_studio: bool,
+    config: &crate::config::AppConfig,
+) {
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut pids: Vec<u32> = Vec::new();
+    if let Some(pid) = primary_pid {
+        pids.push(pid);
+    }
+    pids.extend(find_roblox_pids());
+    if include_studio {
+        pids.extend(find_roblox_studio_pids());
+    }
+    pids.sort_unstable();
+    pids.dedup();
+
+    for pid in pids {
+        let _ = apply_lossless_process_qos(pid, config);
+    }
+}
+
 /// Re-asserts HighQoS power-throttling opt-out across active Roblox processes so Windows 11
 /// does not demote long-unfocused game windows into EcoQoS / background timer coalescing.
+#[allow(dead_code)]
 pub fn maintain_power_qos_for_roblox(primary_pid: Option<u32>) {
     if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
         return;

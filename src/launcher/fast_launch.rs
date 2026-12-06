@@ -54,7 +54,11 @@ impl FastLaunchEngine {
 
             // Synchronize native XML FramerateCap & per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
             // so swapchain initialization and engine startup observe the exact target FPS without any race condition
-            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+            let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force_with_policy(
+                config.target_fps,
+                gpu_policy,
+            );
             if let Some(profile) = config
                 .active_network_boost
                 .as_deref()
@@ -102,9 +106,15 @@ impl FastLaunchEngine {
         crate::launcher::process::invalidate_process_cache();
 
         let pid = child.id();
-        crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+        if params.safe_mode {
+            crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+        } else {
+            crate::launcher::process::apply_lossless_process_qos(pid, config);
+        }
         if config.high_res_timer_enabled {
-            crate::launcher::process::enable_high_resolution_timer();
+            crate::launcher::process::enable_high_resolution_timer_with_mode(
+                !params.safe_mode && config.sub_ms_timer_enabled,
+            );
         }
         let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(pid, params.safe_mode);
 
@@ -337,10 +347,12 @@ impl FastLaunchEngine {
                 if params.safe_mode {
                     return false;
                 }
-                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target(
+                let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy(
                     config.target_fps,
                     &player_exe,
                     false,
+                    gpu_policy,
                 );
                 let xml_res = if let Some(profile) = config
                     .active_network_boost
@@ -419,9 +431,15 @@ impl FastLaunchEngine {
 
         crate::launcher::process::invalidate_process_cache();
         let pid = child.id();
-        crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+        if params.safe_mode {
+            crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+        } else {
+            crate::launcher::process::apply_lossless_process_qos(pid, config);
+        }
         if config.high_res_timer_enabled {
-            crate::launcher::process::enable_high_resolution_timer();
+            crate::launcher::process::enable_high_resolution_timer_with_mode(
+                !params.safe_mode && config.sub_ms_timer_enabled,
+            );
         }
         let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(pid, params.safe_mode);
         crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
@@ -639,10 +657,12 @@ impl FastLaunchEngine {
                 if params.safe_mode {
                     return (app_res, Ok(()));
                 }
-                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target(
+                let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy(
                     config.target_fps,
                     &studio.exe_path,
                     true,
+                    gpu_policy,
                 );
                 let eng_res = if let Some(profile) = config
                     .active_network_boost
@@ -709,9 +729,18 @@ impl FastLaunchEngine {
         crate::launcher::process::invalidate_process_cache();
         let pid = child.id();
 
-        crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+        if params.safe_mode {
+            crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+        } else {
+            crate::launcher::process::apply_lossless_process_qos(pid, config);
+        }
         if config.high_res_timer_enabled {
-            crate::launcher::process::enable_high_resolution_timer();
+            crate::launcher::process::enable_high_resolution_timer_with_mode(
+                !params.safe_mode && config.sub_ms_timer_enabled,
+            );
+        }
+        if !params.safe_mode && !crate::launcher::process::is_watcher_running(pid) {
+            let _ = crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher(pid);
         }
 
         stages[3] = StageState::Done;

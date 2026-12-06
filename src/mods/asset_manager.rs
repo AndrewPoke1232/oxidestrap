@@ -802,12 +802,14 @@ impl AssetModManager {
                             if candidate.is_file() {
                                 if let Ok(bytes) = fs::read(&candidate) {
                                     if let Ok((w, h, rgba)) = Self::decode_png_rgba(&bytes) {
-                                        return Ok((
-                                            w,
-                                            h,
-                                            rgba,
-                                            "Vanilla Roblox Default (ArrowCursor.png)".to_string(),
-                                        ));
+                                        if w > 4 && h > 4 {
+                                            return Ok((
+                                                w,
+                                                h,
+                                                rgba,
+                                                "Vanilla Roblox Default (ArrowCursor.png)".to_string(),
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -833,6 +835,20 @@ impl AssetModManager {
         }
     }
 
+    /// Generates a valid 1x1 fully transparent RGBA PNG used to hide Roblox's
+    /// frame-rate-bound software cursor when the Monitor-Hz Cursor Overlay is active.
+    pub fn transparent_1x1_cursor_png() -> Vec<u8> {
+        static CACHE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
+                let mut out = std::io::Cursor::new(Vec::new());
+                let _ = img.write_to(&mut out, image::ImageFormat::Png);
+                out.into_inner()
+            })
+            .clone()
+    }
+
     pub fn apply_cursor_theme(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
         let cursors_dir = version_dir
             .join("content")
@@ -843,6 +859,36 @@ impl AssetModManager {
             return Ok(());
         }
         let backup_dir = cursors_dir.join(".backup_cursors");
+        let is_studio_dir = version_dir.join("RobloxStudioBeta.exe").exists();
+
+        // Monitor-Hz Hardware-Paced Cursor Overlay (Player only, never Studio):
+        // Back up vanilla cursors first, then write transparent 1x1 PNGs so Roblox's
+        // game-FPS-locked cursor does not ghost behind the monitor-Hz overlay cursor.
+        if config.monitor_hz_cursor_overlay && !is_studio_dir {
+            let blank = Self::transparent_1x1_cursor_png();
+            if !blank.is_empty() {
+                if !backup_dir.exists() {
+                    let _ = fs::create_dir_all(&backup_dir);
+                    for file_name in Self::TARGET_CURSOR_FILES {
+                        let orig = cursors_dir.join(file_name);
+                        let b = backup_dir.join(file_name);
+                        if orig.is_file() && !b.exists() {
+                            if fs::copy(&orig, &b).is_ok() {
+                                let _ = Self::clear_readonly_if_set(&b);
+                            }
+                        }
+                    }
+                }
+                for file_name in Self::TARGET_CURSOR_FILES {
+                    let dst = cursors_dir.join(file_name);
+                    if fs::read(&dst).ok().as_deref() != Some(blank.as_slice()) {
+                        let _ = Self::clear_readonly_if_set(&dst);
+                        let _ = fs::write(&dst, &blank);
+                    }
+                }
+                return Ok(());
+            }
+        }
 
         if config.cursor_theme == CursorTheme::Default {
             if backup_dir.exists() {
@@ -2922,6 +2968,68 @@ mod tests {
         assert!(res_2.is_err(), "apply_mods must fail when backup subdir cannot be created");
         assert_eq!(fs::read(&dst_sky_2).unwrap(), b"VANILLA_SKY", "vanilla file must not be overwritten without backup");
         assert!(!version_dir_2.join(".oxidestrap_mod_manifest.json").exists());
+    }
+
+    #[test]
+    fn test_monitor_hz_cursor_overlay_blanks_player_only_and_restores_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "test_cursor_overlay_mod_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let player_ver = base.join("player_ver");
+        let studio_ver = base.join("studio_ver");
+        let p_cursors = player_ver
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse");
+        let s_cursors = studio_ver
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse");
+        fs::create_dir_all(&p_cursors).unwrap();
+        fs::create_dir_all(&s_cursors).unwrap();
+        fs::write(studio_ver.join("RobloxStudioBeta.exe"), b"STUDIO_STUB").unwrap();
+
+        let vanilla_bytes = crate::assets::CURSOR_2006_ARROW_PNG.to_vec();
+        for name in AssetModManager::TARGET_CURSOR_FILES {
+            fs::write(p_cursors.join(name), &vanilla_bytes).unwrap();
+            fs::write(s_cursors.join(name), &vanilla_bytes).unwrap();
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.cursor_theme = CursorTheme::Default;
+        cfg.monitor_hz_cursor_overlay = true;
+
+        // Player gets valid 1x1 transparent PNG + backup preserved
+        AssetModManager::apply_cursor_theme(&player_ver, &cfg).unwrap();
+        let blank_bytes = fs::read(p_cursors.join("ArrowCursor.png")).unwrap();
+        let (bw, bh, brgba) = AssetModManager::decode_png_rgba(&blank_bytes).unwrap();
+        assert_eq!((bw, bh), (1, 1));
+        assert_eq!(brgba, vec![0, 0, 0, 0]);
+        assert_eq!(
+            fs::read(p_cursors.join(".backup_cursors").join("ArrowCursor.png")).unwrap(),
+            vanilla_bytes
+        );
+
+        // Studio is NEVER blanked even when monitor_hz_cursor_overlay = true
+        AssetModManager::apply_cursor_theme(&studio_ver, &cfg).unwrap();
+        assert_eq!(
+            fs::read(s_cursors.join("ArrowCursor.png")).unwrap(),
+            vanilla_bytes
+        );
+
+        // Disabling overlay restores vanilla cursor cleanly
+        cfg.monitor_hz_cursor_overlay = false;
+        AssetModManager::apply_cursor_theme(&player_ver, &cfg).unwrap();
+        assert_eq!(
+            fs::read(p_cursors.join("ArrowCursor.png")).unwrap(),
+            vanilla_bytes
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

@@ -194,7 +194,7 @@ impl DiscordRpc {
         let live_cfg = AppConfig::load_if_changed(fps_cfg_cache);
         *configured_vulkan = live_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
         let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(live_cfg.target_fps);
-        crate::launcher::process::maintain_power_qos_for_roblox(primary_pid);
+        crate::launcher::process::maintain_lossless_qos_for_targets(primary_pid, false, &live_cfg);
     }
 
     /// Spawns a background worker process to monitor Roblox,
@@ -581,10 +581,12 @@ impl DiscordRpc {
             };
 
             if let Some(pid) = child_pid {
-                crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+                crate::launcher::process::apply_lossless_process_qos(pid, &config);
             }
             if config.high_res_timer_enabled {
-                crate::launcher::process::enable_high_resolution_timer();
+                crate::launcher::process::enable_high_resolution_timer_with_mode(
+                    config.sub_ms_timer_enabled,
+                );
             }
 
             let mut rpc_cfg = config.clone();
@@ -951,10 +953,39 @@ impl DiscordRpc {
             config.discord_client_id.trim()
         };
 
-        crate::launcher::process::apply_process_qos(child_pid, config.high_priority_process);
-        if config.high_res_timer_enabled {
-            crate::launcher::process::enable_high_resolution_timer();
+        let _power_guard = if !safe_mode {
+            Some(crate::launcher::perf_runtime::SessionPowerGuard::enter(
+                config.auto_best_performance_power,
+            ))
+        } else {
+            None
+        };
+        let _adlx_guard = if !safe_mode {
+            Some(
+                crate::launcher::gpu_driver::amd_adlx::AmdAdlxSessionGuard::enter(
+                    config,
+                    crate::launcher::display::DisplayManager::get_max_refresh_rate(),
+                ),
+            )
+        } else {
+            None
+        };
+
+        if safe_mode {
+            crate::launcher::process::apply_process_qos(child_pid, config.high_priority_process);
+        } else {
+            crate::launcher::process::apply_lossless_process_qos(child_pid, config);
         }
+        if config.high_res_timer_enabled {
+            crate::launcher::process::enable_high_resolution_timer_with_mode(
+                !safe_mode && config.sub_ms_timer_enabled,
+            );
+        }
+        let mut cursor_overlay = if !safe_mode && config.monitor_hz_cursor_overlay {
+            crate::ui::cursor_overlay::CursorOverlayHandle::start(child_pid, config)
+        } else {
+            None
+        };
 
         let monitor_start = Instant::now();
         let mut last_detected_place_id: Option<u64> = None;
@@ -1219,6 +1250,16 @@ impl DiscordRpc {
             if !safe_mode && last_fps_guard.elapsed() >= Duration::from_secs(15) {
                 last_fps_guard = Instant::now();
                 Self::guard_fps_and_power_qos(&mut fps_cfg_cache, Some(child_pid), &mut configured_vulkan);
+                if let Some((_, _, ref live_cfg)) = fps_cfg_cache {
+                    if live_cfg.monitor_hz_cursor_overlay && cursor_overlay.is_none() {
+                        cursor_overlay = crate::ui::cursor_overlay::CursorOverlayHandle::start(
+                            child_pid,
+                            live_cfg,
+                        );
+                    } else if !live_cfg.monitor_hz_cursor_overlay && cursor_overlay.is_some() {
+                        cursor_overlay = None;
+                    }
+                }
             }
 
             // Check logs for place ID, server IP changes, and leave-to-menu events
@@ -1490,6 +1531,8 @@ impl DiscordRpc {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(proc_wait_handle) };
         }
 
+        drop(cursor_overlay);
+
         // Real-time Lifecycle Updates: Remove this session from ActiveServerState
         crate::launcher::server_tracker::ActiveServerState::remove_session(child_pid);
 
@@ -1613,6 +1656,10 @@ impl DiscordRpc {
             }
         }
 
+        crate::launcher::process::invalidate_process_cache();
+        drop(_adlx_guard);
+        drop(_power_guard);
+
         if let Some(h) = lock_handle {
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(h);
@@ -1620,7 +1667,7 @@ impl DiscordRpc {
         }
     }
 
-    /// Read-only Discord Rich Presence monitor for `RobloxStudioBeta.exe`.
+    /// Read-only Discord Rich Presence + zero-downgrade runtime monitor for `RobloxStudioBeta.exe`.
     /// Strictly isolated from Player `ClientExitTracker`, `enforce_clean_orphan_roblox_on_exit`,
     /// `ActiveServerState`, and any process termination.
     pub fn run_studio_process_monitor(
@@ -1646,7 +1693,24 @@ impl DiscordRpc {
         let mut live_cfg = config.clone();
         let mut cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
         let mut last_cfg_poll = Instant::now();
+        let mut last_qos_guard = Instant::now();
         let mut last_reconnect = Instant::now() - Duration::from_secs(15);
+
+        // Engage session-scoped zero-downgrade runtime pacing for Studio & Play-Solo child processes
+        crate::launcher::process::apply_lossless_process_qos(studio_pid, &live_cfg);
+        let _power_guard = crate::launcher::perf_runtime::SessionPowerGuard::enter(
+            live_cfg.auto_best_performance_power,
+        );
+        let _adlx_guard = crate::launcher::gpu_driver::amd_adlx::AmdAdlxSessionGuard::enter(
+            &live_cfg,
+            crate::launcher::display::DisplayManager::get_max_refresh_rate(),
+        );
+        let mut timer_active = false;
+        let mut timer_sub_ms = live_cfg.sub_ms_timer_enabled;
+        if live_cfg.high_res_timer_enabled {
+            crate::launcher::process::enable_high_resolution_timer_with_mode(timer_sub_ms);
+            timer_active = true;
+        }
 
         let mut pipe: Option<File> = None;
         let mut last_sent_detail = Self::effective_studio_detail(&live_cfg);
@@ -1711,6 +1775,32 @@ impl DiscordRpc {
                 }
             }
 
+            // Re-assert Studio & Play-Solo HighQoS, memory priority, P-core pinning, and timer pacing
+            // regardless of whether Discord Studio RPC is enabled.
+            if last_qos_guard.elapsed() >= Duration::from_secs(4) {
+                last_qos_guard = Instant::now();
+                crate::launcher::process::maintain_lossless_qos_for_targets(
+                    Some(studio_pid),
+                    true,
+                    &live_cfg,
+                );
+                if live_cfg.high_res_timer_enabled {
+                    if !timer_active || timer_sub_ms != live_cfg.sub_ms_timer_enabled {
+                        if timer_active {
+                            crate::launcher::process::disable_high_resolution_timer();
+                        }
+                        timer_sub_ms = live_cfg.sub_ms_timer_enabled;
+                        crate::launcher::process::enable_high_resolution_timer_with_mode(
+                            timer_sub_ms,
+                        );
+                        timer_active = true;
+                    }
+                } else if timer_active {
+                    crate::launcher::process::disable_high_resolution_timer();
+                    timer_active = false;
+                }
+            }
+
             if !live_cfg.enable_discord_rpc || !live_cfg.discord_enable_studio_rpc {
                 if let Some(ref mut p) = pipe {
                     Self::clear_activity(p, studio_pid);
@@ -1750,9 +1840,15 @@ impl DiscordRpc {
         if !proc_wait_handle.is_null() {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(proc_wait_handle) };
         }
+        if timer_active {
+            crate::launcher::process::disable_high_resolution_timer();
+        }
         if let Some(ref mut p) = pipe {
             Self::clear_activity(p, studio_pid);
         }
+        crate::launcher::process::invalidate_process_cache();
+        drop(_adlx_guard);
+        drop(_power_guard);
         if let Some(h) = lock_handle {
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(h);

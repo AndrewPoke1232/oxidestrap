@@ -206,8 +206,7 @@ impl SplashApp {
                             }
                         }
                     } else if !crate::launcher::gpu_driver::is_test_harness_active()
-                        && config.enable_discord_rpc
-                        && config.discord_enable_studio_rpc
+                        && !params.safe_mode
                     {
                         if let Some(pid) = result.child_pid {
                             if !crate::launcher::process::is_watcher_running(pid) {

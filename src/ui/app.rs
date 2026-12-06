@@ -457,6 +457,12 @@ pub struct MainWindow {
     )>,
     pub(in crate::ui) audio_preview: crate::mods::audio_preview::AudioPreviewPlayer,
     pub(in crate::ui) qol: crate::ui::tabs::QolUiState,
+    cached_perf_diag: Option<(
+        crate::launcher::perf_runtime::CpuTopologyReport,
+        crate::launcher::perf_runtime::TimerDiagnostics,
+        crate::launcher::gpu_driver::VendorGpuApiStatus,
+        Instant,
+    )>,
 }
 
 impl MainWindow {
@@ -624,6 +630,10 @@ impl MainWindow {
             false,
         );
         if !crate::launcher::gpu_driver::is_test_harness_active() {
+            std::thread::spawn(|| {
+                crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                crate::launcher::gpu_driver::amd_adlx::recover_stale_amd_adlx_if_idle();
+            });
             let _ = crate::launcher::process::configure_crash_handler_for_installed(win.config.disable_crash_handler);
             let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(win.config.target_fps);
             if !win.cached_roblox_running {
@@ -656,6 +666,12 @@ impl MainWindow {
         warm_slot: std::sync::Arc<std::sync::Mutex<Option<StartupWarmData>>>,
     ) -> Self {
         crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            std::thread::spawn(|| {
+                crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                crate::launcher::gpu_driver::amd_adlx::recover_stale_amd_adlx_if_idle();
+            });
+        }
         let warm_ready = warm_slot.try_lock().ok().and_then(|mut g| g.take());
 
         let (
@@ -985,6 +1001,7 @@ impl MainWindow {
             cursor_preview_cache: None,
             audio_preview: crate::mods::audio_preview::AudioPreviewPlayer::default(),
             qol,
+            cached_perf_diag: None,
         }
     }
 
@@ -3461,12 +3478,28 @@ impl MainWindow {
         }
     }
 
+    fn trigger_lossless_maximize_fps(&mut self) {
+        self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade);
+    }
+
     fn trigger_smart_maximize_fps(&mut self) {
+        self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::BalancedHardwareAuto);
+    }
+
+    fn trigger_smart_fps_mode(&mut self, mode: crate::launcher::fps_optimizer::SmartFpsMode) {
         if self.editing_studio_flags {
             self.switch_fastflags_profile_target(false);
         }
         self.cached_hw_specs = SmartFpsOptimizer::detect_hardware_specs();
-        match SmartFpsOptimizer::apply_smart_maximize_fps(&self.flags_editor_text, &mut self.config) {
+        let res = match mode {
+            crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade => {
+                SmartFpsOptimizer::apply_lossless_maximize_fps(&self.flags_editor_text, &mut self.config)
+            }
+            crate::launcher::fps_optimizer::SmartFpsMode::BalancedHardwareAuto => {
+                SmartFpsOptimizer::apply_smart_maximize_fps(&self.flags_editor_text, &mut self.config)
+            }
+        };
+        match res {
             Ok((plan, updated_json)) => {
                 self.record_active_flags_mutation(updated_json);
                 self.flags_syntax_error = None;
@@ -3502,15 +3535,20 @@ impl MainWindow {
                 } else {
                     format!("{} FPS", plan.target_fps)
                 };
-                self.status_msg = Some((
+                let label = if mode == crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade {
+                    format!(
+                        "Zero-Downgrade FPS Boost applied ({} -> {}, 100% Native Visuals)!",
+                        plan.tier.display_name(),
+                        fps_str
+                    )
+                } else {
                     format!(
                         "Maximized FPS for your PC ({} -> {})!",
                         plan.tier.display_name(),
                         fps_str
-                    ),
-                    false,
-                    Instant::now(),
-                ));
+                    )
+                };
+                self.status_msg = Some((label, false, Instant::now()));
             }
             Err(e) => {
                 self.status_msg = Some((
@@ -3556,6 +3594,7 @@ impl MainWindow {
     }
 
     fn render_smart_fps_card(&mut self, ui: &mut egui::Ui) {
+        let mut do_lossless = false;
         let mut do_maximize = false;
         let mut do_restore = false;
         let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
@@ -3617,19 +3656,36 @@ impl MainWindow {
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let max_btn = egui::Button::new(
-                        egui::RichText::new("[Maximize FPS] Smart Unlock & Optimize for My PC")
+                    let lossless_btn = egui::Button::new(
+                        egui::RichText::new("[Zero-Downgrade FPS Boost] 100% Native Visuals")
                             .size(12.5)
                             .strong()
                             .color(egui::Color32::from_rgb(16, 16, 22)),
                     )
                     .fill(cta_fill)
-                    .min_size(egui::vec2(310.0, 30.0));
+                    .min_size(egui::vec2(315.0, 30.0));
+
+                    if ui
+                        .add(lossless_btn)
+                        .on_hover_text(
+                            "Unlocks hardware-safe FPS and enables 0.5ms scheduler timer, Hybrid P-Core / AMD X3D V-Cache pinning, working-set protection, Best Performance power (AC only), and 3-vendor NVIDIA/AMD/Intel low-latency & max-perf driver sync WITHOUT downgrading Lighting, Textures, MSAA, Post-FX, or 3D Grass.",
+                        )
+                        .clicked()
+                    {
+                        do_lossless = true;
+                    }
+
+                    let max_btn = egui::Button::new(
+                        egui::RichText::new("[Maximize FPS] Smart Unlock & Optimize for My PC")
+                            .size(12.0)
+                            .strong(),
+                    )
+                    .min_size(egui::vec2(290.0, 30.0));
 
                     if ui
                         .add(max_btn)
                         .on_hover_text(
-                            "Automatically detects your CPU, RAM, GPU VRAM, and Monitor Hz, unlocks FPS to the best target for your hardware, enables Fast Flip-Model & low-latency engine tuning, and keeps your 1-10 in-game Roblox Graphics slider unlocked",
+                            "Hardware-tiered auto-tune: may disable heavy MSAA, Post-FX, or 3D Grass on entry/mid GPUs for extra FPS while keeping your 1-10 in-game Roblox Graphics slider unlocked.",
                         )
                         .clicked()
                     {
@@ -3659,7 +3715,9 @@ impl MainWindow {
                 }
             });
 
-        if do_maximize {
+        if do_lossless {
+            self.trigger_lossless_maximize_fps();
+        } else if do_maximize {
             self.trigger_smart_maximize_fps();
         } else if do_restore {
             self.trigger_restore_smart_fps();
@@ -7261,6 +7319,7 @@ impl MainWindow {
             matches_search_terms(&query_snapshot, &["+ Wireframe Viewport", "FFlagDebugRenderingSetWireframe"]),
             matches_search_terms(&query_snapshot, &["Sync Player FPS & Renderer -> Studio", "Copy your current Roblox Player FPS limit and graphics engine setting into Studio", "DFIntTaskSchedulerTargetFps", "FFlagDebugGraphicsPreferD3D11", "FFlagDebugGraphicsPreferVulkan"]),
             matches_search_terms(&query_snapshot, &["Clear Studio Overrides", "reset"]),
+            matches_search_terms(&query_snapshot, &["Zero-Downgrade Studio Boost", "lossless", "studio boost", "FIntTaskSchedulerThreadMin", "DFIntTelemetryProfilerFrequency"]),
         ];
         let studio_match_count = studio_preset_matches.iter().filter(|&&b| b).count();
 
@@ -7605,6 +7664,61 @@ impl MainWindow {
                     );
                 } else {
                     ui.horizontal_wrapped(|ui| {
+                        if studio_preset_matches[12]
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("[Zero-Downgrade Studio Boost]")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(16, 16, 22)),
+                                    )
+                                    .fill(egui::Color32::from_rgb(80, 235, 165)),
+                                )
+                                .on_hover_text(
+                                    "Unlocks Studio viewport FPS, keeps scheduler worker pool warm (ThreadMin=4), backs off telemetry overhead, preserves all visual/rendering flags, and strips titlebar-breaking flags.",
+                                )
+                                .clicked()
+                        {
+                            match FastFlagManager::apply_studio_lossless_boost_preset(
+                                &self.flags_editor_text,
+                                &self.config,
+                            ) {
+                                Ok((boosted_json, count)) => {
+                                    self.record_active_flags_mutation(boosted_json);
+                                    self.flags_syntax_error = None;
+                                    self.trigger_flags_highlight(
+                                        vec![
+                                            "DFIntTaskSchedulerTargetFps".to_string(),
+                                            "FFlagTaskSchedulerLimitTargetFpsTo240".to_string(),
+                                            "FFlagTaskSchedulerLimitTargetFpsTo2402".to_string(),
+                                            "FFlagEnableRefreshRateGuard".to_string(),
+                                            "FIntTaskSchedulerThreadMin".to_string(),
+                                            "DFIntRobloxTelemetryBatchedReporterTimerIntervalMs".to_string(),
+                                            "DFIntTelemetryProfilerFrequency".to_string(),
+                                        ],
+                                        false,
+                                    );
+                                    if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                                        self.flags_disk_path = Some(target_path);
+                                        self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                                    }
+                                    let _ = self.config.save();
+                                    self.last_saved_config = self.config.clone();
+                                    self.refresh_flags_disk_timestamp();
+                                    self.status_msg = Some((
+                                        format!(
+                                            "Applied Zero-Downgrade Studio Boost ({} lossless flags, titlebar-safe)!",
+                                            count
+                                        ),
+                                        false,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.status_msg = Some((e, true, Instant::now()));
+                                }
+                            }
+                        }
                         if studio_preset_matches[0] && ui.button("Uncap Studio FPS (9999)").clicked() {
                             self.insert_flag_presets_batch(
                                 &[
@@ -11061,8 +11175,154 @@ impl MainWindow {
         ui.label(egui::RichText::new("Elevates Roblox threads to ABOVE_NORMAL_PRIORITY_CLASS to prevent CPU thread preemption and micro-stuttering from background applications.").weak());
 
         ui.add_space(8.0);
-        ui.checkbox(&mut self.config.high_res_timer_enabled, "Windows High-Resolution Multimedia Timer (1.0ms Period)");
-        ui.label(egui::RichText::new("Engages timeBeginPeriod(1) during client execution to enforce consistent sub-millisecond Windows timer resolution for smooth frame pacing.").weak());
+        ui.checkbox(&mut self.config.high_res_timer_enabled, "Windows High-Resolution Multimedia Timer (1.0ms / 0.5ms Period)");
+        ui.label(egui::RichText::new("Engages high-resolution OS timer during Roblox Player and Studio sessions (with Win11 watcher throttling opt-out) for tighter frame pacing.").weak());
+
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.config.sub_ms_timer_enabled, "0.5ms Sub-Millisecond Scheduler Timer (NtSetTimerResolution)");
+        ui.label(egui::RichText::new("Requests the platform's finest supported clock period (~0.5ms on modern Windows) whenever the high-resolution timer is active.").weak());
+
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.config.pin_p_cores_enabled, "Smart Hybrid P-Core / AMD X3D V-Cache Pinning (Soft CPU Sets)");
+        ui.label(egui::RichText::new("Softly guides Player and Studio onto Intel/AMD Performance cores or the larger-L3 X3D V-Cache CCD. Automatically no-ops on uniform non-hybrid CPUs.").weak());
+
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.config.protect_memory_priority, "Protect Working-Set Memory Priority (Prevent Paging Stutters)");
+        ui.label(egui::RichText::new("Keeps Roblox Player and Studio at Normal memory priority so Windows does not trim scene assets to standby memory during background switches.").weak());
+
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.config.auto_best_performance_power, "Auto Best-Performance Power Mode During Sessions (AC Power Only)");
+        ui.label(egui::RichText::new("Switches Windows to Best Performance while Player or Studio runs on wall power and automatically restores your exact prior power mode when closed (crash-safe).").weak());
+
+        ui.add_space(6.0);
+        let mut gpu_policy_changed = false;
+        if ui.checkbox(&mut self.config.gpu_driver_max_perf_enabled, "GPU Driver Max Performance & Shader Cache (NVIDIA / AMD / Intel)").changed() {
+            gpu_policy_changed = true;
+        }
+        ui.label(egui::RichText::new("Applies lossless per-app/session GPU clock boost & shader cache tuning (NVIDIA NVAPI Max Perf + Shader Cache, AMD ADLX Chill-Off, Intel IGCL Endurance Gaming Off on AC).").weak());
+
+        ui.add_space(6.0);
+        if ui.checkbox(&mut self.config.gpu_low_latency_enabled, "GPU Driver Low-Latency Mode (NVIDIA Prerender=1 / AMD Anti-Lag / Intel Xe Low Latency)").changed() {
+            gpu_policy_changed = true;
+        }
+        ui.label(egui::RichText::new("Reduces render queue depth by 1-2 frames across NVIDIA, AMD, and Intel GPUs without touching resolution, lighting, or textures.").weak());
+
+        ui.add_space(6.0);
+        if ui.checkbox(&mut self.config.enforce_dedicated_gpu, "Enforce Dedicated GPU Preference for Player & Studio (Titlebar-Safe)").changed() {
+            gpu_policy_changed = true;
+        }
+        ui.label(egui::RichText::new("Registers High Performance GPU (GpuPreference=2) for RobloxPlayerBeta.exe and RobloxStudioBeta.exe while keeping Studio's Qt6 native titlebar untouched.").weak());
+
+        if gpu_policy_changed {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+            if !crate::launcher::gpu_driver::is_test_harness_active() {
+                let policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(&self.config);
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force_with_policy(
+                    self.config.target_fps,
+                    policy,
+                );
+            }
+        }
+
+        // Compact Live Zero-Downgrade Runtime Diagnostics Card (cached, refreshed every 3s)
+        ui.add_space(10.0);
+        let refresh_diag = self
+            .cached_perf_diag
+            .as_ref()
+            .map_or(true, |(_, _, _, ts)| ts.elapsed() >= Duration::from_secs(3));
+        if refresh_diag {
+            let topo = crate::launcher::perf_runtime::detect_cpu_topology().clone();
+            let timer = crate::launcher::perf_runtime::query_timer_diagnostics();
+            let apis = crate::launcher::gpu_driver::probe_vendor_driver_apis();
+            self.cached_perf_diag = Some((topo, timer, apis, Instant::now()));
+        }
+        if let Some((ref topo, ref timer, ref apis, _)) = self.cached_perf_diag {
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(18, 22, 34))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 86)))
+                .rounding(6.0)
+                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Live Zero-Downgrade Runtime Diagnostics (Read-Only)")
+                            .strong()
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(120, 215, 255)),
+                    );
+                    ui.add_space(4.0);
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "CPU Pinning Strategy : {}",
+                            topo.strategy.summary_label()
+                        ))
+                        .size(10.5),
+                    );
+                    let timer_line = if timer.supported {
+                        format!(
+                            "OS Timer Resolution  : {:.3} ms active (range {:.3} ms - {:.3} ms)",
+                            timer.current_ms, timer.min_ms, timer.max_ms
+                        )
+                    } else {
+                        "OS Timer Resolution  : Unavailable on this platform".to_string()
+                    };
+                    ui.monospace(egui::RichText::new(timer_line).size(10.5));
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "Vendor Driver SDKs   : NVIDIA NVAPI [{}] | AMD ADLX [{}] | Intel IGCL [{}]",
+                            if apis.nvapi_dll_present { "Ready" } else { "Not Found" },
+                            if apis.amd_adlx_dll_present { "Ready" } else { "Not Found" },
+                            if apis.intel_igcl_dll_present { "Ready" } else { "Not Found" },
+                        ))
+                        .size(10.5),
+                    );
+                    let gm_label = match timer.windows_game_mode_enabled {
+                        Some(true) => "Enabled",
+                        Some(false) => "Disabled (recommended: enable in Windows Settings -> Gaming -> Game Mode)",
+                        None => "Default (Windows Managed)",
+                    };
+                    ui.monospace(
+                        egui::RichText::new(format!("Windows Game Mode    : {}", gm_label))
+                            .size(10.5),
+                    );
+                    let global_tr_label = match timer.global_timer_requests_enabled {
+                        Some(true) => "Enabled (Win11 propagates 0.5ms timer globally across Player & Studio)",
+                        Some(false) | None => "Per-Process Only (Win11 22H2+ isolates external timer requests)",
+                    };
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "Win11 Global Timer   : {}",
+                            global_tr_label
+                        ))
+                        .size(10.5),
+                    );
+                    if timer.global_timer_requests_enabled != Some(true) {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Optional Win11 tip: enable GlobalTimerResolutionRequests (one-time elevated cmd, reboot once) so Roblox inherits OxideStrap's 0.5ms timer:",
+                                )
+                                .size(10.5)
+                                .weak(),
+                            );
+                            if ui
+                                .small_button("Copy Admin Command")
+                                .on_hover_text("Copies the reg add command to your clipboard (OxideStrap never requests UAC elevation)")
+                                .clicked()
+                            {
+                                let cmd = r#"reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel" /v GlobalTimerResolutionRequests /t REG_DWORD /d 1 /f"#;
+                                ui.output_mut(|o| o.copied_text = cmd.to_string());
+                                self.status_msg = Some((
+                                    "Copied Win11 GlobalTimerResolutionRequests reg command to clipboard!".to_string(),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                        });
+                    }
+                });
+        }
 
         ui.add_space(8.0);
         if ui.checkbox(&mut self.config.disable_crash_handler, "Disable Roblox Crash Handler (RobloxCrashHandler.exe)").changed() {

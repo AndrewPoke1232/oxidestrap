@@ -660,6 +660,37 @@ pub struct SmartFpsBackup {
     pub high_priority_process: bool,
     pub high_res_timer_enabled: bool,
     pub active_network_boost: Option<String>,
+    #[serde(default = "default_true")]
+    pub pin_p_cores_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sub_ms_timer_enabled: bool,
+    #[serde(default = "default_true")]
+    pub protect_memory_priority: bool,
+    #[serde(default = "default_true")]
+    pub auto_best_performance_power: bool,
+    #[serde(default = "default_true")]
+    pub gpu_driver_max_perf_enabled: bool,
+    #[serde(default = "default_true")]
+    pub gpu_low_latency_enabled: bool,
+    #[serde(default = "default_true")]
+    pub enforce_dedicated_gpu: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AmdAdlxGpuSnapshot {
+    pub gpu_index: u32,
+    pub anti_lag_enabled: Option<bool>,
+    pub chill_enabled: Option<bool>,
+    pub vsync_mode: Option<i32>,
+    pub frtc_enabled: Option<bool>,
+    pub frtc_fps: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AmdAdlxSessionSnapshot {
+    pub gpus: Vec<AmdAdlxGpuSnapshot>,
 }
 
 pub const UI_SCALE_PRESETS: [f32; 4] = [0.90, 1.00, 1.15, 1.25];
@@ -913,6 +944,26 @@ pub struct AppConfig {
     pub discord_studio_detail: String,
     #[serde(default = "default_true")]
     pub discord_enable_studio_rpc: bool,
+
+    // Zero-Downgrade Deterministic FPS & Frametime Runtime (Player + Studio)
+    #[serde(default = "default_true")]
+    pub pin_p_cores_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sub_ms_timer_enabled: bool,
+    #[serde(default = "default_true")]
+    pub protect_memory_priority: bool,
+    #[serde(default = "default_true")]
+    pub auto_best_performance_power: bool,
+    #[serde(default = "default_true")]
+    pub gpu_driver_max_perf_enabled: bool,
+    #[serde(default = "default_true")]
+    pub gpu_low_latency_enabled: bool,
+    #[serde(default = "default_true")]
+    pub enforce_dedicated_gpu: bool,
+
+    // Experimental: Monitor-Hz Hardware-Paced Click-Through Cursor Overlay (Player Only)
+    #[serde(default)]
+    pub monitor_hz_cursor_overlay: bool,
 }
 
 impl Default for AppConfig {
@@ -1029,6 +1080,16 @@ impl Default for AppConfig {
             discord_hide_join_button: false,
             discord_studio_detail: String::new(),
             discord_enable_studio_rpc: true,
+
+            // Zero-Downgrade Deterministic FPS & Frametime Runtime
+            pin_p_cores_enabled: true,
+            sub_ms_timer_enabled: true,
+            protect_memory_priority: true,
+            auto_best_performance_power: true,
+            gpu_driver_max_perf_enabled: true,
+            gpu_low_latency_enabled: true,
+            enforce_dedicated_gpu: true,
+            monitor_hz_cursor_overlay: false,
         }
     }
 }
@@ -1194,6 +1255,14 @@ pub struct AppState {
     pub previous_player_version: Option<String>,
     #[serde(default)]
     pub managed_custom_flag_keys: Vec<String>,
+    #[serde(default)]
+    pub saved_power_overlay_guid: Option<String>,
+    #[serde(default)]
+    pub saved_power_scheme_guid: Option<String>,
+    #[serde(default)]
+    pub power_mode_managed_by_oxidestrap: bool,
+    #[serde(default)]
+    pub saved_amd_adlx_snapshot: Option<AmdAdlxSessionSnapshot>,
     #[serde(skip)]
     pub last_server_ip: Option<String>,
     #[serde(skip)]

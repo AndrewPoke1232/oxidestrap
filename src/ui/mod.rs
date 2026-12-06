@@ -1,4 +1,5 @@
 pub mod app;
+pub mod cursor_overlay;
 pub mod highlighter;
 pub mod installer_wizard;
 pub mod multi_cursor;

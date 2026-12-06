@@ -13,6 +13,7 @@ impl MainWindow {
         ui.add_space(14.0);
         let prev_cursor_theme = self.config.cursor_theme.clone();
         let prev_cursor_path = self.config.custom_cursor_path.clone();
+        let prev_cursor_overlay = self.config.monitor_hz_cursor_overlay;
 
         ui.group(|ui| {
             ui.label(
@@ -81,9 +82,30 @@ impl MainWindow {
             // Live Visual Cursor Preview Card (Dark & Light game background swatches + interactive hover pad)
             ui.add_space(8.0);
             Self::render_cursor_live_preview(self, ui);
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.config.monitor_hz_cursor_overlay,
+                "Monitor-Hz Cursor Overlay (Experimental - Smooth Cursor at Low Game FPS)",
+            )
+            .on_hover_text(
+                "Draws your selected cursor inside a click-through DWM VBlank-synced overlay at your monitor's full refresh rate (60-360+ Hz) even when Roblox drops to 20-30 FPS. Auto-hides during Right-Click camera orbit, Shift-Lock, and First-Person. Requires Windowed or Borderless Fullscreen (not Exclusive Fullscreen); games with custom Lua mouse icons may still draw their own cursor. Takes full effect on next Roblox Player launch.",
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Experimental (Player only, Windowed/Borderless): decouples cursor motion from low game FPS via an external click-through overlay synced to monitor Hz (zero hooks, Hyperion-safe). Auto-hides in Shift-Lock, First-Person & Right-Click orbit.",
+                )
+                .size(10.5)
+                .weak(),
+            );
         });
 
-        if self.config.cursor_theme != prev_cursor_theme || self.config.custom_cursor_path != prev_cursor_path {
+        if self.config.cursor_theme != prev_cursor_theme
+            || self.config.custom_cursor_path != prev_cursor_path
+            || self.config.monitor_hz_cursor_overlay != prev_cursor_overlay
+        {
             let _ = self.config.save();
             self.last_saved_config = self.config.clone();
             match AssetModManager::apply_cursor_theme_to_installed(&self.config) {
@@ -364,6 +386,7 @@ impl MainWindow {
                         self.config.custom_sound_path = None;
                         self.config.cursor_theme = CursorTheme::Default;
                         self.config.custom_cursor_path = None;
+                        self.config.monitor_hz_cursor_overlay = false;
                         for pack in &self.mod_packs_cache.0 {
                             if !self
                                 .config

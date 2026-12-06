@@ -81,6 +81,14 @@ impl HardwareFpsSpecs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmartFpsMode {
+    /// Unlocks FPS + OS/CPU/Timer/Memory/Power/3-Vendor-GPU acceleration with ZERO visual downgrades.
+    LosslessZeroDowngrade,
+    /// Legacy hardware-tiered Smart Unlock (may disable MSAA, Post-FX, or 3D Grass on weaker GPUs).
+    BalancedHardwareAuto,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmartFpsPlan {
     pub tier: HardwarePerfTier,
@@ -301,6 +309,67 @@ impl SmartFpsOptimizer {
         }
     }
 
+    /// Computes a 100% Zero-Downgrade FPS plan: unlocks hardware-safe FPS, enables full OS/CPU/Timer/
+    /// Memory/Power/3-Vendor-GPU acceleration and lossless engine networking/telemetry tweaks, while
+    /// preserving every visual/graphics/rendering choice in `config` completely untouched.
+    pub fn compute_lossless_plan_for_specs(
+        specs: &HardwareFpsSpecs,
+        config: &AppConfig,
+    ) -> SmartFpsPlan {
+        let base = Self::compute_plan_for_specs(specs, &config.rendering_api);
+        let hz = specs.max_monitor_hz.max(60);
+        let fps_label = if base.target_fps >= UNLIMITED_FPS {
+            "Uncapped (Max Throughput)".to_string()
+        } else {
+            format!("{} FPS", base.target_fps)
+        };
+        let summary = format!(
+            "Zero-Downgrade {}: Unlocked {} for your {} Hz display with 100% native visuals preserved (Lighting, Textures, MSAA, Post-FX & Grass untouched), plus 0.5ms timer, P-core/X3D pinning, working-set protection, Best Performance power (AC), and 3-vendor GPU low-latency/max-perf sync.",
+            base.tier.display_name(),
+            fps_label,
+            hz
+        );
+        SmartFpsPlan {
+            tier: base.tier,
+            specs: specs.clone(),
+            target_fps: base.target_fps,
+            rendering_api: config.rendering_api.clone(),
+            lighting_technology: config.lighting_technology.clone(),
+            texture_quality: config.texture_quality.clone(),
+            msaa_antialiasing: config.msaa_antialiasing.clone(),
+            disable_post_fx: config.disable_post_fx,
+            disable_terrain_grass: config.disable_terrain_grass,
+            high_priority_process: true,
+            high_res_timer_enabled: true,
+            boost_profile: base.boost_profile,
+            plain_english_summary: summary,
+        }
+    }
+
+    /// Runs live hardware detection and applies 100% Zero-Downgrade FPS & frametime acceleration
+    /// without altering Lighting, Textures, MSAA, Post-FX, 3D Grass, or Rendering API.
+    pub fn apply_lossless_maximize_fps(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        let specs = Self::detect_hardware_specs();
+        Self::apply_lossless_maximize_fps_with_specs(current_flags_json, config, &specs)
+    }
+
+    /// Deterministic Zero-Downgrade variant using pre-supplied hardware specs.
+    pub fn apply_lossless_maximize_fps_with_specs(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+        specs: &HardwareFpsSpecs,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        Self::apply_smart_maximize_fps_with_mode_and_specs(
+            current_flags_json,
+            config,
+            specs,
+            SmartFpsMode::LosslessZeroDowngrade,
+        )
+    }
+
     /// Runs live hardware detection, saves a 1-click undo backup of previous user settings (if not already backed up),
     /// applies the tailored `SmartFpsPlan` to `AppConfig` + FastFlags JSON + `ClientAppSettings.json` + GPU driver sync,
     /// and returns `(SmartFpsPlan, updated_flags_json)`.
@@ -318,7 +387,28 @@ impl SmartFpsOptimizer {
         config: &mut AppConfig,
         specs: &HardwareFpsSpecs,
     ) -> Result<(SmartFpsPlan, String), String> {
-        let plan = Self::compute_plan_for_specs(specs, &config.rendering_api);
+        Self::apply_smart_maximize_fps_with_mode_and_specs(
+            current_flags_json,
+            config,
+            specs,
+            SmartFpsMode::BalancedHardwareAuto,
+        )
+    }
+
+    pub fn apply_smart_maximize_fps_with_mode_and_specs(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+        specs: &HardwareFpsSpecs,
+        mode: SmartFpsMode,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        let plan = match mode {
+            SmartFpsMode::LosslessZeroDowngrade => {
+                Self::compute_lossless_plan_for_specs(specs, config)
+            }
+            SmartFpsMode::BalancedHardwareAuto => {
+                Self::compute_plan_for_specs(specs, &config.rendering_api)
+            }
+        };
 
         // Stage all mutations on a clone so any JSON/boost error leaves `config` (including
         // `smart_fps_backup`, `target_fps`, `rendering_api`, and `custom_flags`) untouched.
@@ -336,6 +426,13 @@ impl SmartFpsOptimizer {
                 disable_terrain_grass: staged_cfg.disable_terrain_grass,
                 high_priority_process: staged_cfg.high_priority_process,
                 high_res_timer_enabled: staged_cfg.high_res_timer_enabled,
+                pin_p_cores_enabled: staged_cfg.pin_p_cores_enabled,
+                sub_ms_timer_enabled: staged_cfg.sub_ms_timer_enabled,
+                protect_memory_priority: staged_cfg.protect_memory_priority,
+                auto_best_performance_power: staged_cfg.auto_best_performance_power,
+                gpu_driver_max_perf_enabled: staged_cfg.gpu_driver_max_perf_enabled,
+                gpu_low_latency_enabled: staged_cfg.gpu_low_latency_enabled,
+                enforce_dedicated_gpu: staged_cfg.enforce_dedicated_gpu,
                 active_network_boost: staged_cfg.active_network_boost.clone(),
             });
         }
@@ -358,6 +455,13 @@ impl SmartFpsOptimizer {
         staged_cfg.disable_terrain_grass = plan.disable_terrain_grass;
         staged_cfg.high_priority_process = plan.high_priority_process;
         staged_cfg.high_res_timer_enabled = plan.high_res_timer_enabled;
+        staged_cfg.pin_p_cores_enabled = true;
+        staged_cfg.sub_ms_timer_enabled = true;
+        staged_cfg.protect_memory_priority = true;
+        staged_cfg.auto_best_performance_power = true;
+        staged_cfg.gpu_driver_max_perf_enabled = true;
+        staged_cfg.gpu_low_latency_enabled = true;
+        staged_cfg.enforce_dedicated_gpu = true;
         staged_cfg.active_network_boost = plan.boost_profile.as_config_key().map(|s| s.to_string());
         staged_cfg.smart_fps_summary = Some(format!(
             "{}  --  {}",
@@ -365,25 +469,27 @@ impl SmartFpsOptimizer {
             plan.plain_english_summary
         ));
 
-        // Remove contradictory rendering prefer/disable flags (any case) from custom_flags for the chosen API
-        staged_cfg.custom_flags.retain(|k, _| {
-            if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
-                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
-                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
-                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
-                || k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
-            {
-                return false;
-            }
-            if matches!(
-                staged_cfg.rendering_api,
-                RenderingApi::Direct3D11 | RenderingApi::Direct3D10
-            ) && k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
-            {
-                return false;
-            }
-            true
-        });
+        // In BalancedHardwareAuto mode, scrub contradictory rendering prefer/disable flags when API changed
+        if mode == SmartFpsMode::BalancedHardwareAuto {
+            staged_cfg.custom_flags.retain(|k, _| {
+                if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+                    || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+                    || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+                    || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+                    || k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+                {
+                    return false;
+                }
+                if matches!(
+                    staged_cfg.rendering_api,
+                    RenderingApi::Direct3D11 | RenderingApi::Direct3D10
+                ) && k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+                {
+                    return false;
+                }
+                true
+            });
+        }
 
         // Regenerate full Player FastFlags map so FPS, Rendering API, MSAA, Textures, PostFX & Grass all sync cleanly
         let full_map: serde_json::Map<String, serde_json::Value> =
@@ -424,7 +530,11 @@ impl SmartFpsOptimizer {
         *config = staged_cfg;
 
         if !crate::launcher::gpu_driver::is_test_harness_active() {
-            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+            let policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force_with_policy(
+                config.target_fps,
+                policy,
+            );
             let _ = FastFlagManager::apply_engine_xml_boost_profile(
                 config.target_fps,
                 Some(plan.boost_profile),
@@ -471,6 +581,13 @@ impl SmartFpsOptimizer {
         staged_cfg.disable_terrain_grass = backup.disable_terrain_grass;
         staged_cfg.high_priority_process = backup.high_priority_process;
         staged_cfg.high_res_timer_enabled = backup.high_res_timer_enabled;
+        staged_cfg.pin_p_cores_enabled = backup.pin_p_cores_enabled;
+        staged_cfg.sub_ms_timer_enabled = backup.sub_ms_timer_enabled;
+        staged_cfg.protect_memory_priority = backup.protect_memory_priority;
+        staged_cfg.auto_best_performance_power = backup.auto_best_performance_power;
+        staged_cfg.gpu_driver_max_perf_enabled = backup.gpu_driver_max_perf_enabled;
+        staged_cfg.gpu_low_latency_enabled = backup.gpu_low_latency_enabled;
+        staged_cfg.enforce_dedicated_gpu = backup.enforce_dedicated_gpu;
         staged_cfg.active_network_boost = backup.active_network_boost.clone();
         staged_cfg.smart_fps_summary = None;
 
@@ -525,7 +642,11 @@ impl SmartFpsOptimizer {
         *config = staged_cfg;
 
         if !crate::launcher::gpu_driver::is_test_harness_active() {
-            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
+            let policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force_with_policy(
+                config.target_fps,
+                policy,
+            );
             let active_opt = config
                 .active_network_boost
                 .as_deref()
@@ -903,5 +1024,72 @@ mod tests {
         assert_eq!(cfg.msaa_antialiasing, MsaaLevel::X4);
         assert!(cfg.smart_fps_backup.is_none());
         assert!(restored_json.contains("\"DFIntTaskSchedulerTargetFps\": 60"));
+    }
+
+    #[test]
+    fn test_lossless_smart_fps_preserves_every_visual_setting_and_roundtrips_undo() {
+        let laptop = HardwareFpsSpecs {
+            cpu_brand: "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz".to_string(),
+            cpu_threads: 4,
+            has_avx2: true,
+            total_ram_mb: 8192,
+            avail_ram_mb: 3500,
+            gpu_name: "Intel(R) UHD Graphics".to_string(),
+            gpu_vram_mb: 128,
+            gpu_is_dedicated: false,
+            gpu_vendor: "Intel".to_string(),
+            max_monitor_hz: 60,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 60;
+        cfg.rendering_api = RenderingApi::Direct3D11;
+        cfg.lighting_technology = LightingTech::FutureIsBright;
+        cfg.texture_quality = TextureQuality::High;
+        cfg.msaa_antialiasing = MsaaLevel::X4;
+        cfg.disable_post_fx = false;
+        cfg.disable_terrain_grass = false;
+        cfg.pin_p_cores_enabled = false;
+        cfg.sub_ms_timer_enabled = false;
+        cfg.gpu_low_latency_enabled = false;
+
+        let initial_json = r#"{"DFIntTaskSchedulerTargetFps": 60}"#;
+        let (plan, boosted_json) = SmartFpsOptimizer::apply_lossless_maximize_fps_with_specs(
+            initial_json,
+            &mut cfg,
+            &laptop,
+        )
+        .expect("lossless maximize should succeed");
+
+        assert_eq!(plan.target_fps, 120);
+        assert_eq!(cfg.target_fps, 120);
+        // Zero visual downgrades even on an entry/integrated laptop!
+        assert_eq!(cfg.rendering_api, RenderingApi::Direct3D11);
+        assert_eq!(cfg.lighting_technology, LightingTech::FutureIsBright);
+        assert_eq!(cfg.texture_quality, TextureQuality::High);
+        assert_eq!(cfg.msaa_antialiasing, MsaaLevel::X4);
+        assert!(!cfg.disable_post_fx);
+        assert!(!cfg.disable_terrain_grass);
+        // All 7 lossless OS/driver knobs enabled
+        assert!(cfg.pin_p_cores_enabled);
+        assert!(cfg.sub_ms_timer_enabled);
+        assert!(cfg.protect_memory_priority);
+        assert!(cfg.auto_best_performance_power);
+        assert!(cfg.gpu_driver_max_perf_enabled);
+        assert!(cfg.gpu_low_latency_enabled);
+        assert!(cfg.enforce_dedicated_gpu);
+        assert!(!boosted_json.contains("FFlagDisablePostFx"));
+        assert!(!boosted_json.contains("FIntFRMMaxGrassDistance"));
+
+        // 1-click Undo restores both original FPS and original lossless knob states
+        let _restored = SmartFpsOptimizer::restore_previous_settings(&boosted_json, &mut cfg)
+            .expect("restore should succeed");
+        assert_eq!(cfg.target_fps, 60);
+        assert_eq!(cfg.lighting_technology, LightingTech::FutureIsBright);
+        assert_eq!(cfg.texture_quality, TextureQuality::High);
+        assert_eq!(cfg.msaa_antialiasing, MsaaLevel::X4);
+        assert!(!cfg.pin_p_cores_enabled);
+        assert!(!cfg.sub_ms_timer_enabled);
+        assert!(!cfg.gpu_low_latency_enabled);
+        assert!(cfg.smart_fps_backup.is_none());
     }
 }

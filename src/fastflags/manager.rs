@@ -1283,6 +1283,47 @@ impl FastFlagManager {
         (pretty, target_studio_path)
     }
 
+    /// Applies a 1-click Zero-Downgrade Studio Boost preset to Roblox Studio FastFlags JSON.
+    /// Unlocks Studio viewport FPS, keeps scheduler worker threads warm, backs off telemetry overhead,
+    /// preserves all visual/graphics/rendering settings untouched, and sanitizes Studio Qt6 titlebar flags.
+    pub fn apply_studio_lossless_boost_preset(
+        raw_studio_json: &str,
+        config: &AppConfig,
+    ) -> Result<(String, usize), String> {
+        let cleaned = Self::strip_json_comments(raw_studio_json);
+        let mut map: serde_json::Map<String, Value> = if cleaned.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            serde_json::from_str(&cleaned)
+                .map_err(|e| format!("Studio JSON Syntax Error: {}", e))?
+        };
+
+        let studio_fps = if config.target_fps == 0 || config.target_fps >= 2147483647 {
+            crate::config::UNLIMITED_FPS
+        } else {
+            config.target_fps.max(120)
+        };
+
+        let preset_entries: [(&str, Value); 7] = [
+            ("DFIntTaskSchedulerTargetFps", json!(studio_fps)),
+            ("FFlagTaskSchedulerLimitTargetFpsTo240", json!("False")),
+            ("FFlagTaskSchedulerLimitTargetFpsTo2402", json!("False")),
+            ("FFlagEnableRefreshRateGuard", json!("False")),
+            ("FIntTaskSchedulerThreadMin", json!(4)),
+            ("DFIntRobloxTelemetryBatchedReporterTimerIntervalMs", json!(120000)),
+            ("DFIntTelemetryProfilerFrequency", json!(0)),
+        ];
+
+        for (key, val) in preset_entries {
+            map.retain(|k, _| !k.eq_ignore_ascii_case(key));
+            map.insert(key.to_string(), val);
+        }
+
+        Self::sanitize_studio_flags_map(&mut map);
+        let formatted = Self::format_flags_map_categorized(&map);
+        Ok((formatted, 7))
+    }
+
     /// Saves Roblox Studio FastFlags independently to `<StudioDir>\ClientSettings\ClientAppSettings.json`
     /// and `%LocalAppData%\OxideStrap\studio_flags.json` without modifying Roblox Player's FastFlags.
     pub fn save_studio_from_json(
@@ -1996,7 +2037,7 @@ impl FastFlagManager {
 
         let studio_settings_path = roblox_root.join("GlobalBasicSettings_13_Studio.xml");
         if studio_settings_path.exists() {
-            let _ = Self::update_global_basic_settings_at(target_fps, &studio_settings_path);
+            let _ = Self::apply_engine_xml_boost_profile_at(target_fps, profile, &studio_settings_path);
         }
 
         res
@@ -3804,6 +3845,62 @@ mod tests {
         assert!(!player.contains_key("FFlagStudioRibbonBarV2"));
         // Existing Player-only flags preserved
         assert_eq!(player.get("FFlagEnableBubbleChatFromChatService"), Some(&json!("False")));
+    }
+
+    #[test]
+    fn test_studio_xml_boost_parity_and_lossless_studio_preset_titlebar_safe() {
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 360;
+
+        // Input contains user custom lighting flag plus Studio-breaking titlebar flags
+        let raw = r#"{
+            "FFlagDebugForceFutureIsBrightPhase3": "True",
+            "FFlagDebugGraphicsDisableDirect3D11": "True",
+            "FFlagHandleAltEnterFullscreenManually": "False"
+        }"#;
+        let (boosted, count) =
+            FastFlagManager::apply_studio_lossless_boost_preset(raw, &cfg)
+                .expect("studio lossless preset should succeed");
+        assert_eq!(count, 7);
+        let parsed: serde_json::Map<String, Value> =
+            serde_json::from_str(&FastFlagManager::strip_json_comments(&boosted)).unwrap();
+
+        assert_eq!(parsed.get("DFIntTaskSchedulerTargetFps"), Some(&json!(360)));
+        assert_eq!(parsed.get("FFlagTaskSchedulerLimitTargetFpsTo240"), Some(&json!("False")));
+        assert_eq!(parsed.get("FFlagTaskSchedulerLimitTargetFpsTo2402"), Some(&json!("False")));
+        assert_eq!(parsed.get("FFlagEnableRefreshRateGuard"), Some(&json!("False")));
+        assert_eq!(parsed.get("FIntTaskSchedulerThreadMin"), Some(&json!(4)));
+        assert_eq!(
+            parsed.get("DFIntRobloxTelemetryBatchedReporterTimerIntervalMs"),
+            Some(&json!(120000))
+        );
+        assert_eq!(parsed.get("DFIntTelemetryProfilerFrequency"), Some(&json!(0)));
+        // Visual lighting flag preserved untouched
+        assert_eq!(parsed.get("FFlagDebugForceFutureIsBrightPhase3"), Some(&json!("True")));
+        // Studio Qt6 titlebar-breaking flags scrubbed automatically
+        assert!(!parsed.contains_key("FFlagDebugGraphicsDisableDirect3D11"));
+        assert!(!parsed.contains_key("FFlagHandleAltEnterFullscreenManually"));
+
+        // Studio XML parity via apply_engine_xml_boost_profile_at
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_studio_xml_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&temp_dir);
+        let studio_xml = temp_dir.join("GlobalBasicSettings_13_Studio.xml");
+        let _ = fs::remove_file(&studio_xml);
+        FastFlagManager::apply_engine_xml_boost_profile_at(
+            360,
+            Some(NetworkBoostProfile::CompetitiveHitReg),
+            &studio_xml,
+        )
+        .expect("studio xml write should succeed");
+        let content = fs::read_to_string(&studio_xml).unwrap();
+        assert!(content.contains("<int name=\"FramerateCap\">360</int>"));
+        assert!(content.contains("<token name=\"GraphicsOptimizationMode\">1</token>"));
+        assert!(content.contains("<bool name=\"MicroProfilerWebServerEnabled\">false</bool>"));
+        assert!(content.contains("<bool name=\"OnScreenProfilerEnabled\">false</bool>"));
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
 
