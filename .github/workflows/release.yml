@@ -35,7 +35,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run self-updater safety tests
-        run: cargo test updater --quiet
+        run: cargo test --lib updater --quiet
 
       - name: Resolve SignPath configuration
         id: signpath-cfg
