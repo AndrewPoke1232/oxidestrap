@@ -1,0 +1,231 @@
+name: Build & Sign Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: "SignPath policy slug override (leave blank for automatic test/release selection)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-sign:
+    # GitHub-hosted Windows runner is required for SignPath Foundation provenance verification
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x64 & x32 MSVC targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run self-updater safety tests
+        run: cargo test updater --quiet
+
+      - name: Resolve SignPath configuration
+        id: signpath-cfg
+        env:
+          ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          ARTIFACT_CONFIG: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
+          RELEASE_POLICY: ${{ vars.SIGNPATH_RELEASE_POLICY_SLUG }}
+          TEST_POLICY: ${{ vars.SIGNPATH_TEST_POLICY_SLUG }}
+          INPUT_POLICY: ${{ inputs.signing_policy }}
+        run: |
+          $enabled = if ([string]::IsNullOrWhiteSpace($env:ORG_ID)) { "false" } else { "true" }
+          $project = if ([string]::IsNullOrWhiteSpace($env:PROJECT_SLUG)) { "oxidestrap" } else { $env:PROJECT_SLUG }
+          $artifactCfg = if ([string]::IsNullOrWhiteSpace($env:ARTIFACT_CONFIG)) { "default" } else { $env:ARTIFACT_CONFIG }
+          $isTag = "${{ startsWith(github.ref, 'refs/tags/v') }}" -eq "true"
+          $relPol = if ([string]::IsNullOrWhiteSpace($env:RELEASE_POLICY)) { "release-signing" } else { $env:RELEASE_POLICY }
+          $testPol = if ([string]::IsNullOrWhiteSpace($env:TEST_POLICY)) { "test-signing" } else { $env:TEST_POLICY }
+          $policy = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_POLICY)) { $env:INPUT_POLICY } elseif ($isTag) { $relPol } else { $testPol }
+
+          "enabled=$enabled" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "project=$project" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "artifact_config=$artifactCfg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "policy=$policy" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build unsigned OxideStrap x64 and x32 binaries
+        run: |
+          cargo build --release --bin oxidestrap --target x86_64-pc-windows-msvc
+          cargo build --release --bin oxidestrap --target i686-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path "staging/payloads" | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/oxidestrap.exe" "staging/payloads/OxideStrap-x64.exe" -Force
+          Copy-Item "target/i686-pc-windows-msvc/release/oxidestrap.exe" "staging/payloads/OxideStrap-x32.exe" -Force
+
+      - name: Upload unsigned payloads artifact
+        id: upload-payloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxidestrap-unsigned-payloads
+          path: staging/payloads/
+          if-no-files-found: error
+
+      - name: Sign x64 and x32 payloads with SignPath
+        if: steps.signpath-cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ steps.signpath-cfg.outputs.project }}
+          signing-policy-slug: ${{ steps.signpath-cfg.outputs.policy }}
+          artifact-configuration-slug: ${{ steps.signpath-cfg.outputs.artifact_config }}
+          github-artifact-id: ${{ steps.upload-payloads.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-payloads
+
+      - name: Stage payloads into dist/ for installer embedding
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist/x64", "dist/x32" | Out-Null
+          if ("${{ steps.signpath-cfg.outputs.enabled }}" -eq "true") {
+            Get-ChildItem "signed-payloads" -Filter "*.zip" -Recurse | ForEach-Object {
+              Expand-Archive -Path $_.FullName -DestinationPath "signed-payloads/extracted" -Force
+            }
+            $x64 = Get-ChildItem "signed-payloads" -Filter "OxideStrap-x64.exe" -Recurse | Select-Object -First 1
+            $x32 = Get-ChildItem "signed-payloads" -Filter "OxideStrap-x32.exe" -Recurse | Select-Object -First 1
+            if (-not $x64 -or -not $x32) { throw "Signed payloads missing from SignPath output." }
+            Copy-Item $x64.FullName "dist/x64/OxideStrap.exe" -Force
+            Copy-Item $x32.FullName "dist/x32/OxideStrap.exe" -Force
+          } else {
+            Copy-Item "staging/payloads/OxideStrap-x64.exe" "dist/x64/OxideStrap.exe" -Force
+            Copy-Item "staging/payloads/OxideStrap-x32.exe" "dist/x32/OxideStrap.exe" -Force
+          }
+
+      - name: Build universal OxideStrap-Installer.exe (embeds staged x64 & x32)
+        run: |
+          cargo build --release --bin OxideStrap-Installer --target i686-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path "staging/installer" | Out-Null
+          Copy-Item "target/i686-pc-windows-msvc/release/OxideStrap-Installer.exe" "staging/installer/OxideStrap-Installer.exe" -Force
+
+      - name: Upload unsigned installer artifact
+        id: upload-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxidestrap-unsigned-installer
+          path: staging/installer/OxideStrap-Installer.exe
+          if-no-files-found: error
+
+      - name: Sign OxideStrap-Installer.exe with SignPath
+        if: steps.signpath-cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ steps.signpath-cfg.outputs.project }}
+          signing-policy-slug: ${{ steps.signpath-cfg.outputs.policy }}
+          artifact-configuration-slug: ${{ steps.signpath-cfg.outputs.artifact_config }}
+          github-artifact-id: ${{ steps.upload-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+
+      - name: Assemble final release bundle and verify signatures & checksums
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
+          Copy-Item "dist/x64/OxideStrap.exe" "release-out/OxideStrap-x64.exe" -Force
+          Copy-Item "dist/x32/OxideStrap.exe" "release-out/OxideStrap-x32.exe" -Force
+          if ("${{ steps.signpath-cfg.outputs.enabled }}" -eq "true") {
+            Get-ChildItem "signed-installer" -Filter "*.zip" -Recurse | ForEach-Object {
+              Expand-Archive -Path $_.FullName -DestinationPath "signed-installer/extracted" -Force
+            }
+            $inst = Get-ChildItem "signed-installer" -Filter "OxideStrap-Installer.exe" -Recurse | Select-Object -First 1
+            if (-not $inst) { throw "Signed installer missing from SignPath output." }
+            Copy-Item $inst.FullName "release-out/OxideStrap-Installer.exe" -Force
+          } else {
+            Copy-Item "staging/installer/OxideStrap-Installer.exe" "release-out/OxideStrap-Installer.exe" -Force
+          }
+
+          $files = @(
+            "release-out/OxideStrap-Installer.exe",
+            "release-out/OxideStrap-x64.exe",
+            "release-out/OxideStrap-x32.exe"
+          )
+          $checksumLines = @()
+          foreach ($f in $files) {
+            $item = Get-Item $f
+            if ($item.Length -le 0) { throw "Empty release binary: $f" }
+            if ("${{ steps.signpath-cfg.outputs.enabled }}" -eq "true") {
+              $sig = Get-AuthenticodeSignature $f
+              if ($sig.Status -ne "Valid") {
+                throw "Authenticode signature check failed for $($item.Name): $($sig.Status) ($($sig.StatusMessage))"
+              }
+            }
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash
+            $checksumLines += "$hash  $($item.Name)"
+            Write-Host "Verified $($item.Name): $($item.Length) bytes, SHA256=$hash"
+          }
+          $checksumLines | Set-Content -Path "release-out/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload final build bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxidestrap-release-bundle
+          path: release-out/
+          if-no-files-found: error
+
+      - name: Publish signed GitHub Release atomically (draft -> upload all 3 -> publish)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath-cfg.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $rows = @(
+            "OxideStrap-Installer.exe",
+            "OxideStrap-x64.exe",
+            "OxideStrap-x32.exe"
+          ) | ForEach-Object {
+            $item = Get-Item "release-out/$_"
+            $hash = (Get-FileHash $item.FullName -Algorithm SHA256).Hash
+            "| ``$_`` | $($item.Length.ToString('N0')) | ``$hash`` |"
+          }
+          $notes = @"
+          ## OxideStrap ``$env:TAG_NAME`` — Early Testing & Early Access
+
+          Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+          ### Downloads & SHA-256 Checksums
+
+          | Asset | Size (bytes) | SHA-256 |
+          | :--- | ---: | :--- |
+          $($rows -join "`n")
+          "@
+          $notes | Set-Content -Path "release-notes.md" -Encoding utf8
+
+          $releaseExists = $false
+          gh release view $env:TAG_NAME *> $null
+          if ($LASTEXITCODE -eq 0) { $releaseExists = $true }
+
+          if ($releaseExists) {
+            gh release upload $env:TAG_NAME `
+              "release-out/OxideStrap-Installer.exe" `
+              "release-out/OxideStrap-x64.exe" `
+              "release-out/OxideStrap-x32.exe" `
+              --clobber
+            gh release edit $env:TAG_NAME `
+              --title "[PRE-RELEASE] OxideStrap $env:TAG_NAME (Early Testing & Early Access)" `
+              --notes-file "release-notes.md" `
+              --draft=false --latest
+          } else {
+            gh release create $env:TAG_NAME `
+              "release-out/OxideStrap-Installer.exe" `
+              "release-out/OxideStrap-x64.exe" `
+              "release-out/OxideStrap-x32.exe" `
+              --draft `
+              --title "[PRE-RELEASE] OxideStrap $env:TAG_NAME (Early Testing & Early Access)" `
+              --notes-file "release-notes.md"
+            gh release edit $env:TAG_NAME --draft=false --latest
+          }

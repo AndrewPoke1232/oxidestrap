@@ -3,6 +3,8 @@ name = "oxidestrap"
 version = "0.3.1"
 edition = "2021"
 authors = ["OxideStrap Contributors"]
+license = "MIT"
+repository = "https://github.com/AndrewPoke1232/oxidestrap"
 description = "High-performance, lightweight Roblox bootstrapper and launcher written in Rust"
 default-run = "oxidestrap"
 
@@ -53,6 +55,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
+# Keep standard PE debug/metadata intact to reduce static AV ML false positives (MSVC keeps PDBs external)
+strip = "none"
 incremental = false
 

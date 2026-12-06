@@ -6,6 +6,7 @@
 [![Pre-Release v0.3.1](https://img.shields.io/badge/PRE--RELEASE-v0.3.1%20(Early%20Testing)-f59e0b?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.3.1)
 [![Platform](https://img.shields.io/badge/Windows-x64%20%7C%20x32-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.3.1)
 [![Built in Rust](https://img.shields.io/badge/100%25-Native%20Rust-dea584?style=for-the-badge&logo=rust&logoColor=black)](https://github.com/AndrewPoke1232/oxidestrap)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
 ---
 
@@ -89,4 +90,11 @@ Requires Rust (`1.75+`) with `x86_64-pc-windows-msvc` and `i686-pc-windows-msvc`
 .\build_all.ps1
 ```
 
-Outputs signed release artifacts into `dist\OxideStrap-x64.exe`, `dist\OxideStrap-x32.exe`, and `dist\OxideStrap-Installer.exe`.
+Outputs release artifacts into `dist\OxideStrap-x64.exe`, `dist\OxideStrap-x32.exe`, and `dist\OxideStrap-Installer.exe`.
+
+---
+
+## 🔒 Security, Privacy & Code Signing
+
+* **Open Source & MIT Licensed:** Full source code is public under the [MIT License](LICENSE). You can inspect every line and build the exact binaries yourself via `.\build_all.ps1` or GitHub Actions (`.github/workflows/release.yml`).
+* **Antivirus False Positives on Pre-Releases:** Early pre-release builds not yet signed by a publicly trusted Certificate Authority can occasionally trigger 1–2 generic machine-learning warnings on VirusTotal (such as `SecureAge` or `Trapmine`) because OxideStrap embeds icon/audio assets and calls standard Windows tuning APIs (`OpenProcess` CPU-set pinning, `ntdll.dll` timer resolution, and GPU vendor driver libraries). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for our code-signing roadmap (SignPath Foundation) and privacy guarantees.
