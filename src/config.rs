@@ -961,7 +961,7 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub enforce_dedicated_gpu: bool,
 
-    // Experimental: Monitor-Hz Hardware-Paced Click-Through Cursor Overlay (Player Only)
+    // Experimental: Monitor-Hz Hardware-Paced Click-Through Cursor Overlay (Roblox Studio Only)
     #[serde(default)]
     pub monitor_hz_cursor_overlay: bool,
 }

@@ -635,6 +635,8 @@ impl FastLaunchEngine {
                     }
                     if config.apply_mods_to_studio {
                         let _ = AssetModManager::apply_mods(&studio.version_dir, config);
+                    } else {
+                        let _ = AssetModManager::sync_studio_cursor_overlay(&studio.version_dir, config);
                     }
                     r
                 };

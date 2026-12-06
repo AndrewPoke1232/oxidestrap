@@ -981,11 +981,6 @@ impl DiscordRpc {
                 !safe_mode && config.sub_ms_timer_enabled,
             );
         }
-        let mut cursor_overlay = if !safe_mode && config.monitor_hz_cursor_overlay {
-            crate::ui::cursor_overlay::CursorOverlayHandle::start(child_pid, config)
-        } else {
-            None
-        };
 
         let monitor_start = Instant::now();
         let mut last_detected_place_id: Option<u64> = None;
@@ -1250,16 +1245,6 @@ impl DiscordRpc {
             if !safe_mode && last_fps_guard.elapsed() >= Duration::from_secs(15) {
                 last_fps_guard = Instant::now();
                 Self::guard_fps_and_power_qos(&mut fps_cfg_cache, Some(child_pid), &mut configured_vulkan);
-                if let Some((_, _, ref live_cfg)) = fps_cfg_cache {
-                    if live_cfg.monitor_hz_cursor_overlay && cursor_overlay.is_none() {
-                        cursor_overlay = crate::ui::cursor_overlay::CursorOverlayHandle::start(
-                            child_pid,
-                            live_cfg,
-                        );
-                    } else if !live_cfg.monitor_hz_cursor_overlay && cursor_overlay.is_some() {
-                        cursor_overlay = None;
-                    }
-                }
             }
 
             // Check logs for place ID, server IP changes, and leave-to-menu events
@@ -1531,8 +1516,6 @@ impl DiscordRpc {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(proc_wait_handle) };
         }
 
-        drop(cursor_overlay);
-
         // Real-time Lifecycle Updates: Remove this session from ActiveServerState
         crate::launcher::server_tracker::ActiveServerState::remove_session(child_pid);
 
@@ -1711,6 +1694,11 @@ impl DiscordRpc {
             crate::launcher::process::enable_high_resolution_timer_with_mode(timer_sub_ms);
             timer_active = true;
         }
+        let mut cursor_overlay = if live_cfg.monitor_hz_cursor_overlay {
+            crate::ui::cursor_overlay::CursorOverlayHandle::start(studio_pid, &live_cfg)
+        } else {
+            None
+        };
 
         let mut pipe: Option<File> = None;
         let mut last_sent_detail = Self::effective_studio_detail(&live_cfg);
@@ -1799,6 +1787,14 @@ impl DiscordRpc {
                     crate::launcher::process::disable_high_resolution_timer();
                     timer_active = false;
                 }
+                if live_cfg.monitor_hz_cursor_overlay && cursor_overlay.is_none() {
+                    cursor_overlay = crate::ui::cursor_overlay::CursorOverlayHandle::start(
+                        studio_pid,
+                        &live_cfg,
+                    );
+                } else if !live_cfg.monitor_hz_cursor_overlay && cursor_overlay.is_some() {
+                    cursor_overlay = None;
+                }
             }
 
             if !live_cfg.enable_discord_rpc || !live_cfg.discord_enable_studio_rpc {
@@ -1836,6 +1832,7 @@ impl DiscordRpc {
             }
         }
 
+        drop(cursor_overlay);
         #[cfg(windows)]
         if !proc_wait_handle.is_null() {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(proc_wait_handle) };

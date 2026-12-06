@@ -1,19 +1,22 @@
-//! Monitor-Hz Hardware-Paced Click-Through Cursor Overlay (Experimental)
+//! Roblox Studio Monitor-Hz Hardware-Paced Click-Through Cursor Overlay (Experimental)
 //!
-//! Renders the user's selected Roblox cursor sprite inside a dedicated Win32
-//! layered click-through topmost window synchronized directly to the monitor's
-//! DWM VBlank (`dwmapi.dll!DwmFlush`) and `GetCursorPos`. Because this runs in
-//! OxideStrap's lightweight `--watch` process completely outside Roblox's render
-//! loop, the pointer stays smooth at full monitor refresh rate (60-360+ Hz) even
-//! when a heavy Roblox experience drops to 20-30 FPS.
+//! Renders the selected Roblox cursor sprite inside a dedicated Win32 layered
+//! click-through topmost window synchronized directly to the monitor's DWM VBlank
+//! (`dwmapi.dll!DwmFlush`) and `GetCursorPos` while Roblox Studio is active.
+//! Regular Roblox Player already handles hardware cursor pacing natively, so this
+//! overlay runs strictly for Roblox Studio (`--watch <pid> --studio`).
 //!
-//! Safety & anti-cheat invariants:
+//! Safety & UX invariants:
 //! - 100% external Win32 layered window (`WS_EX_LAYERED | WS_EX_TRANSPARENT |
 //!   WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`).
-//! - Zero DLL injection, zero Roblox memory access, zero DirectX hooks.
-//! - Automatically hides when Roblox is unfocused/minimized, cursor is outside
-//!   Roblox's client rect, right mouse button is held (camera orbit), `ClipCursor`
-//!   locks the pointer, or center-lock detects First-Person / Shift-Lock.
+//! - Zero DLL injection, zero Studio memory access, zero DirectX/Qt hooks.
+//! - Only displays when Studio hides the OS hardware cursor (e.g., inside Play-Solo
+//!   or Run 3D viewports via `ShowCursor(FALSE)`, `SetCursor(NULL)`, or `Qt::BlankCursor`),
+//!   so Studio's Ribbon, Explorer, Properties, Script Editor, and Edit mode never show
+//!   double cursors.
+//! - Automatically hides when Studio is unfocused/minimized, cursor is outside the
+//!   client rect, right mouse button is held (camera orbit), `ClipCursor` locks the
+//!   pointer, or center-lock detects First-Person / Shift-Lock.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -59,6 +62,9 @@ impl ScreenRect {
 pub struct CursorFrameSample {
     pub target_is_foreground: bool,
     pub target_is_minimized: bool,
+    /// True only when Studio has hidden the OS hardware cursor (e.g. Play-Solo 3D viewport).
+    /// When false (Ribbon, Explorer, Script Editor, Edit mode), the overlay stays hidden to avoid double cursors.
+    pub os_cursor_hidden: bool,
     pub client_rect: ScreenRect,
     pub cursor_x: i32,
     pub cursor_y: i32,
@@ -102,7 +108,7 @@ impl CursorLockDetector {
         hotspot_px_x: i32,
         hotspot_px_y: i32,
     ) -> CursorOverlayVisibility {
-        if !sample.target_is_foreground || sample.target_is_minimized {
+        if !sample.target_is_foreground || sample.target_is_minimized || !sample.os_cursor_hidden {
             self.reset();
             return CursorOverlayVisibility::Hide;
         }
@@ -245,7 +251,7 @@ pub struct CursorOverlayHandle {
 }
 
 impl CursorOverlayHandle {
-    /// Starts the Monitor-Hz cursor overlay for a Roblox Player PID if supported and not in test mode.
+    /// Starts the Monitor-Hz cursor overlay for a Roblox Studio PID if supported and not in test mode.
     pub fn start(target_pid: u32, config: &AppConfig) -> Option<Self> {
         if target_pid == 0
             || cfg!(test)
@@ -295,21 +301,22 @@ mod win32_overlay {
         FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
-        AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-        DIB_RGB_COLORS,
+        ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+        GetBitmapBits, GetObjectW, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PeekMessageW,
-        RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-        HTTRANSPARENT, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, GetWindowThreadProcessId,
+        IsIconic, PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
+        UpdateLayeredWindow, CURSORINFO, CURSOR_SHOWING, HCURSOR, HTTRANSPARENT, HWND_TOPMOST,
+        ICONINFO, MA_NOACTIVATE, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP, MA_NOACTIVATE,
+        WS_POPUP,
     };
 
     #[link(name = "user32")]
@@ -320,6 +327,136 @@ mod win32_overlay {
 
     const VK_RBUTTON: i32 = 0x02;
     const OVERLAY_CLASS_NAME: &str = "OxideStrapMonitorHzCursorWnd";
+
+    /// Caches `HCURSOR` transparency checks and Studio foreground PID lookups so steady-state
+    /// frames perform zero GDI allocations or ToolHelp process snapshots.
+    struct StudioCursorProbeCache {
+        last_fg_pid: u32,
+        last_fg_is_studio: bool,
+        last_hcursor: isize,
+        last_hcursor_blank: bool,
+    }
+
+    impl StudioCursorProbeCache {
+        fn new() -> Self {
+            Self {
+                last_fg_pid: 0,
+                last_fg_is_studio: false,
+                last_hcursor: 0,
+                last_hcursor_blank: false,
+            }
+        }
+
+        fn is_target_or_studio_pid(&mut self, target_pid: u32, fg_pid: u32) -> bool {
+            if fg_pid == 0 {
+                return false;
+            }
+            if fg_pid == target_pid {
+                return true;
+            }
+            if fg_pid != self.last_fg_pid {
+                self.last_fg_pid = fg_pid;
+                self.last_fg_is_studio =
+                    crate::launcher::process::find_roblox_studio_pids().contains(&fg_pid);
+            }
+            self.last_fg_is_studio
+        }
+
+        unsafe fn is_os_cursor_hidden(&mut self) -> bool {
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci) == 0 {
+                return false;
+            }
+            if (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor.is_null() {
+                return true;
+            }
+            let h_val = ci.hCursor as isize;
+            if h_val != self.last_hcursor {
+                self.last_hcursor = h_val;
+                self.last_hcursor_blank = inspect_hcursor_is_blank(ci.hCursor);
+            }
+            self.last_hcursor_blank
+        }
+    }
+
+    /// Detects transparent/blank `HCURSOR` handles (such as Qt6 `Qt::BlankCursor` on Windows)
+    /// while freeing all temporary GDI bitmaps immediately.
+    unsafe fn inspect_hcursor_is_blank(hcursor: HCURSOR) -> bool {
+        let mut ii: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(hcursor, &mut ii) == 0 {
+            return false;
+        }
+        let mut is_blank = false;
+        if !ii.hbmMask.is_null() {
+            let mut bm: BITMAP = std::mem::zeroed();
+            if GetObjectW(
+                ii.hbmMask as _,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut bm as *mut BITMAP as *mut core::ffi::c_void,
+            ) != 0
+                && bm.bmWidthBytes > 0
+                && bm.bmHeight > 0
+            {
+                let total_bytes = (bm.bmWidthBytes as usize).saturating_mul(bm.bmHeight as usize);
+                if total_bytes > 0 && total_bytes <= 65_536 {
+                    let mut mask_bits = vec![0u8; total_bytes];
+                    let got = GetBitmapBits(
+                        ii.hbmMask,
+                        total_bytes as i32,
+                        mask_bits.as_mut_ptr() as *mut core::ffi::c_void,
+                    );
+                    if got as usize == total_bytes {
+                        if ii.hbmColor.is_null() {
+                            // Monochrome cursor: top half is AND mask (all 0xFF = preserve screen),
+                            // bottom half is XOR mask (all 0x00 = draw nothing).
+                            let half = total_bytes / 2;
+                            if half > 0
+                                && mask_bits[..half].iter().all(|&b| b == 0xFF)
+                                && mask_bits[half..].iter().all(|&b| b == 0x00)
+                            {
+                                is_blank = true;
+                            }
+                        } else if mask_bits.iter().all(|&b| b == 0xFF) {
+                            // Color cursor with all-transparent AND mask: verify color bitmap has zero alpha/color.
+                            let mut cbm: BITMAP = std::mem::zeroed();
+                            if GetObjectW(
+                                ii.hbmColor as _,
+                                std::mem::size_of::<BITMAP>() as i32,
+                                &mut cbm as *mut BITMAP as *mut core::ffi::c_void,
+                            ) != 0
+                                && cbm.bmWidthBytes > 0
+                                && cbm.bmHeight > 0
+                            {
+                                let c_bytes = (cbm.bmWidthBytes as usize)
+                                    .saturating_mul(cbm.bmHeight as usize);
+                                if c_bytes > 0 && c_bytes <= 262_144 {
+                                    let mut color_bits = vec![0u8; c_bytes];
+                                    let cgot = GetBitmapBits(
+                                        ii.hbmColor,
+                                        c_bytes as i32,
+                                        color_bits.as_mut_ptr() as *mut core::ffi::c_void,
+                                    );
+                                    if cgot as usize == c_bytes
+                                        && color_bits.iter().all(|&b| b == 0)
+                                    {
+                                        is_blank = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !ii.hbmMask.is_null() {
+            DeleteObject(ii.hbmMask as _);
+        }
+        if !ii.hbmColor.is_null() {
+            DeleteObject(ii.hbmColor as _);
+        }
+        is_blank
+    }
 
     type DwmFlushFn = unsafe extern "system" fn() -> i32;
 
@@ -379,14 +516,23 @@ mod win32_overlay {
         }
     }
 
-    unsafe fn sample_frame(target_pid: u32) -> CursorFrameSample {
+    unsafe fn sample_frame(
+        target_pid: u32,
+        probe_cache: &mut StudioCursorProbeCache,
+    ) -> CursorFrameSample {
         let fg = GetForegroundWindow();
         let mut fg_pid: u32 = 0;
         if !fg.is_null() {
             GetWindowThreadProcessId(fg, &mut fg_pid);
         }
-        let target_is_foreground = !fg.is_null() && fg_pid == target_pid;
+        let target_is_foreground =
+            !fg.is_null() && probe_cache.is_target_or_studio_pid(target_pid, fg_pid);
         let target_is_minimized = if !fg.is_null() { IsIconic(fg) != 0 } else { true };
+        let os_cursor_hidden = if target_is_foreground && !target_is_minimized {
+            probe_cache.is_os_cursor_hidden()
+        } else {
+            false
+        };
 
         let mut client_rect = ScreenRect {
             left: 0,
@@ -435,6 +581,7 @@ mod win32_overlay {
         CursorFrameSample {
             target_is_foreground,
             target_is_minimized,
+            os_cursor_hidden,
             client_rect,
             cursor_x: pt.x,
             cursor_y: pt.y,
@@ -545,6 +692,7 @@ mod win32_overlay {
             let sz = SIZE { cx: w, cy: h };
 
             let pacer = DwmPacer::load();
+            let mut probe_cache = StudioCursorProbeCache::new();
             let mut detector = CursorLockDetector::new();
             let mut currently_visible = false;
             let mut bitmap_uploaded = false;
@@ -558,7 +706,7 @@ mod win32_overlay {
                     DispatchMessageW(&msg);
                 }
 
-                let sample = sample_frame(target_pid);
+                let sample = sample_frame(target_pid, &mut probe_cache);
                 match detector.evaluate(sample, sprite.hotspot_x, sprite.hotspot_y) {
                     CursorOverlayVisibility::ShowAt { win_x, win_y } => {
                         let pt_dst = POINT { x: win_x, y: win_y };
@@ -652,15 +800,35 @@ mod tests {
     }
 
     #[test]
-    fn test_overlay_visibility_hides_on_unfocused_minimized_rbutton_and_outside_rect() {
+    fn test_overlay_visibility_hides_when_studio_os_cursor_visible_and_shows_when_hidden() {
         let mut det = CursorLockDetector::new();
         let rc = sample_window();
 
-        // Normal visible inside window
+        // Studio Ribbon / Explorer / Script Editor (OS hardware cursor visible) -> Hide (no double cursor!)
+        assert_eq!(
+            det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: false,
+                    client_rect: rc,
+                    cursor_x: 300,
+                    cursor_y: 200,
+                    rbutton_down: false,
+                    clip_rect: None,
+                },
+                32,
+                32,
+            ),
+            CursorOverlayVisibility::Hide
+        );
+
+        // Inside Studio Play-Solo / hidden-OS-cursor 3D viewport -> Show smoothly at Monitor Hz
         let vis = det.evaluate(
             CursorFrameSample {
                 target_is_foreground: true,
                 target_is_minimized: false,
+                os_cursor_hidden: true,
                 client_rect: rc,
                 cursor_x: 300,
                 cursor_y: 200,
@@ -684,6 +852,7 @@ mod tests {
                 CursorFrameSample {
                     target_is_foreground: true,
                     target_is_minimized: false,
+                    os_cursor_hidden: true,
                     client_rect: rc,
                     cursor_x: 300,
                     cursor_y: 200,
@@ -702,6 +871,7 @@ mod tests {
                 CursorFrameSample {
                     target_is_foreground: false,
                     target_is_minimized: false,
+                    os_cursor_hidden: true,
                     client_rect: rc,
                     cursor_x: 300,
                     cursor_y: 200,
@@ -720,6 +890,7 @@ mod tests {
                 CursorFrameSample {
                     target_is_foreground: true,
                     target_is_minimized: true,
+                    os_cursor_hidden: true,
                     client_rect: rc,
                     cursor_x: 300,
                     cursor_y: 200,
@@ -738,6 +909,7 @@ mod tests {
                 CursorFrameSample {
                     target_is_foreground: true,
                     target_is_minimized: false,
+                    os_cursor_hidden: true,
                     client_rect: rc,
                     cursor_x: 50,
                     cursor_y: 20,
@@ -763,6 +935,7 @@ mod tests {
                 CursorFrameSample {
                     target_is_foreground: true,
                     target_is_minimized: false,
+                    os_cursor_hidden: true,
                     client_rect: rc,
                     cursor_x: cx,
                     cursor_y: cy,
@@ -786,6 +959,7 @@ mod tests {
             CursorFrameSample {
                 target_is_foreground: true,
                 target_is_minimized: false,
+                os_cursor_hidden: true,
                 client_rect: rc,
                 cursor_x: cx,
                 cursor_y: cy,
@@ -799,6 +973,7 @@ mod tests {
             CursorFrameSample {
                 target_is_foreground: true,
                 target_is_minimized: false,
+                os_cursor_hidden: true,
                 client_rect: rc,
                 cursor_x: cx + 10,
                 cursor_y: cy + 4,
@@ -814,6 +989,7 @@ mod tests {
                 CursorFrameSample {
                     target_is_foreground: true,
                     target_is_minimized: false,
+                    os_cursor_hidden: true,
                     client_rect: rc,
                     cursor_x: cx,
                     cursor_y: cy,
@@ -831,6 +1007,7 @@ mod tests {
             CursorFrameSample {
                 target_is_foreground: true,
                 target_is_minimized: false,
+                os_cursor_hidden: true,
                 client_rect: rc,
                 cursor_x: cx + 60,
                 cursor_y: cy + 40,
@@ -844,6 +1021,7 @@ mod tests {
             CursorFrameSample {
                 target_is_foreground: true,
                 target_is_minimized: false,
+                os_cursor_hidden: true,
                 client_rect: rc,
                 cursor_x: cx + 80,
                 cursor_y: cy + 50,

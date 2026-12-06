@@ -88,14 +88,14 @@ impl MainWindow {
             ui.add_space(4.0);
             ui.checkbox(
                 &mut self.config.monitor_hz_cursor_overlay,
-                "Monitor-Hz Cursor Overlay (Experimental - Smooth Cursor at Low Game FPS)",
+                "Roblox Studio Monitor-Hz Cursor Overlay (Experimental - Smooth Studio Viewport Cursor)",
             )
             .on_hover_text(
-                "Draws your selected cursor inside a click-through DWM VBlank-synced overlay at your monitor's full refresh rate (60-360+ Hz) even when Roblox drops to 20-30 FPS. Auto-hides during Right-Click camera orbit, Shift-Lock, and First-Person. Requires Windowed or Borderless Fullscreen (not Exclusive Fullscreen); games with custom Lua mouse icons may still draw their own cursor. Takes full effect on next Roblox Player launch.",
+                "Roblox Studio only (regular Roblox Player already paces its cursor natively). Draws the cursor inside a click-through DWM VBlank-synced overlay at your monitor's full refresh rate (60-360+ Hz) whenever Studio hides the OS cursor inside Play-Solo / Run 3D viewports, even if viewport FPS drops to 20-30 FPS. Stays hidden over Studio UI panels (Ribbon, Explorer, Properties, Script Editor, Edit mode) and auto-hides during Right-Click camera orbit, Shift-Lock, and First-Person. Takes full effect on next Roblox Studio launch.",
             );
             ui.label(
                 egui::RichText::new(
-                    "Experimental (Player only, Windowed/Borderless): decouples cursor motion from low game FPS via an external click-through overlay synced to monitor Hz (zero hooks, Hyperion-safe). Auto-hides in Shift-Lock, First-Person & Right-Click orbit.",
+                    "Experimental (Roblox Studio only): decouples Studio Play-Solo viewport cursor motion from low viewport FPS via an external click-through overlay synced to monitor Hz (zero hooks). Automatically hides over Studio UI panels and during Right-Click orbit, Shift-Lock, or First-Person.",
                 )
                 .size(10.5)
                 .weak(),
@@ -108,17 +108,27 @@ impl MainWindow {
         {
             let _ = self.config.save();
             self.last_saved_config = self.config.clone();
-            match AssetModManager::apply_cursor_theme_to_installed(&self.config) {
-                Ok(_) => {
+            let studio_res = AssetModManager::sync_studio_cursor_overlay_to_installed(&self.config);
+            let player_res = AssetModManager::apply_cursor_theme_to_installed(&self.config);
+            match (player_res, studio_res) {
+                (Ok(_), Ok(_)) => {
                     self.status_msg = Some((
-                        "Cursor theme updated and synced to Roblox client!".to_string(),
+                        if self.config.monitor_hz_cursor_overlay != prev_cursor_overlay {
+                            if self.config.monitor_hz_cursor_overlay {
+                                "Enabled Roblox Studio Monitor-Hz Cursor Overlay (applies on next Studio launch)!".to_string()
+                            } else {
+                                "Disabled Roblox Studio Monitor-Hz Cursor Overlay and restored vanilla Studio cursors!".to_string()
+                            }
+                        } else {
+                            "Cursor theme updated and synced to Roblox client!".to_string()
+                        },
                         false,
                         Instant::now(),
                     ));
                 }
-                Err(e) => {
+                (Err(e), _) | (_, Err(e)) => {
                     self.status_msg = Some((
-                        format!("Cursor theme saved (applies on next launch: {})", e),
+                        format!("Cursor setting saved (applies on next launch: {})", e),
                         false,
                         Instant::now(),
                     ));
@@ -403,6 +413,7 @@ impl MainWindow {
                         let _ = AssetModManager::apply_font_theme_to_installed(&self.config);
                         let _ = AssetModManager::apply_sound_theme_to_installed(&self.config);
                         let _ = AssetModManager::apply_cursor_theme_to_installed(&self.config);
+                        let _ = AssetModManager::sync_studio_cursor_overlay_to_installed(&self.config);
                         let (packs, conflicts) = AssetModManager::scan_mod_packs(&self.config);
                         self.mod_packs_cache = (packs, conflicts, Instant::now());
                         self.status_msg = Some((

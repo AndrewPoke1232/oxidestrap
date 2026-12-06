@@ -861,10 +861,10 @@ impl AssetModManager {
         let backup_dir = cursors_dir.join(".backup_cursors");
         let is_studio_dir = version_dir.join("RobloxStudioBeta.exe").exists();
 
-        // Monitor-Hz Hardware-Paced Cursor Overlay (Player only, never Studio):
-        // Back up vanilla cursors first, then write transparent 1x1 PNGs so Roblox's
-        // game-FPS-locked cursor does not ghost behind the monitor-Hz overlay cursor.
-        if config.monitor_hz_cursor_overlay && !is_studio_dir {
+        // Monitor-Hz Hardware-Paced Cursor Overlay (Roblox Studio only, never Player):
+        // Back up vanilla Studio cursors first, then write transparent 1x1 PNGs so Studio's
+        // Play-Solo/viewport software cursor does not ghost behind the monitor-Hz overlay cursor.
+        if config.monitor_hz_cursor_overlay && is_studio_dir {
             let blank = Self::transparent_1x1_cursor_png();
             if !blank.is_empty() {
                 if !backup_dir.exists() {
@@ -944,6 +944,30 @@ impl AssetModManager {
                     let _ = fs::write(&dst, &png_bytes);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Synchronizes the opt-in Monitor-Hz cursor overlay transparent PNGs for a single Studio directory.
+    /// When disabled and `apply_mods_to_studio` is false, restores Studio's vanilla cursor backups cleanly.
+    pub fn sync_studio_cursor_overlay(studio_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
+        if config.monitor_hz_cursor_overlay || config.apply_mods_to_studio {
+            Self::apply_cursor_theme(studio_dir, config)
+        } else {
+            let mut vanilla_cfg = AppConfig::default();
+            vanilla_cfg.cursor_theme = CursorTheme::Default;
+            vanilla_cfg.monitor_hz_cursor_overlay = false;
+            Self::apply_cursor_theme(studio_dir, &vanilla_cfg)
+        }
+    }
+
+    /// Synchronizes the opt-in Monitor-Hz cursor overlay across all installed Roblox Studio versions.
+    pub fn sync_studio_cursor_overlay_to_installed(config: &AppConfig) -> std::io::Result<()> {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Ok(());
+        }
+        for studio_dir in crate::launcher::updater::RobloxUpdater::get_all_installed_studio_dirs() {
+            let _ = Self::sync_studio_cursor_overlay(&studio_dir, config);
         }
         Ok(())
     }
@@ -2971,7 +2995,7 @@ mod tests {
     }
 
     #[test]
-    fn test_monitor_hz_cursor_overlay_blanks_player_only_and_restores_cleanly() {
+    fn test_monitor_hz_cursor_overlay_blanks_studio_only_and_restores_cleanly() {
         let base = std::env::temp_dir().join(format!(
             "test_cursor_overlay_mod_{}",
             std::process::id()
@@ -3003,29 +3027,30 @@ mod tests {
         cfg.cursor_theme = CursorTheme::Default;
         cfg.monitor_hz_cursor_overlay = true;
 
-        // Player gets valid 1x1 transparent PNG + backup preserved
+        // Regular Roblox Player is NEVER blanked (Player already paces its cursor natively)
         AssetModManager::apply_cursor_theme(&player_ver, &cfg).unwrap();
-        let blank_bytes = fs::read(p_cursors.join("ArrowCursor.png")).unwrap();
+        assert_eq!(
+            fs::read(p_cursors.join("ArrowCursor.png")).unwrap(),
+            vanilla_bytes
+        );
+
+        // Roblox Studio gets valid 1x1 transparent PNG + backup preserved
+        AssetModManager::sync_studio_cursor_overlay(&studio_ver, &cfg).unwrap();
+        let blank_bytes = fs::read(s_cursors.join("ArrowCursor.png")).unwrap();
         let (bw, bh, brgba) = AssetModManager::decode_png_rgba(&blank_bytes).unwrap();
         assert_eq!((bw, bh), (1, 1));
         assert_eq!(brgba, vec![0, 0, 0, 0]);
         assert_eq!(
-            fs::read(p_cursors.join(".backup_cursors").join("ArrowCursor.png")).unwrap(),
+            fs::read(s_cursors.join(".backup_cursors").join("ArrowCursor.png")).unwrap(),
             vanilla_bytes
         );
 
-        // Studio is NEVER blanked even when monitor_hz_cursor_overlay = true
-        AssetModManager::apply_cursor_theme(&studio_ver, &cfg).unwrap();
+        // Disabling overlay restores Studio's vanilla cursor cleanly even when apply_mods_to_studio = false
+        cfg.monitor_hz_cursor_overlay = false;
+        cfg.apply_mods_to_studio = false;
+        AssetModManager::sync_studio_cursor_overlay(&studio_ver, &cfg).unwrap();
         assert_eq!(
             fs::read(s_cursors.join("ArrowCursor.png")).unwrap(),
-            vanilla_bytes
-        );
-
-        // Disabling overlay restores vanilla cursor cleanly
-        cfg.monitor_hz_cursor_overlay = false;
-        AssetModManager::apply_cursor_theme(&player_ver, &cfg).unwrap();
-        assert_eq!(
-            fs::read(p_cursors.join("ArrowCursor.png")).unwrap(),
             vanilla_bytes
         );
 
