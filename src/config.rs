@@ -967,6 +967,9 @@ pub struct AppConfig {
     // Automatic local crash reports for Roblox Player, Roblox Studio, and OxideStrap panics
     #[serde(default = "default_true")]
     pub enable_crash_reports: bool,
+    // Optional opt-in background auto-send of redacted crash reports to OxideStrap's D1 inbox
+    #[serde(default)]
+    pub auto_send_crash_reports: bool,
 }
 
 impl Default for AppConfig {
@@ -1094,6 +1097,7 @@ impl Default for AppConfig {
             enforce_dedicated_gpu: true,
             monitor_hz_cursor_overlay: false,
             enable_crash_reports: true,
+            auto_send_crash_reports: false,
         }
     }
 }

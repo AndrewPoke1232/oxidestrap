@@ -33,6 +33,71 @@ impl MainWindow {
         }
     }
 
+    pub(in crate::ui) fn poll_crash_submit_result(&mut self) {
+        let finished = self
+            .qol
+            .crash_submit_result
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some((local_id, result)) = finished else {
+            return;
+        };
+        self.qol.crash_submit_target_id = None;
+        match result {
+            Ok(receipt) => {
+                self.refresh_crash_reports_cache(true);
+                if self.state.last_unread_crash_report_id.as_deref() == Some(local_id.as_str()) {
+                    self.mark_unread_crash_report_cleared();
+                }
+                let dup_note = if receipt.deduplicated {
+                    " (matched existing crash group)"
+                } else {
+                    ""
+                };
+                self.status_msg = Some((
+                    format!(
+                        "Sent crash report to OxideStrap developers (ID: {}){} -- thank you!",
+                        receipt.report_id, dup_note
+                    ),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            Err(err) => {
+                self.status_msg = Some((err, true, Instant::now()));
+            }
+        }
+    }
+
+    pub(in crate::ui) fn start_submit_crash_report_to_developers(&mut self, report: &CrashReport) {
+        if self
+            .qol
+            .crash_submit_active
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let local_id = report.id.clone();
+        self.qol.crash_submit_target_id = Some(local_id.clone());
+        let mut cloned = report.clone();
+        let active_flag = std::sync::Arc::clone(&self.qol.crash_submit_active);
+        let result_slot = std::sync::Arc::clone(&self.qol.crash_submit_result);
+        std::thread::spawn(move || {
+            let res = CrashReportManager::submit_report_to_developers(&mut cloned);
+            if let Ok(mut g) = result_slot.lock() {
+                *g = Some((local_id, res));
+            }
+            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
     pub(in crate::ui) fn open_github_crash_issue(
         &mut self,
         ui: &mut egui::Ui,
@@ -55,6 +120,7 @@ impl MainWindow {
     /// Shows a compact dismissible banner on the Dashboard whenever an unread crash report
     /// was captured for Roblox Player, Roblox Studio, or an OxideStrap panic.
     pub(in crate::ui) fn render_dashboard_unread_crash_banner(&mut self, ui: &mut egui::Ui) {
+        self.poll_crash_submit_result();
         let unread_id = match self.state.last_unread_crash_report_id.clone() {
             Some(id) if !id.trim().is_empty() => id,
             _ => return,
@@ -71,6 +137,11 @@ impl MainWindow {
             return;
         };
 
+        let is_sending = self
+            .qol
+            .crash_submit_active
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let mut do_send_devs = false;
         let mut do_view = false;
         let mut do_github = false;
         let mut do_copy = false;
@@ -103,23 +174,42 @@ impl MainWindow {
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let gh_btn = egui::Button::new(
-                        egui::RichText::new("Report Crash on GitHub")
-                            .strong()
-                            .color(egui::Color32::from_rgb(16, 16, 22)),
-                    )
-                    .fill(egui::Color32::from_rgb(255, 175, 90));
-                    if ui
-                        .add(gh_btn)
-                        .on_hover_text(
-                            "Opens a pre-filled GitHub Issue on AndrewPoke1232/oxidestrap with usernames and tokens redacted, and copies the full report to clipboard",
+                    if let Some(ref sent_id) = report.uploaded_report_id {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(100, 245, 165),
+                            egui::RichText::new(format!("[Sent to Developers: {}]", sent_id)).strong(),
+                        );
+                    } else {
+                        let send_label = if is_sending {
+                            "Sending Report..."
+                        } else {
+                            "[Send Report to Developers]"
+                        };
+                        let send_btn = egui::Button::new(
+                            egui::RichText::new(send_label)
+                                .strong()
+                                .color(egui::Color32::from_rgb(16, 16, 22)),
                         )
-                        .clicked()
-                    {
-                        do_github = true;
+                        .fill(egui::Color32::from_rgb(80, 238, 165));
+                        if ui
+                            .add_enabled(!is_sending, send_btn)
+                            .on_hover_text(
+                                "Sends this privacy-redacted crash report straight to OxideStrap's developer inbox in 1 click -- no GitHub account required!",
+                            )
+                            .clicked()
+                        {
+                            do_send_devs = true;
+                        }
                     }
                     if ui.button("View Crash Report").clicked() {
                         do_view = true;
+                    }
+                    if ui
+                        .button("Report on GitHub")
+                        .on_hover_text("Opens a pre-filled GitHub Issue on AndrewPoke1232/oxidestrap")
+                        .clicked()
+                    {
+                        do_github = true;
                     }
                     if ui.button("Copy Report").clicked() {
                         do_copy = true;
@@ -131,7 +221,9 @@ impl MainWindow {
             });
         ui.add_space(8.0);
 
-        if do_github {
+        if do_send_devs {
+            self.start_submit_crash_report_to_developers(&report);
+        } else if do_github {
             self.open_github_crash_issue(ui, &report);
             self.mark_unread_crash_report_cleared();
         } else if do_view {
@@ -152,6 +244,7 @@ impl MainWindow {
     }
 
     pub(in crate::ui) fn render_crash_reports_view(&mut self, ui: &mut egui::Ui) {
+        self.poll_crash_submit_result();
         self.refresh_crash_reports_cache(false);
         let reports = self.qol.cached_crash_reports.0.clone();
 
@@ -352,6 +445,11 @@ impl MainWindow {
             return;
         };
 
+        let is_sending = self
+            .qol
+            .crash_submit_active
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let mut do_send_devs = false;
         let mut do_github = false;
         let mut do_copy = false;
         let mut do_open_file = false;
@@ -359,15 +457,38 @@ impl MainWindow {
 
         // Selected report actions header
         ui.horizontal_wrapped(|ui| {
-            let gh_btn = egui::Button::new(
-                egui::RichText::new("[Report Crash on GitHub] Pre-Filled Issue")
-                    .strong()
-                    .size(12.0)
-                    .color(egui::Color32::from_rgb(16, 16, 22)),
-            )
-            .fill(egui::Color32::from_rgb(80, 238, 165));
+            if let Some(ref sent_id) = report.uploaded_report_id {
+                ui.colored_label(
+                    egui::Color32::from_rgb(100, 245, 165),
+                    egui::RichText::new(format!("[Sent to Developers: {}]", sent_id))
+                        .strong()
+                        .size(12.0),
+                );
+            } else {
+                let send_label = if is_sending {
+                    "Sending Report to Developers..."
+                } else {
+                    "[Send Report to Developers] 1-Click (No Account Needed)"
+                };
+                let send_btn = egui::Button::new(
+                    egui::RichText::new(send_label)
+                        .strong()
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(16, 16, 22)),
+                )
+                .fill(egui::Color32::from_rgb(80, 238, 165));
+                if ui
+                    .add_enabled(!is_sending, send_btn)
+                    .on_hover_text(
+                        "Sends this redacted crash report directly to OxideStrap's developer inbox (no GitHub login or copy-pasting needed; protected by anti-spam Proof-of-Work and double redaction)",
+                    )
+                    .clicked()
+                {
+                    do_send_devs = true;
+                }
+            }
             if ui
-                .add(gh_btn)
+                .button("Open Pre-Filled GitHub Issue")
                 .on_hover_text(
                     "Opens github.com/AndrewPoke1232/oxidestrap/issues/new pre-filled with this redacted crash report and copies the complete Markdown report to your clipboard",
                 )
@@ -594,7 +715,9 @@ impl MainWindow {
                 }
             });
 
-        if do_github {
+        if do_send_devs {
+            self.start_submit_crash_report_to_developers(&report);
+        } else if do_github {
             self.open_github_crash_issue(ui, &report);
         } else if do_copy {
             ui.output_mut(|o| o.copied_text = report.format_markdown());

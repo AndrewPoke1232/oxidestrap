@@ -11378,7 +11378,20 @@ impl MainWindow {
             let _ = self.config.save();
             self.last_saved_config = self.config.clone();
         }
-        ui.label(egui::RichText::new("Saves privacy-redacted local crash reports (exit code, FastFlags, hardware, Crashpad dump metadata, and log tail) with 1-click GitHub Issue submission -- works even when RobloxCrashHandler.exe is disabled.").weak());
+        ui.label(egui::RichText::new("Saves privacy-redacted local crash reports (exit code, FastFlags, hardware, Crashpad dump metadata, and log tail) with 1-click Send Report to Developers -- works even when RobloxCrashHandler.exe is disabled.").weak());
+
+        ui.add_space(6.0);
+        if ui
+            .checkbox(
+                &mut self.config.auto_send_crash_reports,
+                "Auto-Send Crash Reports to OxideStrap Developers (No Account Needed)",
+            )
+            .changed()
+        {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+        }
+        ui.label(egui::RichText::new("Optional opt-in: automatically submits redacted crash reports straight to OxideStrap's hardened developer crash inbox whenever Roblox Player or Studio crashes (usernames, cookies, and tokens are stripped both locally and on the server).").weak());
 
         ui.add_space(8.0);
         if ui.checkbox(&mut self.config.disable_crash_handler, "Disable Roblox Crash Handler (RobloxCrashHandler.exe)").changed() {

@@ -1567,15 +1567,23 @@ impl DiscordRpc {
                     place_id: last_detected_place_id,
                     job_id: last_join_job_id.clone(),
                 };
-                if let Some(report) =
+                if let Some(mut report) =
                     crate::launcher::crash_reports::CrashReportManager::capture_if_crashed(
                         &ctx,
                         &live_cfg,
                     )
                 {
+                    let auto_sent_suffix = if live_cfg.auto_send_crash_reports {
+                        match crate::launcher::crash_reports::CrashReportManager::submit_report_to_developers(&mut report) {
+                            Ok(receipt) => format!(" (Auto-sent to developers: {})", receipt.report_id),
+                            Err(_) => " (Open OxideStrap to click Send Report to Developers)".to_string(),
+                        }
+                    } else {
+                        " - Open OxideStrap and click 'Send Report to Developers' to help us fix it.".to_string()
+                    };
                     let msg = format!(
-                        "{} ({}) - Open OxideStrap -> Developer Console -> Crash Reports to inspect or report on GitHub.",
-                        report.crash_reason, report.exit_code_hex
+                        "{} ({}){}",
+                        report.crash_reason, report.exit_code_hex, auto_sent_suffix
                     );
                     crate::launcher::notification::OsNotifier::send_notification(
                         "Roblox Player Crash Report Saved",
@@ -1903,15 +1911,23 @@ impl DiscordRpc {
                 place_id: None,
                 job_id: None,
             };
-            if let Some(report) =
+            if let Some(mut report) =
                 crate::launcher::crash_reports::CrashReportManager::capture_if_crashed(
                     &ctx,
                     &live_cfg,
                 )
             {
+                let auto_sent_suffix = if live_cfg.auto_send_crash_reports {
+                    match crate::launcher::crash_reports::CrashReportManager::submit_report_to_developers(&mut report) {
+                        Ok(receipt) => format!(" (Auto-sent to developers: {})", receipt.report_id),
+                        Err(_) => " (Open OxideStrap to click Send Report to Developers)".to_string(),
+                    }
+                } else {
+                    " - Open OxideStrap and click 'Send Report to Developers' to help us fix it.".to_string()
+                };
                 let msg = format!(
-                    "{} ({}) - Open OxideStrap -> Developer Console -> Crash Reports to inspect or report on GitHub.",
-                    report.crash_reason, report.exit_code_hex
+                    "{} ({}){}",
+                    report.crash_reason, report.exit_code_hex, auto_sent_suffix
                 );
                 crate::launcher::notification::OsNotifier::send_notification(
                     "Roblox Studio Crash Report Saved",

@@ -86,6 +86,16 @@ pub(in crate::ui) struct QolUiState {
     pub dev_console_show_crash_reports: bool,
     pub cached_crash_reports: (Vec<crate::launcher::crash_reports::CrashReport>, Instant),
     pub selected_crash_report_id: Option<String>,
+    pub crash_submit_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub crash_submit_target_id: Option<String>,
+    pub crash_submit_result: std::sync::Arc<
+        std::sync::Mutex<
+            Option<(
+                String,
+                Result<crate::launcher::crash_reports::CrashSubmitReceipt, String>,
+            )>,
+        >,
+    >,
 }
 
 impl Default for QolUiState {
@@ -139,6 +149,9 @@ impl Default for QolUiState {
             dev_console_show_crash_reports: false,
             cached_crash_reports: (Vec::new(), expired),
             selected_crash_report_id: None,
+            crash_submit_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            crash_submit_target_id: None,
+            crash_submit_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }

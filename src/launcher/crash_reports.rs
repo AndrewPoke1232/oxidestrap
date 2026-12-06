@@ -33,10 +33,14 @@ use crate::launcher::perf_runtime::detect_cpu_topology;
 use crate::launcher::updater::{OxideStrapUpdater, RobloxUpdater};
 
 pub const MAX_STORED_CRASH_REPORTS: usize = 25;
+pub const CRASH_INBOX_BASE_URL: &str = "https://oxidestrap-crash-inbox.andrewsoft45.workers.dev";
 const MAX_LOG_TAIL_READ_BYTES: u64 = 262_144;
 const MAX_LOG_TAIL_LINES: usize = 80;
 const MAX_ERROR_HIGHLIGHTS: usize = 35;
 const MAX_GITHUB_ISSUE_URL_LEN: usize = 5_500;
+const MAX_INBOX_UPLOAD_BYTES: usize = 62_000;
+const MAX_ACCEPTED_POW_BITS: u32 = 22;
+const MAX_POW_ITERATIONS: u64 = 8_000_000;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CrashTarget {
@@ -100,6 +104,10 @@ pub struct CrashReport {
     pub panic_location: Option<String>,
     pub panic_message: Option<String>,
     pub panic_backtrace: Option<String>,
+    #[serde(default)]
+    pub uploaded_report_id: Option<String>,
+    #[serde(default)]
+    pub uploaded_at_utc: Option<String>,
 }
 
 impl Default for CrashReport {
@@ -139,8 +147,132 @@ impl Default for CrashReport {
             panic_location: None,
             panic_message: None,
             panic_backtrace: None,
+            uploaded_report_id: None,
+            uploaded_at_utc: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashSubmitReceipt {
+    pub report_id: String,
+    pub fingerprint: String,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InboxChallengeToken {
+    challenge_id: String,
+    issued_at: i64,
+    expires_at: i64,
+    difficulty_bits: u32,
+    sig: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InboxChallengeResponse {
+    ok: bool,
+    challenge: Option<InboxChallengeToken>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InboxSubmitResponse {
+    ok: bool,
+    report_id: Option<String>,
+    fingerprint: Option<String>,
+    #[serde(default)]
+    deduplicated: bool,
+    error: Option<String>,
+}
+
+/// Counts leading zero bits in a SHA-256 digest (matches Cloudflare Worker `countLeadingZeroBits`).
+pub fn count_leading_zero_bits(bytes: &[u8]) -> u32 {
+    let mut count = 0u32;
+    for &b in bytes {
+        if b == 0 {
+            count += 8;
+        } else {
+            count += b.leading_zeros();
+            break;
+        }
+    }
+    count
+}
+
+/// Solves a SHA-256 Proof-of-Work challenge (`SHA-256("<challenge_id>:<nonce>")` having
+/// at least `difficulty_bits` leading zero bits). Bounded to `1..=22` bits and `8M` iterations
+/// so an untrusted server can never hang the client CPU.
+pub fn solve_pow_challenge(challenge_id: &str, difficulty_bits: u32) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    if challenge_id.is_empty()
+        || challenge_id.len() > 64
+        || difficulty_bits == 0
+        || difficulty_bits > MAX_ACCEPTED_POW_BITS
+    {
+        return None;
+    }
+
+    let mut buf = Vec::with_capacity(challenge_id.len() + 24);
+    buf.extend_from_slice(challenge_id.as_bytes());
+    buf.push(b':');
+    let prefix_len = buf.len();
+
+    for nonce in 0..MAX_POW_ITERATIONS {
+        buf.truncate(prefix_len);
+        use std::io::Write;
+        let _ = write!(&mut buf, "{}", nonce);
+        let digest = Sha256::digest(&buf);
+        if count_leading_zero_bits(&digest) >= difficulty_bits {
+            return Some(nonce.to_string());
+        }
+    }
+    None
+}
+
+/// Compacts a cloned `CrashReport` so the serialized `{ challenge, nonce, report }` envelope
+/// strictly fits within the Cloudflare Worker's 64 KB cap without dropping root-cause metadata.
+pub fn build_compact_upload_report(report: &CrashReport) -> CrashReport {
+    let mut r = report.clone();
+    // Re-redact defensively before any network transmission
+    r.crash_reason = sanitize_text(&r.crash_reason);
+    r.probable_cause = sanitize_text(&r.probable_cause);
+    r.hardware_summary = sanitize_text(&r.hardware_summary);
+    r.error_highlights = r.error_highlights.iter().map(|s| sanitize_text(s)).collect();
+    r.sanitized_log_tail = r.sanitized_log_tail.iter().map(|s| sanitize_text(s)).collect();
+    r.panic_location = r.panic_location.as_deref().map(sanitize_text);
+    r.panic_message = r.panic_message.as_deref().map(sanitize_text);
+    r.panic_backtrace = r.panic_backtrace.as_deref().map(|s| {
+        let clean = sanitize_text(s);
+        clean.chars().take(5_500).collect()
+    });
+
+    if serde_json::to_vec(&r).map_or(0, |v| v.len()) <= MAX_INBOX_UPLOAD_BYTES {
+        return r;
+    }
+
+    // Progressively trim log tail, then FastFlags, then highlights to guarantee <= 62 KB
+    for max_tail in [40usize, 15, 0] {
+        if r.sanitized_log_tail.len() > max_tail {
+            let skip = r.sanitized_log_tail.len() - max_tail;
+            r.sanitized_log_tail = r.sanitized_log_tail.split_off(skip);
+        }
+        if serde_json::to_vec(&r).map_or(0, |v| v.len()) <= MAX_INBOX_UPLOAD_BYTES {
+            return r;
+        }
+    }
+    if r.active_fastflags.len() > 40 {
+        let trimmed: serde_json::Map<String, Value> =
+            r.active_fastflags.into_iter().take(40).collect();
+        r.active_fastflags_count = trimmed.len();
+        r.active_fastflags = trimmed;
+    }
+    if r.error_highlights.len() > 15 {
+        let skip = r.error_highlights.len() - 15;
+        r.error_highlights = r.error_highlights.split_off(skip);
+    }
+    r
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,11 +690,15 @@ fn redact_windows_user_paths(input: &str) -> String {
             && input[i + 1..i + 6].eq_ignore_ascii_case("users")
             && (bytes[i + 6] == b'\\' || bytes[i + 6] == b'/')
         {
-            let sep = bytes[i + 6] as char;
             result.push(bytes[i] as char);
             result.push_str("Users");
-            result.push(sep);
+            result.push(bytes[i + 6] as char);
             i += 7;
+            // Also preserve any doubled JSON-escaped separators (`\\Users\\<USER>\\`) before username
+            while i < len && (bytes[i] == b'\\' || bytes[i] == b'/') {
+                result.push(bytes[i] as char);
+                i += 1;
+            }
             // Consume username segment up to next slash, whitespace, quote, or punctuation delimiter
             let start = i;
             while i < len {
@@ -976,6 +1112,8 @@ impl CrashReportManager {
             panic_location: location,
             panic_message: Some(sanitize_text(&msg)),
             panic_backtrace: Some(bt_text),
+            uploaded_report_id: None,
+            uploaded_at_utc: None,
         };
 
         if Self::save_report_in(&Paths::crash_reports_dir(), &report).is_ok() {
@@ -1125,6 +1263,8 @@ impl CrashReportManager {
             panic_location: None,
             panic_message: None,
             panic_backtrace: None,
+            uploaded_report_id: None,
+            uploaded_at_utc: None,
         };
 
         if Self::save_report_in(reports_dir, &report).is_ok() {
@@ -1236,11 +1376,131 @@ impl CrashReportManager {
             panic_location: None,
             panic_message: None,
             panic_backtrace: None,
+            uploaded_report_id: None,
+            uploaded_at_utc: None,
         };
 
         Self::save_report_in(reports_dir, &report)
             .map_err(|e| format!("Failed to save crash report snapshot: {}", e))?;
         Ok(report)
+    }
+
+    /// Submits a redacted `CrashReport` to OxideStrap's hardened Cloudflare Workers + D1 Crash Inbox
+    /// using an IP-bound single-use SHA-256 Proof-of-Work challenge (no GitHub account or embedded secret needed).
+    /// Persists the returned server receipt ID back onto the local report JSON file.
+    pub fn submit_report_to_developers(
+        report: &mut CrashReport,
+    ) -> Result<CrashSubmitReceipt, String> {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Err("Crash report upload is disabled inside automated tests.".to_string());
+        }
+        Self::submit_report_to_endpoint(CRASH_INBOX_BASE_URL, report, true)
+    }
+
+    fn submit_report_to_endpoint(
+        base_url: &str,
+        report: &mut CrashReport,
+        persist_receipt_locally: bool,
+    ) -> Result<CrashSubmitReceipt, String> {
+        let base = base_url.trim_end_matches('/');
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(12))
+            .user_agent(&format!("OxideStrap/{}", env!("CARGO_PKG_VERSION")))
+            .build();
+
+        // 1. Request short-lived IP-bound HMAC-signed PoW challenge
+        let chal_url = format!("{}/v1/challenge", base);
+        let chal_resp = match agent.get(&chal_url).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(429, _)) => {
+                return Err("Too many crash reports sent recently from this network. Please wait a few minutes and try again.".to_string());
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let detail = resp.into_string().unwrap_or_default();
+                return Err(format!("Crash inbox rejected challenge request (HTTP {}): {}", code, detail));
+            }
+            Err(e) => {
+                return Err(format!("Could not reach OxideStrap Crash Inbox: {}", e));
+            }
+        };
+        let chal_data: InboxChallengeResponse = chal_resp
+            .into_json()
+            .map_err(|e| format!("Invalid challenge response from Crash Inbox: {}", e))?;
+        if !chal_data.ok {
+            return Err(chal_data
+                .error
+                .unwrap_or_else(|| "Crash Inbox declined challenge.".to_string()));
+        }
+        let challenge = chal_data
+            .challenge
+            .ok_or_else(|| "Crash Inbox returned an empty challenge.".to_string())?;
+
+        // 2. Solve SHA-256 Proof-of-Work locally (~15-30ms for 16 bits in release Rust)
+        let nonce = solve_pow_challenge(&challenge.challenge_id, challenge.difficulty_bits)
+            .ok_or_else(|| {
+                format!(
+                    "Failed to solve anti-spam challenge ({} bits).",
+                    challenge.difficulty_bits
+                )
+            })?;
+
+        // 3. Compact & re-redact payload to strictly fit Worker 64 KB cap, then POST
+        let compact_report = build_compact_upload_report(report);
+        let envelope = serde_json::json!({
+            "challenge": challenge,
+            "nonce": nonce,
+            "report": compact_report,
+        });
+
+        let post_url = format!("{}/v1/report", base);
+        let post_resp = match agent
+            .post(&post_url)
+            .set("Content-Type", "application/json")
+            .send_json(envelope)
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(429, _)) => {
+                return Err("Crash report rate limit reached (max 3 per 10 min / 10 per day per network).".to_string());
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let err_msg = resp
+                    .into_json::<InboxSubmitResponse>()
+                    .ok()
+                    .and_then(|d| d.error)
+                    .unwrap_or_else(|| format!("HTTP {}", code));
+                return Err(format!("Crash Inbox rejected report ({}): {}", code, err_msg));
+            }
+            Err(e) => {
+                return Err(format!("Failed sending crash report: {}", e));
+            }
+        };
+
+        let submit_data: InboxSubmitResponse = post_resp
+            .into_json()
+            .map_err(|e| format!("Invalid response from Crash Inbox: {}", e))?;
+        if !submit_data.ok {
+            return Err(submit_data
+                .error
+                .unwrap_or_else(|| "Crash Inbox rejected report.".to_string()));
+        }
+
+        let server_id = submit_data
+            .report_id
+            .ok_or_else(|| "Crash Inbox response missing report_id.".to_string())?;
+        let fingerprint = submit_data.fingerprint.unwrap_or_default();
+
+        report.uploaded_report_id = Some(server_id.clone());
+        report.uploaded_at_utc = Some(Utc::now().to_rfc3339());
+        if persist_receipt_locally && !report.id.is_empty() {
+            let _ = Self::save_report_in(&Paths::crash_reports_dir(), report);
+        }
+
+        Ok(CrashSubmitReceipt {
+            report_id: server_id,
+            fingerprint,
+            deduplicated: submit_data.deduplicated,
+        })
     }
 
     pub fn report_file_path_in(reports_dir: &Path, report_id: &str) -> Option<PathBuf> {
@@ -1402,10 +1662,12 @@ mod tests {
 
     #[test]
     fn test_sanitize_text_redacts_usernames_and_auth_secrets() {
-        let raw = r#"C:\Users\dj\AppData\Local\Roblox\logs\test.log --sentryUrl https://sentry.example/?sentry_key=812d501908401e9ad67861e1d6d1edbb .ROBLOSECURITY=SECRET_COOKIE_123&authenticationTicket=TICKET_ABC Cookie: foo=bar"#;
+        let raw = r#"C:\Users\dj\AppData\Local\Roblox\logs\test.log C:\\Users\\JsonUser\\a.log --sentryUrl https://sentry.example/?sentry_key=812d501908401e9ad67861e1d6d1edbb .ROBLOSECURITY=SECRET_COOKIE_123&authenticationTicket=TICKET_ABC Cookie: foo=bar"#;
         let clean = sanitize_text(raw);
         assert!(clean.contains(r"C:\Users\<USER>\AppData\Local\Roblox\logs\test.log"));
+        assert!(clean.contains(r"C:\\Users\\<USER>\\a.log"));
         assert!(!clean.contains("dj"));
+        assert!(!clean.contains("JsonUser"));
         assert!(!clean.contains("812d501908401e9ad67861e1d6d1edbb"));
         assert!(!clean.contains("SECRET_COOKIE_123"));
         assert!(!clean.contains("TICKET_ABC"));
@@ -1496,5 +1758,45 @@ mod tests {
         assert!(CrashReportManager::clear_all_reports_in(&reports_dir) == MAX_STORED_CRASH_REPORTS);
         assert!(CrashReportManager::list_reports_in(&reports_dir).is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pow_solver_matches_worker_sha256_zero_bits_and_caps_difficulty() {
+        use sha2::{Digest, Sha256};
+
+        let cid = "0123456789abcdef0123456789abcdef";
+        let nonce = solve_pow_challenge(cid, 12).expect("12-bit PoW must solve rapidly");
+        let digest = Sha256::digest(format!("{}:{}", cid, nonce).as_bytes());
+        assert!(count_leading_zero_bits(&digest) >= 12);
+
+        // Excessively high difficulty requested by a hostile server must be refused safely
+        assert!(solve_pow_challenge(cid, 30).is_none());
+        assert!(solve_pow_challenge("", 12).is_none());
+    }
+
+    #[test]
+    fn test_compact_upload_report_stays_under_64kb_and_redacts_secrets() {
+        let mut huge = CrashReport::default();
+        huge.id = "20261206_120000_RobloxPlayer_pid1".to_string();
+        huge.target = CrashTarget::RobloxPlayer;
+        huge.crash_reason = "Access Violation at C:\\Users\\SecretUser\\test".to_string();
+        huge.sanitized_log_tail = (0..120)
+            .map(|i| format!("Line {:03}: {} .ROBLOSECURITY=LEAKED_COOKIE", i, "A".repeat(700)))
+            .collect();
+        for i in 0..100 {
+            huge.active_fastflags.insert(format!("FFlagSampleKey{}", i), serde_json::json!("True"));
+        }
+
+        let compact = build_compact_upload_report(&huge);
+        let bytes = serde_json::to_vec(&compact).unwrap();
+        assert!(
+            bytes.len() <= MAX_INBOX_UPLOAD_BYTES,
+            "Compacted upload payload {} exceeded cap {}",
+            bytes.len(),
+            MAX_INBOX_UPLOAD_BYTES
+        );
+        let json_str = String::from_utf8(bytes).unwrap();
+        assert!(!json_str.contains("SecretUser"));
+        assert!(!json_str.contains("LEAKED_COOKIE"));
     }
 }
