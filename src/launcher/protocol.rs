@@ -14,7 +14,9 @@ pub struct LaunchParams {
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
 }
 
 impl LaunchParams {
@@ -37,7 +39,17 @@ impl LaunchParams {
             || starts_with_ignore_ascii_case(after_deeplink, "roblox-studio-auth%3a")
     }
 
-    /// Creates launch parameters for a direct Studio launch from Dashboard or local `.rbxl` / `.rbxlx`.
+    /// Returns true if raw CLI arg is a local Roblox Studio place or model file path
+    /// (`.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`) and not a CLI flag or protocol URI.
+    pub fn is_supported_studio_file_arg(raw_arg: &str) -> bool {
+        let clean = raw_arg.trim_matches('"').trim_matches('\'').trim();
+        if clean.is_empty() || clean.starts_with('-') || Self::is_supported_uri_arg(clean) {
+            return false;
+        }
+        crate::launcher::rbxm_wrapper::is_supported_studio_file_path(std::path::Path::new(clean))
+    }
+
+    /// Creates launch parameters for a direct Studio launch from Dashboard or local `.rbxl` / `.rbxlx` / `.rbxm` / `.rbxmx`.
     pub fn from_studio_place(place_path: Option<&std::path::Path>) -> Self {
         Self {
             is_studio: true,
@@ -275,10 +287,14 @@ impl LaunchParams {
                 return "URI Handshake: roblox-studio-auth (Studio OAuth Session)".to_string();
             }
             if let Some(ref place_file) = self.local_place_file {
-                let file_name = std::path::Path::new(place_file)
+                let p = std::path::Path::new(place_file);
+                let file_name = p
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Place File");
+                    .unwrap_or("Studio File");
+                if crate::launcher::rbxm_wrapper::is_model_file_path(p) {
+                    return format!("Local Model File: {} (Auto-Wrap -> Studio Place)", file_name);
+                }
                 return format!("Local Place File: {} (Isolated Studio Flags)", file_name);
             }
             return match (self.place_id, self.ticket.as_ref()) {

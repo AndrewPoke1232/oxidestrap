@@ -594,13 +594,35 @@ impl FastLaunchEngine {
             return Err(msg);
         }
 
-        // Verify local `.rbxl` / `.rbxlx` place file when explicitly supplied
+        // Verify local Studio file (.rbxl / .rbxlx / .rbxm / .rbxmx) and wrap models into a preview place
+        let mut effective_params = params.clone();
         if let Some(ref place) = params.local_place_file {
-            if !Path::new(place).exists() {
-                let msg = format!("Studio place file not found at {}", place);
-                stages[0] = StageState::Failed;
-                telemetry_cb(0.24, &msg, stages);
-                return Err(msg);
+            let prepared = match crate::launcher::rbxm_wrapper::prepare_studio_file_for_launch(
+                Path::new(place),
+            ) {
+                Ok(p) => p,
+                Err(msg) => {
+                    stages[0] = StageState::Failed;
+                    telemetry_cb(0.24, &msg, stages);
+                    return Err(msg);
+                }
+            };
+            if prepared.was_wrapped {
+                let model_name = prepared
+                    .original_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("model");
+                telemetry_cb(
+                    0.26,
+                    &format!(
+                        "Wrapped {} ({} root instance(s)) into preview Studio place...",
+                        model_name, prepared.root_instance_count
+                    ),
+                    stages,
+                );
+                effective_params.local_place_file =
+                    Some(prepared.launch_path.to_string_lossy().into_owned());
             }
         }
 
@@ -710,7 +732,7 @@ impl FastLaunchEngine {
         telemetry_cb(0.88, "Spawning RobloxStudioBeta.exe...", stages);
 
         // Stage 3: Build Studio launch command (website Edit URI or `-task EditFile -localPlaceFile` or blank start)
-        let args = params.to_studio_exec_args();
+        let args = effective_params.to_studio_exec_args();
         let mut cmd = Command::new(&studio.exe_path);
         cmd.args(&args);
         cmd.current_dir(&studio.version_dir);

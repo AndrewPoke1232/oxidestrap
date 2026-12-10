@@ -1572,6 +1572,19 @@ impl Paths {
         Self::oxidestrap_dir().join("crash_reports")
     }
 
+    pub fn rbxm_workspace_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("rbxm_workspace");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Self::test_harness_sandbox_dir().join("rbxm_workspace");
+        }
+        Self::oxidestrap_dir().join("rbxm_workspace")
+    }
+
     pub fn roblox_dir() -> PathBuf {
         #[cfg(test)]
         {

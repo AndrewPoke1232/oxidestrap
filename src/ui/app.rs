@@ -145,10 +145,10 @@ pub fn pick_place_file() -> Option<PathBuf> {
     };
 
     let mut file_buf = [0u16; 1024];
-    let filter: Vec<u16> = "Roblox Place Files (*.rbxl;*.rbxlx)\0*.rbxl;*.rbxlx\0Roblox Binary Place (*.rbxl)\0*.rbxl\0Roblox XML Place (*.rbxlx)\0*.rbxlx\0All Files (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "Roblox Studio Files (*.rbxl;*.rbxlx;*.rbxm;*.rbxmx)\0*.rbxl;*.rbxlx;*.rbxm;*.rbxmx\0Roblox Models (*.rbxm;*.rbxmx)\0*.rbxm;*.rbxmx\0Roblox Places (*.rbxl;*.rbxlx)\0*.rbxl;*.rbxlx\0All Files (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "Select Roblox Place File (.rbxl / .rbxlx)\0".encode_utf16().collect();
+    let title: Vec<u16> = "Select Roblox Place or Model File (.rbxl / .rbxlx / .rbxm / .rbxmx)\0".encode_utf16().collect();
 
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -277,6 +277,7 @@ pub(in crate::ui) struct StartupWarmData {
     cached_studio_running: bool,
     is_registered: bool,
     is_studio_registered: bool,
+    model_assoc_status: crate::installer::registry::ModelAssociationStatus,
     installed_version: Option<String>,
     installed_studio_version: Option<String>,
     desktop_shortcut_exists: bool,
@@ -305,6 +306,7 @@ pub struct MainWindow {
     pub(in crate::ui) installed_studio_version: Option<String>,
     is_registered: bool,
     is_studio_registered: bool,
+    model_assoc_status: crate::installer::registry::ModelAssociationStatus,
     pub(in crate::ui) status_msg: Option<(String, bool, Instant)>, // (message, is_error, timestamp)
     is_maximized: bool,
     // FastFlags live code editor state
@@ -564,10 +566,22 @@ impl MainWindow {
         let state = Self::clean_transient_state_if_idle(cached_roblox_running);
         let is_registered = Installer::is_installed();
         let mut is_studio_registered = Installer::is_studio_registered();
-        if !crate::launcher::gpu_driver::is_test_harness_active() && is_registered && !is_studio_registered {
+        let mut model_assoc_status = Installer::model_file_association_status();
+        if !crate::launcher::gpu_driver::is_test_harness_active() && is_registered {
             let target_exe = Installer::get_target_exe_path();
-            if crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe).is_ok() {
+            if !is_studio_registered
+                && crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe).is_ok()
+            {
                 is_studio_registered = Installer::is_studio_registered();
+                model_assoc_status = Installer::model_file_association_status();
+            } else if matches!(
+                model_assoc_status,
+                crate::installer::registry::ModelAssociationStatus::NotRegistered
+            ) && !crate::installer::registry::RegistryManager::has_foreign_model_association()
+            {
+                if crate::installer::registry::RegistryManager::register_model_file_associations(&target_exe).is_ok() {
+                    model_assoc_status = Installer::model_file_association_status();
+                }
             }
         }
         let installed_version = RobloxUpdater::resolve_player_version_for_launch(&config)
@@ -629,6 +643,7 @@ impl MainWindow {
             None,
             false,
         );
+        win.model_assoc_status = model_assoc_status;
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             std::thread::spawn(|| {
                 crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
@@ -680,6 +695,7 @@ impl MainWindow {
             cached_studio_running,
             is_registered,
             is_studio_registered,
+            model_assoc_status,
             installed_version,
             installed_studio_version,
             cached_desktop_shortcut_exists,
@@ -699,6 +715,7 @@ impl MainWindow {
                 w.cached_studio_running,
                 w.is_registered,
                 w.is_studio_registered,
+                w.model_assoc_status,
                 w.installed_version,
                 w.installed_studio_version,
                 w.desktop_shortcut_exists,
@@ -726,6 +743,7 @@ impl MainWindow {
                 false,
                 true,
                 true,
+                crate::installer::registry::ModelAssociationStatus::NotRegistered,
                 installed_version,
                 installed_studio_version,
                 false,
@@ -787,6 +805,7 @@ impl MainWindow {
             initial_preview_custom,
             !crate::launcher::gpu_driver::is_test_harness_active(),
         );
+        win.model_assoc_status = model_assoc_status;
         win.startup_warm_slot = still_warming;
         win
     }
@@ -841,6 +860,7 @@ impl MainWindow {
             installed_studio_version,
             is_registered,
             is_studio_registered,
+            model_assoc_status: crate::installer::registry::ModelAssociationStatus::NotRegistered,
             status_msg: None,
             is_maximized: false,
             editing_studio_flags: false,
@@ -1141,10 +1161,22 @@ impl MainWindow {
                 let state = Self::clean_transient_state_if_idle(cached_roblox_running);
                 let is_registered = Installer::is_installed();
                 let mut is_studio_registered = Installer::is_studio_registered();
-                if is_registered && !is_studio_registered {
+                let mut model_assoc_status = Installer::model_file_association_status();
+                if is_registered {
                     let target_exe = Installer::get_target_exe_path();
-                    if crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe).is_ok() {
+                    if !is_studio_registered
+                        && crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe).is_ok()
+                    {
                         is_studio_registered = Installer::is_studio_registered();
+                        model_assoc_status = Installer::model_file_association_status();
+                    } else if matches!(
+                        model_assoc_status,
+                        crate::installer::registry::ModelAssociationStatus::NotRegistered
+                    ) && !crate::installer::registry::RegistryManager::has_foreign_model_association()
+                    {
+                        if crate::installer::registry::RegistryManager::register_model_file_associations(&target_exe).is_ok() {
+                            model_assoc_status = Installer::model_file_association_status();
+                        }
                     }
                 }
                 let installed_version = RobloxUpdater::resolve_player_version_for_launch(&cfg_bg)
@@ -1172,6 +1204,7 @@ impl MainWindow {
                         cached_studio_running,
                         is_registered,
                         is_studio_registered,
+                        model_assoc_status,
                         installed_version,
                         installed_studio_version,
                         desktop_shortcut_exists,
@@ -1746,6 +1779,7 @@ impl MainWindow {
             self.cached_studio_running = warm.cached_studio_running;
             self.is_registered = warm.is_registered;
             self.is_studio_registered = warm.is_studio_registered;
+            self.model_assoc_status = warm.model_assoc_status;
             if warm.installed_version.is_some() {
                 self.installed_version = warm.installed_version;
             }
@@ -6705,11 +6739,27 @@ impl MainWindow {
                 self.launch_roblox_studio(None);
             }
 
-            let open_place_btn = egui::Button::new(egui::RichText::new("Open Place in Studio...").size(action_font));
-            if ui.add_sized(action_btn_size, open_place_btn).on_hover_text("Select a local Roblox place file (.rbxl / .rbxlx) to edit in Roblox Studio with FastFlags").clicked() {
+            let open_place_btn = egui::Button::new(egui::RichText::new("Open Place / Model in Studio...").size(action_font));
+            if ui.add_sized(action_btn_size, open_place_btn).on_hover_text("Select or drag & drop a Roblox Place (.rbxl / .rbxlx) or Model (.rbxm / .rbxmx) file to open directly in Roblox Studio").clicked() {
                 if let Some(place_file) = pick_place_file() {
                     self.launch_roblox_studio(Some(&place_file));
                 }
+            }
+
+            // Drag & drop any .rbxm / .rbxmx / .rbxl / .rbxlx onto the Dashboard to open directly in Studio
+            let dropped_studio_file = ui.ctx().input(|i| {
+                i.raw.dropped_files.iter().find_map(|f| {
+                    f.path.as_ref().and_then(|p| {
+                        if crate::launcher::rbxm_wrapper::is_supported_studio_file_path(p) {
+                            Some(p.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
+            if let Some(studio_file) = dropped_studio_file {
+                self.launch_roblox_studio(Some(&studio_file));
             }
 
             let clean_btn = egui::Button::new(egui::RichText::new("Clean Roblox Cache & Logs").size(action_font));
@@ -11420,6 +11470,30 @@ impl MainWindow {
                     "OxideStrap handles roblox-player://, while roblox-studio:// (Website Edit) is pointing elsewhere.",
                 );
             }
+            ui.add_space(4.0);
+            match &self.model_assoc_status {
+                crate::installer::registry::ModelAssociationStatus::Registered => {
+                    ui.colored_label(
+                        egui::Color32::GREEN,
+                        "Model files (.rbxm / .rbxmx) open directly in Roblox Studio via OxideStrap.",
+                    );
+                }
+                crate::installer::registry::ModelAssociationStatus::OverriddenByUserChoice(prog_id) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 205, 80),
+                        format!(
+                            "Model files (.rbxm) are currently overridden by Windows Default Apps ({}). Right-click a .rbxm file -> Open with -> Choose another app -> OxideStrap -> Always.",
+                            prog_id
+                        ),
+                    );
+                }
+                crate::installer::registry::ModelAssociationStatus::NotRegistered => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 205, 80),
+                        "Model files (.rbxm / .rbxmx) are not bound to OxideStrap yet.",
+                    );
+                }
+            }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if !self.is_studio_registered
@@ -11429,8 +11503,27 @@ impl MainWindow {
                     match crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe) {
                         Ok(_) => {
                             self.is_studio_registered = Installer::is_studio_registered();
+                            self.model_assoc_status = Installer::model_file_association_status();
                             self.status_msg = Some((
-                                "Registered roblox-studio:// Website Edit handler to OxideStrap!".to_string(),
+                                "Registered roblox-studio:// Website Edit and .rbxm / .rbxmx handlers to OxideStrap!".to_string(),
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                    }
+                }
+                if !matches!(
+                    self.model_assoc_status,
+                    crate::installer::registry::ModelAssociationStatus::Registered
+                ) && ui.button("Bind .rbxm / .rbxmx Model Files to OxideStrap").clicked()
+                {
+                    let target_exe = Installer::get_target_exe_path();
+                    match crate::installer::registry::RegistryManager::register_model_file_associations(&target_exe) {
+                        Ok(_) => {
+                            self.model_assoc_status = Installer::model_file_association_status();
+                            self.status_msg = Some((
+                                "Registered .rbxm and .rbxmx model files to open in Roblox Studio via OxideStrap!".to_string(),
                                 false,
                                 Instant::now(),
                             ));
@@ -11443,8 +11536,9 @@ impl MainWindow {
                         Ok(_) => {
                             self.is_registered = Installer::is_installed();
                             self.is_studio_registered = Installer::is_studio_registered();
+                            self.model_assoc_status = Installer::model_file_association_status();
                             self.status_msg = Some((
-                                "Re-registered roblox-player:// and roblox-studio:// protocols!".to_string(),
+                                "Re-registered roblox-player://, roblox-studio://, and .rbxm / .rbxmx handlers!".to_string(),
                                 false,
                                 Instant::now(),
                             ));
@@ -11457,6 +11551,7 @@ impl MainWindow {
                         Ok(_) => {
                             self.is_registered = false;
                             self.is_studio_registered = false;
+                            self.model_assoc_status = crate::installer::registry::ModelAssociationStatus::NotRegistered;
                             self.status_msg = Some(("Unregistered successfully.".to_string(), false, Instant::now()));
                         }
                         Err(e) => self.status_msg = Some((e, true, Instant::now())),
@@ -11471,6 +11566,7 @@ impl MainWindow {
                     Ok(_) => {
                         self.is_registered = true;
                         self.is_studio_registered = Installer::is_studio_registered();
+                        self.model_assoc_status = Installer::model_file_association_status();
                         self.status_msg = Some(("Installed and registered successfully!".to_string(), false, Instant::now()));
                     }
                     Err(e) => self.status_msg = Some((e, true, Instant::now())),

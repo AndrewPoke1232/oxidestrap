@@ -276,6 +276,14 @@ impl Installer {
         target_exe.exists() && RegistryManager::is_studio_registered(&target_exe)
     }
 
+    pub fn model_file_association_status() -> crate::installer::registry::ModelAssociationStatus {
+        let target_exe = Self::get_target_exe_path();
+        if !target_exe.exists() {
+            return crate::installer::registry::ModelAssociationStatus::NotRegistered;
+        }
+        RegistryManager::model_file_association_status(&target_exe)
+    }
+
     #[cfg(test)]
     pub fn set_test_shortcut_dirs(desktop: Option<PathBuf>, taskbar: Option<PathBuf>) {
         TEST_DESKTOP_DIR.with(|d| *d.borrow_mut() = desktop);

@@ -7,11 +7,21 @@ use windows_sys::Win32::System::Registry::{
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
     REG_SZ,
 };
+use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 
 pub struct RegistryManager;
 
 pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const TRAY_STARTUP_VALUE_NAME: &str = "OxideStrapTray";
+pub const OXIDESTRAP_MODEL_PROGID: &str = "OxideStrap.RobloxModel";
+pub const MODEL_FILE_EXTENSIONS: &[&str] = &[".rbxm", ".rbxmx"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelAssociationStatus {
+    Registered,
+    OverriddenByUserChoice(String),
+    NotRegistered,
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -30,11 +40,13 @@ impl RegistryManager {
         Self::register_single_protocol("roblox", "URL:Roblox Protocol", &cmd_val, Some(&icon_val))?;
         Self::register_single_protocol("roblox-studio", "URL: Roblox Studio Protocol", &cmd_val, Some(&icon_val))?;
         Self::register_single_protocol("roblox-studio-auth", "URL: Roblox Studio Auth Protocol", &cmd_val, Some(&icon_val))?;
+        let _ = Self::register_model_file_associations(exe_path);
 
         Ok(())
     }
 
-    /// Registers or repairs only the Roblox Studio website/OAuth URI handlers (`roblox-studio:`, `roblox-studio-auth:`).
+    /// Registers or repairs only the Roblox Studio website/OAuth URI handlers (`roblox-studio:`, `roblox-studio-auth:`)
+    /// plus `.rbxm` / `.rbxmx` model file associations.
     pub fn register_studio_protocols(exe_path: &Path) -> Result<(), String> {
         let exe_str = exe_path.to_str().ok_or("Invalid exe path string")?;
         let cmd_val = format!("\"{}\" \"%1\"", exe_str);
@@ -42,6 +54,7 @@ impl RegistryManager {
 
         Self::register_single_protocol("roblox-studio", "URL: Roblox Studio Protocol", &cmd_val, Some(&icon_val))?;
         Self::register_single_protocol("roblox-studio-auth", "URL: Roblox Studio Auth Protocol", &cmd_val, Some(&icon_val))?;
+        let _ = Self::register_model_file_associations(exe_path);
         Ok(())
     }
 
@@ -480,6 +493,8 @@ impl RegistryManager {
             }
         }
 
+        let _ = Self::unregister_model_file_associations();
+
         if let Some(key) = access_denied_key {
             Err(format!(
                 "Registry policy restriction: Access denied while deleting HKCU\\{} (Win32 Error 5)",
@@ -649,6 +664,289 @@ impl RegistryManager {
     pub fn remove_tray_startup() -> Result<(), String> {
         Self::remove_tray_startup_in_subkey(WINDOWS_RUN_SUBKEY)
     }
+
+    fn set_hkcu_sz_value(sub_key: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let sub_key_w = to_wide_null(sub_key);
+            let mut disposition = 0u32;
+            let mut status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key_w.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_WRITE | KEY_READ,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disposition,
+            );
+            if status != ERROR_SUCCESS {
+                const KEY_SET_VALUE: u32 = 0x0002;
+                status = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    sub_key_w.as_ptr(),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                );
+            }
+            if status != ERROR_SUCCESS {
+                return Err(format!(
+                    "Failed to open/create HKCU\\{}: Win32 Error {}",
+                    sub_key, status
+                ));
+            }
+            let val_name_w = value_name.map(to_wide_null);
+            let val_name_ptr = val_name_w
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.as_ptr());
+            let data_w = to_wide_null(data);
+            let set_status = RegSetValueExW(
+                hkey,
+                val_name_ptr,
+                0,
+                REG_SZ,
+                data_w.as_ptr() as *const u8,
+                (data_w.len() * 2) as u32,
+            );
+            RegCloseKey(hkey);
+            if set_status != ERROR_SUCCESS {
+                return Err(format!(
+                    "Failed to set value in HKCU\\{}: Win32 Error {}",
+                    sub_key, set_status
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn query_hkcu_sz_value(sub_key: &str, value_name: Option<&str>) -> Option<String> {
+        let sub_key_w = to_wide_null(sub_key);
+        let val_name_w = value_name.map(to_wide_null);
+        let val_name_ptr = val_name_w
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub_key_w.as_ptr(), 0, KEY_READ, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut value_type = 0u32;
+            let mut buffer = [0u16; 1024];
+            let mut buf_size = (buffer.len() * std::mem::size_of::<u16>()) as u32;
+            let status = RegQueryValueExW(
+                hkey,
+                val_name_ptr,
+                std::ptr::null_mut(),
+                &mut value_type,
+                buffer.as_mut_ptr() as *mut u8,
+                &mut buf_size,
+            );
+            RegCloseKey(hkey);
+            if status == ERROR_SUCCESS && (value_type == REG_SZ || value_type == REG_EXPAND_SZ) {
+                let u16_len = ((buf_size as usize) / 2).min(buffer.len());
+                let trimmed_len = buffer[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+                let val_str = String::from_utf16_lossy(&buffer[..trimmed_len]);
+                let trimmed = val_str.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn notify_shell_associations_changed() {
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+    }
+
+    /// Registers `HKCU\Software\Classes\.rbxm` & `.rbxmx` (`OxideStrap.RobloxModel`) plus an
+    /// "Open with..." entry (`Applications\OxideStrap.exe`) without touching `.rbxl` / `.rbxlx`.
+    pub fn register_model_file_associations(exe_path: &Path) -> Result<(), String> {
+        Self::register_model_file_associations_under(r"Software\Classes", exe_path)?;
+        Self::notify_shell_associations_changed();
+        Ok(())
+    }
+
+    pub fn register_model_file_associations_under(
+        classes_root: &str,
+        exe_path: &Path,
+    ) -> Result<(), String> {
+        let exe_str = exe_path.to_str().ok_or("Invalid exe path string")?;
+        let cmd_val = format!("\"{}\" \"%1\"", exe_str);
+        let icon_val = format!("\"{}\",0", exe_str);
+
+        // 1. Register OxideStrap.RobloxModel ProgID
+        let prog_base = format!(r"{}\{}", classes_root, OXIDESTRAP_MODEL_PROGID);
+        Self::set_hkcu_sz_value(&prog_base, None, "Roblox Studio Model File (OxideStrap)")?;
+        Self::set_hkcu_sz_value(
+            &format!(r"{}\DefaultIcon", prog_base),
+            None,
+            &icon_val,
+        )?;
+        Self::set_hkcu_sz_value(
+            &format!(r"{}\shell\open\command", prog_base),
+            None,
+            &cmd_val,
+        )?;
+
+        // 2. Bind .rbxm and .rbxmx to OxideStrap.RobloxModel (leaves .rbxl / .rbxlx untouched)
+        for ext in MODEL_FILE_EXTENSIONS {
+            let ext_key = format!(r"{}\{}", classes_root, ext);
+            Self::set_hkcu_sz_value(&ext_key, None, OXIDESTRAP_MODEL_PROGID)?;
+            let _ = Self::set_hkcu_sz_value(
+                &format!(r"{}\OpenWithProgids", ext_key),
+                Some(OXIDESTRAP_MODEL_PROGID),
+                "",
+            );
+        }
+
+        // 3. Register Applications\OxideStrap.exe so OxideStrap always appears in Windows "Open with..."
+        let app_base = format!(r"{}\Applications\OxideStrap.exe", classes_root);
+        let _ = Self::set_hkcu_sz_value(&app_base, Some("FriendlyAppName"), "OxideStrap");
+        let _ = Self::set_hkcu_sz_value(
+            &format!(r"{}\DefaultIcon", app_base),
+            None,
+            &icon_val,
+        );
+        let _ = Self::set_hkcu_sz_value(
+            &format!(r"{}\shell\open\command", app_base),
+            None,
+            &cmd_val,
+        );
+        for ext in [".rbxm", ".rbxmx", ".rbxl", ".rbxlx"] {
+            let _ = Self::set_hkcu_sz_value(
+                &format!(r"{}\SupportedTypes", app_base),
+                Some(ext),
+                "",
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Checks whether `.rbxm` / `.rbxmx` model files are registered to OxideStrap and detects
+    /// Windows Explorer `UserChoice` overrides without attempting to bypass system hashes.
+    pub fn model_file_association_status(exe_path: &Path) -> ModelAssociationStatus {
+        Self::model_file_association_status_under(
+            r"Software\Classes",
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts",
+            exe_path,
+        )
+    }
+
+    pub fn model_file_association_status_under(
+        classes_root: &str,
+        file_exts_root: &str,
+        exe_path: &Path,
+    ) -> ModelAssociationStatus {
+        let user_choice = Self::query_hkcu_sz_value(
+            &format!(r"{}\.rbxm\UserChoice", file_exts_root),
+            Some("ProgId"),
+        );
+        if let Some(ref prog_id) = user_choice {
+            let is_ours = prog_id.eq_ignore_ascii_case(OXIDESTRAP_MODEL_PROGID)
+                || prog_id.eq_ignore_ascii_case(r"Applications\OxideStrap.exe");
+            if !is_ours {
+                return ModelAssociationStatus::OverriddenByUserChoice(prog_id.clone());
+            }
+        }
+
+        let cmd_key = format!(
+            r"{}\{}\shell\open\command",
+            classes_root, OXIDESTRAP_MODEL_PROGID
+        );
+        let cmd_matches = Self::is_scheme_registered(&cmd_key, exe_path);
+        let rbxm_points_to_us = Self::query_hkcu_sz_value(&format!(r"{}\.rbxm", classes_root), None)
+            .map_or(false, |v| v.eq_ignore_ascii_case(OXIDESTRAP_MODEL_PROGID));
+
+        if cmd_matches && (rbxm_points_to_us || user_choice.is_some()) {
+            ModelAssociationStatus::Registered
+        } else {
+            ModelAssociationStatus::NotRegistered
+        }
+    }
+
+    /// Returns `true` if another non-OxideStrap ProgID already owns `.rbxm` in `HKCU\Software\Classes\.rbxm`.
+    pub fn has_foreign_model_association() -> bool {
+        if let Some(existing) = Self::query_hkcu_sz_value(r"Software\Classes\.rbxm", None) {
+            return !existing.eq_ignore_ascii_case(OXIDESTRAP_MODEL_PROGID);
+        }
+        false
+    }
+
+    /// Cleanly removes OxideStrap's `.rbxm` / `.rbxmx` ProgID and extension bindings (only when
+    /// still owned by `OxideStrap.RobloxModel`), without disturbing third-party handlers.
+    pub fn unregister_model_file_associations() -> Result<(), String> {
+        Self::unregister_model_file_associations_under(r"Software\Classes")?;
+        Self::notify_shell_associations_changed();
+        Ok(())
+    }
+
+    pub fn unregister_model_file_associations_under(classes_root: &str) -> Result<(), String> {
+        unsafe {
+            for ext in MODEL_FILE_EXTENSIONS {
+                let ext_key = format!(r"{}\{}", classes_root, ext);
+                let owp_key = format!(r"{}\OpenWithProgids", ext_key);
+                // Remove our OpenWithProgids value
+                let owp_w = to_wide_null(&owp_key);
+                let mut hkey: HKEY = std::ptr::null_mut();
+                const KEY_SET_VALUE: u32 = 0x0002;
+                if RegOpenKeyExW(HKEY_CURRENT_USER, owp_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey)
+                    == ERROR_SUCCESS
+                {
+                    let val_w = to_wide_null(OXIDESTRAP_MODEL_PROGID);
+                    let _ = RegDeleteValueW(hkey, val_w.as_ptr());
+                    RegCloseKey(hkey);
+                }
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, owp_w.as_ptr());
+
+                // Only delete the extension key / default if it still points to OxideStrap.RobloxModel
+                let owned_by_us = Self::query_hkcu_sz_value(&ext_key, None)
+                    .map_or(false, |v| v.eq_ignore_ascii_case(OXIDESTRAP_MODEL_PROGID));
+                if owned_by_us {
+                    let ext_w = to_wide_null(&ext_key);
+                    if RegOpenKeyExW(HKEY_CURRENT_USER, ext_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey)
+                        == ERROR_SUCCESS
+                    {
+                        let _ = RegDeleteValueW(hkey, std::ptr::null());
+                        RegCloseKey(hkey);
+                    }
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, ext_w.as_ptr());
+                }
+            }
+
+            let keys = [
+                format!(r"{}\{}\DefaultIcon", classes_root, OXIDESTRAP_MODEL_PROGID),
+                format!(r"{}\{}\shell\open\command", classes_root, OXIDESTRAP_MODEL_PROGID),
+                format!(r"{}\{}\shell\open", classes_root, OXIDESTRAP_MODEL_PROGID),
+                format!(r"{}\{}\shell", classes_root, OXIDESTRAP_MODEL_PROGID),
+                format!(r"{}\{}", classes_root, OXIDESTRAP_MODEL_PROGID),
+                format!(r"{}\Applications\OxideStrap.exe\SupportedTypes", classes_root),
+                format!(r"{}\Applications\OxideStrap.exe\DefaultIcon", classes_root),
+                format!(r"{}\Applications\OxideStrap.exe\shell\open\command", classes_root),
+                format!(r"{}\Applications\OxideStrap.exe\shell\open", classes_root),
+                format!(r"{}\Applications\OxideStrap.exe\shell", classes_root),
+                format!(r"{}\Applications\OxideStrap.exe", classes_root),
+                format!(r"{}\Applications", classes_root),
+            ];
+            for k in &keys {
+                let kw = to_wide_null(k);
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, kw.as_ptr());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
@@ -737,5 +1035,51 @@ mod tests {
 
         // Idempotent when already removed (ERROR_FILE_NOT_FOUND)
         RegistryManager::remove_tray_startup_in_subkey(&guard.subkey).unwrap();
+    }
+
+    #[test]
+    fn test_model_file_association_isolated_roundtrip_and_user_choice_detection() {
+        let guard = TestSubkeyGuard::new("ModelAssoc");
+        let classes_root = format!(r"{}\Classes", guard.subkey);
+        let file_exts_root = format!(r"{}\FileExts", guard.subkey);
+        let exe = Path::new(r"C:\Users\Admin\AppData\Local\OxideStrap\OxideStrap.exe");
+
+        assert_eq!(
+            RegistryManager::model_file_association_status_under(&classes_root, &file_exts_root, exe),
+            ModelAssociationStatus::NotRegistered
+        );
+
+        RegistryManager::register_model_file_associations_under(&classes_root, exe).unwrap();
+        assert_eq!(
+            RegistryManager::model_file_association_status_under(&classes_root, &file_exts_root, exe),
+            ModelAssociationStatus::Registered
+        );
+
+        // Simulate Windows UserChoice override pointing to Notepad
+        let uc_key = format!(r"{}\.rbxm\UserChoice", file_exts_root);
+        RegistryManager::set_hkcu_sz_value(&uc_key, Some("ProgId"), "Applications\\notepad.exe")
+            .unwrap();
+        assert_eq!(
+            RegistryManager::model_file_association_status_under(&classes_root, &file_exts_root, exe),
+            ModelAssociationStatus::OverriddenByUserChoice("Applications\\notepad.exe".to_string())
+        );
+
+        // Clean up isolated UserChoice & model keys
+        RegistryManager::unregister_model_file_associations_under(&classes_root).unwrap();
+        unsafe {
+            for k in [
+                uc_key.clone(),
+                format!(r"{}\.rbxm", file_exts_root),
+                file_exts_root.clone(),
+                classes_root.clone(),
+            ] {
+                let kw = to_wide_null(&k);
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, kw.as_ptr());
+            }
+        }
+        assert_eq!(
+            RegistryManager::model_file_association_status_under(&classes_root, &file_exts_root, exe),
+            ModelAssociationStatus::NotRegistered
+        );
     }
 }

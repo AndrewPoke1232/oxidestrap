@@ -1,6 +1,6 @@
 [package]
 name = "oxidestrap"
-version = "0.3.1"
+version = "0.3.3"
 edition = "2021"
 authors = ["OxideStrap Contributors"]
 license = "MIT"
@@ -48,6 +48,7 @@ rayon = "1.10"
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "webp"] }
 rodio = { version = "0.19", default-features = false, features = ["vorbis", "wav", "mp3"] }
+ruzstd = "0.7"
 
 
 [profile.release]

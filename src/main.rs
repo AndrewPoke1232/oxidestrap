@@ -98,13 +98,29 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         .iter()
         .position(|&a| a == "-studio" || a == "--studio")
     {
-        let mut params = if let Some(&uri_arg) = positional.get(studio_idx + 1) {
-            let mut p = LaunchParams::parse(uri_arg);
-            p.is_studio = true;
-            p
+        let mut params = if let Some(&arg_val) = positional.get(studio_idx + 1) {
+            if LaunchParams::is_supported_studio_file_arg(arg_val) {
+                let clean = arg_val.trim_matches('"').trim_matches('\'').trim();
+                LaunchParams::from_studio_place(Some(std::path::Path::new(clean)))
+            } else {
+                let mut p = LaunchParams::parse(arg_val);
+                p.is_studio = true;
+                p
+            }
         } else {
             LaunchParams::from_studio_place(None)
         };
+        params.safe_mode = safe_mode;
+        params.skip_crash_guard = skip_crash_guard;
+        return Some(CliLaunchIntent::LaunchSplash(params));
+    }
+
+    if let Some(&file_arg) = positional
+        .iter()
+        .find(|&&a| LaunchParams::is_supported_studio_file_arg(a))
+    {
+        let clean = file_arg.trim_matches('"').trim_matches('\'').trim();
+        let mut params = LaunchParams::from_studio_place(Some(std::path::Path::new(clean)));
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
         return Some(CliLaunchIntent::LaunchSplash(params));
@@ -222,10 +238,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--help" | "-h" => {
                 println!("OxideStrap - High-Performance Roblox Bootstrapper & Launcher");
                 println!();
-                println!("Usage: oxidestrap.exe [OPTIONS] [URI]");
+                println!("Usage: oxidestrap.exe [OPTIONS] [URI | FILE]");
                 println!();
                 println!("Arguments:");
                 println!("  [URI]            Roblox launch URI (e.g. roblox-player:1+...)");
+                println!("  [FILE]           Local Roblox Studio file (.rbxm, .rbxmx, .rbxl, .rbxlx)");
                 println!();
                 println!("Options:");
                 println!("  --installer      Open the Windows OS (x32/x64) & CPU Compatibility Installer Wizard");
@@ -424,5 +441,67 @@ mod tests {
             }
             other => panic!("Unexpected intent: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_cli_local_rbxm_and_studio_file_arguments() {
+        // Bare .rbxm double-click from Windows Explorer
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            r"C:\Users\Admin\Downloads\My Model (1).rbxm",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.is_studio);
+                assert!(!p.safe_mode);
+                assert_eq!(
+                    p.local_place_file.as_deref(),
+                    Some(r"C:\Users\Admin\Downloads\My Model (1).rbxm")
+                );
+            }
+            other => panic!("Unexpected intent for bare .rbxm: {:?}", other),
+        }
+
+        // Case-insensitive .RBXMX with --safe-mode
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            "--safe-mode",
+            r"C:\Roblox\日本語\Sword.RBXMX",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.is_studio);
+                assert!(p.safe_mode);
+                assert_eq!(
+                    p.local_place_file.as_deref(),
+                    Some(r"C:\Roblox\日本語\Sword.RBXMX")
+                );
+            }
+            other => panic!("Unexpected intent for .RBXMX: {:?}", other),
+        }
+
+        // --studio with local .rbxm
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            "--studio",
+            r"\\server\share\Rig.rbxm",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.is_studio);
+                assert_eq!(
+                    p.local_place_file.as_deref(),
+                    Some(r"\\server\share\Rig.rbxm")
+                );
+            }
+            other => panic!("Unexpected intent for --studio .rbxm: {:?}", other),
+        }
+
+        // Non-Roblox file or unrelated flag must NOT launch Studio
+        assert_eq!(
+            parse_cli_launch_intent(&s(&["oxidestrap.exe", r"C:\Temp\notes.txt"])),
+            None
+        );
+        assert_eq!(
+            parse_cli_launch_intent(&s(&["oxidestrap.exe", "--menu"])),
+            None
+        );
     }
 }

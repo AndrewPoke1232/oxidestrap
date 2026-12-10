@@ -13,6 +13,7 @@ pub mod os_compat;
 pub mod perf_runtime;
 pub mod process;
 pub mod protocol;
+pub mod rbxm_wrapper;
 pub mod server_tracker;
 pub mod updater;
 
