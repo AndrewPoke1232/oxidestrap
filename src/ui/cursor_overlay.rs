@@ -487,6 +487,13 @@ impl Drop for CursorOverlayHandle {
     }
 }
 
+/// Pure idle-backoff predicate: when Studio is not foreground or is minimized, yield with a
+/// low-CPU 50ms sleep instead of waking at 144-360 Hz on `DwmFlush()`, snapping immediately back
+/// to Monitor-Hz on the first foreground frame.
+pub(crate) fn should_use_idle_backoff(sample: CursorFrameSample) -> bool {
+    !sample.target_is_foreground || sample.target_is_minimized
+}
+
 #[cfg(windows)]
 mod win32_overlay {
     use super::*;
@@ -968,7 +975,11 @@ mod win32_overlay {
                     }
                 }
 
-                pacer.wait_vblank();
+                if super::should_use_idle_backoff(sample) {
+                    std::thread::sleep(Duration::from_millis(50));
+                } else {
+                    pacer.wait_vblank();
+                }
             }
 
             ShowWindow(hwnd, SW_HIDE);
@@ -1436,5 +1447,33 @@ mod tests {
                 win_y: 300 + 9 * 5 - 16
             }
         );
+    }
+
+    #[test]
+    fn test_v040_idle_backoff_predicate_saves_cpu_when_unfocused_or_minimized() {
+        let rc = sample_window();
+        let active_fg = CursorFrameSample {
+            target_is_foreground: true,
+            target_is_minimized: false,
+            os_cursor_hidden: true,
+            client_rect: rc,
+            cursor_x: 400,
+            cursor_y: 300,
+            rbutton_down: false,
+            clip_rect: None,
+        };
+        assert!(!should_use_idle_backoff(active_fg));
+
+        let unfocused = CursorFrameSample {
+            target_is_foreground: false,
+            ..active_fg
+        };
+        assert!(should_use_idle_backoff(unfocused));
+
+        let minimized = CursorFrameSample {
+            target_is_minimized: true,
+            ..active_fg
+        };
+        assert!(should_use_idle_backoff(minimized));
     }
 }

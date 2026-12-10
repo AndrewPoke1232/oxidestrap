@@ -463,7 +463,18 @@ pub struct MainWindow {
         crate::launcher::perf_runtime::CpuTopologyReport,
         crate::launcher::perf_runtime::TimerDiagnostics,
         crate::launcher::gpu_driver::VendorGpuApiStatus,
+        crate::launcher::perf_runtime::InputLatencyAuditReport,
         Instant,
+    )>,
+    latency_bench_rx: Option<
+        std::sync::mpsc::Receiver<(
+            crate::launcher::perf_runtime::TimerJitterResult,
+            crate::launcher::perf_runtime::MousePollResult,
+        )>,
+    >,
+    latency_bench_result: Option<(
+        crate::launcher::perf_runtime::TimerJitterResult,
+        crate::launcher::perf_runtime::MousePollResult,
     )>,
 }
 
@@ -647,6 +658,7 @@ impl MainWindow {
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             std::thread::spawn(|| {
                 crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                crate::launcher::perf_runtime::recover_stale_mouse_accel_if_idle();
                 crate::launcher::gpu_driver::amd_adlx::recover_stale_amd_adlx_if_idle();
             });
             let _ = crate::launcher::process::configure_crash_handler_for_installed(win.config.disable_crash_handler);
@@ -684,6 +696,7 @@ impl MainWindow {
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             std::thread::spawn(|| {
                 crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                crate::launcher::perf_runtime::recover_stale_mouse_accel_if_idle();
                 crate::launcher::gpu_driver::amd_adlx::recover_stale_amd_adlx_if_idle();
             });
         }
@@ -1022,6 +1035,8 @@ impl MainWindow {
             audio_preview: crate::mods::audio_preview::AudioPreviewPlayer::default(),
             qol,
             cached_perf_diag: None,
+            latency_bench_rx: None,
+            latency_bench_result: None,
         }
     }
 
@@ -3516,6 +3531,10 @@ impl MainWindow {
         self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade);
     }
 
+    fn trigger_ultra_low_input_lag(&mut self) {
+        self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::UltraLowInputLag);
+    }
+
     fn trigger_smart_maximize_fps(&mut self) {
         self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::BalancedHardwareAuto);
     }
@@ -3528,6 +3547,9 @@ impl MainWindow {
         let res = match mode {
             crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade => {
                 SmartFpsOptimizer::apply_lossless_maximize_fps(&self.flags_editor_text, &mut self.config)
+            }
+            crate::launcher::fps_optimizer::SmartFpsMode::UltraLowInputLag => {
+                SmartFpsOptimizer::apply_ultra_low_input_lag(&self.flags_editor_text, &mut self.config)
             }
             crate::launcher::fps_optimizer::SmartFpsMode::BalancedHardwareAuto => {
                 SmartFpsOptimizer::apply_smart_maximize_fps(&self.flags_editor_text, &mut self.config)
@@ -3569,18 +3591,21 @@ impl MainWindow {
                 } else {
                     format!("{} FPS", plan.target_fps)
                 };
-                let label = if mode == crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade {
-                    format!(
+                let label = match mode {
+                    crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade => format!(
                         "Zero-Downgrade FPS Boost applied ({} -> {}, 100% Native Visuals)!",
                         plan.tier.display_name(),
                         fps_str
-                    )
-                } else {
-                    format!(
+                    ),
+                    crate::launcher::fps_optimizer::SmartFpsMode::UltraLowInputLag => format!(
+                        "Ultra-Low Input Lag preset applied ({}, GPU Ultra + 1:1 Pointer + 0.5ms Timer, 100% Native Visuals)!",
+                        fps_str
+                    ),
+                    crate::launcher::fps_optimizer::SmartFpsMode::BalancedHardwareAuto => format!(
                         "Maximized FPS for your PC ({} -> {})!",
                         plan.tier.display_name(),
                         fps_str
-                    )
+                    ),
                 };
                 self.status_msg = Some((label, false, Instant::now()));
             }
@@ -3629,6 +3654,7 @@ impl MainWindow {
 
     fn render_smart_fps_card(&mut self, ui: &mut egui::Ui) {
         let mut do_lossless = false;
+        let mut do_ultra_low_lag = false;
         let mut do_maximize = false;
         let mut do_restore = false;
         let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
@@ -3709,6 +3735,25 @@ impl MainWindow {
                         do_lossless = true;
                     }
 
+                    let ultra_lag_btn = egui::Button::new(
+                        egui::RichText::new("[Ultra-Low Input Lag] Zero-Queue Preset")
+                            .size(12.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(16, 18, 26)),
+                    )
+                    .fill(egui::Color32::from_rgb(100, 210, 255))
+                    .min_size(egui::vec2(265.0, 30.0));
+
+                    if ui
+                        .add(ultra_lag_btn)
+                        .on_hover_text(
+                            "Minimizes click-to-photon latency with ZERO visual downgrades and LOWER GPU/CPU load: sets a VRR/zero-saturation headroom FPS cap (preventing 99% GPU queue buildup), GPU Ultra Low Latency (NVIDIA Ultra / Intel Boost / AMD Anti-Lag + Enhanced Sync Off), 0.5ms timer, session 1:1 raw mouse linearity, FSO compat cleanup, and LowLatency/60Hz net replication.",
+                        )
+                        .clicked()
+                    {
+                        do_ultra_low_lag = true;
+                    }
+
                     let max_btn = egui::Button::new(
                         egui::RichText::new("[Maximize FPS] Smart Unlock & Optimize for My PC")
                             .size(12.0)
@@ -3751,6 +3796,8 @@ impl MainWindow {
 
         if do_lossless {
             self.trigger_lossless_maximize_fps();
+        } else if do_ultra_low_lag {
+            self.trigger_ultra_low_input_lag();
         } else if do_maximize {
             self.trigger_smart_maximize_fps();
         } else if do_restore {
@@ -11295,10 +11342,61 @@ impl MainWindow {
         ui.label(egui::RichText::new("Applies lossless per-app/session GPU clock boost & shader cache tuning (NVIDIA NVAPI Max Perf + Shader Cache, AMD ADLX Chill-Off, Intel IGCL Endurance Gaming Off on AC).").weak());
 
         ui.add_space(6.0);
-        if ui.checkbox(&mut self.config.gpu_low_latency_enabled, "GPU Driver Low-Latency Mode (NVIDIA Prerender=1 / AMD Anti-Lag / Intel Xe Low Latency)").changed() {
+        let mut ll_mode = self.config.effective_gpu_low_latency_mode();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("GPU Driver Low-Latency Mode (NVIDIA / AMD / Intel):");
+            if ui
+                .selectable_value(
+                    &mut ll_mode,
+                    crate::config::GpuLowLatencyMode::Off,
+                    "Off",
+                )
+                .changed()
+                || ui
+                    .selectable_value(
+                        &mut ll_mode,
+                        crate::config::GpuLowLatencyMode::On,
+                        "On",
+                    )
+                    .changed()
+                || ui
+                    .selectable_value(
+                        &mut ll_mode,
+                        crate::config::GpuLowLatencyMode::Ultra,
+                        "Ultra (Lowest Lag)",
+                    )
+                    .changed()
+            {
+                self.config.set_gpu_low_latency_mode(ll_mode);
+                gpu_policy_changed = true;
+            }
+        });
+        ui.label(egui::RichText::new("Ultra enables NVIDIA NVAPI Ultra Low Latency (Just-In-Time submission), Intel Xe Boost Mode (with automatic fallback), and AMD Anti-Lag + Radeon Enhanced Sync Off without altering graphics quality.").weak());
+
+        ui.add_space(6.0);
+        if ui
+            .checkbox(
+                &mut self.config.disable_mouse_accel_while_playing,
+                "Disable Windows Mouse Acceleration While Playing (1:1 Raw Pointer, Auto-Restore)",
+            )
+            .changed()
+        {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+        }
+        ui.label(egui::RichText::new("Temporarily turns off Windows Enhance Pointer Precision (SPI_SETMOUSE) strictly while Roblox Player or Studio runs, restoring your exact prior mouse settings on exit (crash-safe).").weak());
+
+        ui.add_space(6.0);
+        if ui
+            .checkbox(
+                &mut self.config.clean_conflicting_fullscreen_compat,
+                "Auto-Clean Conflicting Fullscreen-Opt Compat Layers (Win11 Flip Model)",
+            )
+            .changed()
+        {
             gpu_policy_changed = true;
         }
-        ui.label(egui::RichText::new("Reduces render queue depth by 1-2 frames across NVIDIA, AMD, and Intel GPUs without touching resolution, lighting, or textures.").weak());
+        ui.label(egui::RichText::new("Strips ONLY DISABLEDXMAXIMIZEDWINDOWEDMODE from HKCU AppCompatFlags\\Layers for RobloxPlayerBeta.exe so Windows 11 Independent Flip stays active (preserves unrelated flags and never touches Studio).").weak());
 
         ui.add_space(6.0);
         if ui.checkbox(&mut self.config.enforce_dedicated_gpu, "Enforce Dedicated GPU Preference for Player & Studio (Titlebar-Safe)").changed() {
@@ -11309,6 +11407,7 @@ impl MainWindow {
         if gpu_policy_changed {
             let _ = self.config.save();
             self.last_saved_config = self.config.clone();
+            self.cached_perf_diag = None;
             if !crate::launcher::gpu_driver::is_test_harness_active() {
                 let policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(&self.config);
                 let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force_with_policy(
@@ -11316,105 +11415,6 @@ impl MainWindow {
                     policy,
                 );
             }
-        }
-
-        // Compact Live Zero-Downgrade Runtime Diagnostics Card (cached, refreshed every 3s)
-        ui.add_space(10.0);
-        let refresh_diag = self
-            .cached_perf_diag
-            .as_ref()
-            .map_or(true, |(_, _, _, ts)| ts.elapsed() >= Duration::from_secs(3));
-        if refresh_diag {
-            let topo = crate::launcher::perf_runtime::detect_cpu_topology().clone();
-            let timer = crate::launcher::perf_runtime::query_timer_diagnostics();
-            let apis = crate::launcher::gpu_driver::probe_vendor_driver_apis();
-            self.cached_perf_diag = Some((topo, timer, apis, Instant::now()));
-        }
-        if let Some((ref topo, ref timer, ref apis, _)) = self.cached_perf_diag {
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(18, 22, 34))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 86)))
-                .rounding(6.0)
-                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("Live Zero-Downgrade Runtime Diagnostics (Read-Only)")
-                            .strong()
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(120, 215, 255)),
-                    );
-                    ui.add_space(4.0);
-                    ui.monospace(
-                        egui::RichText::new(format!(
-                            "CPU Pinning Strategy : {}",
-                            topo.strategy.summary_label()
-                        ))
-                        .size(10.5),
-                    );
-                    let timer_line = if timer.supported {
-                        format!(
-                            "OS Timer Resolution  : {:.3} ms active (range {:.3} ms - {:.3} ms)",
-                            timer.current_ms, timer.min_ms, timer.max_ms
-                        )
-                    } else {
-                        "OS Timer Resolution  : Unavailable on this platform".to_string()
-                    };
-                    ui.monospace(egui::RichText::new(timer_line).size(10.5));
-                    ui.monospace(
-                        egui::RichText::new(format!(
-                            "Vendor Driver SDKs   : NVIDIA NVAPI [{}] | AMD ADLX [{}] | Intel IGCL [{}]",
-                            if apis.nvapi_dll_present { "Ready" } else { "Not Found" },
-                            if apis.amd_adlx_dll_present { "Ready" } else { "Not Found" },
-                            if apis.intel_igcl_dll_present { "Ready" } else { "Not Found" },
-                        ))
-                        .size(10.5),
-                    );
-                    let gm_label = match timer.windows_game_mode_enabled {
-                        Some(true) => "Enabled",
-                        Some(false) => "Disabled (recommended: enable in Windows Settings -> Gaming -> Game Mode)",
-                        None => "Default (Windows Managed)",
-                    };
-                    ui.monospace(
-                        egui::RichText::new(format!("Windows Game Mode    : {}", gm_label))
-                            .size(10.5),
-                    );
-                    let global_tr_label = match timer.global_timer_requests_enabled {
-                        Some(true) => "Enabled (Win11 propagates 0.5ms timer globally across Player & Studio)",
-                        Some(false) | None => "Per-Process Only (Win11 22H2+ isolates external timer requests)",
-                    };
-                    ui.monospace(
-                        egui::RichText::new(format!(
-                            "Win11 Global Timer   : {}",
-                            global_tr_label
-                        ))
-                        .size(10.5),
-                    );
-                    if timer.global_timer_requests_enabled != Some(true) {
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Optional Win11 tip: enable GlobalTimerResolutionRequests (one-time elevated cmd, reboot once) so Roblox inherits OxideStrap's 0.5ms timer:",
-                                )
-                                .size(10.5)
-                                .weak(),
-                            );
-                            if ui
-                                .small_button("Copy Admin Command")
-                                .on_hover_text("Copies the reg add command to your clipboard (OxideStrap never requests UAC elevation)")
-                                .clicked()
-                            {
-                                let cmd = r#"reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel" /v GlobalTimerResolutionRequests /t REG_DWORD /d 1 /f"#;
-                                ui.output_mut(|o| o.copied_text = cmd.to_string());
-                                self.status_msg = Some((
-                                    "Copied Win11 GlobalTimerResolutionRequests reg command to clipboard!".to_string(),
-                                    false,
-                                    Instant::now(),
-                                ));
-                            }
-                        });
-                    }
-                });
         }
 
         ui.add_space(8.0);
@@ -11452,6 +11452,283 @@ impl MainWindow {
         ui.label(egui::RichText::new("Neutralizes RobloxCrashHandler.exe on launch to prevent lingering headless zombie processes in Task Manager, suppress crash dialogs, and block telemetry.").weak());
 
         self.render_tray_companion_card(ui);
+
+        // Poll background on-demand micro-benchmark if running
+        if let Some(ref rx) = self.latency_bench_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.latency_bench_result = Some(res);
+                    self.latency_bench_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.latency_bench_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                }
+            }
+        }
+
+        // Compact Live Zero-Downgrade Runtime & Input Latency Diagnostics Card (cached, refreshed every 3s)
+        ui.add_space(10.0);
+        let refresh_diag = self
+            .cached_perf_diag
+            .as_ref()
+            .map_or(true, |(_, _, _, _, ts)| ts.elapsed() >= Duration::from_secs(3));
+        if refresh_diag {
+            let topo = crate::launcher::perf_runtime::detect_cpu_topology().clone();
+            let timer = crate::launcher::perf_runtime::query_timer_diagnostics();
+            let apis = crate::launcher::gpu_driver::probe_vendor_driver_apis();
+            let audit = crate::launcher::perf_runtime::probe_input_latency_audit();
+            self.cached_perf_diag = Some((topo, timer, apis, audit, Instant::now()));
+        }
+        let mut clean_fso_now = false;
+        let mut start_latency_bench = false;
+        if let Some((ref topo, ref timer, ref apis, ref audit, _)) = self.cached_perf_diag {
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(18, 22, 34))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 86)))
+                .rounding(6.0)
+                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Live Zero-Downgrade Runtime Diagnostics (Read-Only)")
+                            .strong()
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(120, 215, 255)),
+                    );
+                    ui.add_space(4.0);
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "CPU Pinning Strategy : {}",
+                            topo.strategy.summary_label()
+                        ))
+                        .size(10.5),
+                    );
+                    let timer_line = if timer.supported {
+                        format!(
+                            "OS Timer Resolution  : {:.3} ms active (range {:.3} ms - {:.3} ms)",
+                            timer.current_ms, timer.min_ms, timer.max_ms
+                        )
+                    } else {
+                        "OS Timer Resolution  : Unavailable on this platform".to_string()
+                    };
+                    ui.monospace(egui::RichText::new(timer_line).size(10.5));
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "Vendor Driver SDKs   : NVIDIA NVAPI [{}] | AMD ADLX [{}] | Intel IGCL [{}] | Mode: {}",
+                            if apis.nvapi_dll_present { "Ready" } else { "Not Found" },
+                            if apis.amd_adlx_dll_present { "Ready" } else { "Not Found" },
+                            if apis.intel_igcl_dll_present { "Ready" } else { "Not Found" },
+                            self.config.effective_gpu_low_latency_mode().label(),
+                        ))
+                        .size(10.5),
+                    );
+                    let gm_label = match timer.windows_game_mode_enabled {
+                        Some(true) => "Enabled",
+                        Some(false) => "Disabled (recommended: enable in Windows Settings -> Gaming -> Game Mode)",
+                        None => "Default (Windows Managed)",
+                    };
+                    ui.monospace(
+                        egui::RichText::new(format!("Windows Game Mode    : {}", gm_label))
+                            .size(10.5),
+                    );
+                    let global_tr_label = match timer.global_timer_requests_enabled {
+                        Some(true) => "Enabled (Win11 propagates 0.5ms timer globally across Player & Studio)",
+                        Some(false) | None => "Per-Process Only (Win11 22H2+ isolates external timer requests)",
+                    };
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "Win11 Global Timer   : {}",
+                            global_tr_label
+                        ))
+                        .size(10.5),
+                    );
+                    let ptr_label = match audit.pointer_precision_enabled {
+                        Some(false) => "OFF (1:1 Raw Linear)",
+                        Some(true) if self.config.disable_mouse_accel_while_playing => {
+                            "ON on Desktop (Auto-Disabled During Roblox/Studio Sessions)"
+                        }
+                        Some(true) => "ON (Enhance Pointer Precision active)",
+                        None => "Unknown",
+                    };
+                    let fk_label = match audit.filter_keys_enabled {
+                        Some(true) => "ON (WARNING: adds 300-1000ms key delay!)",
+                        Some(false) => "OFF",
+                        None => "Unknown",
+                    };
+                    let mpo_label = if audit.mpo_disabled_in_registry {
+                        "Disabled (OverlayTestMode=5)"
+                    } else {
+                        "Enabled (Default)"
+                    };
+                    let hags_label = match audit.hags_enabled {
+                        Some(true) => "On",
+                        Some(false) => "Off",
+                        None => "Default",
+                    };
+                    let vbs_label = match audit.vbs_hvci_enabled {
+                        Some(true) => "On",
+                        Some(false) => "Off",
+                        None => "Unknown",
+                    };
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "Mouse & Key Pipeline : Pointer Accel [{}] | FilterKeys [{}]",
+                            ptr_label, fk_label
+                        ))
+                        .size(10.5),
+                    );
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "DXGI & OS Pipeline   : MPO [{}] | HAGS [{}] | VBS/HVCI [{}] | FSO Conflicts [{}]",
+                            mpo_label,
+                            hags_label,
+                            vbs_label,
+                            audit.conflicting_fso_layers.len()
+                        ))
+                        .size(10.5),
+                    );
+                    if !audit.conflicting_fso_layers.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 195, 95),
+                                egui::RichText::new(format!(
+                                    "Found {} conflicting DISABLEDXMAXIMIZEDWINDOWEDMODE entry for RobloxPlayerBeta.exe.",
+                                    audit.conflicting_fso_layers.len()
+                                ))
+                                .size(10.5),
+                            );
+                            if ui.small_button("Clean FSO Compat Now").clicked() {
+                                clean_fso_now = true;
+                            }
+                        });
+                    }
+                    let bottlenecks = crate::launcher::perf_runtime::summarize_latency_bottlenecks(
+                        audit,
+                        timer,
+                        &self.config,
+                    );
+                    ui.add_space(4.0);
+                    if bottlenecks.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(130, 240, 175),
+                            egui::RichText::new(
+                                "Input Latency Audit: All deterministic checks look clean!",
+                            )
+                            .size(10.5)
+                            .strong(),
+                        );
+                    } else {
+                        for item in &bottlenecks {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 210, 120),
+                                egui::RichText::new(format!("* {}", item)).size(10.5),
+                            );
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let bench_running = self.latency_bench_rx.is_some();
+                        let btn_text = if bench_running {
+                            "Measuring Timer & Mouse Hz (move mouse)..."
+                        } else {
+                            "[Measure Timer Jitter & Mouse Hz (3s)]"
+                        };
+                        if ui
+                            .add_enabled(!bench_running, egui::Button::new(btn_text))
+                            .on_hover_text(
+                                "On-demand 3-second local verifier (0% CPU during gameplay): measures real OS sleep(1ms) wakeup jitter and live WM_INPUT mouse polling rate in Hz.",
+                            )
+                            .clicked()
+                        {
+                            start_latency_bench = true;
+                        }
+                        if bench_running {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(120, 215, 255),
+                                egui::RichText::new("Move your mouse in steady circles for 2 seconds...")
+                                    .size(10.5),
+                            );
+                        }
+                    });
+                    if let Some((ref jitter, ref mouse)) = self.latency_bench_result {
+                        ui.add_space(3.0);
+                        ui.monospace(
+                            egui::RichText::new(format!(
+                                "Measured Timer Jitter: p50 = {:.2} ms | p99 = {:.2} ms | max = {:.2} ms ({} samples)",
+                                jitter.p50_ms, jitter.p99_ms, jitter.max_ms, jitter.samples
+                            ))
+                            .size(10.5)
+                            .color(egui::Color32::from_rgb(150, 240, 200)),
+                        );
+                        let mouse_line = if mouse.samples > 0 {
+                            format!(
+                                "Measured Mouse Poll  : ~{} Hz (avg {:.2} ms, p99 {:.2} ms, {} HID packets)",
+                                mouse.estimated_hz,
+                                mouse.avg_interval_ms,
+                                mouse.p99_interval_ms,
+                                mouse.samples
+                            )
+                        } else {
+                            "Measured Mouse Poll  : No mouse motion detected during 2s capture -- click again and wiggle mouse!".to_string()
+                        };
+                        ui.monospace(
+                            egui::RichText::new(mouse_line)
+                                .size(10.5)
+                                .color(egui::Color32::from_rgb(150, 240, 200)),
+                        );
+                    }
+
+                    if timer.global_timer_requests_enabled != Some(true) {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Optional Win11 tip: enable GlobalTimerResolutionRequests (one-time elevated cmd, reboot once) so Roblox inherits OxideStrap's 0.5ms timer:",
+                                )
+                                .size(10.5)
+                                .weak(),
+                            );
+                            if ui
+                                .small_button("Copy Admin Command")
+                                .on_hover_text("Copies the reg add command to your clipboard (OxideStrap never requests UAC elevation)")
+                                .clicked()
+                            {
+                                let cmd = r#"reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel" /v GlobalTimerResolutionRequests /t REG_DWORD /d 1 /f"#;
+                                ui.output_mut(|o| o.copied_text = cmd.to_string());
+                                self.status_msg = Some((
+                                    "Copied Win11 GlobalTimerResolutionRequests reg command to clipboard!".to_string(),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                        });
+                    }
+                });
+        }
+        if clean_fso_now {
+            let cleaned = crate::launcher::gpu_driver::clean_conflicting_fso_compat_layers_for_player();
+            self.cached_perf_diag = None;
+            self.status_msg = Some((
+                format!(
+                    "Cleaned {} conflicting DISABLEDXMAXIMIZEDWINDOWEDMODE compat entry(s) for RobloxPlayerBeta.exe.",
+                    cleaned
+                ),
+                false,
+                Instant::now(),
+            ));
+        }
+        if start_latency_bench && self.latency_bench_rx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.latency_bench_rx = Some(rx);
+            std::thread::spawn(move || {
+                let jitter = crate::launcher::perf_runtime::measure_timer_wakeup_jitter_ms(60);
+                let mouse = crate::launcher::perf_runtime::measure_mouse_polling_rate_hz(2000);
+                let _ = tx.send((jitter, mouse));
+            });
+        }
     }
 
     fn render_installation(&mut self, ui: &mut egui::Ui) {

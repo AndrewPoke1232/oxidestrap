@@ -1086,6 +1086,580 @@ pub fn clear_power_recovery_state_if_idle(
     Some((ov, sc))
 }
 
+// ============================================================================
+// v0.4.0 Deterministic Input-Lag Reduction: Session 1:1 Mouse Linearity,
+// Read-Only OS Latency Pipeline Audit, and On-Demand Micro-Benchmarks
+// ============================================================================
+
+/// Pure crash-recovery state transition helper for session-scoped 1:1 mouse linearity (`SPI_SETMOUSE`).
+/// Retains the saved prior `[threshold1, threshold2, accel]` triple while any Roblox/Studio instance
+/// is still alive, and pops it for deterministic OS restoration once idle.
+pub fn clear_mouse_accel_recovery_state_if_idle(
+    state: &mut crate::config::AppState,
+    any_roblox_or_studio_alive: bool,
+) -> Option<[u32; 3]> {
+    if any_roblox_or_studio_alive {
+        return None;
+    }
+    state.previous_mouse_params.take()
+}
+
+#[cfg(windows)]
+mod mouse_api {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPIF_SENDCHANGE, SPI_GETFILTERKEYS, SPI_GETMOUSE, SPI_SETMOUSE,
+    };
+
+    #[repr(C)]
+    struct FilterKeys {
+        cb_size: u32,
+        dw_flags: u32,
+        i_wait_msec: u32,
+        i_delay_msec: u32,
+        i_repeat_msec: u32,
+        i_bounce_msec: u32,
+    }
+
+    pub fn get_mouse_params() -> Option<[u32; 3]> {
+        let mut params = [0u32; 3];
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETMOUSE,
+                0,
+                params.as_mut_ptr() as *mut core::ffi::c_void,
+                0,
+            )
+        };
+        if ok != 0 {
+            Some(params)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_mouse_params(params: &[u32; 3]) -> bool {
+        let mut copy = *params;
+        unsafe {
+            SystemParametersInfoW(
+                SPI_SETMOUSE,
+                0,
+                copy.as_mut_ptr() as *mut core::ffi::c_void,
+                SPIF_SENDCHANGE,
+            ) != 0
+        }
+    }
+
+    pub fn is_filter_keys_enabled() -> Option<bool> {
+        let mut fk = FilterKeys {
+            cb_size: std::mem::size_of::<FilterKeys>() as u32,
+            dw_flags: 0,
+            i_wait_msec: 0,
+            i_delay_msec: 0,
+            i_repeat_msec: 0,
+            i_bounce_msec: 0,
+        };
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETFILTERKEYS,
+                fk.cb_size,
+                &mut fk as *mut FilterKeys as *mut core::ffi::c_void,
+                0,
+            )
+        };
+        if ok != 0 {
+            // FKF_FILTERKEYSON = 0x00000001
+            Some((fk.dw_flags & 1) != 0)
+        } else {
+            None
+        }
+    }
+}
+
+/// Crash-safe RAII guard that temporarily disables Windows "Enhance pointer precision"
+/// (`SPI_SETMOUSE([0, 0, 0])`) while Roblox Player or Roblox Studio is active, persisting the exact
+/// prior `[threshold1, threshold2, accel]` triple in `AppState` and restoring it on exit or startup recovery.
+pub struct SessionMouseAccelGuard {
+    active: bool,
+}
+
+impl SessionMouseAccelGuard {
+    pub fn enter(enabled: bool) -> Self {
+        if !enabled
+            || crate::launcher::gpu_driver::is_test_harness_active()
+            || crate::launcher::process::is_test_safety_guard_active()
+        {
+            return Self { active: false };
+        }
+
+        #[cfg(windows)]
+        {
+            let mut state = crate::config::AppState::load_raw();
+            if state.previous_mouse_params.is_some() {
+                // Another active watcher already snapshotted and disabled pointer acceleration.
+                return Self { active: true };
+            }
+            if let Some(orig) = mouse_api::get_mouse_params() {
+                if orig[2] == 0 {
+                    // Already 1:1 linear; avoid unnecessary OS broadcasts or state writes.
+                    return Self { active: false };
+                }
+                // Persist exact original triple BEFORE mutating OS state (power-loss safe).
+                state.previous_mouse_params = Some(orig);
+                let _ = state.save();
+                if mouse_api::set_mouse_params(&[0, 0, 0]) {
+                    return Self { active: true };
+                } else {
+                    state.previous_mouse_params = None;
+                    let _ = state.save();
+                }
+            }
+        }
+
+        Self { active: false }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Immediately restores saved mouse parameters if the user toggles the setting off mid-session.
+    pub fn release_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if crate::launcher::gpu_driver::is_test_harness_active()
+            || crate::launcher::process::is_test_safety_guard_active()
+        {
+            return;
+        }
+        let mut state = crate::config::AppState::load_raw();
+        if let Some(orig) = state.previous_mouse_params.take() {
+            #[cfg(windows)]
+            {
+                let _ = mouse_api::set_mouse_params(&orig);
+            }
+            let _ = state.save();
+        }
+    }
+}
+
+impl Drop for SessionMouseAccelGuard {
+    fn drop(&mut self) {
+        if self.active {
+            recover_stale_mouse_accel_if_idle();
+        }
+    }
+}
+
+/// Restores the saved pre-session Windows mouse acceleration triple once zero
+/// `RobloxPlayerBeta.exe` and zero `RobloxStudioBeta.exe` processes remain running.
+pub fn recover_stale_mouse_accel_if_idle() {
+    if crate::launcher::gpu_driver::is_test_harness_active()
+        || crate::launcher::process::is_test_safety_guard_active()
+    {
+        return;
+    }
+    crate::launcher::process::invalidate_process_cache();
+    let (player_pids, studio_pids) =
+        crate::launcher::process::find_player_and_studio_pids_single_snapshot();
+    if !player_pids.is_empty() || !studio_pids.is_empty() {
+        return;
+    }
+
+    let mut state = crate::config::AppState::load_raw();
+    if let Some(orig) = clear_mouse_accel_recovery_state_if_idle(&mut state, false) {
+        #[cfg(windows)]
+        {
+            let _ = mouse_api::set_mouse_params(&orig);
+        }
+        let _ = state.save();
+    }
+}
+
+/// Strictly read-only OS click-to-photon latency pipeline audit (zero UAC, zero HKLM writes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputLatencyAuditReport {
+    /// `Some(true)` if Windows "Enhance pointer precision" is currently active.
+    pub pointer_precision_enabled: Option<bool>,
+    /// `Some(true)` if Windows FilterKeys is enabled (adds 300-1000ms keyboard delay).
+    pub filter_keys_enabled: Option<bool>,
+    /// `true` if `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode == 5` (MPO disabled, can break Independent Flip).
+    pub mpo_disabled_in_registry: bool,
+    /// `Some(true)` if Hardware-Accelerated GPU Scheduling (`HwSchMode == 2`) is enabled.
+    pub hags_enabled: Option<bool>,
+    /// `Some(true)` if Memory Integrity / HVCI (`HypervisorEnforcedCodeIntegrity\Enabled == 1`) is active.
+    pub vbs_hvci_enabled: Option<bool>,
+    /// Any `HKCU\...\AppCompatFlags\Layers` `RobloxPlayerBeta.exe` entries carrying `DISABLEDXMAXIMIZEDWINDOWEDMODE`.
+    pub conflicting_fso_layers: Vec<String>,
+}
+
+/// Probes read-only Windows OS/registry input & presentation settings (safe, zero mutations).
+pub fn probe_input_latency_audit() -> InputLatencyAuditReport {
+    let mut report = InputLatencyAuditReport::default();
+
+    #[cfg(windows)]
+    unsafe {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+            REG_DWORD,
+        };
+
+        report.pointer_precision_enabled = mouse_api::get_mouse_params().map(|p| p[2] != 0);
+        report.filter_keys_enabled = mouse_api::is_filter_keys_enabled();
+        report.conflicting_fso_layers =
+            crate::launcher::gpu_driver::detect_conflicting_fso_compat_layers();
+
+        let read_hklm_dword = |subkey: &str, name: &str| -> Option<u32> {
+            let sub_w: Vec<u16> = OsStr::new(subkey)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let val_w: Vec<u16> = OsStr::new(name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return None;
+            }
+            let mut val: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut vtype: u32 = 0;
+            let st = RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut vtype,
+                &mut val as *mut u32 as *mut u8,
+                &mut size,
+            );
+            RegCloseKey(hkey);
+            if st == 0 && vtype == REG_DWORD {
+                Some(val)
+            } else {
+                None
+            }
+        };
+
+        report.mpo_disabled_in_registry =
+            read_hklm_dword(r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode") == Some(5);
+        report.hags_enabled = read_hklm_dword(
+            r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            "HwSchMode",
+        )
+        .map(|v| v == 2);
+        report.vbs_hvci_enabled = read_hklm_dword(
+            r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+            "Enabled",
+        )
+        .map(|v| v == 1);
+    }
+
+    report
+}
+
+/// Pure deterministic classifier turning read-only OS probes into plain-English latency advisories.
+pub fn summarize_latency_bottlenecks(
+    audit: &InputLatencyAuditReport,
+    timer: &TimerDiagnostics,
+    config: &crate::config::AppConfig,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    if audit.filter_keys_enabled == Some(true) {
+        issues.push(
+            "Windows FilterKeys is ON (adds 300-1000ms keyboard delay) -> turn off in Accessibility > Keyboard."
+                .to_string(),
+        );
+    }
+    if !audit.conflicting_fso_layers.is_empty() {
+        issues.push(format!(
+            "{} RobloxPlayerBeta.exe compat entry has DISABLEDXMAXIMIZEDWINDOWEDMODE (blocks Win11 Independent Flip).",
+            audit.conflicting_fso_layers.len()
+        ));
+    }
+    if audit.mpo_disabled_in_registry {
+        issues.push(
+            "DWM OverlayTestMode=5 (MPO disabled) detected in HKLM -> can force DWM composition latency (+1 frame)."
+                .to_string(),
+        );
+    }
+    if audit.pointer_precision_enabled == Some(true) && !config.disable_mouse_accel_while_playing {
+        issues.push(
+            "Windows Enhance Pointer Precision is ON -> enable Session 1:1 Pointer Linearity for raw mouse response."
+                .to_string(),
+        );
+    }
+    if config.effective_gpu_low_latency_mode() != crate::config::GpuLowLatencyMode::Ultra {
+        issues.push(format!(
+            "GPU Driver Low-Latency is {} -> switch to Ultra for minimum render queue depth.",
+            config.effective_gpu_low_latency_mode().label()
+        ));
+    }
+    if timer.supported && timer.current_ms > 2.0 {
+        issues.push(format!(
+            "Current OS timer tick is {:.2}ms (idle) -> Sub-ms Timer + GlobalTimerResolutionRequests=1 trims wakeup jitter.",
+            timer.current_ms
+        ));
+    }
+    if audit.vbs_hvci_enabled == Some(true) {
+        issues.push(
+            "Windows Memory Integrity (HVCI/VBS) is ON (advisory: can add 2-8% CPU frame-time overhead)."
+                .to_string(),
+        );
+    }
+    issues
+}
+
+/// Pure deterministic percentile helper (`pct` in `0.0..=100.0`) over an already-sorted non-empty slice.
+pub fn compute_percentile_f64(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let clamped = pct.clamp(0.0, 100.0);
+    let idx = ((clamped / 100.0) * (sorted.len().saturating_sub(1) as f64)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimerJitterResult {
+    pub samples: usize,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+/// On-demand Dashboard micro-benchmark measuring actual `sleep(1ms)` OS wakeup duration (`p50`/`p99`/`max`).
+/// Runs ONLY when the user clicks the verifier button — 0% CPU during normal usage or gameplay.
+pub fn measure_timer_wakeup_jitter_ms(samples: usize) -> TimerJitterResult {
+    let n = samples.clamp(1, 200);
+    let mut durations = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        durations.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    durations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    TimerJitterResult {
+        samples: durations.len(),
+        p50_ms: compute_percentile_f64(&durations, 50.0),
+        p99_ms: compute_percentile_f64(&durations, 99.0),
+        max_ms: durations.last().copied().unwrap_or(0.0),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MousePollResult {
+    pub samples: usize,
+    pub estimated_hz: u32,
+    pub avg_interval_ms: f64,
+    pub p99_interval_ms: f64,
+}
+
+/// Pure metric aggregator for raw mouse inter-packet intervals (in milliseconds).
+/// Ignores sub-0.05ms duplicate bursts and >50ms hand pauses so the reported Hz reflects true hardware polling.
+pub fn compute_mouse_poll_metrics(intervals_ms: &[f64]) -> MousePollResult {
+    let mut active: Vec<f64> = intervals_ms
+        .iter()
+        .copied()
+        .filter(|dt| dt.is_finite() && *dt >= 0.05 && *dt <= 50.0)
+        .collect();
+    if active.is_empty() {
+        return MousePollResult::default();
+    }
+    active.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let sum: f64 = active.iter().sum();
+    let avg = sum / (active.len() as f64);
+    let p50 = compute_percentile_f64(&active, 50.0);
+    let p99 = compute_percentile_f64(&active, 99.0);
+    let est_hz = if p50 > 0.0 {
+        (1000.0 / p50).round().clamp(1.0, 16_000.0) as u32
+    } else {
+        0
+    };
+    MousePollResult {
+        samples: active.len(),
+        estimated_hz: est_hz,
+        avg_interval_ms: avg,
+        p99_interval_ms: p99,
+    }
+}
+
+/// On-demand Dashboard benchmark measuring live mouse HID polling rate (`Hz`) via a short-lived
+/// message-only Win32 Raw Input window (`RIDEV_INPUTSINK` + `WM_INPUT`), strictly bounded to `duration_ms`
+/// and cleanly unregistered + destroyed before returning. Never runs automatically during gameplay.
+pub fn measure_mouse_polling_rate_hz(duration_ms: u64) -> MousePollResult {
+    if crate::launcher::gpu_driver::is_test_harness_active()
+        || crate::launcher::process::is_test_safety_guard_active()
+    {
+        return MousePollResult::default();
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            KillTimer, RegisterClassExW, SetTimer, UnregisterClassW, HWND_MESSAGE, MSG,
+            WM_INPUT, WM_TIMER, WNDCLASSEXW,
+        };
+
+        #[repr(C)]
+        struct RawInputDevice {
+            us_usage_page: u16,
+            us_usage: u16,
+            dw_flags: u32,
+            hwnd_target: HWND,
+        }
+
+        type RegisterRawInputDevicesFn =
+            unsafe extern "system" fn(*const RawInputDevice, u32, u32) -> i32;
+
+        const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+        const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+        const RIDEV_REMOVE: u32 = 0x00000001;
+        const RIDEV_INPUTSINK: u32 = 0x00000100;
+        const TIMER_ID: usize = 1;
+
+        unsafe extern "system" fn raw_poll_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let bounded_ms = duration_ms.clamp(250, 5000);
+        unsafe {
+            let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            if user32.is_null() {
+                return MousePollResult::default();
+            }
+            let Some(reg_ptr) = GetProcAddress(user32, b"RegisterRawInputDevices\0".as_ptr()) else {
+                return MousePollResult::default();
+            };
+            let register_raw_input: RegisterRawInputDevicesFn = std::mem::transmute(reg_ptr);
+
+            let h_inst = GetModuleHandleW(std::ptr::null());
+            let class_name_str = format!(
+                "OxideStrapRawMouseBench_{}_{}",
+                std::process::id(),
+                Instant::now().elapsed().as_nanos()
+            );
+            let class_name: Vec<u16> = OsStr::new(&class_name_str)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(raw_poll_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: h_inst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            if RegisterClassExW(&wc) == 0 {
+                return MousePollResult::default();
+            }
+
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                h_inst,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                let _ = UnregisterClassW(class_name.as_ptr(), h_inst);
+                return MousePollResult::default();
+            }
+
+            let rid_add = RawInputDevice {
+                us_usage_page: HID_USAGE_PAGE_GENERIC,
+                us_usage: HID_USAGE_GENERIC_MOUSE,
+                dw_flags: RIDEV_INPUTSINK,
+                hwnd_target: hwnd,
+            };
+            let registered = register_raw_input(
+                &rid_add,
+                1,
+                std::mem::size_of::<RawInputDevice>() as u32,
+            ) != 0;
+
+            let mut intervals_ms: Vec<f64> = Vec::with_capacity(4096);
+            if registered {
+                let _ = SetTimer(hwnd, TIMER_ID, bounded_ms as u32, None);
+                let deadline = Instant::now() + Duration::from_millis(bounded_ms + 150);
+                let mut last_packet: Option<Instant> = None;
+                let mut msg: MSG = std::mem::zeroed();
+
+                while Instant::now() < deadline {
+                    let rc = GetMessageW(&mut msg, hwnd, 0, 0);
+                    if rc <= 0 {
+                        break;
+                    }
+                    if msg.message == WM_TIMER {
+                        break;
+                    }
+                    if msg.message == WM_INPUT {
+                        let now = Instant::now();
+                        if let Some(prev) = last_packet {
+                            intervals_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                        }
+                        last_packet = Some(now);
+                    }
+                    DispatchMessageW(&msg);
+                }
+
+                let _ = KillTimer(hwnd, TIMER_ID);
+                // MSDN requirement: hwndTarget MUST be NULL when RIDEV_REMOVE is specified.
+                let rid_rem = RawInputDevice {
+                    us_usage_page: HID_USAGE_PAGE_GENERIC,
+                    us_usage: HID_USAGE_GENERIC_MOUSE,
+                    dw_flags: RIDEV_REMOVE,
+                    hwnd_target: std::ptr::null_mut(),
+                };
+                let _ = register_raw_input(
+                    &rid_rem,
+                    1,
+                    std::mem::size_of::<RawInputDevice>() as u32,
+                );
+            }
+
+            let _ = DestroyWindow(hwnd);
+            let _ = UnregisterClassW(class_name.as_ptr(), h_inst);
+            compute_mouse_poll_metrics(&intervals_ms)
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = duration_ms;
+        MousePollResult::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,5 +1828,90 @@ mod tests {
         assert_eq!(restored.0, Some(GUID_OVERLAY_BEST_PERFORMANCE));
         assert!(!st.power_mode_managed_by_oxidestrap);
         assert!(st.saved_power_overlay_guid.is_none());
+    }
+
+    #[test]
+    fn test_v040_mouse_accel_crash_recovery_and_harness_safety() {
+        let mut st = crate::config::AppState::default();
+        st.previous_mouse_params = Some([6, 10, 1]);
+
+        // Must NOT clear while any Roblox Player or Studio instance is still alive
+        assert!(clear_mouse_accel_recovery_state_if_idle(&mut st, true).is_none());
+        assert_eq!(st.previous_mouse_params, Some([6, 10, 1]));
+
+        // Once both Player & Studio are idle, pops exact saved triple for OS restoration
+        assert_eq!(
+            clear_mouse_accel_recovery_state_if_idle(&mut st, false),
+            Some([6, 10, 1])
+        );
+        assert!(st.previous_mouse_params.is_none());
+
+        // Under test harness, SessionMouseAccelGuard::enter must NEVER mutate host mouse state
+        let guard = SessionMouseAccelGuard::enter(true);
+        assert!(!guard.is_active());
+    }
+
+    #[test]
+    fn test_v040_latency_audit_classifier_and_benchmark_math() {
+        let mut audit = InputLatencyAuditReport {
+            pointer_precision_enabled: Some(true),
+            filter_keys_enabled: Some(true),
+            mpo_disabled_in_registry: true,
+            hags_enabled: Some(true),
+            vbs_hvci_enabled: Some(true),
+            conflicting_fso_layers: vec![r"C:\Roblox\RobloxPlayerBeta.exe".to_string()],
+        };
+        let timer = TimerDiagnostics {
+            supported: true,
+            current_ms: 15.625,
+            min_ms: 0.5,
+            max_ms: 15.625,
+            global_timer_requests_enabled: Some(false),
+            windows_game_mode_enabled: Some(true),
+        };
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.set_gpu_low_latency_mode(crate::config::GpuLowLatencyMode::On);
+        cfg.disable_mouse_accel_while_playing = false;
+
+        let issues = summarize_latency_bottlenecks(&audit, &timer, &cfg);
+        assert_eq!(issues.len(), 7);
+        assert!(issues.iter().any(|s| s.contains("FilterKeys")));
+        assert!(issues.iter().any(|s| s.contains("DISABLEDXMAXIMIZEDWINDOWEDMODE")));
+        assert!(issues.iter().any(|s| s.contains("OverlayTestMode=5")));
+        assert!(issues.iter().any(|s| s.contains("Enhance Pointer Precision")));
+        assert!(issues.iter().any(|s| s.contains("Ultra")));
+
+        // Clean state reports zero bottlenecks
+        audit = InputLatencyAuditReport {
+            pointer_precision_enabled: Some(false),
+            filter_keys_enabled: Some(false),
+            mpo_disabled_in_registry: false,
+            hags_enabled: Some(true),
+            vbs_hvci_enabled: Some(false),
+            conflicting_fso_layers: Vec::new(),
+        };
+        let fast_timer = TimerDiagnostics {
+            supported: true,
+            current_ms: 0.5,
+            min_ms: 0.5,
+            max_ms: 15.625,
+            global_timer_requests_enabled: Some(true),
+            windows_game_mode_enabled: Some(true),
+        };
+        cfg.set_gpu_low_latency_mode(crate::config::GpuLowLatencyMode::Ultra);
+        assert!(summarize_latency_bottlenecks(&audit, &fast_timer, &cfg).is_empty());
+
+        // Percentile & mouse polling rate math (ignores idle pauses > 50ms and bursts < 0.05ms)
+        assert_eq!(compute_percentile_f64(&[1.0, 2.0, 3.0, 4.0, 5.0], 50.0), 3.0);
+        assert_eq!(compute_percentile_f64(&[1.0, 2.0, 3.0, 4.0, 5.0], 99.0), 5.0);
+
+        let poll = compute_mouse_poll_metrics(&[0.01, 1.0, 1.0, 1.0, 1.0, 250.0, 1.0, 2.0]);
+        assert_eq!(poll.samples, 6);
+        assert_eq!(poll.estimated_hz, 1000);
+        assert!((poll.p99_interval_ms - 2.0).abs() < 0.01);
+
+        let jitter = measure_timer_wakeup_jitter_ms(3);
+        assert_eq!(jitter.samples, 3);
+        assert!(jitter.p50_ms > 0.0 && jitter.max_ms >= jitter.p50_ms);
     }
 }

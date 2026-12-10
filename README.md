@@ -1,27 +1,27 @@
 <div align="center">
 
-# ⚡ OxideStrap (`v0.3.3` Pre-Release)
+# ⚡ OxideStrap (`v0.4.0` Pre-Release)
 ### Early Testing & Early Access — Native Rust Roblox Bootstrapper for Windows
 
-[![Pre-Release v0.3.3](https://img.shields.io/badge/PRE--RELEASE-v0.3.3%20(Early%20Testing)-f59e0b?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.3.3)
-[![Platform](https://img.shields.io/badge/Windows-x64%20%7C%20x32-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.3.3)
+[![Pre-Release v0.4.0](https://img.shields.io/badge/PRE--RELEASE-v0.4.0%20(Early%20Testing)-f59e0b?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.0)
+[![Platform](https://img.shields.io/badge/Windows-x64%20%7C%20x32-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.0)
 [![Built in Rust](https://img.shields.io/badge/100%25-Native%20Rust-dea584?style=for-the-badge&logo=rust&logoColor=black)](https://github.com/AndrewPoke1232/oxidestrap)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
 ---
 
-### 📥 Direct Pre-Release Downloads (`v0.3.3` — Early Testing)
+### 📥 Direct Pre-Release Downloads (`v0.4.0` — Early Testing)
 
-[![Download Installer](https://img.shields.io/badge/%E2%AC%87%20Download%20Installer%20(Recommended)-OxideStrap--Installer.exe-00c853?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.3.3/OxideStrap-Installer.exe)
+[![Download Installer](https://img.shields.io/badge/%E2%AC%87%20Download%20Installer%20(Recommended)-OxideStrap--Installer.exe-00c853?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-Installer.exe)
 
-[![Download x64](https://img.shields.io/badge/%E2%AC%87%2064--Bit%20Standalone-OxideStrap--x64.exe-00b0ff?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.3.3/OxideStrap-x64.exe)
-[![Download x32](https://img.shields.io/badge/%E2%AC%87%2032--Bit%20Standalone-OxideStrap--x32.exe-00b0ff?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.3.3/OxideStrap-x32.exe)
-[![View Pre-Release Notes](https://img.shields.io/badge/%F0%9F%93%A6%20View%20Pre--Release%20Page-v0.3.3-f59e0b?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.3.3)
+[![Download x64](https://img.shields.io/badge/%E2%AC%87%2064--Bit%20Standalone-OxideStrap--x64.exe-00b0ff?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-x64.exe)
+[![Download x32](https://img.shields.io/badge/%E2%AC%87%2032--Bit%20Standalone-OxideStrap--x32.exe-00b0ff?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-x32.exe)
+[![View Pre-Release Notes](https://img.shields.io/badge/%F0%9F%93%A6%20View%20Pre--Release%20Page-v0.4.0-f59e0b?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.0)
 
 </div>
 
-> **⚠️ Pre-Release / Early Testing Notice (`v0.3.3`)**
-> This build is a **Pre-Release (`v0.3.3`) in Early Testing & Early Access** — not a finished `1.0` release. Features, FastFlag presets, and UI layouts are actively evolving during testing, and updates roll out automatically with a consent prompt through OxideStrap's built-in Self-Updater.
+> **⚠️ Pre-Release / Early Testing Notice (`v0.4.0`)**
+> This build is a **Pre-Release (`v0.4.0`) in Early Testing & Early Access** — not a finished `1.0` release. Features, FastFlag presets, and UI layouts are actively evolving during testing, and updates roll out automatically with a consent prompt through OxideStrap's built-in Self-Updater.
 
 ---
 
@@ -29,13 +29,17 @@
 
 | File | Description |
 | :--- | :--- |
-| **[`OxideStrap-Installer.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.3.3/OxideStrap-Installer.exe)** | **Recommended for new users.** Windows-only installer that detects whether your OS is `x64` or `x32`, lets you place shortcuts on your **Desktop**, **Taskbar**, both, or neither, and installs the matching executable automatically. |
-| **[`OxideStrap-x64.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.3.3/OxideStrap-x64.exe)** | Standalone 64-bit Windows launcher (also used automatically by the built-in self-updater on 64-bit PCs). |
-| **[`OxideStrap-x32.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.3.3/OxideStrap-x32.exe)** | Standalone 32-bit (`i686`) Windows launcher (also used automatically by the built-in self-updater on 32-bit PCs). |
+| **[`OxideStrap-Installer.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-Installer.exe)** | **Recommended for new users.** Windows-only installer that detects whether your OS is `x64` or `x32`, lets you place shortcuts on your **Desktop**, **Taskbar**, both, or neither, and installs the matching executable automatically. |
+| **[`OxideStrap-x64.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-x64.exe)** | Standalone 64-bit Windows launcher (also used automatically by the built-in self-updater on 64-bit PCs). |
+| **[`OxideStrap-x32.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-x32.exe)** | Standalone 32-bit (`i686`) Windows launcher (also used automatically by the built-in self-updater on 32-bit PCs). |
 
 ---
 
-## 🚀 Key Features (`v0.3.3` Pre-Release)
+## 🚀 Key Features (`v0.4.0` Pre-Release)
+
+* **🎯 Deterministic Zero-Overhead Input Lag Reduction Suite (Player + Studio):**
+  * **1-Click `[Ultra-Low Input Lag]` Zero-Queue Preset** preserves 100% native visuals while engaging a VRR / zero-saturation headroom FPS cap (preventing 99% GPU queue buildup), **GPU Ultra Low Latency** (`Off` / `On` / `Ultra` across NVIDIA NVAPI DRS `0x10835000`+`0x0005F543`, Intel IGCL Boost Mode with fallback, and AMD ADLX Anti-Lag + Enhanced Sync Off with crash-safe restore), `0.5ms` timer, crash-safe session-scoped **1:1 Raw Pointer Linearity (`SPI_SETMOUSE`)**, HKCU cleanup of conflicting `DISABLEDXMAXIMIZEDWINDOWEDMODE` compat layers, and 60Hz/LowLatency replication.
+  * Cuts OxideStrap's own background overhead by **>80%** via O(1) live-PID QoS re-assertion + single-snapshot 30s discovery, `BELOW_NORMAL` / `MEMORY_PRIORITY_LOW` `--tray` self-demotion, and 50ms idle backoff on unfocused/minimized Studio overlays — plus a read-only **Input Latency Pipeline Audit** (MPO, HAGS, VBS/HVCI, FilterKeys, Pointer Precision, FSO conflicts) and on-demand **`[Measure Timer Jitter & Mouse Hz (3s)]`** verifier.
 
 * **📦 Deterministic `.rbxm` / `.rbxmx` Roblox Studio Model Opener:**
   * Double-click `.rbxm` or `.rbxmx` model files in Windows Explorer, drag & drop them onto the OxideStrap Dashboard, or pick them via **Open Place / Model in Studio...** to open them directly in **Roblox Studio** with your Studio FastFlags active.
@@ -49,7 +53,7 @@
 * **🛡 Automatic Crash Reports (Player, Studio & OxideStrap) + 1-Click Send to Developers:**
   * Automatically captures privacy-redacted crash reports (Windows NTSTATUS exit code, Crashpad `.dmp` metadata, active FastFlags, hardware/runtime info, and sanitized log tail) even when `RobloxCrashHandler.exe` is disabled, with **1-click Send Report to Developers** (no GitHub account required, protected by SHA-256 Proof-of-Work & double redaction) plus optional opt-in auto-send and pre-filled GitHub Issue fallback.
 * **🖱 Experimental Roblox Studio Monitor-Hz Cursor Overlay:**
-  * Optional DWM VBlank-synced click-through overlay for Roblox Studio Play-Solo viewports that keeps the cursor smooth at full monitor refresh rate during low viewport FPS while staying hidden over Studio UI panels and camera-lock modes.
+  * Optional pure external Win32 DWM VBlank-synced click-through overlay for Roblox Studio Play-Solo viewports that keeps the cursor smooth at full monitor refresh rate during low viewport FPS, stays anchored (never disappearing) during right-click camera orbit while still supporting free right-click drag scripts, and sleeps at 50ms idle backoff when Studio is unfocused or minimized.
 * **🛡 Launch Safety, Per-Game Auto-Profiles & Portable Backups:**
   * **Per-Game Auto-Profiles (`PlaceId` Rules):** Automatically apply a saved profile when joining bound experiences and restore your default afterward.
   * **1-Click Safe Mode (`--safe-mode`):** Launch Roblox with zero custom FastFlags or mods without touching your saved configuration.

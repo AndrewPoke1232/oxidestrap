@@ -195,6 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--tray" => {
+                crate::launcher::process::demote_current_process_for_background_tray();
                 crate::tray::TrayCompanion::run()?;
                 return Ok(());
             }

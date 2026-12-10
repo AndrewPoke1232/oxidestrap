@@ -4,7 +4,7 @@
 
 OxideStrap is a free, open-source Windows bootstrapper and launcher for Roblox licensed under the [MIT License](LICENSE).
 
-* **Signing Infrastructure & Status:** OxideStrap builds reproducible Windows release binaries via GitHub-hosted Actions runners (`.github/workflows/release.yml`) and publishes exact SHA-256 digests on every GitHub Release. Pre-release builds (`v0.1.0`–`v0.3.3`) are not yet signed with a publicly trusted third-party Certificate Authority (local builds use a local Authenticode certificate); OxideStrap's CI workflow is pre-configured for publicly trusted code signing once the project grows to qualify for an open-source signing program or commercial certificate.
+* **Signing Infrastructure & Status:** OxideStrap builds reproducible Windows release binaries via GitHub-hosted Actions runners (`.github/workflows/release.yml`) and publishes exact SHA-256 digests on every GitHub Release. Pre-release builds (`v0.1.0`–`v0.4.0`) are not yet signed with a publicly trusted third-party Certificate Authority (local builds use a local Authenticode certificate); OxideStrap's CI workflow is pre-configured for publicly trusted code signing once the project grows to qualify for an open-source signing program or commercial certificate.
 * **Signed Artifacts:** Official Windows releases cover `OxideStrap-x64.exe`, `OxideStrap-x32.exe`, and `OxideStrap-Installer.exe` (which embeds the signed `x64` and `x32` binaries).
 * **Team Roles:**
   * **Committers, Reviewers, and Approvers:** Repository maintainer [`@AndrewPoke1232`](https://github.com/AndrewPoke1232) (MFA enabled on GitHub and SignPath accounts).

@@ -648,6 +648,33 @@ impl ServerHistorySort {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GpuLowLatencyMode {
+    Off,
+    On,
+    Ultra,
+}
+
+impl Default for GpuLowLatencyMode {
+    fn default() -> Self {
+        GpuLowLatencyMode::Ultra
+    }
+}
+
+impl GpuLowLatencyMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            GpuLowLatencyMode::Off => "Off",
+            GpuLowLatencyMode::On => "On",
+            GpuLowLatencyMode::Ultra => "Ultra",
+        }
+    }
+}
+
+fn default_gpu_low_latency_mode() -> GpuLowLatencyMode {
+    GpuLowLatencyMode::Ultra
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SmartFpsBackup {
     pub target_fps: u32,
@@ -672,8 +699,20 @@ pub struct SmartFpsBackup {
     pub gpu_driver_max_perf_enabled: bool,
     #[serde(default = "default_true")]
     pub gpu_low_latency_enabled: bool,
+    #[serde(default = "default_gpu_low_latency_mode")]
+    pub gpu_low_latency_mode: GpuLowLatencyMode,
     #[serde(default = "default_true")]
     pub enforce_dedicated_gpu: bool,
+    #[serde(default)]
+    pub disable_mouse_accel_while_playing: bool,
+    #[serde(default)]
+    pub vrr_low_latency_cap_enabled: bool,
+    #[serde(default = "default_true")]
+    pub clean_conflicting_fullscreen_compat: bool,
+    #[serde(default)]
+    pub network_prediction_mode: NetworkPredictionMode,
+    #[serde(default)]
+    pub physics_send_rate: PhysicsSendRate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -685,6 +724,7 @@ pub struct AmdAdlxGpuSnapshot {
     pub vsync_mode: Option<i32>,
     pub frtc_enabled: Option<bool>,
     pub frtc_fps: Option<i32>,
+    pub enhanced_sync_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -958,8 +998,16 @@ pub struct AppConfig {
     pub gpu_driver_max_perf_enabled: bool,
     #[serde(default = "default_true")]
     pub gpu_low_latency_enabled: bool,
+    #[serde(default = "default_gpu_low_latency_mode")]
+    pub gpu_low_latency_mode: GpuLowLatencyMode,
     #[serde(default = "default_true")]
     pub enforce_dedicated_gpu: bool,
+    #[serde(default)]
+    pub disable_mouse_accel_while_playing: bool,
+    #[serde(default)]
+    pub vrr_low_latency_cap_enabled: bool,
+    #[serde(default = "default_true")]
+    pub clean_conflicting_fullscreen_compat: bool,
 
     // Experimental: Monitor-Hz Hardware-Paced Click-Through Cursor Overlay (Roblox Studio Only)
     #[serde(default)]
@@ -1094,11 +1142,32 @@ impl Default for AppConfig {
             auto_best_performance_power: true,
             gpu_driver_max_perf_enabled: true,
             gpu_low_latency_enabled: true,
+            gpu_low_latency_mode: GpuLowLatencyMode::Ultra,
             enforce_dedicated_gpu: true,
+            disable_mouse_accel_while_playing: false,
+            vrr_low_latency_cap_enabled: false,
+            clean_conflicting_fullscreen_compat: true,
             monitor_hz_cursor_overlay: false,
             enable_crash_reports: true,
             auto_send_crash_reports: false,
         }
+    }
+}
+
+impl AppConfig {
+    /// Returns the effective GPU driver low-latency tier, keeping legacy
+    /// `gpu_low_latency_enabled = false` configs and tests cleanly mapped to `Off`.
+    pub fn effective_gpu_low_latency_mode(&self) -> GpuLowLatencyMode {
+        if !self.gpu_low_latency_enabled {
+            GpuLowLatencyMode::Off
+        } else {
+            self.gpu_low_latency_mode
+        }
+    }
+
+    pub fn set_gpu_low_latency_mode(&mut self, mode: GpuLowLatencyMode) {
+        self.gpu_low_latency_mode = mode;
+        self.gpu_low_latency_enabled = mode != GpuLowLatencyMode::Off;
     }
 }
 
@@ -1271,6 +1340,8 @@ pub struct AppState {
     pub power_mode_managed_by_oxidestrap: bool,
     #[serde(default)]
     pub saved_amd_adlx_snapshot: Option<AmdAdlxSessionSnapshot>,
+    #[serde(default)]
+    pub previous_mouse_params: Option<[u32; 3]>,
     #[serde(default)]
     pub last_unread_crash_report_id: Option<String>,
     #[serde(skip)]
@@ -1844,6 +1915,11 @@ impl AppConfig {
                 {
                     config.github_repo = "AndrewPoke1232/oxidestrap".to_string();
                 }
+                if !config.gpu_low_latency_enabled {
+                    config.gpu_low_latency_mode = GpuLowLatencyMode::Off;
+                } else if config.gpu_low_latency_mode == GpuLowLatencyMode::Off {
+                    config.gpu_low_latency_enabled = false;
+                }
                 if !backup_path.is_file() {
                     let _ = atomic_write_file(&backup_path, &content);
                 }
@@ -1855,7 +1931,12 @@ impl AppConfig {
 
         // 2. Try recovering from verified backup config.json.bak
         if let Some(backup_content) = try_read(&backup_path) {
-            if let Ok(config) = serde_json::from_str::<AppConfig>(&backup_content) {
+            if let Ok(mut config) = serde_json::from_str::<AppConfig>(&backup_content) {
+                if !config.gpu_low_latency_enabled {
+                    config.gpu_low_latency_mode = GpuLowLatencyMode::Off;
+                } else if config.gpu_low_latency_mode == GpuLowLatencyMode::Off {
+                    config.gpu_low_latency_enabled = false;
+                }
                 eprintln!("[OxideStrap] Successfully restored configuration from verified backup!");
                 let _ = atomic_write_file(&path, &backup_content);
                 return config;

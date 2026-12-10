@@ -220,6 +220,66 @@ pub fn find_roblox_studio_pids() -> Vec<u32> {
     find_pids_by_exe("robloxstudiobeta.exe")
 }
 
+/// Scans running processes ONCE (a single `CreateToolhelp32Snapshot` kernel call) and returns
+/// `(roblox_player_pids, roblox_studio_pids)`, cutting process-table lock overhead in half.
+pub fn find_player_and_studio_pids_single_snapshot() -> (Vec<u32>, Vec<u32>) {
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        let player = MOCK_ROBLOX_PIDS
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        return (player, Vec::new());
+    }
+
+    let mut player_pids = Vec::new();
+    let mut studio_pids = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe = &entry.szExeFile[..len];
+                    if eq_utf16_ascii_case(exe, "robloxplayerbeta.exe") {
+                        player_pids.push(entry.th32ProcessID);
+                    } else if eq_utf16_ascii_case(exe, "robloxstudiobeta.exe") {
+                        studio_pids.push(entry.th32ProcessID);
+                    }
+
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+
+            CloseHandle(snapshot);
+            return (player_pids, studio_pids);
+        }
+    }
+
+    (
+        find_pids_by_exe_k32_fallback("robloxplayerbeta.exe"),
+        find_pids_by_exe_k32_fallback("robloxstudiobeta.exe"),
+    )
+}
+
+/// Minimum interval (seconds) between full ToolHelp32 secondary-PID discovery scans during gameplay.
+pub const SECONDARY_PID_DISCOVERY_INTERVAL_SECS: u64 = 30;
+
+/// Pure cadence gate: when `primary_pid` is already known, skip full ToolHelp32 process snapshots
+/// until at least `SECONDARY_PID_DISCOVERY_INTERVAL_SECS` have elapsed (O(1) QoS fast-path).
+pub fn should_run_full_qos_discovery(primary_pid: Option<u32>, secs_since_last_discovery: u64) -> bool {
+    primary_pid.is_none() || secs_since_last_discovery >= SECONDARY_PID_DISCOVERY_INTERVAL_SECS
+}
+
 /// Returns whether RobloxPlayerBeta.exe is running immediately without cache.
 #[allow(dead_code)]
 pub fn is_roblox_running_uncached() -> bool {
@@ -621,29 +681,99 @@ pub fn apply_lossless_process_qos(pid: u32, config: &crate::config::AppConfig) -
 }
 
 /// Re-asserts HighQoS power-throttling opt-out, working-set memory priority, and soft P-core pinning
-/// across active Roblox Player and/or Studio processes so Windows 11 does not demote unfocused
-/// windows into EcoQoS / standby memory trimming.
-pub fn maintain_lossless_qos_for_targets(
+/// with an O(1) fast-path: when `allow_full_discovery` is `false` and `primary_pid` is known, re-asserts
+/// directly on `primary_pid` with ZERO `CreateToolhelp32Snapshot` kernel scans.
+pub fn maintain_lossless_qos_fast(
     primary_pid: Option<u32>,
     include_studio: bool,
+    allow_full_discovery: bool,
     config: &crate::config::AppConfig,
 ) {
     if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
         return;
     }
-    let mut pids: Vec<u32> = Vec::new();
+    if !allow_full_discovery {
+        if let Some(pid) = primary_pid {
+            let _ = apply_lossless_process_qos(pid, config);
+            return;
+        }
+    }
+
+    let (player_pids, studio_pids) = find_player_and_studio_pids_single_snapshot();
+    let mut pids: Vec<u32> = Vec::with_capacity(
+        1 + player_pids.len() + if include_studio { studio_pids.len() } else { 0 },
+    );
     if let Some(pid) = primary_pid {
         pids.push(pid);
     }
-    pids.extend(find_roblox_pids());
+    pids.extend(player_pids);
     if include_studio {
-        pids.extend(find_roblox_studio_pids());
+        pids.extend(studio_pids);
     }
     pids.sort_unstable();
     pids.dedup();
 
     for pid in pids {
         let _ = apply_lossless_process_qos(pid, config);
+    }
+}
+
+/// Re-asserts HighQoS power-throttling opt-out, working-set memory priority, and soft P-core pinning
+/// across active Roblox Player and/or Studio processes so Windows 11 does not demote unfocused
+/// windows into EcoQoS / standby memory trimming.
+#[allow(dead_code)]
+pub fn maintain_lossless_qos_for_targets(
+    primary_pid: Option<u32>,
+    include_studio: bool,
+    config: &crate::config::AppConfig,
+) {
+    maintain_lossless_qos_fast(primary_pid, include_studio, true, config);
+}
+
+/// Demotes OxideStrap's background `--tray` companion process to `BELOW_NORMAL_PRIORITY_CLASS`
+/// and `MEMORY_PRIORITY_LOW` so it never preempts Roblox threads or retains excess working-set RAM.
+pub fn demote_current_process_for_background_tray() {
+    if cfg!(test)
+        || TEST_SAFETY_GUARD.load(Ordering::SeqCst)
+        || crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+        };
+
+        let cur = GetCurrentProcess();
+        let _ = SetPriorityClass(cur, BELOW_NORMAL_PRIORITY_CLASS);
+
+        #[repr(C)]
+        struct MemoryPriorityInformation {
+            memory_priority: u32,
+        }
+        type SetProcessInformationFn =
+            unsafe extern "system" fn(HANDLE, u32, *const core::ffi::c_void, u32) -> i32;
+
+        const PROCESS_MEMORY_PRIORITY: u32 = 0;
+        const MEMORY_PRIORITY_LOW: u32 = 2;
+
+        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if !k32.is_null() {
+            if let Some(addr) = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr()) {
+                let set_info: SetProcessInformationFn = std::mem::transmute(addr);
+                let info = MemoryPriorityInformation {
+                    memory_priority: MEMORY_PRIORITY_LOW,
+                };
+                let _ = set_info(
+                    cur,
+                    PROCESS_MEMORY_PRIORITY,
+                    &info as *const MemoryPriorityInformation as *const core::ffi::c_void,
+                    std::mem::size_of::<MemoryPriorityInformation>() as u32,
+                );
+            }
+        }
     }
 }
 
@@ -1885,5 +2015,24 @@ mod tests {
         assert_eq!(remaining.sessions.len(), 1);
         assert!(remaining.sessions.contains_key(&88902));
         assert_eq!(remaining.pid, Some(88902));
+    }
+
+    #[test]
+    fn test_v040_single_snapshot_and_qos_discovery_cadence() {
+        let _guard = ProcessTestGuard::acquire_with_safety_guard();
+        set_mock_roblox_pids(Some(vec![44001, 44002]));
+        let (players, studios) = find_player_and_studio_pids_single_snapshot();
+        assert_eq!(players, vec![44001, 44002]);
+        assert!(studios.is_empty());
+
+        // With known primary PID, skip full ToolHelp32 discovery until >= 30s elapsed
+        assert!(!should_run_full_qos_discovery(Some(44001), 0));
+        assert!(!should_run_full_qos_discovery(Some(44001), 4));
+        assert!(!should_run_full_qos_discovery(Some(44001), 29));
+        assert!(should_run_full_qos_discovery(Some(44001), 30));
+        assert!(should_run_full_qos_discovery(Some(44001), 60));
+
+        // Without known primary PID, always allow discovery
+        assert!(should_run_full_qos_discovery(None, 0));
     }
 }

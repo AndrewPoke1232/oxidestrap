@@ -7,7 +7,8 @@
 //! graphics, or locking the player's in-game Roblox Graphics Quality slider (1-10).
 
 use crate::config::{
-    AppConfig, LightingTech, MsaaLevel, RenderingApi, SmartFpsBackup, TextureQuality, UNLIMITED_FPS,
+    AppConfig, GpuLowLatencyMode, LightingTech, MsaaLevel, NetworkPredictionMode, PhysicsSendRate,
+    RenderingApi, SmartFpsBackup, TextureQuality, UNLIMITED_FPS,
 };
 use crate::fastflags::manager::{FastFlagManager, NetworkBoostProfile};
 use crate::launcher::cpu_features::CpuFeatures;
@@ -85,8 +86,36 @@ impl HardwareFpsSpecs {
 pub enum SmartFpsMode {
     /// Unlocks FPS + OS/CPU/Timer/Memory/Power/3-Vendor-GPU acceleration with ZERO visual downgrades.
     LosslessZeroDowngrade,
+    /// Minimizes click-to-photon input lag with VRR/zero-saturation headroom cap, GPU Ultra Low Latency,
+    /// session 1:1 mouse linearity, FSO compat cleanup, and 60Hz/LowLatency net replication (0 visual downgrades).
+    UltraLowInputLag,
     /// Legacy hardware-tiered Smart Unlock (may disable MSAA, Post-FX, or 3D Grass on weaker GPUs).
     BalancedHardwareAuto,
+}
+
+/// Computes a deterministic VRR / zero-saturation headroom FPS cap below the display's max Hz
+/// (`Hz - max(3, round(Hz * 0.035))`, clamped `>= 57`) so the GPU stays below 99% saturation
+/// and inside the VRR window without hitting the DWM/VSync ceiling.
+pub fn compute_vrr_low_latency_cap(max_monitor_hz: u32) -> u32 {
+    let hz = max_monitor_hz.max(60);
+    let margin = ((hz as f64 * 0.035).round() as u32).max(3);
+    hz.saturating_sub(margin).max(57)
+}
+
+/// Computes the deterministic zero-saturation target FPS for `SmartFpsMode::UltraLowInputLag`:
+/// - Displays >= 100 Hz: exact VRR headroom floor (`compute_vrr_low_latency_cap(hz)`).
+/// - Dedicated GPUs on 60-99 Hz displays: clean 2x refresh cap (`120-180 FPS`) cutting frame age
+///   without pegging GPU to 100% queue saturation.
+/// - Integrated GPUs on 60-99 Hz displays: VRR/zero-queue floor (`57-95 FPS`) keeping iGPU queue empty.
+pub fn compute_ultra_low_latency_target_fps(specs: &HardwareFpsSpecs) -> u32 {
+    let hz = specs.max_monitor_hz.max(60);
+    if hz >= 100 {
+        compute_vrr_low_latency_cap(hz)
+    } else if specs.gpu_is_dedicated {
+        (hz.saturating_mul(2)).clamp(120, 180)
+    } else {
+        compute_vrr_low_latency_cap(hz)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +385,68 @@ impl SmartFpsOptimizer {
         Self::apply_lossless_maximize_fps_with_specs(current_flags_json, config, &specs)
     }
 
+    /// Computes a deterministic Ultra-Low Input Lag plan with ZERO visual downgrades and LOWER
+    /// GPU/CPU saturation: uses a VRR/zero-saturation headroom FPS cap, GPU Ultra Low Latency,
+    /// 0.5ms timer, P-core/X3D pinning, working-set protection, session 1:1 mouse linearity,
+    /// FSO compat cleanup, and 60Hz/LowLatency replication.
+    pub fn compute_ultra_low_input_lag_plan_for_specs(
+        specs: &HardwareFpsSpecs,
+        config: &AppConfig,
+    ) -> SmartFpsPlan {
+        let base = Self::compute_plan_for_specs(specs, &config.rendering_api);
+        let hz = specs.max_monitor_hz.max(60);
+        let target_fps = compute_ultra_low_latency_target_fps(specs);
+        let cap_note = if hz >= 100 {
+            format!("{} FPS VRR headroom cap (-3.5% below {} Hz)", target_fps, hz)
+        } else if specs.gpu_is_dedicated {
+            format!("{} FPS low-queue headroom cap (2x {} Hz)", target_fps, hz)
+        } else {
+            format!("{} FPS zero-saturation iGPU cap ({} Hz)", target_fps, hz)
+        };
+        let summary = format!(
+            "Ultra-Low Input Lag: {} with 100% native visuals preserved, GPU Ultra Low Latency, 0.5ms timer, P-core/X3D pinning, session 1:1 raw mouse linearity, FSO compat cleanup, and LowLatency/60Hz replication.",
+            cap_note
+        );
+        SmartFpsPlan {
+            tier: base.tier,
+            specs: specs.clone(),
+            target_fps,
+            rendering_api: config.rendering_api.clone(),
+            lighting_technology: config.lighting_technology.clone(),
+            texture_quality: config.texture_quality.clone(),
+            msaa_antialiasing: config.msaa_antialiasing.clone(),
+            disable_post_fx: config.disable_post_fx,
+            disable_terrain_grass: config.disable_terrain_grass,
+            high_priority_process: true,
+            high_res_timer_enabled: true,
+            boost_profile: base.boost_profile,
+            plain_english_summary: summary,
+        }
+    }
+
+    /// Runs live hardware detection and applies the deterministic Ultra-Low Input Lag preset.
+    pub fn apply_ultra_low_input_lag(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        let specs = Self::detect_hardware_specs();
+        Self::apply_ultra_low_input_lag_with_specs(current_flags_json, config, &specs)
+    }
+
+    /// Deterministic Ultra-Low Input Lag variant using pre-supplied hardware specs.
+    pub fn apply_ultra_low_input_lag_with_specs(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+        specs: &HardwareFpsSpecs,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        Self::apply_smart_maximize_fps_with_mode_and_specs(
+            current_flags_json,
+            config,
+            specs,
+            SmartFpsMode::UltraLowInputLag,
+        )
+    }
+
     /// Deterministic Zero-Downgrade variant using pre-supplied hardware specs.
     pub fn apply_lossless_maximize_fps_with_specs(
         current_flags_json: &str,
@@ -405,6 +496,9 @@ impl SmartFpsOptimizer {
             SmartFpsMode::LosslessZeroDowngrade => {
                 Self::compute_lossless_plan_for_specs(specs, config)
             }
+            SmartFpsMode::UltraLowInputLag => {
+                Self::compute_ultra_low_input_lag_plan_for_specs(specs, config)
+            }
             SmartFpsMode::BalancedHardwareAuto => {
                 Self::compute_plan_for_specs(specs, &config.rendering_api)
             }
@@ -432,7 +526,13 @@ impl SmartFpsOptimizer {
                 auto_best_performance_power: staged_cfg.auto_best_performance_power,
                 gpu_driver_max_perf_enabled: staged_cfg.gpu_driver_max_perf_enabled,
                 gpu_low_latency_enabled: staged_cfg.gpu_low_latency_enabled,
+                gpu_low_latency_mode: staged_cfg.effective_gpu_low_latency_mode(),
                 enforce_dedicated_gpu: staged_cfg.enforce_dedicated_gpu,
+                disable_mouse_accel_while_playing: staged_cfg.disable_mouse_accel_while_playing,
+                vrr_low_latency_cap_enabled: staged_cfg.vrr_low_latency_cap_enabled,
+                clean_conflicting_fullscreen_compat: staged_cfg.clean_conflicting_fullscreen_compat,
+                network_prediction_mode: staged_cfg.network_prediction_mode.clone(),
+                physics_send_rate: staged_cfg.physics_send_rate.clone(),
                 active_network_boost: staged_cfg.active_network_boost.clone(),
             });
         }
@@ -460,8 +560,15 @@ impl SmartFpsOptimizer {
         staged_cfg.protect_memory_priority = true;
         staged_cfg.auto_best_performance_power = true;
         staged_cfg.gpu_driver_max_perf_enabled = true;
-        staged_cfg.gpu_low_latency_enabled = true;
+        staged_cfg.set_gpu_low_latency_mode(GpuLowLatencyMode::Ultra);
         staged_cfg.enforce_dedicated_gpu = true;
+        if mode == SmartFpsMode::UltraLowInputLag {
+            staged_cfg.disable_mouse_accel_while_playing = true;
+            staged_cfg.vrr_low_latency_cap_enabled = specs.max_monitor_hz >= 100;
+            staged_cfg.clean_conflicting_fullscreen_compat = true;
+            staged_cfg.network_prediction_mode = NetworkPredictionMode::LowLatency;
+            staged_cfg.physics_send_rate = PhysicsSendRate::Hz60;
+        }
         staged_cfg.active_network_boost = plan.boost_profile.as_config_key().map(|s| s.to_string());
         staged_cfg.smart_fps_summary = Some(format!(
             "{}  --  {}",
@@ -587,7 +694,17 @@ impl SmartFpsOptimizer {
         staged_cfg.auto_best_performance_power = backup.auto_best_performance_power;
         staged_cfg.gpu_driver_max_perf_enabled = backup.gpu_driver_max_perf_enabled;
         staged_cfg.gpu_low_latency_enabled = backup.gpu_low_latency_enabled;
+        staged_cfg.gpu_low_latency_mode = if !backup.gpu_low_latency_enabled {
+            GpuLowLatencyMode::Off
+        } else {
+            backup.gpu_low_latency_mode
+        };
         staged_cfg.enforce_dedicated_gpu = backup.enforce_dedicated_gpu;
+        staged_cfg.disable_mouse_accel_while_playing = backup.disable_mouse_accel_while_playing;
+        staged_cfg.vrr_low_latency_cap_enabled = backup.vrr_low_latency_cap_enabled;
+        staged_cfg.clean_conflicting_fullscreen_compat = backup.clean_conflicting_fullscreen_compat;
+        staged_cfg.network_prediction_mode = backup.network_prediction_mode;
+        staged_cfg.physics_send_rate = backup.physics_send_rate;
         staged_cfg.active_network_boost = backup.active_network_boost.clone();
         staged_cfg.smart_fps_summary = None;
 
@@ -632,6 +749,9 @@ impl SmartFpsOptimizer {
                 && !k.eq_ignore_ascii_case("FIntFRMMaxGrassDistance")
                 && !k.eq_ignore_ascii_case("FIntFRMMinGrassDistance")
                 && !k.eq_ignore_ascii_case("DFIntDebugFRMQualityLevelOverride")
+                && !k.eq_ignore_ascii_case("DFIntS2PhysicsSenderRate")
+                && !k.eq_ignore_ascii_case("DFIntMaxAcceptableUpdateDelay")
+                && !k.eq_ignore_ascii_case("DFIntClientPacketMaxDelayMs")
         });
 
         for (k, v) in FastFlagManager::generate_flags(&staged_cfg) {
@@ -1090,6 +1210,81 @@ mod tests {
         assert!(!cfg.pin_p_cores_enabled);
         assert!(!cfg.sub_ms_timer_enabled);
         assert!(!cfg.gpu_low_latency_enabled);
+        assert!(cfg.smart_fps_backup.is_none());
+    }
+
+    #[test]
+    fn test_v040_vrr_low_latency_cap_and_ultra_low_input_lag_preset_roundtrip() {
+        // Verify VRR headroom cap across standard monitor refresh rates
+        assert_eq!(compute_vrr_low_latency_cap(60), 57);
+        assert_eq!(compute_vrr_low_latency_cap(75), 72);
+        assert_eq!(compute_vrr_low_latency_cap(120), 116);
+        assert_eq!(compute_vrr_low_latency_cap(144), 139);
+        assert_eq!(compute_vrr_low_latency_cap(165), 159);
+        assert_eq!(compute_vrr_low_latency_cap(240), 232);
+        assert_eq!(compute_vrr_low_latency_cap(360), 347);
+
+        let rig_144 = HardwareFpsSpecs {
+            cpu_brand: "AMD Ryzen 7 7800X3D".to_string(),
+            cpu_threads: 16,
+            has_avx2: true,
+            total_ram_mb: 32768,
+            avail_ram_mb: 22000,
+            gpu_name: "NVIDIA GeForce RTX 4070".to_string(),
+            gpu_vram_mb: 12288,
+            gpu_is_dedicated: true,
+            gpu_vendor: "NVIDIA".to_string(),
+            max_monitor_hz: 144,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 240;
+        cfg.lighting_technology = LightingTech::FutureIsBright;
+        cfg.texture_quality = TextureQuality::High;
+        cfg.msaa_antialiasing = MsaaLevel::X4;
+        cfg.disable_post_fx = false;
+        cfg.disable_terrain_grass = false;
+        cfg.set_gpu_low_latency_mode(GpuLowLatencyMode::On);
+        cfg.disable_mouse_accel_while_playing = false;
+        cfg.network_prediction_mode = NetworkPredictionMode::Default;
+        cfg.physics_send_rate = PhysicsSendRate::Default;
+
+        let initial_json = r#"{"DFIntTaskSchedulerTargetFps": 240}"#;
+        let (plan, updated_json) = SmartFpsOptimizer::apply_ultra_low_input_lag_with_specs(
+            initial_json,
+            &mut cfg,
+            &rig_144,
+        )
+        .expect("ultra-low input lag preset should succeed");
+
+        assert_eq!(plan.target_fps, 139);
+        assert_eq!(cfg.target_fps, 139);
+        assert_eq!(cfg.effective_gpu_low_latency_mode(), GpuLowLatencyMode::Ultra);
+        assert!(cfg.disable_mouse_accel_while_playing);
+        assert!(cfg.vrr_low_latency_cap_enabled);
+        assert!(cfg.clean_conflicting_fullscreen_compat);
+        assert_eq!(cfg.network_prediction_mode, NetworkPredictionMode::LowLatency);
+        assert_eq!(cfg.physics_send_rate, PhysicsSendRate::Hz60);
+        // Zero visual downgrades!
+        assert_eq!(cfg.lighting_technology, LightingTech::FutureIsBright);
+        assert_eq!(cfg.texture_quality, TextureQuality::High);
+        assert_eq!(cfg.msaa_antialiasing, MsaaLevel::X4);
+        assert!(!cfg.disable_post_fx);
+        assert!(!cfg.disable_terrain_grass);
+        assert!(updated_json.contains("DFIntClientPacketMaxDelayMs"));
+        assert!(updated_json.contains("DFIntS2PhysicsSenderRate"));
+
+        // 1-click Undo restores every single original value cleanly
+        let restored_json = SmartFpsOptimizer::restore_previous_settings(&updated_json, &mut cfg)
+            .expect("restore should succeed");
+        assert_eq!(cfg.target_fps, 240);
+        assert_eq!(cfg.effective_gpu_low_latency_mode(), GpuLowLatencyMode::On);
+        assert!(!cfg.disable_mouse_accel_while_playing);
+        assert!(!cfg.vrr_low_latency_cap_enabled);
+        assert_eq!(cfg.network_prediction_mode, NetworkPredictionMode::Default);
+        assert_eq!(cfg.physics_send_rate, PhysicsSendRate::Default);
+        assert!(!restored_json.contains("DFIntClientPacketMaxDelayMs"));
+        assert!(!restored_json.contains("DFIntS2PhysicsSenderRate"));
         assert!(cfg.smart_fps_backup.is_none());
     }
 }

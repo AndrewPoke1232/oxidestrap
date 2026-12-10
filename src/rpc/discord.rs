@@ -190,11 +190,18 @@ impl DiscordRpc {
         fps_cfg_cache: &mut Option<(SystemTime, u64, AppConfig)>,
         primary_pid: Option<u32>,
         configured_vulkan: &mut bool,
-    ) {
+        allow_full_discovery: bool,
+    ) -> AppConfig {
         let live_cfg = AppConfig::load_if_changed(fps_cfg_cache);
         *configured_vulkan = live_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
         let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(live_cfg.target_fps);
-        crate::launcher::process::maintain_lossless_qos_for_targets(primary_pid, false, &live_cfg);
+        crate::launcher::process::maintain_lossless_qos_fast(
+            primary_pid,
+            false,
+            allow_full_discovery,
+            &live_cfg,
+        );
+        live_cfg
     }
 
     /// Spawns a background worker process to monitor Roblox,
@@ -618,6 +625,7 @@ impl DiscordRpc {
             let mut last_ping_poll = Instant::now();
             let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, child_pid);
             let mut last_fps_guard = Instant::now();
+            let mut last_full_qos_discovery = Instant::now();
             let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
             let mut configured_vulkan = config.rendering_api == crate::config::RenderingApi::Vulkan;
             let mut swapchain_tracker = SwapchainRecoveryTracker::default();
@@ -645,7 +653,19 @@ impl DiscordRpc {
                 // Guard target FPS and keep HighQoS active so unfocused windows stay responsive
                 if last_fps_guard.elapsed() >= Duration::from_secs(15) {
                     last_fps_guard = Instant::now();
-                    Self::guard_fps_and_power_qos(&mut fps_cfg_cache, child_pid, &mut configured_vulkan);
+                    let allow_full = crate::launcher::process::should_run_full_qos_discovery(
+                        child_pid,
+                        last_full_qos_discovery.elapsed().as_secs(),
+                    );
+                    if allow_full {
+                        last_full_qos_discovery = Instant::now();
+                    }
+                    let _ = Self::guard_fps_and_power_qos(
+                        &mut fps_cfg_cache,
+                        child_pid,
+                        &mut configured_vulkan,
+                        allow_full,
+                    );
                 }
 
                 // Check logs for place ID, server IP, ping, and menu transitions
@@ -970,6 +990,13 @@ impl DiscordRpc {
         } else {
             None
         };
+        let mut mouse_guard = if !safe_mode {
+            Some(crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(
+                config.disable_mouse_accel_while_playing,
+            ))
+        } else {
+            None
+        };
 
         if safe_mode {
             crate::launcher::process::apply_process_qos(child_pid, config.high_priority_process);
@@ -1145,6 +1172,7 @@ impl DiscordRpc {
         let mut last_discord_reconnect = Instant::now();
 
         let mut last_fps_guard = Instant::now();
+        let mut last_full_qos_discovery = Instant::now();
         let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
         let mut configured_vulkan = config.rendering_api == crate::config::RenderingApi::Vulkan;
         let mut last_roblox_version_check = Instant::now();
@@ -1245,7 +1273,28 @@ impl DiscordRpc {
             // Guard target FPS and keep HighQoS active so unfocused windows stay responsive
             if !safe_mode && last_fps_guard.elapsed() >= Duration::from_secs(15) {
                 last_fps_guard = Instant::now();
-                Self::guard_fps_and_power_qos(&mut fps_cfg_cache, Some(child_pid), &mut configured_vulkan);
+                let allow_full = crate::launcher::process::should_run_full_qos_discovery(
+                    Some(child_pid),
+                    last_full_qos_discovery.elapsed().as_secs(),
+                );
+                if allow_full {
+                    last_full_qos_discovery = Instant::now();
+                }
+                let live_cfg = Self::guard_fps_and_power_qos(
+                    &mut fps_cfg_cache,
+                    Some(child_pid),
+                    &mut configured_vulkan,
+                    allow_full,
+                );
+                if live_cfg.disable_mouse_accel_while_playing {
+                    if mouse_guard.as_ref().map_or(true, |g| !g.is_active()) {
+                        mouse_guard = Some(
+                            crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(true),
+                        );
+                    }
+                } else if let Some(ref mut g) = mouse_guard {
+                    g.release_now();
+                }
             }
 
             // Check logs for place ID, server IP changes, and leave-to-menu events
@@ -1729,6 +1778,7 @@ impl DiscordRpc {
         let mut cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
         let mut last_cfg_poll = Instant::now();
         let mut last_qos_guard = Instant::now();
+        let mut last_full_qos_discovery = Instant::now();
         let mut last_reconnect = Instant::now() - Duration::from_secs(15);
 
         // Engage session-scoped zero-downgrade runtime pacing for Studio & Play-Solo child processes
@@ -1739,6 +1789,9 @@ impl DiscordRpc {
         let _adlx_guard = crate::launcher::gpu_driver::amd_adlx::AmdAdlxSessionGuard::enter(
             &live_cfg,
             crate::launcher::display::DisplayManager::get_max_refresh_rate(),
+        );
+        let mut mouse_guard = crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(
+            live_cfg.disable_mouse_accel_while_playing,
         );
         let mut timer_active = false;
         let mut timer_sub_ms = live_cfg.sub_ms_timer_enabled;
@@ -1816,14 +1869,30 @@ impl DiscordRpc {
             }
 
             // Re-assert Studio & Play-Solo HighQoS, memory priority, P-core pinning, and timer pacing
-            // regardless of whether Discord Studio RPC is enabled.
+            // regardless of whether Discord Studio RPC is enabled (O(1) fast-path every 4s; full discovery every 30s).
             if last_qos_guard.elapsed() >= Duration::from_secs(4) {
                 last_qos_guard = Instant::now();
-                crate::launcher::process::maintain_lossless_qos_for_targets(
+                let allow_full = crate::launcher::process::should_run_full_qos_discovery(
+                    Some(studio_pid),
+                    last_full_qos_discovery.elapsed().as_secs(),
+                );
+                if allow_full {
+                    last_full_qos_discovery = Instant::now();
+                }
+                crate::launcher::process::maintain_lossless_qos_fast(
                     Some(studio_pid),
                     true,
+                    allow_full,
                     &live_cfg,
                 );
+                if live_cfg.disable_mouse_accel_while_playing {
+                    if !mouse_guard.is_active() {
+                        mouse_guard =
+                            crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(true);
+                    }
+                } else {
+                    mouse_guard.release_now();
+                }
                 if live_cfg.high_res_timer_enabled {
                     if !timer_active || timer_sub_ms != live_cfg.sub_ms_timer_enabled {
                         if timer_active {
