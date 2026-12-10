@@ -91,11 +91,11 @@ impl MainWindow {
                 "Roblox Studio Monitor-Hz Cursor Overlay (Experimental - Smooth Studio Viewport Cursor)",
             )
             .on_hover_text(
-                "Roblox Studio only (regular Roblox Player already paces its cursor natively). Draws the cursor inside a click-through DWM VBlank-synced overlay at your monitor's full refresh rate (60-360+ Hz) whenever Studio hides the OS cursor inside Play-Solo / Run 3D viewports, even if viewport FPS drops to 20-30 FPS. Stays hidden over Studio UI panels (Ribbon, Explorer, Properties, Script Editor, Edit mode) and auto-hides during Right-Click camera orbit, Shift-Lock, and First-Person. Takes full effect on next Roblox Studio launch.",
+                "Roblox Studio only (regular Roblox Player already paces its cursor natively). Draws the cursor inside a click-through DWM VBlank-synced overlay at your monitor's full refresh rate (60-360+ Hz) whenever Studio hides the OS cursor inside Play-Solo / Run 3D viewports, even if viewport FPS drops to 20-30 FPS. Stays visible and pinned smoothly during Right-Click camera orbit (LockCurrentPosition), follows free right-click drags, and stays hidden over Studio UI panels (Ribbon, Explorer, Properties, Script Editor, Edit mode), Shift-Lock, and First-Person. Note: pure external Win32 mode cannot detect custom script MouseIcon overrides (if a script changes Mouse.Icon to a custom rbxassetid:// image, toggle this off or use SystemCursors). Takes full effect on next Roblox Studio launch.",
             );
             ui.label(
                 egui::RichText::new(
-                    "Experimental (Roblox Studio only): decouples Studio Play-Solo viewport cursor motion from low viewport FPS via an external click-through overlay synced to monitor Hz (zero hooks). Automatically hides over Studio UI panels and during Right-Click orbit, Shift-Lock, or First-Person.",
+                    "Experimental (Roblox Studio only, external Win32): decouples Studio Play-Solo viewport cursor motion from low viewport FPS synced to monitor Hz (zero hooks, zero Studio plugins). Stays visible & pinned during Right-Click camera orbit and hides over Studio UI, Edit mode, Shift-Lock, or First-Person.",
                 )
                 .size(10.5)
                 .weak(),

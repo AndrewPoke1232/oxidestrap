@@ -15,8 +15,12 @@
 //!   so Studio's Ribbon, Explorer, Properties, Script Editor, and Edit mode never show
 //!   double cursors.
 //! - Automatically hides when Studio is unfocused/minimized, cursor is outside the
-//!   client rect, right mouse button is held (camera orbit), `ClipCursor` locks the
-//!   pointer, or center-lock detects First-Person / Shift-Lock.
+//!   client rect, `ClipCursor` locks the pointer to center, or center-lock detects
+//!   First-Person / Shift-Lock.
+//! - During Right-Click camera orbit (`LockCurrentPosition`) in Play-Solo, keeps
+//!   the cursor visible and cleanly pinned at the right-click anchor (zero 25-FPS
+//!   rubberband jitter), switches to Monitor-Hz free tracking if a script allows
+//!   free right-click dragging, and stays hidden during Studio Edit-Mode orbiting.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -78,14 +82,45 @@ pub enum CursorOverlayVisibility {
     Hide,
 }
 
-/// Tracks Roblox First-Person / Shift-Lock center-warp behavior across frames
-/// using only read-only OS cursor coordinates and optional `ClipCursor` bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RButtonMode {
+    Released,
+    /// Right-click began while overlay was hidden (e.g. Studio Edit-Mode camera orbit or Shift-Lock):
+    /// keep overlay hidden until right-click is released so no phantom cursor appears.
+    SuppressWhileHeld,
+    /// Right-click began while Play-Solo overlay was visible: pin cleanly at the anchor point
+    /// during `LockCurrentPosition` (preventing 25-FPS rubberband jitter), transitioning to
+    /// `FreeDrag` if the pointer moves freely away without snapping back.
+    Anchored {
+        anchor_x: i32,
+        anchor_y: i32,
+        prev_sample_x: i32,
+        prev_sample_y: i32,
+        away_frames: u8,
+        locked_confirmed: bool,
+    },
+    /// Right-click is held in a custom free-cursor drag mode (`MouseBehavior.Default`).
+    FreeDrag,
+}
+
+impl Default for RButtonMode {
+    fn default() -> Self {
+        Self::Released
+    }
+}
+
+/// Tracks Roblox First-Person / Shift-Lock center-warp behavior and Right-Click
+/// `LockCurrentPosition` vs free-drag behavior across frames using only read-only
+/// OS cursor coordinates and optional `ClipCursor` bounds.
 #[derive(Debug, Clone, Default)]
 pub struct CursorLockDetector {
     consecutive_center_frames: u8,
     consecutive_free_frames: u8,
     saw_near_center_recently: u8,
     center_locked: bool,
+    last_frame_visible: bool,
+    last_visible_pos: Option<(i32, i32)>,
+    rbutton_mode: RButtonMode,
 }
 
 impl CursorLockDetector {
@@ -98,6 +133,9 @@ impl CursorLockDetector {
         self.consecutive_free_frames = 0;
         self.saw_near_center_recently = 0;
         self.center_locked = false;
+        self.last_frame_visible = false;
+        self.last_visible_pos = None;
+        self.rbutton_mode = RButtonMode::Released;
     }
 
     /// Evaluates whether the Monitor-Hz cursor overlay should be shown at `(win_x, win_y)`
@@ -114,8 +152,160 @@ impl CursorLockDetector {
         }
 
         if sample.rbutton_down {
-            self.consecutive_free_frames = 0;
-            return CursorOverlayVisibility::Hide;
+            if matches!(self.rbutton_mode, RButtonMode::Released) {
+                if self.last_frame_visible && !self.center_locked {
+                    let (ax, ay) = if sample.client_rect.contains_point(sample.cursor_x, sample.cursor_y) {
+                        (sample.cursor_x, sample.cursor_y)
+                    } else if let Some(prev) = self.last_visible_pos {
+                        prev
+                    } else {
+                        (sample.cursor_x, sample.cursor_y)
+                    };
+                    self.rbutton_mode = RButtonMode::Anchored {
+                        anchor_x: ax,
+                        anchor_y: ay,
+                        prev_sample_x: ax,
+                        prev_sample_y: ay,
+                        away_frames: 0,
+                        locked_confirmed: false,
+                    };
+                } else {
+                    self.rbutton_mode = RButtonMode::SuppressWhileHeld;
+                }
+            }
+
+            match self.rbutton_mode {
+                RButtonMode::SuppressWhileHeld | RButtonMode::Released => {
+                    self.last_frame_visible = false;
+                    return CursorOverlayVisibility::Hide;
+                }
+                RButtonMode::Anchored {
+                    mut anchor_x,
+                    mut anchor_y,
+                    prev_sample_x,
+                    prev_sample_y,
+                    mut away_frames,
+                    mut locked_confirmed,
+                } => {
+                    if !sample.client_rect.contains_point(anchor_x, anchor_y) {
+                        self.reset();
+                        return CursorOverlayVisibility::Hide;
+                    }
+
+                    // Tight ClipCursor during Play-Solo right-click confirms LockCurrentPosition:
+                    // keep cursor visible and pinned smoothly at clip center (zero jitter).
+                    if let Some(clip) = sample.clip_rect {
+                        if clip.width() > 0 && clip.height() > 0 && clip.width() <= 24 && clip.height() <= 24 {
+                            let (clip_cx, clip_cy) = clip.center();
+                            if sample.client_rect.contains_point(clip_cx, clip_cy) {
+                                self.rbutton_mode = RButtonMode::Anchored {
+                                    anchor_x: clip_cx,
+                                    anchor_y: clip_cy,
+                                    prev_sample_x: sample.cursor_x,
+                                    prev_sample_y: sample.cursor_y,
+                                    away_frames: 0,
+                                    locked_confirmed: true,
+                                };
+                                self.last_frame_visible = true;
+                                self.last_visible_pos = Some((clip_cx, clip_cy));
+                                return CursorOverlayVisibility::ShowAt {
+                                    win_x: clip_cx - hotspot_px_x,
+                                    win_y: clip_cy - hotspot_px_y,
+                                };
+                            }
+                        }
+                    }
+
+                    // Auto-recalibrate anchor if Studio warped the cursor onto its true LockCurrentPosition
+                    // point that differed slightly from our first VBlank sample after RMB went down.
+                    if !locked_confirmed
+                        && away_frames > 0
+                        && sample.client_rect.contains_point(sample.cursor_x, sample.cursor_y)
+                        && (sample.cursor_x - prev_sample_x).abs() <= 2
+                        && (sample.cursor_y - prev_sample_y).abs() <= 2
+                    {
+                        anchor_x = sample.cursor_x;
+                        anchor_y = sample.cursor_y;
+                        locked_confirmed = true;
+                        away_frames = 0;
+                    }
+
+                    let dx = (sample.cursor_x - anchor_x).abs();
+                    let dy = (sample.cursor_y - anchor_y).abs();
+                    if dx <= 4 && dy <= 4 {
+                        if away_frames > 0 {
+                            // Pointer snapped back to anchor -> Studio LockCurrentPosition warp confirmed.
+                            locked_confirmed = true;
+                        }
+                        away_frames = 0;
+                        self.rbutton_mode = RButtonMode::Anchored {
+                            anchor_x,
+                            anchor_y,
+                            prev_sample_x: sample.cursor_x,
+                            prev_sample_y: sample.cursor_y,
+                            away_frames,
+                            locked_confirmed,
+                        };
+                        self.last_frame_visible = true;
+                        self.last_visible_pos = Some((anchor_x, anchor_y));
+                        return CursorOverlayVisibility::ShowAt {
+                            win_x: anchor_x - hotspot_px_x,
+                            win_y: anchor_y - hotspot_px_y,
+                        };
+                    }
+
+                    let free_threshold_px = if locked_confirmed { 64 } else { 20 };
+                    let free_threshold_frames = if locked_confirmed { 24 } else { 8 };
+                    if (dx > free_threshold_px || dy > free_threshold_px)
+                        && sample.client_rect.contains_point(sample.cursor_x, sample.cursor_y)
+                    {
+                        away_frames = away_frames.saturating_add(1);
+                        if away_frames >= free_threshold_frames {
+                            self.rbutton_mode = RButtonMode::FreeDrag;
+                            self.last_frame_visible = true;
+                            self.last_visible_pos = Some((sample.cursor_x, sample.cursor_y));
+                            return CursorOverlayVisibility::ShowAt {
+                                win_x: sample.cursor_x - hotspot_px_x,
+                                win_y: sample.cursor_y - hotspot_px_y,
+                            };
+                        }
+                    } else if !locked_confirmed {
+                        away_frames = away_frames.saturating_add(1).min(free_threshold_frames - 1);
+                    }
+
+                    self.rbutton_mode = RButtonMode::Anchored {
+                        anchor_x,
+                        anchor_y,
+                        prev_sample_x: sample.cursor_x,
+                        prev_sample_y: sample.cursor_y,
+                        away_frames,
+                        locked_confirmed,
+                    };
+                    self.last_frame_visible = true;
+                    self.last_visible_pos = Some((anchor_x, anchor_y));
+                    return CursorOverlayVisibility::ShowAt {
+                        win_x: anchor_x - hotspot_px_x,
+                        win_y: anchor_y - hotspot_px_y,
+                    };
+                }
+                RButtonMode::FreeDrag => {
+                    if !sample.client_rect.contains_point(sample.cursor_x, sample.cursor_y) {
+                        self.last_frame_visible = false;
+                        return CursorOverlayVisibility::Hide;
+                    }
+                    self.last_frame_visible = true;
+                    self.last_visible_pos = Some((sample.cursor_x, sample.cursor_y));
+                    return CursorOverlayVisibility::ShowAt {
+                        win_x: sample.cursor_x - hotspot_px_x,
+                        win_y: sample.cursor_y - hotspot_px_y,
+                    };
+                }
+            }
+        } else if !matches!(self.rbutton_mode, RButtonMode::Released) {
+            self.rbutton_mode = RButtonMode::Released;
+            // Reset center-lock streak on RMB release so releasing right-click near center does not falsely lock.
+            self.consecutive_center_frames = 0;
+            self.saw_near_center_recently = 0;
         }
 
         if !sample.client_rect.contains_point(sample.cursor_x, sample.cursor_y) {
@@ -127,6 +317,7 @@ impl CursorLockDetector {
             if clip.width() > 0 && clip.height() > 0 && clip.width() <= 24 && clip.height() <= 24 {
                 self.center_locked = true;
                 self.consecutive_free_frames = 0;
+                self.last_frame_visible = false;
                 return CursorOverlayVisibility::Hide;
             }
         }
@@ -166,9 +357,12 @@ impl CursorLockDetector {
         }
 
         if self.center_locked {
+            self.last_frame_visible = false;
             return CursorOverlayVisibility::Hide;
         }
 
+        self.last_frame_visible = true;
+        self.last_visible_pos = Some((sample.cursor_x, sample.cursor_y));
         CursorOverlayVisibility::ShowAt {
             win_x: sample.cursor_x - hotspot_px_x,
             win_y: sample.cursor_y - hotspot_px_y,
@@ -846,7 +1040,7 @@ mod tests {
             }
         );
 
-        // Right mouse button held (camera orbit) -> Hide immediately
+        // Right mouse button held during Play-Solo camera orbit -> stay visible and pinned at right-click anchor!
         assert_eq!(
             det.evaluate(
                 CursorFrameSample {
@@ -862,7 +1056,103 @@ mod tests {
                 32,
                 32,
             ),
-            CursorOverlayVisibility::Hide
+            CursorOverlayVisibility::ShowAt {
+                win_x: 268,
+                win_y: 168
+            }
+        );
+
+        // Transient 25-FPS drift during Right-Click orbit (even crossing window edge before snap-back) stays pinned!
+        assert_eq!(
+            det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: true,
+                    client_rect: rc,
+                    cursor_x: 1450,
+                    cursor_y: 210,
+                    rbutton_down: true,
+                    clip_rect: None,
+                },
+                32,
+                32,
+            ),
+            CursorOverlayVisibility::ShowAt {
+                win_x: 268,
+                win_y: 168
+            }
+        );
+
+        // Snap-back to anchor confirms LockCurrentPosition; subsequent drift stays rock-solid pinned
+        assert_eq!(
+            det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: true,
+                    client_rect: rc,
+                    cursor_x: 301,
+                    cursor_y: 199,
+                    rbutton_down: true,
+                    clip_rect: None,
+                },
+                32,
+                32,
+            ),
+            CursorOverlayVisibility::ShowAt {
+                win_x: 268,
+                win_y: 168
+            }
+        );
+
+        // Tight ClipCursor during Play-Solo right-click stays pinned at clip center (does not disappear)
+        assert_eq!(
+            det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: true,
+                    client_rect: rc,
+                    cursor_x: 302,
+                    cursor_y: 201,
+                    rbutton_down: true,
+                    clip_rect: Some(ScreenRect {
+                        left: 298,
+                        top: 198,
+                        right: 302,
+                        bottom: 202,
+                    }),
+                },
+                32,
+                32,
+            ),
+            CursorOverlayVisibility::ShowAt {
+                win_x: 268,
+                win_y: 168
+            }
+        );
+
+        // Releasing right-click resumes Monitor-Hz tracking immediately
+        assert_eq!(
+            det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: true,
+                    client_rect: rc,
+                    cursor_x: 420,
+                    cursor_y: 260,
+                    rbutton_down: false,
+                    clip_rect: None,
+                },
+                32,
+                32,
+            ),
+            CursorOverlayVisibility::ShowAt {
+                win_x: 388,
+                win_y: 228
+            }
         );
 
         // Unfocused -> Hide
@@ -1054,5 +1344,97 @@ mod tests {
         assert_eq!(bgra[6], 0);
         assert_eq!(bgra[7], 128);
         assert_eq!(&bgra[8..12], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_right_click_suppresses_edit_mode_orbit_and_supports_custom_free_drag() {
+        let mut det = CursorLockDetector::new();
+        let rc = sample_window();
+
+        // Studio Edit-Mode: OS cursor is visible (overlay hidden) before right-click
+        assert_eq!(
+            det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: false,
+                    client_rect: rc,
+                    cursor_x: 400,
+                    cursor_y: 300,
+                    rbutton_down: false,
+                    clip_rect: None,
+                },
+                16,
+                16,
+            ),
+            CursorOverlayVisibility::Hide
+        );
+
+        // User holds right-click in Edit Mode (Studio hides OS cursor during Edit camera orbit) -> MUST stay hidden
+        assert_eq!(
+            det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: true,
+                    client_rect: rc,
+                    cursor_x: 400,
+                    cursor_y: 300,
+                    rbutton_down: true,
+                    clip_rect: None,
+                },
+                16,
+                16,
+            ),
+            CursorOverlayVisibility::Hide
+        );
+
+        // Release right-click in Play-Solo (overlay now visible)
+        assert_eq!(
+            det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: true,
+                    client_rect: rc,
+                    cursor_x: 400,
+                    cursor_y: 300,
+                    rbutton_down: false,
+                    clip_rect: None,
+                },
+                16,
+                16,
+            ),
+            CursorOverlayVisibility::ShowAt {
+                win_x: 384,
+                win_y: 284
+            }
+        );
+
+        // Custom game script free right-click drag (moves >20px away without snapping back for 8 frames)
+        let mut last_vis = CursorOverlayVisibility::Hide;
+        for step in 1..=9 {
+            last_vis = det.evaluate(
+                CursorFrameSample {
+                    target_is_foreground: true,
+                    target_is_minimized: false,
+                    os_cursor_hidden: true,
+                    client_rect: rc,
+                    cursor_x: 400 + step * 15,
+                    cursor_y: 300 + step * 5,
+                    rbutton_down: true,
+                    clip_rect: None,
+                },
+                16,
+                16,
+            );
+        }
+        assert_eq!(
+            last_vis,
+            CursorOverlayVisibility::ShowAt {
+                win_x: 400 + 9 * 15 - 16,
+                win_y: 300 + 9 * 5 - 16
+            }
+        );
     }
 }
