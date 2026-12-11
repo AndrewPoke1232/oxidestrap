@@ -457,7 +457,7 @@ pub fn sync_gpu_presentation_for_target_with_policy(
         return sync_gpu_presentation_with_policy(target_fps, max_hz, policy);
     }
 
-    let sig = format!("gpu_v3|{}|{}|{}", target_fps, max_hz, policy.sig_tag());
+    let sig = format!("gpu_v4|{}|{}|{}", target_fps, max_hz, policy.sig_tag());
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1060,8 +1060,11 @@ pub(crate) mod nvapi_drs {
     const ID_DRS_FIND_PROFILE_BY_NAME: u32 = 0x7E4A9A0B;
     const ID_DRS_CREATE_APPLICATION: u32 = 0x4347A9DE;
     const ID_DRS_GET_SETTING: u32 = 0x73BF8338;
+    pub const ID_DRS_GET_SETTING_EX: u32 = 0xEA99498D;
     const ID_DRS_SET_SETTING: u32 = 0x577DD202;
+    pub const ID_DRS_SET_SETTING_EX: u32 = 0x8A2CF5F5;
     const ID_DRS_DELETE_PROFILE_SETTING: u32 = 0xE4A26362;
+    pub const ID_DRS_DELETE_PROFILE_SETTING_EX: u32 = 0xD20D29DF;
 
     // NVIDIA DRS Setting IDs & Values (verified against NvApiDriverSettings.h)
     pub const VSYNCMODE_ID: u32 = 0x00A879CF;
@@ -1145,8 +1148,12 @@ pub(crate) mod nvapi_drs {
         unsafe extern "C" fn(*mut c_void, *mut c_void, *mut NvDrsApplicationV1) -> i32;
     type FnGetSetting =
         unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut NvDrsSetting) -> i32;
+    type FnGetSettingEx =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut NvDrsSetting, *mut u32) -> i32;
     type FnSetSetting =
         unsafe extern "C" fn(*mut c_void, *mut c_void, *mut NvDrsSetting) -> i32;
+    type FnSetSettingEx =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut NvDrsSetting, u32, u32) -> i32;
     type FnDeleteProfileSetting =
         unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> i32;
 
@@ -1193,9 +1200,20 @@ pub(crate) mod nvapi_drs {
                 let find_app_ptr = query_interface(ID_DRS_FIND_APP_BY_NAME);
                 let find_prof_ptr = query_interface(ID_DRS_FIND_PROFILE_BY_NAME);
                 let create_app_ptr = query_interface(ID_DRS_CREATE_APPLICATION);
-                let get_setting_ptr = query_interface(ID_DRS_GET_SETTING);
-                let set_setting_ptr = query_interface(ID_DRS_SET_SETTING);
-                let del_setting_ptr = query_interface(ID_DRS_DELETE_PROFILE_SETTING);
+                // Prefer full NVIDIA Control Panel DRS entrypoints (needed for ULL 0x10835000 / 0x0005F543
+                // on R570+ drivers where public 0x577DD202 returns NVAPI_SETTING_NOT_FOUND), with clean
+                // fallback to public SDK entrypoints.
+                let get_setting_ex_ptr = query_interface(ID_DRS_GET_SETTING_EX);
+                let get_setting_pub_ptr = query_interface(ID_DRS_GET_SETTING);
+                let set_setting_ex_ptr = query_interface(ID_DRS_SET_SETTING_EX);
+                let set_setting_pub_ptr = query_interface(ID_DRS_SET_SETTING);
+                let del_setting_ex_ptr = query_interface(ID_DRS_DELETE_PROFILE_SETTING_EX);
+                let del_setting_pub_ptr = query_interface(ID_DRS_DELETE_PROFILE_SETTING);
+                let del_setting_ptr = if !del_setting_ex_ptr.is_null() {
+                    del_setting_ex_ptr
+                } else {
+                    del_setting_pub_ptr
+                };
 
                 if init_ptr.is_null()
                     || create_sess_ptr.is_null()
@@ -1203,8 +1221,8 @@ pub(crate) mod nvapi_drs {
                     || load_ptr.is_null()
                     || save_ptr.is_null()
                     || find_app_ptr.is_null()
-                    || get_setting_ptr.is_null()
-                    || set_setting_ptr.is_null()
+                    || (get_setting_ex_ptr.is_null() && get_setting_pub_ptr.is_null())
+                    || (set_setting_ex_ptr.is_null() && set_setting_pub_ptr.is_null())
                 {
                     return (false, 0);
                 }
@@ -1219,8 +1237,45 @@ pub(crate) mod nvapi_drs {
                 let load_settings: FnLoadSettings = std::mem::transmute(load_ptr);
                 let save_settings: FnSaveSettings = std::mem::transmute(save_ptr);
                 let find_app: FnFindAppByName = std::mem::transmute(find_app_ptr);
-                let get_setting: FnGetSetting = std::mem::transmute(get_setting_ptr);
-                let set_setting: FnSetSetting = std::mem::transmute(set_setting_ptr);
+                let get_setting_ex: Option<FnGetSettingEx> = if get_setting_ex_ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute(get_setting_ex_ptr))
+                };
+                let get_setting_pub: Option<FnGetSetting> = if get_setting_pub_ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute(get_setting_pub_ptr))
+                };
+                let set_setting_ex: Option<FnSetSettingEx> = if set_setting_ex_ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute(set_setting_ex_ptr))
+                };
+                let set_setting_pub: Option<FnSetSetting> = if set_setting_pub_ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute(set_setting_pub_ptr))
+                };
+                let get_setting = |hs: *mut c_void, hp: *mut c_void, id: u32, s: *mut NvDrsSetting| -> i32 {
+                    if let Some(f) = get_setting_ex {
+                        let mut x = 0u32;
+                        f(hs, hp, id, s, &mut x)
+                    } else if let Some(f) = get_setting_pub {
+                        f(hs, hp, id, s)
+                    } else {
+                        -1
+                    }
+                };
+                let set_setting = |hs: *mut c_void, hp: *mut c_void, s: *mut NvDrsSetting| -> i32 {
+                    if let Some(f) = set_setting_ex {
+                        f(hs, hp, s, 0, 0)
+                    } else if let Some(f) = set_setting_pub {
+                        f(hs, hp, s)
+                    } else {
+                        -1
+                    }
+                };
                 let del_setting: Option<FnDeleteProfileSetting> = if del_setting_ptr.is_null() {
                     None
                 } else {
@@ -2693,6 +2748,9 @@ mod tests {
         {
             assert_eq!(nvapi_drs::ULTRA_LOW_LATENCY_ENABLED_ID, 0x10835000);
             assert_eq!(nvapi_drs::ULTRA_LOW_LATENCY_CPL_STATE_ID, 0x0005F543);
+            assert_eq!(nvapi_drs::ID_DRS_GET_SETTING_EX, 0xEA99498D);
+            assert_eq!(nvapi_drs::ID_DRS_SET_SETTING_EX, 0x8A2CF5F5);
+            assert_eq!(nvapi_drs::ID_DRS_DELETE_PROFILE_SETTING_EX, 0xD20D29DF);
             assert_eq!(
                 nvapi_drs::nvapi_low_latency_dword_plan(GpuLowLatencyMode::Off),
                 (false, 0, 0)

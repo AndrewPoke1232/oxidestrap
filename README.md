@@ -1,27 +1,27 @@
 <div align="center">
 
-# ⚡ OxideStrap (`v0.4.0` Pre-Release)
+# ⚡ OxideStrap (`v0.4.1` Pre-Release)
 ### Early Testing & Early Access — Native Rust Roblox Bootstrapper for Windows
 
-[![Pre-Release v0.4.0](https://img.shields.io/badge/PRE--RELEASE-v0.4.0%20(Early%20Testing)-f59e0b?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.0)
-[![Platform](https://img.shields.io/badge/Windows-x64%20%7C%20x32-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.0)
+[![Pre-Release v0.4.1](https://img.shields.io/badge/PRE--RELEASE-v0.4.1%20(Early%20Testing)-f59e0b?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.1)
+[![Platform](https://img.shields.io/badge/Windows-x64%20%7C%20x32-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.1)
 [![Built in Rust](https://img.shields.io/badge/100%25-Native%20Rust-dea584?style=for-the-badge&logo=rust&logoColor=black)](https://github.com/AndrewPoke1232/oxidestrap)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
 ---
 
-### 📥 Direct Pre-Release Downloads (`v0.4.0` — Early Testing)
+### 📥 Direct Pre-Release Downloads (`v0.4.1` — Early Testing)
 
-[![Download Installer](https://img.shields.io/badge/%E2%AC%87%20Download%20Installer%20(Recommended)-OxideStrap--Installer.exe-00c853?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-Installer.exe)
+[![Download Installer](https://img.shields.io/badge/%E2%AC%87%20Download%20Installer%20(Recommended)-OxideStrap--Installer.exe-00c853?style=for-the-badge)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.1/OxideStrap-Installer.exe)
 
-[![Download x64](https://img.shields.io/badge/%E2%AC%87%2064--Bit%20Standalone-OxideStrap--x64.exe-00b0ff?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-x64.exe)
-[![Download x32](https://img.shields.io/badge/%E2%AC%87%2032--Bit%20Standalone-OxideStrap--x32.exe-00b0ff?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-x32.exe)
-[![View Pre-Release Notes](https://img.shields.io/badge/%F0%9F%93%A6%20View%20Pre--Release%20Page-v0.4.0-f59e0b?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.0)
+[![Download x64](https://img.shields.io/badge/%E2%AC%87%2064--Bit%20Standalone-OxideStrap--x64.exe-00b0ff?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.1/OxideStrap-x64.exe)
+[![Download x32](https://img.shields.io/badge/%E2%AC%87%2032--Bit%20Standalone-OxideStrap--x32.exe-00b0ff?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.1/OxideStrap-x32.exe)
+[![View Pre-Release Notes](https://img.shields.io/badge/%F0%9F%93%A6%20View%20Pre--Release%20Page-v0.4.1-f59e0b?style=flat-square)](https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.4.1)
 
 </div>
 
-> **⚠️ Pre-Release / Early Testing Notice (`v0.4.0`)**
-> This build is a **Pre-Release (`v0.4.0`) in Early Testing & Early Access** — not a finished `1.0` release. Features, FastFlag presets, and UI layouts are actively evolving during testing, and updates roll out automatically with a consent prompt through OxideStrap's built-in Self-Updater.
+> **⚠️ Pre-Release / Early Testing Notice (`v0.4.1`)**
+> This build is a **Pre-Release (`v0.4.1`) in Early Testing & Early Access** — not a finished `1.0` release. Features, FastFlag presets, and UI layouts are actively evolving during testing, and updates roll out automatically with a consent prompt through OxideStrap's built-in Self-Updater.
 
 ---
 
@@ -29,13 +29,13 @@
 
 | File | Description |
 | :--- | :--- |
-| **[`OxideStrap-Installer.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-Installer.exe)** | **Recommended for new users.** Windows-only installer that detects whether your OS is `x64` or `x32`, lets you place shortcuts on your **Desktop**, **Taskbar**, both, or neither, and installs the matching executable automatically. |
-| **[`OxideStrap-x64.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-x64.exe)** | Standalone 64-bit Windows launcher (also used automatically by the built-in self-updater on 64-bit PCs). |
-| **[`OxideStrap-x32.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.0/OxideStrap-x32.exe)** | Standalone 32-bit (`i686`) Windows launcher (also used automatically by the built-in self-updater on 32-bit PCs). |
+| **[`OxideStrap-Installer.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.1/OxideStrap-Installer.exe)** | **Recommended for new users.** Windows-only installer that detects whether your OS is `x64` or `x32`, lets you place shortcuts on your **Desktop**, **Taskbar**, both, or neither, and installs the matching executable automatically. |
+| **[`OxideStrap-x64.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.1/OxideStrap-x64.exe)** | Standalone 64-bit Windows launcher (also used automatically by the built-in self-updater on 64-bit PCs). |
+| **[`OxideStrap-x32.exe`](https://github.com/AndrewPoke1232/oxidestrap/releases/download/v0.4.1/OxideStrap-x32.exe)** | Standalone 32-bit (`i686`) Windows launcher (also used automatically by the built-in self-updater on 32-bit PCs). |
 
 ---
 
-## 🚀 Key Features (`v0.4.0` Pre-Release)
+## 🚀 Key Features (`v0.4.1` Pre-Release)
 
 * **🎯 Deterministic Zero-Overhead Input Lag Reduction Suite (Player + Studio):**
   * **1-Click `[Ultra-Low Input Lag]` Zero-Queue Preset** preserves 100% native visuals while engaging a VRR / zero-saturation headroom FPS cap (preventing 99% GPU queue buildup), **GPU Ultra Low Latency** (`Off` / `On` / `Ultra` across NVIDIA NVAPI DRS `0x10835000`+`0x0005F543`, Intel IGCL Boost Mode with fallback, and AMD ADLX Anti-Lag + Enhanced Sync Off with crash-safe restore), `0.5ms` timer, crash-safe session-scoped **1:1 Raw Pointer Linearity (`SPI_SETMOUSE`)**, HKCU cleanup of conflicting `DISABLEDXMAXIMIZEDWINDOWEDMODE` compat layers, and 60Hz/LowLatency replication.
