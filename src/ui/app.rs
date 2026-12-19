@@ -385,6 +385,10 @@ pub struct MainWindow {
     custom_version_hash_input: String,
     // Compatibility advisory & pre-launch Crash Doctor guard dialogs
     pub(in crate::ui) show_os_warning_modal: bool,
+    pub(in crate::ui) show_vc_runtime_modal: bool,
+    vc_runtime_installing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    vc_runtime_result: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    vc_runtime_status: Option<String>,
     pub(in crate::ui) crash_doctor_guard_issues: Option<Vec<crate::launcher::crash_doctor::DiagnosticIssue>>,
     icon_tex: Option<egui::TextureHandle>,
     pub(in crate::ui) cached_monitors: Vec<crate::launcher::display::MonitorInfo>,
@@ -865,6 +869,10 @@ impl MainWindow {
             crate::fastflags::manager::FastFlagUndoHistory::new(flags_editor_text.clone());
         let studio_undo_history =
             crate::fastflags::manager::FastFlagUndoHistory::new(studio_init_text.clone());
+        let show_vc_runtime_modal = !cfg!(test)
+            && !crate::launcher::gpu_driver::is_test_harness_active()
+            && !state.vc_runtime_prompt_dismissed
+            && !crate::launcher::os_compat::is_vc_runtime_installed();
         Self {
             config,
             last_saved_config,
@@ -956,6 +964,10 @@ impl MainWindow {
             cached_active_sessions,
             custom_version_hash_input,
             show_os_warning_modal: false,
+            show_vc_runtime_modal,
+            vc_runtime_installing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            vc_runtime_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            vc_runtime_status: None,
             crash_doctor_guard_issues: None,
             icon_tex: None,
             cached_monitors,
@@ -5028,6 +5040,107 @@ impl MainWindow {
             }
         }
 
+        // Render optional Microsoft Visual C++ Runtime headless installer prompt if VCRUNTIME140.dll is missing
+        if self.show_vc_runtime_modal {
+            let installing = self
+                .vc_runtime_installing
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if installing {
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+            if let Ok(mut guard) = self.vc_runtime_result.lock() {
+                if let Some(res) = guard.take() {
+                    self.vc_runtime_installing
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    match res {
+                        Ok(msg) => {
+                            self.vc_runtime_status = Some(msg.clone());
+                            self.state.vc_runtime_prompt_dismissed = true;
+                            let _ = self.state.save();
+                            self.status_msg = Some((msg, false, Instant::now()));
+                            self.show_vc_runtime_modal = false;
+                        }
+                        Err(err) => {
+                            self.vc_runtime_status = Some(err);
+                        }
+                    }
+                }
+            }
+
+            if self.show_vc_runtime_modal {
+                let is_busy = self
+                    .vc_runtime_installing
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                egui::Window::new("Install Microsoft Visual C++ Runtime?")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        ui.set_max_width(450.0);
+                        ui.label(
+                            egui::RichText::new("VCRUNTIME140.dll was not found on this PC")
+                                .color(egui::Color32::from_rgb(120, 200, 255))
+                                .strong()
+                                .size(14.0),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            "OxideStrap runs standalone without it, but Roblox and other apps may require \
+                            Microsoft's Visual C++ 2015-2022 Redistributable.\n\n\
+                            Would you like OxideStrap to download and install it silently in the background?",
+                        );
+                        if let Some(ref status) = self.vc_runtime_status {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(status)
+                                    .color(egui::Color32::from_rgb(255, 190, 110))
+                                    .size(12.0),
+                            );
+                        }
+                        ui.add_space(12.0);
+                        if is_busy {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Downloading and installing Microsoft Visual C++ Runtime silently...");
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Yes, Install Silently")
+                                            .color(egui::Color32::from_rgb(110, 235, 150))
+                                            .strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.vc_runtime_status = None;
+                                    self.vc_runtime_installing
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let flag = std::sync::Arc::clone(&self.vc_runtime_installing);
+                                    let slot = std::sync::Arc::clone(&self.vc_runtime_result);
+                                    let ctx_clone = ctx.clone();
+                                    std::thread::spawn(move || {
+                                        let res =
+                                            crate::launcher::os_compat::install_vc_redist_headlessly();
+                                        if let Ok(mut g) = slot.lock() {
+                                            *g = Some(res);
+                                        }
+                                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        ctx_clone.request_repaint();
+                                    });
+                                }
+                                ui.add_space(8.0);
+                                if ui.button("No, Skip").clicked() {
+                                    self.show_vc_runtime_modal = false;
+                                    self.state.vc_runtime_prompt_dismissed = true;
+                                    let _ = self.state.save();
+                                }
+                            });
+                        }
+                    });
+            }
+        }
+
         // Render OS Compatibility Warning modal if triggered on Windows 7/8
         if self.show_os_warning_modal {
             egui::Window::new("Windows OS Compatibility Advisory")
@@ -5781,6 +5894,7 @@ impl MainWindow {
             || self.qol.shortcuts_modal_open
             || self.pending_shortcut_prompt.is_some()
             || self.show_os_warning_modal
+            || self.show_vc_runtime_modal
             || self.crash_doctor_guard_issues.is_some()
             || self.pending_import_diff.is_some()
             || self.update_prompt.is_some();
@@ -7401,6 +7515,7 @@ impl MainWindow {
             || self.qol.shortcuts_modal_open
             || self.pending_shortcut_prompt.is_some()
             || self.show_os_warning_modal
+            || self.show_vc_runtime_modal
             || self.crash_doctor_guard_issues.is_some()
             || self.pending_import_diff.is_some()
             || self.update_prompt.is_some();

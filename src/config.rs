@@ -1400,6 +1400,8 @@ pub struct AppState {
     pub previous_game_mode_enabled: Option<Option<u32>>,
     #[serde(default)]
     pub last_unread_crash_report_id: Option<String>,
+    #[serde(default)]
+    pub vc_runtime_prompt_dismissed: bool,
     #[serde(skip)]
     pub last_server_ip: Option<String>,
     #[serde(skip)]

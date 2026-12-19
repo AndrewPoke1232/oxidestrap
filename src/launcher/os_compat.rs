@@ -261,6 +261,152 @@ impl OsInfo {
     }
 }
 
+/// Pure helper checking whether `vcruntime140.dll` exists inside a Windows system directory.
+pub fn is_vc_runtime_present_in_dir(system_dir: &std::path::Path) -> bool {
+    system_dir.join("vcruntime140.dll").is_file()
+}
+
+/// Checks whether Microsoft Visual C++ 2015-2022 Runtime (`vcruntime140.dll`) is installed on this PC.
+pub fn is_vc_runtime_installed() -> bool {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let sysnative = root.join("Sysnative");
+        if sysnative.is_dir() && is_vc_runtime_present_in_dir(&sysnative) {
+            return true;
+        }
+        is_vc_runtime_present_in_dir(&root.join("System32"))
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Returns the official Microsoft Visual C++ 2015-2022 Redistributable download URL for this OS.
+pub fn vc_redist_download_url() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "https://aka.ms/vs/17/release/vc_redist.arm64.exe"
+    } else if cfg!(target_arch = "x86_64") || std::env::var_os("PROCESSOR_ARCHITEW6432").is_some() {
+        "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    } else {
+        "https://aka.ms/vs/17/release/vc_redist.x86.exe"
+    }
+}
+
+/// Validates that a downloaded VC++ Redistributable payload is a real Windows PE executable.
+pub fn is_valid_pe_download(bytes: &[u8]) -> bool {
+    bytes.len() >= 1_000_000 && bytes.starts_with(b"MZ")
+}
+
+/// Returns `true` for Microsoft VC++ Redistributable exit codes indicating clean completion:
+/// `0` (success), `3010` (success, reboot recommended), or `1638` (newer version already installed).
+pub fn is_vc_redist_success_exit_code(code: u32) -> bool {
+    matches!(code, 0 | 3010 | 1638)
+}
+
+/// Downloads Microsoft's official Visual C++ 2015-2022 Redistributable over HTTPS and runs it
+/// headlessly via Win32 `ShellExecuteExW` (`runas` + `/install /quiet /norestart`).
+pub fn install_vc_redist_headlessly() -> Result<String, String> {
+    if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+        return Err("Skipped VC++ Redistributable download during test harness.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Read;
+        use std::os::windows::ffi::OsStrExt;
+        use std::time::Duration;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, WaitForSingleObject, INFINITE,
+        };
+        use windows_sys::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+        const MAX_VC_REDIST_BYTES: u64 = 64 * 1024 * 1024;
+        let url = vc_redist_download_url();
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(90))
+            .build();
+        let resp = agent
+            .get(url)
+            .set("User-Agent", "OxideStrap/0.5.1")
+            .call()
+            .map_err(|e| format!("Failed to download Microsoft VC++ Runtime: {}", e))?;
+
+        let mut bytes: Vec<u8> = Vec::new();
+        resp.into_reader()
+            .take(MAX_VC_REDIST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed reading VC++ Runtime download: {}", e))?;
+
+        if bytes.len() as u64 > MAX_VC_REDIST_BYTES || !is_valid_pe_download(&bytes) {
+            return Err("Downloaded VC++ Runtime file was invalid or incomplete.".to_string());
+        }
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "OxideStrap_vc_redist_{}.exe",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, &bytes)
+            .map_err(|e| format!("Failed to stage VC++ Runtime installer: {}", e))?;
+
+        let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
+        let file_w: Vec<u16> = temp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let params_w: Vec<u16> = "/install /quiet /norestart\0".encode_utf16().collect();
+
+        let result = unsafe {
+            let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+            sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+            sei.lpVerb = verb_w.as_ptr();
+            sei.lpFile = file_w.as_ptr();
+            sei.lpParameters = params_w.as_ptr();
+            sei.nShow = SW_HIDE;
+
+            if ShellExecuteExW(&mut sei) == 0 {
+                let err = GetLastError();
+                if err == 1223 {
+                    Err("Administrator permission (UAC) was cancelled.".to_string())
+                } else {
+                    Err(format!("Failed to launch VC++ Runtime installer (Win32 error {}).", err))
+                }
+            } else if !sei.hProcess.is_null() {
+                WaitForSingleObject(sei.hProcess, INFINITE);
+                let mut exit_code: u32 = 1;
+                let got_code = GetExitCodeProcess(sei.hProcess, &mut exit_code) != 0;
+                CloseHandle(sei.hProcess);
+                if got_code && is_vc_redist_success_exit_code(exit_code) {
+                    if exit_code == 3010 {
+                        Ok("Microsoft Visual C++ Runtime installed silently (restart Windows to finish registration).".to_string())
+                    } else {
+                        Ok("Microsoft Visual C++ Runtime installed silently.".to_string())
+                    }
+                } else {
+                    Err(format!("Microsoft VC++ Runtime installer exited with code {}.", exit_code))
+                }
+            } else {
+                Ok("Microsoft Visual C++ Runtime installer finished.".to_string())
+            }
+        };
+
+        let _ = std::fs::remove_file(&temp_path);
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Visual C++ Runtime installation is only available on Windows.".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +501,30 @@ mod tests {
         assert_eq!(win8.badge_text(), "⚠ Windows 7/8 (Unsupported by Roblox)");
         assert!(win7.advisory_message().contains("Roblox Corporation"));
         assert!(win8.advisory_message().contains("Windows 10 or Windows 11"));
+    }
+
+    #[test]
+    fn test_vc_runtime_detection_and_installer_validation() {
+        let dir = std::env::temp_dir().join(format!("oxidestrap_vcrt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_vc_runtime_present_in_dir(&dir));
+        std::fs::write(dir.join("vcruntime140.dll"), b"MZ").unwrap();
+        assert!(is_vc_runtime_present_in_dir(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(vc_redist_download_url().starts_with("https://aka.ms/vs/17/release/vc_redist."));
+        assert!(!is_valid_pe_download(b"<html>error</html>"));
+        assert!(!is_valid_pe_download(b"MZtiny"));
+        let mut big_pe = vec![0u8; 1_000_000];
+        big_pe[0] = b'M';
+        big_pe[1] = b'Z';
+        assert!(is_valid_pe_download(&big_pe));
+
+        assert!(is_vc_redist_success_exit_code(0));
+        assert!(is_vc_redist_success_exit_code(3010));
+        assert!(is_vc_redist_success_exit_code(1638));
+        assert!(!is_vc_redist_success_exit_code(1602));
+        assert!(install_vc_redist_headlessly().is_err());
     }
 }

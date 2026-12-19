@@ -10,7 +10,10 @@
 # - i686 targets the pentium4 baseline (SSE2, compatible with all 32-bit CPUs and WoW64).
 
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=x86-64"]
+rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+crt-static"]
 
 [target.i686-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=pentium4"]
+rustflags = ["-C", "target-cpu=pentium4", "-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
