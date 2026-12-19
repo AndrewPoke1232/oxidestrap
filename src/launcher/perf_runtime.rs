@@ -1277,6 +1277,225 @@ pub fn recover_stale_mouse_accel_if_idle() {
     }
 }
 
+/// Pure deterministic recovery gate for session-scoped Windows Game Mode (`AutoGameModeEnabled`).
+/// Pops and returns the saved prior value (`Some(Some(val))` or `Some(None)` if value did not exist)
+/// only once zero Roblox Player and Studio processes are running.
+pub fn clear_game_mode_recovery_state_if_idle(
+    state: &mut crate::config::AppState,
+    any_session_running: bool,
+) -> Option<Option<u32>> {
+    if any_session_running {
+        return None;
+    }
+    state.previous_game_mode_enabled.take()
+}
+
+#[cfg(windows)]
+mod game_mode_api {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD,
+    };
+
+    const GAMEBAR_SUBKEY: &str = r"Software\Microsoft\GameBar";
+    const VALUE_NAME: &str = "AutoGameModeEnabled";
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn read_game_mode_dword() -> Option<u32> {
+        unsafe {
+            let sub_w = wide_null(GAMEBAR_SUBKEY);
+            let val_w = wide_null(VALUE_NAME);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return None;
+            }
+            let mut val: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut vtype: u32 = 0;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut vtype,
+                &mut val as *mut u32 as *mut u8,
+                &mut size,
+            );
+            RegCloseKey(hkey);
+            if rc == 0 && vtype == REG_DWORD {
+                Some(val)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn set_game_mode_dword(val: u32) -> bool {
+        unsafe {
+            let sub_w = wide_null(GAMEBAR_SUBKEY);
+            let val_w = wide_null(VALUE_NAME);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let mut disp: u32 = 0;
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disp,
+            ) != 0
+            {
+                return false;
+            }
+            let rc = RegSetValueExW(
+                hkey,
+                val_w.as_ptr(),
+                0,
+                REG_DWORD,
+                &val as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as u32,
+            );
+            RegCloseKey(hkey);
+            rc == 0
+        }
+    }
+
+    pub fn delete_game_mode_value() -> bool {
+        unsafe {
+            let sub_w = wide_null(GAMEBAR_SUBKEY);
+            let val_w = wide_null(VALUE_NAME);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) != 0 {
+                return false;
+            }
+            let rc = RegDeleteValueW(hkey, val_w.as_ptr());
+            RegCloseKey(hkey);
+            rc == 0
+        }
+    }
+}
+
+/// Crash-safe RAII guard that ensures Windows Game Mode (`HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled = 1`)
+/// is active while Roblox Player or Roblox Studio runs, suppressing background Windows updates/preemptions for
+/// tighter 1%/0.1% low frametimes, and restores the user's exact prior registry state on exit.
+pub struct SessionGameModeGuard {
+    active: bool,
+}
+
+impl SessionGameModeGuard {
+    pub fn enter(enabled: bool) -> Self {
+        if !enabled
+            || crate::launcher::gpu_driver::is_test_harness_active()
+            || crate::launcher::process::is_test_safety_guard_active()
+        {
+            return Self { active: false };
+        }
+
+        #[cfg(windows)]
+        {
+            let mut state = crate::config::AppState::load_raw();
+            if state.previous_game_mode_enabled.is_some() {
+                return Self { active: true };
+            }
+            let orig = game_mode_api::read_game_mode_dword();
+            if orig == Some(1) {
+                return Self { active: false };
+            }
+            state.previous_game_mode_enabled = Some(orig);
+            let _ = state.save();
+            if game_mode_api::set_game_mode_dword(1) {
+                return Self { active: true };
+            } else {
+                state.previous_game_mode_enabled = None;
+                let _ = state.save();
+            }
+        }
+
+        Self { active: false }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn release_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if crate::launcher::gpu_driver::is_test_harness_active()
+            || crate::launcher::process::is_test_safety_guard_active()
+        {
+            return;
+        }
+        let mut state = crate::config::AppState::load_raw();
+        if let Some(orig) = state.previous_game_mode_enabled.take() {
+            #[cfg(windows)]
+            {
+                match orig {
+                    Some(v) => {
+                        let _ = game_mode_api::set_game_mode_dword(v);
+                    }
+                    None => {
+                        let _ = game_mode_api::delete_game_mode_value();
+                    }
+                }
+            }
+            let _ = state.save();
+        }
+    }
+}
+
+impl Drop for SessionGameModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            recover_stale_game_mode_if_idle();
+        }
+    }
+}
+
+/// Restores the saved pre-session Windows Game Mode registry setting once zero
+/// `RobloxPlayerBeta.exe` and zero `RobloxStudioBeta.exe` processes remain running.
+pub fn recover_stale_game_mode_if_idle() {
+    if crate::launcher::gpu_driver::is_test_harness_active()
+        || crate::launcher::process::is_test_safety_guard_active()
+    {
+        return;
+    }
+    crate::launcher::process::invalidate_process_cache();
+    let (player_pids, studio_pids) =
+        crate::launcher::process::find_player_and_studio_pids_single_snapshot();
+    if !player_pids.is_empty() || !studio_pids.is_empty() {
+        return;
+    }
+
+    let mut state = crate::config::AppState::load_raw();
+    if let Some(orig) = clear_game_mode_recovery_state_if_idle(&mut state, false) {
+        #[cfg(windows)]
+        {
+            match orig {
+                Some(v) => {
+                    let _ = game_mode_api::set_game_mode_dword(v);
+                }
+                None => {
+                    let _ = game_mode_api::delete_game_mode_value();
+                }
+            }
+        }
+        let _ = state.save();
+    }
+}
+
 /// Strictly read-only OS click-to-photon latency pipeline audit (zero UAC, zero HKLM writes).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InputLatencyAuditReport {
@@ -1848,6 +2067,35 @@ mod tests {
 
         // Under test harness, SessionMouseAccelGuard::enter must NEVER mutate host mouse state
         let guard = SessionMouseAccelGuard::enter(true);
+        assert!(!guard.is_active());
+    }
+
+    #[test]
+    fn test_session_game_mode_crash_recovery_and_harness_safety() {
+        let mut st = crate::config::AppState::default();
+        st.previous_game_mode_enabled = Some(Some(0));
+
+        // Must NOT clear while any Roblox Player or Studio instance is still alive
+        assert!(clear_game_mode_recovery_state_if_idle(&mut st, true).is_none());
+        assert_eq!(st.previous_game_mode_enabled, Some(Some(0)));
+
+        // Once both Player & Studio are idle, pops exact prior DWORD for restoration
+        assert_eq!(
+            clear_game_mode_recovery_state_if_idle(&mut st, false),
+            Some(Some(0))
+        );
+        assert!(st.previous_game_mode_enabled.is_none());
+
+        // Absent-key snapshot (`Some(None)`) also roundtrips cleanly
+        st.previous_game_mode_enabled = Some(None);
+        assert_eq!(
+            clear_game_mode_recovery_state_if_idle(&mut st, false),
+            Some(None)
+        );
+        assert!(st.previous_game_mode_enabled.is_none());
+
+        // Under test harness, SessionGameModeGuard::enter must NEVER mutate host registry
+        let guard = SessionGameModeGuard::enter(true);
         assert!(!guard.is_active());
     }
 

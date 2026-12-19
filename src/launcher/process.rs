@@ -1559,6 +1559,88 @@ pub fn enforce_clean_orphan_roblox_on_exit() -> usize {
     clean_orphan_roblox_processes_with_age(Duration::from_secs(8), true)
 }
 
+/// Returns `true` if a `RobloxCrashHandler.exe` command line belongs specifically to Roblox Player
+/// (`--crashCounter Win-ROBLOXPlayer-Crash`) and NOT Roblox Studio.
+pub fn is_player_crash_handler_cmdline(cmd_line: &str) -> bool {
+    let lower = cmd_line.to_ascii_lowercase();
+    lower.contains("win-robloxplayer-crash") && !lower.contains("studio")
+}
+
+/// Safely terminates the `RobloxCrashHandler.exe` child process owned by `player_pid` after
+/// Roblox Player has completed its mandatory `~0.23s` startup Crashpad handshake.
+/// Strictly protects Roblox Studio's crash handler and any freshly booting sibling Player instance.
+pub fn terminate_child_crash_handler_for_player(player_pid: u32) -> usize {
+    if player_pid == 0
+        || player_pid == 4
+        || TEST_SAFETY_GUARD.load(Ordering::SeqCst)
+        || crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        return 0;
+    }
+
+    let mut candidates: Vec<(u32, u32)> = Vec::new();
+    #[cfg(windows)]
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if !snapshot.is_null() && snapshot != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    if eq_utf16_ascii_case(&entry.szExeFile[..len], "robloxcrashhandler.exe") {
+                        candidates.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                    }
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+        }
+    }
+
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let studio_running = !find_roblox_studio_pids().is_empty();
+    let studio_dirs = if studio_running {
+        crate::launcher::updater::RobloxUpdater::get_all_installed_studio_dirs()
+    } else {
+        Vec::new()
+    };
+
+    let mut terminated = 0usize;
+    for (pid, parent_pid) in candidates {
+        if is_studio_crash_handler(pid, studio_running, &studio_dirs) {
+            continue;
+        }
+        let is_direct_child = parent_pid == player_pid;
+        let is_mature_player_handler = if !is_direct_child {
+            let cmd_ok = query_process_command_line(pid)
+                .map(|c| is_player_crash_handler_cmdline(&c))
+                .unwrap_or(false);
+            let age_ok = crate::rpc::discord::DiscordRpc::get_process_creation_time(pid)
+                .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                .map(|age| age >= Duration::from_secs(3))
+                .unwrap_or(false);
+            cmd_ok && age_ok
+        } else {
+            false
+        };
+
+        if (is_direct_child || is_mature_player_handler) && terminate_process_by_pid(pid, 0) {
+            terminated += 1;
+        }
+    }
+    terminated
+}
+
 /// Terminates orphan non-Studio `RobloxCrashHandler.exe` processes only when no
 /// `RobloxPlayerBeta.exe` process is currently running or starting up.
 pub fn kill_orphan_crash_handler_processes() -> usize {
@@ -1662,6 +1744,21 @@ mod tests {
         let running_uncached = is_roblox_running_uncached();
         assert_eq!(!pids.is_empty(), running_uncached);
         let _ = is_roblox_running();
+    }
+
+    #[test]
+    fn test_player_crash_handler_cmdline_filter_and_safety_guard() {
+        assert!(is_player_crash_handler_cmdline(
+            r#""RobloxCrashHandler.exe" --no-rate-limit --crashCounter Win-ROBLOXPlayer-Crash --url=https://upload.crashes.rbxinfra.com"#
+        ));
+        assert!(!is_player_crash_handler_cmdline(
+            r#""RobloxCrashHandler.exe" --crashCounter Win-ROBLOXStudio-Crash"#
+        ));
+        assert!(!is_player_crash_handler_cmdline(""));
+
+        let _guard = ProcessTestGuard::acquire();
+        assert_eq!(terminate_child_crash_handler_for_player(12345), 0);
+        assert_eq!(terminate_child_crash_handler_for_player(0), 0);
     }
 
     #[test]

@@ -20,6 +20,64 @@ pub enum StageState {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchUpdateCheckOutcome {
+    /// Local installation is already at the latest version, or remote check timed out while local exists.
+    UpToDate,
+    /// A newer Roblox Player or Studio version is available on Roblox CDN.
+    UpdateAvailable {
+        current_version: String,
+        latest_version: String,
+        channel: String,
+    },
+    /// No local installation exists yet; Splash should install directly and then launch.
+    MissingLocal {
+        latest_version: Option<String>,
+        channel: String,
+    },
+    /// Pre-launch update prompt intentionally skipped (auto-update off, pinned build, or OAuth callback).
+    Skipped,
+}
+
+/// Pure deterministic launch-time update decision helper (unit-testable with zero network I/O).
+pub fn evaluate_launch_update_decision(
+    is_studio_auth: bool,
+    auto_update_enabled: bool,
+    is_pinned: bool,
+    local_version: Option<&str>,
+    remote_version: Option<&str>,
+    channel: &str,
+) -> LaunchUpdateCheckOutcome {
+    if is_studio_auth {
+        return LaunchUpdateCheckOutcome::Skipped;
+    }
+    let local = local_version.map(str::trim).filter(|s| !s.is_empty());
+    let remote = remote_version.map(str::trim).filter(|s| !s.is_empty());
+
+    if local.is_none() {
+        return LaunchUpdateCheckOutcome::MissingLocal {
+            latest_version: remote.map(str::to_string),
+            channel: channel.to_string(),
+        };
+    }
+
+    if !auto_update_enabled || is_pinned {
+        return LaunchUpdateCheckOutcome::Skipped;
+    }
+
+    let local_ver = local.unwrap();
+    match remote {
+        Some(latest_ver) if !latest_ver.eq_ignore_ascii_case(local_ver) => {
+            LaunchUpdateCheckOutcome::UpdateAvailable {
+                current_version: local_ver.to_string(),
+                latest_version: latest_ver.to_string(),
+                channel: channel.to_string(),
+            }
+        }
+        _ => LaunchUpdateCheckOutcome::UpToDate,
+    }
+}
+
 #[allow(dead_code)]
 pub struct LaunchResult {
     pub success: bool,
@@ -171,10 +229,99 @@ impl FastLaunchEngine {
         })
     }
 
+    /// Performs a bounded pre-launch check against Roblox CDN to determine whether the Splash Window
+    /// should prompt `Install & Play` vs `Skip`, auto-install a missing client/Studio, or proceed directly.
+    pub fn check_launch_update_status(
+        params: &LaunchParams,
+        config: &AppConfig,
+        timeout: std::time::Duration,
+    ) -> LaunchUpdateCheckOutcome {
+        let is_studio_auth = params
+            .raw
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("roblox-studio-auth:");
+        if is_studio_auth {
+            return LaunchUpdateCheckOutcome::Skipped;
+        }
+
+        let channel = if params.is_studio {
+            "LIVE".to_string()
+        } else {
+            RobloxUpdater::normalize_channel_name(&config.roblox_channel)
+        };
+        let auto_update_enabled = if params.is_studio {
+            config.auto_update_roblox_studio
+        } else {
+            config.auto_update_roblox_player
+        };
+        let is_pinned = !params.is_studio
+            && config
+                .pinned_player_version
+                .as_deref()
+                .map_or(false, |v| !v.trim().is_empty());
+
+        let local_version = if params.is_studio {
+            RobloxUpdater::find_local_studio().map(|s| s.version_name)
+        } else {
+            RobloxUpdater::resolve_player_version_for_launch(config).map(|(name, _)| name)
+        };
+
+        // Fast-path skip when a local build exists and auto-update is off or Player is explicitly pinned
+        // (unless the user explicitly requested `--install-and-play`).
+        if local_version.is_some()
+            && !params.install_and_play_update
+            && (!auto_update_enabled || is_pinned)
+        {
+            return LaunchUpdateCheckOutcome::Skipped;
+        }
+
+        if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+            return evaluate_launch_update_decision(
+                is_studio_auth,
+                auto_update_enabled || params.install_and_play_update,
+                is_pinned && !params.install_and_play_update,
+                local_version.as_deref(),
+                None,
+                &channel,
+            );
+        }
+
+        let remote_res = if params.is_studio {
+            crate::launcher::updater::RobloxStudioUpdater::fetch_latest_studio_version_with_timeout(
+                timeout,
+            )
+        } else {
+            RobloxUpdater::fetch_latest_version_for_channel_with_timeout(&channel, timeout)
+        };
+        let remote_version = remote_res.ok().map(|r| r.client_version_upload);
+
+        evaluate_launch_update_decision(
+            is_studio_auth,
+            auto_update_enabled || params.install_and_play_update,
+            is_pinned && !params.install_and_play_update,
+            local_version.as_deref(),
+            remote_version.as_deref(),
+            &channel,
+        )
+    }
+
     /// Launches Roblox Player Beta while reporting real per-stage completion and failure state.
     pub fn launch_with_telemetry(
         params: &LaunchParams,
         config: &AppConfig,
+        telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        Self::launch_with_telemetry_for_version(params, config, None, false, telemetry_cb)
+    }
+
+    /// Launches Roblox Player Beta targeting an optional explicit `(version_hash, version_dir)`
+    /// (used right after an inline Splash update install so the brand-new build is guaranteed to spawn).
+    pub fn launch_with_telemetry_for_version(
+        params: &LaunchParams,
+        config: &AppConfig,
+        explicit_version: Option<(String, std::path::PathBuf)>,
+        suppress_update_toast: bool,
         mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
     ) -> Result<LaunchResult, String> {
         let mut stages = [
@@ -203,7 +350,7 @@ impl FastLaunchEngine {
         );
 
         // Stage 0: Locate or download local Player installation and verify executable
-        let local_version = RobloxUpdater::resolve_player_version_for_launch(config);
+        let local_version = explicit_version.or_else(|| RobloxUpdater::resolve_player_version_for_launch(config));
 
         let (version_name, version_path) = match local_version {
             Some((name, path)) => (name, path),
@@ -478,7 +625,7 @@ impl FastLaunchEngine {
                     let _ = s.save();
                 }
 
-                if config_clone.fast_launch_cache_enabled {
+                if config_clone.fast_launch_cache_enabled && !suppress_update_toast {
                     Self::background_version_verifier(version_name_clone, &config_clone);
                 }
             });
@@ -561,6 +708,18 @@ impl FastLaunchEngine {
     pub fn launch_studio_with_telemetry(
         params: &LaunchParams,
         config: &AppConfig,
+        telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        Self::launch_studio_with_telemetry_for_version(params, config, None, false, telemetry_cb)
+    }
+
+    /// Launches Roblox Studio targeting an optional explicit `RobloxStudioInfo` (used right after
+    /// an inline Splash Studio update install so the brand-new Studio build is guaranteed to spawn).
+    pub fn launch_studio_with_telemetry_for_version(
+        params: &LaunchParams,
+        config: &AppConfig,
+        explicit_studio: Option<crate::launcher::updater::RobloxStudioInfo>,
+        suppress_update_toast: bool,
         mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
     ) -> Result<LaunchResult, String> {
         let mut stages = [
@@ -577,7 +736,7 @@ impl FastLaunchEngine {
         );
 
         // Stage 0: Verify local Studio build and executable
-        let studio = match RobloxUpdater::find_local_studio() {
+        let studio = match explicit_studio.or_else(RobloxUpdater::find_local_studio) {
             Some(s) => s,
             None => {
                 let msg = "Roblox Studio installation not found on this system. Open OxideStrap -> Installation to download & install Studio.".to_string();
@@ -791,6 +950,7 @@ impl FastLaunchEngine {
                 }
 
                 if config_clone.fast_launch_cache_enabled
+                    && !suppress_update_toast
                     && !crate::launcher::gpu_driver::is_test_harness_active()
                 {
                     Self::background_studio_version_verifier(version_name_clone, &config_clone);
@@ -1220,5 +1380,106 @@ mod tests {
         // Live flags helper still reconstructs user's saved custom flags from config.json
         let (reconstructed, _) = FastFlagManager::get_live_flags_json(&cfg, Some(&version_dir));
         assert!(reconstructed.contains("FFlagUserCustomTest"));
+    }
+
+    #[test]
+    fn test_evaluate_launch_update_decision_all_branches() {
+        // 1. Newer remote version with auto-update ON -> prompt UpdateAvailable
+        assert_eq!(
+            evaluate_launch_update_decision(
+                false,
+                true,
+                false,
+                Some("version-old001"),
+                Some("version-new002"),
+                "LIVE",
+            ),
+            LaunchUpdateCheckOutcome::UpdateAvailable {
+                current_version: "version-old001".to_string(),
+                latest_version: "version-new002".to_string(),
+                channel: "LIVE".to_string(),
+            }
+        );
+
+        // 2. Already up-to-date (case-insensitive) -> UpToDate
+        assert_eq!(
+            evaluate_launch_update_decision(
+                false,
+                true,
+                false,
+                Some("version-abc123"),
+                Some("VERSION-ABC123"),
+                "LIVE",
+            ),
+            LaunchUpdateCheckOutcome::UpToDate
+        );
+
+        // 3. Offline / CDN timeout while local exists -> graceful UpToDate fallback
+        assert_eq!(
+            evaluate_launch_update_decision(
+                false,
+                true,
+                false,
+                Some("version-abc123"),
+                None,
+                "LIVE",
+            ),
+            LaunchUpdateCheckOutcome::UpToDate
+        );
+
+        // 4. Auto-update disabled -> Skipped
+        assert_eq!(
+            evaluate_launch_update_decision(
+                false,
+                false,
+                false,
+                Some("version-old001"),
+                Some("version-new002"),
+                "LIVE",
+            ),
+            LaunchUpdateCheckOutcome::Skipped
+        );
+
+        // 5. Player version explicitly pinned -> Skipped (respects rollback pin)
+        assert_eq!(
+            evaluate_launch_update_decision(
+                false,
+                true,
+                true,
+                Some("version-pinned"),
+                Some("version-new002"),
+                "LIVE",
+            ),
+            LaunchUpdateCheckOutcome::Skipped
+        );
+
+        // 6. Studio OAuth callback -> always Skipped immediately
+        assert_eq!(
+            evaluate_launch_update_decision(
+                true,
+                true,
+                false,
+                Some("version-old001"),
+                Some("version-new002"),
+                "LIVE",
+            ),
+            LaunchUpdateCheckOutcome::Skipped
+        );
+
+        // 7. No local installation -> MissingLocal (installs directly inside Splash)
+        assert_eq!(
+            evaluate_launch_update_decision(
+                false,
+                false,
+                false,
+                None,
+                Some("version-latest"),
+                "LIVE",
+            ),
+            LaunchUpdateCheckOutcome::MissingLocal {
+                latest_version: Some("version-latest".to_string()),
+                channel: "LIVE".to_string(),
+            }
+        );
     }
 }

@@ -997,6 +997,18 @@ impl DiscordRpc {
         } else {
             None
         };
+        let mut game_mode_guard = if !safe_mode {
+            Some(crate::launcher::perf_runtime::SessionGameModeGuard::enter(
+                config.auto_windows_game_mode,
+            ))
+        } else {
+            None
+        };
+        let mut live_disable_crash_handler = !safe_mode && config.disable_crash_handler;
+        let mut crash_handler_handshake_seen = false;
+        let mut crash_handler_neutralized = false;
+        let mut crash_handler_attempts: u8 = 0;
+        let mut last_crash_handler_attempt: Option<Instant> = None;
 
         if safe_mode {
             crate::launcher::process::apply_process_qos(child_pid, config.high_priority_process);
@@ -1035,6 +1047,9 @@ impl DiscordRpc {
             let mut has_failed_join = false;
 
             for line in &lines {
+                if line.contains("CrashReportLog") && line.contains("added file") {
+                    crash_handler_handshake_seen = true;
+                }
                 swapchain_tracker.observe_log_line(line);
                 if log_reader.is_verified_for_pid() || exit_tracker.had_visible_window {
                     exit_tracker.observe_log_line(line);
@@ -1170,6 +1185,20 @@ impl DiscordRpc {
             None
         };
         let mut last_discord_reconnect = Instant::now();
+        let mut player_cursor_overlay_sig =
+            crate::ui::cursor_overlay::cursor_overlay_config_signature(&rpc_cfg);
+        let mut player_cursor_overlay = if !safe_mode
+            && crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
+                &rpc_cfg, false,
+            ) {
+            crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
+                child_pid,
+                crate::ui::cursor_overlay::CursorOverlayTarget::Player,
+                &rpc_cfg,
+            )
+        } else {
+            None
+        };
 
         let mut last_fps_guard = Instant::now();
         let mut last_full_qos_discovery = Instant::now();
@@ -1295,6 +1324,43 @@ impl DiscordRpc {
                 } else if let Some(ref mut g) = mouse_guard {
                     g.release_now();
                 }
+                if live_cfg.auto_windows_game_mode {
+                    if game_mode_guard.as_ref().map_or(true, |g| !g.is_active()) {
+                        game_mode_guard = Some(
+                            crate::launcher::perf_runtime::SessionGameModeGuard::enter(true),
+                        );
+                    }
+                } else if let Some(ref mut g) = game_mode_guard {
+                    g.release_now();
+                }
+                if live_cfg.disable_crash_handler && !live_disable_crash_handler {
+                    live_disable_crash_handler = true;
+                    crash_handler_neutralized = false;
+                    crash_handler_attempts = 0;
+                    last_crash_handler_attempt = None;
+                } else if !live_cfg.disable_crash_handler {
+                    live_disable_crash_handler = false;
+                }
+            }
+
+            // Live post-boot RobloxCrashHandler.exe neutralization (only after Crashpad startup handshake finishes)
+            if live_disable_crash_handler
+                && !crash_handler_neutralized
+                && crash_handler_attempts < 3
+            {
+                let boot_ready = (crash_handler_handshake_seen
+                    && monitor_start.elapsed() >= Duration::from_millis(750))
+                    || exit_tracker.had_visible_window
+                    || monitor_start.elapsed() >= Duration::from_secs(3);
+                let cooldown_ok = last_crash_handler_attempt
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(2));
+                if boot_ready && cooldown_ok {
+                    crash_handler_attempts = crash_handler_attempts.saturating_add(1);
+                    last_crash_handler_attempt = Some(Instant::now());
+                    if crate::launcher::process::terminate_child_crash_handler_for_player(child_pid) > 0 {
+                        crash_handler_neutralized = true;
+                    }
+                }
             }
 
             // Check logs for place ID, server IP changes, and leave-to-menu events
@@ -1333,6 +1399,9 @@ impl DiscordRpc {
                         last_join_job_id = None;
                         has_join_in_batch = false;
                         has_leave_in_batch = true;
+                    }
+                    if line.contains("CrashReportLog") && line.contains("added file") {
+                        crash_handler_handshake_seen = true;
                     }
                     swapchain_tracker.observe_log_line(line);
                     if log_reader.is_verified_for_pid() || exit_tracker.had_visible_window {
@@ -1413,6 +1482,24 @@ impl DiscordRpc {
                 last_rpc_cfg_poll = Instant::now();
                 if Paths::config_file().exists() {
                     rpc_cfg = AppConfig::load_if_changed(&mut rpc_cfg_cache);
+                }
+                if !safe_mode {
+                    let next_sig =
+                        crate::ui::cursor_overlay::cursor_overlay_config_signature(&rpc_cfg);
+                    if next_sig != player_cursor_overlay_sig {
+                        player_cursor_overlay_sig = next_sig;
+                        player_cursor_overlay = None;
+                        if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
+                            &rpc_cfg, false,
+                        ) {
+                            player_cursor_overlay =
+                                crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
+                                    child_pid,
+                                    crate::ui::cursor_overlay::CursorOverlayTarget::Player,
+                                    &rpc_cfg,
+                                );
+                        }
+                    }
                 }
             }
 
@@ -1562,6 +1649,7 @@ impl DiscordRpc {
             }
         }
 
+        drop(player_cursor_overlay);
         #[cfg(windows)]
         let exited_code = crate::launcher::crash_reports::CrashReportManager::query_exit_code_from_handle(
             proc_wait_handle,
@@ -1793,17 +1881,29 @@ impl DiscordRpc {
         let mut mouse_guard = crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(
             live_cfg.disable_mouse_accel_while_playing,
         );
+        let mut game_mode_guard = crate::launcher::perf_runtime::SessionGameModeGuard::enter(
+            live_cfg.auto_windows_game_mode,
+        );
         let mut timer_active = false;
         let mut timer_sub_ms = live_cfg.sub_ms_timer_enabled;
         if live_cfg.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer_with_mode(timer_sub_ms);
             timer_active = true;
         }
-        let mut cursor_overlay = if live_cfg.monitor_hz_cursor_overlay {
-            crate::ui::cursor_overlay::CursorOverlayHandle::start(studio_pid, &live_cfg)
-        } else {
-            None
-        };
+        let mut cursor_overlay_sig =
+            crate::ui::cursor_overlay::cursor_overlay_config_signature(&live_cfg);
+        let mut cursor_overlay =
+            if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
+                &live_cfg, true,
+            ) {
+                crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
+                    studio_pid,
+                    crate::ui::cursor_overlay::CursorOverlayTarget::Studio,
+                    &live_cfg,
+                )
+            } else {
+                None
+            };
 
         let mut pipe: Option<File> = None;
         let mut last_sent_detail = Self::effective_studio_detail(&live_cfg);
@@ -1866,6 +1966,22 @@ impl DiscordRpc {
                 if Paths::config_file().exists() {
                     live_cfg = AppConfig::load_if_changed(&mut cfg_cache);
                 }
+                let next_sig =
+                    crate::ui::cursor_overlay::cursor_overlay_config_signature(&live_cfg);
+                if next_sig != cursor_overlay_sig {
+                    cursor_overlay_sig = next_sig;
+                    cursor_overlay = None;
+                    if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
+                        &live_cfg, true,
+                    ) {
+                        cursor_overlay =
+                            crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
+                                studio_pid,
+                                crate::ui::cursor_overlay::CursorOverlayTarget::Studio,
+                                &live_cfg,
+                            );
+                    }
+                }
             }
 
             // Re-assert Studio & Play-Solo HighQoS, memory priority, P-core pinning, and timer pacing
@@ -1893,6 +2009,14 @@ impl DiscordRpc {
                 } else {
                     mouse_guard.release_now();
                 }
+                if live_cfg.auto_windows_game_mode {
+                    if !game_mode_guard.is_active() {
+                        game_mode_guard =
+                            crate::launcher::perf_runtime::SessionGameModeGuard::enter(true);
+                    }
+                } else {
+                    game_mode_guard.release_now();
+                }
                 if live_cfg.high_res_timer_enabled {
                     if !timer_active || timer_sub_ms != live_cfg.sub_ms_timer_enabled {
                         if timer_active {
@@ -1907,14 +2031,6 @@ impl DiscordRpc {
                 } else if timer_active {
                     crate::launcher::process::disable_high_resolution_timer();
                     timer_active = false;
-                }
-                if live_cfg.monitor_hz_cursor_overlay && cursor_overlay.is_none() {
-                    cursor_overlay = crate::ui::cursor_overlay::CursorOverlayHandle::start(
-                        studio_pid,
-                        &live_cfg,
-                    );
-                } else if !live_cfg.monitor_hz_cursor_overlay && cursor_overlay.is_some() {
-                    cursor_overlay = None;
                 }
             }
 

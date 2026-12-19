@@ -249,13 +249,157 @@ impl OsNotifier {
         }
     }
 
-    /// Dispatches a modern Windows 10/11 WinRT Toast Notification.
+    /// Dispatches a modern Windows 10/11 WinRT Toast Notification directly via native Windows
+    /// WinRT COM (`runtimeobject` / `combase`), with zero external PowerShell process spawns.
     /// Emits XML with `<image placement="appLogoOverride" hint-crop="circle" src="..."/>`
     /// pointing to the persisted OxideStrap PNG icon in LocalAppData, and targets AUMID "OxideStrap".
     pub fn send_winrt_toast(title: &str, message: &str) -> bool {
         #[cfg(windows)]
         {
-            use std::process::Command;
+            use std::ffi::c_void;
+            use windows_sys::core::{GUID, HRESULT};
+
+            type Hstring = *mut c_void;
+
+            #[link(name = "runtimeobject")]
+            extern "system" {
+                fn RoInitialize(init_type: i32) -> HRESULT;
+                fn RoUninitialize();
+                fn WindowsCreateString(
+                    source_string: *const u16,
+                    length: u32,
+                    string: *mut Hstring,
+                ) -> HRESULT;
+                fn WindowsDeleteString(string: Hstring) -> HRESULT;
+                fn RoActivateInstance(
+                    activatable_class_id: Hstring,
+                    instance: *mut *mut c_void,
+                ) -> HRESULT;
+                fn RoGetActivationFactory(
+                    activatable_class_id: Hstring,
+                    iid: *const GUID,
+                    factory: *mut *mut c_void,
+                ) -> HRESULT;
+            }
+
+            #[repr(C)]
+            struct IUnknownVtbl {
+                query_interface: unsafe extern "system" fn(
+                    *mut c_void,
+                    *const GUID,
+                    *mut *mut c_void,
+                ) -> HRESULT,
+                add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+                release: unsafe extern "system" fn(*mut c_void) -> u32,
+            }
+
+            #[repr(C)]
+            struct IXmlDocumentIOVtbl {
+                unk: IUnknownVtbl,
+                get_iids: usize,
+                get_runtime_class_name: usize,
+                get_trust_level: usize,
+                load_xml: unsafe extern "system" fn(*mut c_void, Hstring) -> HRESULT,
+            }
+
+            #[repr(C)]
+            struct IToastNotificationFactoryVtbl {
+                unk: IUnknownVtbl,
+                get_iids: usize,
+                get_runtime_class_name: usize,
+                get_trust_level: usize,
+                create_toast_notification: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> HRESULT,
+            }
+
+            #[repr(C)]
+            struct IToastNotificationManagerStaticsVtbl {
+                unk: IUnknownVtbl,
+                get_iids: usize,
+                get_runtime_class_name: usize,
+                get_trust_level: usize,
+                create_toast_notifier: usize,
+                create_toast_notifier_with_id: unsafe extern "system" fn(
+                    *mut c_void,
+                    Hstring,
+                    *mut *mut c_void,
+                ) -> HRESULT,
+            }
+
+            #[repr(C)]
+            struct IToastNotifierVtbl {
+                unk: IUnknownVtbl,
+                get_iids: usize,
+                get_runtime_class_name: usize,
+                get_trust_level: usize,
+                show: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+            }
+
+            struct HStrGuard(Hstring);
+            impl HStrGuard {
+                unsafe fn new(s: &str) -> Option<Self> {
+                    let wide: Vec<u16> = s.encode_utf16().collect();
+                    let mut h: Hstring = std::ptr::null_mut();
+                    let hr = WindowsCreateString(wide.as_ptr(), wide.len() as u32, &mut h);
+                    if hr >= 0 && !h.is_null() {
+                        Some(Self(h))
+                    } else {
+                        None
+                    }
+                }
+            }
+            impl Drop for HStrGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            WindowsDeleteString(self.0);
+                        }
+                    }
+                }
+            }
+
+            struct ComPtr(*mut c_void);
+            impl Drop for ComPtr {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            let vtbl = *(self.0 as *mut *const IUnknownVtbl);
+                            ((*vtbl).release)(self.0);
+                        }
+                    }
+                }
+            }
+
+            // Official Windows SDK WinRT IIDs (windows.data.xml.dom.h & windows.ui.notifications.h)
+            const IID_IXML_DOCUMENT: GUID = GUID {
+                data1: 0xF7F3A506,
+                data2: 0x1E87,
+                data3: 0x42D6,
+                data4: [0xBC, 0xFB, 0xB8, 0xC8, 0x09, 0xFA, 0x54, 0x94],
+            };
+            const IID_IXML_DOCUMENT_IO: GUID = GUID {
+                data1: 0x6CD0E74E,
+                data2: 0xEE65,
+                data3: 0x4489,
+                data4: [0x9E, 0xBF, 0xCA, 0x43, 0xE8, 0x7B, 0xA6, 0x37],
+            };
+            const IID_ITOAST_NOTIFICATION_FACTORY: GUID = GUID {
+                data1: 0x04124B20,
+                data2: 0x82C6,
+                data3: 0x4229,
+                data4: [0xB1, 0x09, 0xFD, 0x9E, 0xD4, 0x66, 0x2B, 0x53],
+            };
+            const IID_ITOAST_NOTIFICATION_MANAGER_STATICS: GUID = GUID {
+                data1: 0x50AC103F,
+                data2: 0xD235,
+                data3: 0x4598,
+                data4: [0xBB, 0xEF, 0x98, 0xFE, 0x4D, 0x1A, 0x3A, 0xD4],
+            };
+            const RO_INIT_MULTITHREADED: i32 = 1;
+            const RPC_E_CHANGED_MODE: HRESULT = 0x80010106u32 as HRESULT;
 
             let icon_path = crate::config::Paths::icon_png_file();
             let icon_str = if icon_path.is_file() {
@@ -273,46 +417,116 @@ impl OsNotifier {
 
             let xml = build_toast_xml(title, message, &icon_str);
 
-            let script = format!(
-                "$ProgressPreference = 'SilentlyContinue';\n\
-                 $ErrorActionPreference = 'Stop';\n\
-                 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;\n\
-                 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;\n\
-                 $x = New-Object Windows.Data.Xml.Dom.XmlDocument;\n\
-                 $x.LoadXml('{xml}');\n\
-                 $t = [Windows.UI.Notifications.ToastNotification]::new($x);\n\
-                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OxideStrap').Show($t);",
-                xml = xml
-            );
+            unsafe {
+                let hr_init = RoInitialize(RO_INIT_MULTITHREADED);
+                let should_uninit = hr_init == 0 || hr_init == 1;
+                if !should_uninit && hr_init != RPC_E_CHANGED_MODE {
+                    return false;
+                }
 
-            let utf16_bytes: Vec<u8> = script
-                .encode_utf16()
-                .flat_map(|w| w.to_le_bytes())
-                .collect();
-            let encoded = base64_encode(&utf16_bytes);
+                let ok = (|| -> bool {
+                    let Some(xml_class) = HStrGuard::new("Windows.Data.Xml.Dom.XmlDocument") else {
+                        return false;
+                    };
+                    let mut raw_insp: *mut c_void = std::ptr::null_mut();
+                    if RoActivateInstance(xml_class.0, &mut raw_insp) < 0 || raw_insp.is_null() {
+                        return false;
+                    }
+                    let insp = ComPtr(raw_insp);
+                    let insp_vtbl = *(insp.0 as *mut *const IUnknownVtbl);
 
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args([
-                "-NoLogo",
-                "-WindowStyle",
-                "Hidden",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-                &encoded,
-            ]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                // 0x08000000: Suppresses console allocation in CreateProcessW to eliminate window flashing
-                cmd.creation_flags(0x08000000);
-            }
+                    let mut raw_io: *mut c_void = std::ptr::null_mut();
+                    if ((*insp_vtbl).query_interface)(insp.0, &IID_IXML_DOCUMENT_IO, &mut raw_io) < 0
+                        || raw_io.is_null()
+                    {
+                        return false;
+                    }
+                    let xml_io = ComPtr(raw_io);
 
-            let output = cmd.output();
+                    let Some(xml_hstr) = HStrGuard::new(&xml) else {
+                        return false;
+                    };
+                    let io_vtbl = *(xml_io.0 as *mut *const IXmlDocumentIOVtbl);
+                    if ((*io_vtbl).load_xml)(xml_io.0, xml_hstr.0) < 0 {
+                        return false;
+                    }
 
-            match output {
-                Ok(out) => out.status.success(),
-                Err(_) => false,
+                    let mut raw_doc: *mut c_void = std::ptr::null_mut();
+                    if ((*insp_vtbl).query_interface)(insp.0, &IID_IXML_DOCUMENT, &mut raw_doc) < 0
+                        || raw_doc.is_null()
+                    {
+                        return false;
+                    }
+                    let xml_doc = ComPtr(raw_doc);
+
+                    let Some(toast_class) =
+                        HStrGuard::new("Windows.UI.Notifications.ToastNotification")
+                    else {
+                        return false;
+                    };
+                    let mut raw_factory: *mut c_void = std::ptr::null_mut();
+                    if RoGetActivationFactory(
+                        toast_class.0,
+                        &IID_ITOAST_NOTIFICATION_FACTORY,
+                        &mut raw_factory,
+                    ) < 0
+                        || raw_factory.is_null()
+                    {
+                        return false;
+                    }
+                    let factory = ComPtr(raw_factory);
+                    let fac_vtbl = *(factory.0 as *mut *const IToastNotificationFactoryVtbl);
+
+                    let mut raw_toast: *mut c_void = std::ptr::null_mut();
+                    if ((*fac_vtbl).create_toast_notification)(factory.0, xml_doc.0, &mut raw_toast)
+                        < 0
+                        || raw_toast.is_null()
+                    {
+                        return false;
+                    }
+                    let toast = ComPtr(raw_toast);
+
+                    let Some(mgr_class) =
+                        HStrGuard::new("Windows.UI.Notifications.ToastNotificationManager")
+                    else {
+                        return false;
+                    };
+                    let mut raw_mgr: *mut c_void = std::ptr::null_mut();
+                    if RoGetActivationFactory(
+                        mgr_class.0,
+                        &IID_ITOAST_NOTIFICATION_MANAGER_STATICS,
+                        &mut raw_mgr,
+                    ) < 0
+                        || raw_mgr.is_null()
+                    {
+                        return false;
+                    }
+                    let mgr = ComPtr(raw_mgr);
+                    let mgr_vtbl = *(mgr.0 as *mut *const IToastNotificationManagerStaticsVtbl);
+
+                    let Some(aumid) = HStrGuard::new("OxideStrap") else {
+                        return false;
+                    };
+                    let mut raw_notifier: *mut c_void = std::ptr::null_mut();
+                    if ((*mgr_vtbl).create_toast_notifier_with_id)(
+                        mgr.0,
+                        aumid.0,
+                        &mut raw_notifier,
+                    ) < 0
+                        || raw_notifier.is_null()
+                    {
+                        return false;
+                    }
+                    let notifier = ComPtr(raw_notifier);
+                    let not_vtbl = *(notifier.0 as *mut *const IToastNotifierVtbl);
+
+                    ((*not_vtbl).show)(notifier.0, toast.0) >= 0
+                })();
+
+                if should_uninit {
+                    RoUninitialize();
+                }
+                ok
             }
         }
         #[cfg(not(windows))]
@@ -459,6 +673,7 @@ pub fn build_toast_xml(title: &str, message: &str, icon_path: &str) -> String {
 }
 
 /// Encodes raw bytes to standard RFC 4648 Base64 string.
+#[allow(dead_code)]
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut buf = String::with_capacity((input.len() + 2) / 3 * 4);

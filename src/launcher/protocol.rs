@@ -11,6 +11,7 @@ pub struct LaunchParams {
     pub local_place_file: Option<String>,
     pub safe_mode: bool,
     pub skip_crash_guard: bool,
+    pub install_and_play_update: bool,
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {

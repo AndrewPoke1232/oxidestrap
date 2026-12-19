@@ -96,6 +96,8 @@ pub(in crate::ui) struct QolUiState {
             )>,
         >,
     >,
+    // Custom Cursor Hotspot / Size editor pending disk apply (debounced while dragging)
+    pub cursor_config_dirty: bool,
 }
 
 impl Default for QolUiState {
@@ -152,6 +154,7 @@ impl Default for QolUiState {
             crash_submit_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             crash_submit_target_id: None,
             crash_submit_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            cursor_config_dirty: false,
         }
     }
 }
@@ -222,10 +225,15 @@ pub fn pick_file_dialog(_title_text: &str, _filter_pairs: &str, _save_mode: bool
     None
 }
 
+#[allow(dead_code)]
 pub fn pick_png_file() -> Option<PathBuf> {
+    pick_cursor_file()
+}
+
+pub fn pick_cursor_file() -> Option<PathBuf> {
     pick_file_dialog(
-        "Select Custom Mouse Cursor PNG (.png)",
-        "PNG Images (*.png)\0*.png\0All Files (*.*)\0*.*\0\0",
+        "Select Custom Mouse Cursor (.cur, .ani, .gif, .png, .ico, .webp, .jpg)",
+        "All Cursor Files (*.cur;*.ani;*.gif;*.png;*.ico;*.webp;*.jpg;*.jpeg)\0*.cur;*.ani;*.gif;*.png;*.ico;*.webp;*.jpg;*.jpeg\0Windows Cursors (*.cur;*.ani;*.ico)\0*.cur;*.ani;*.ico\0Animated GIF (*.gif)\0*.gif\0Images (*.png;*.webp;*.jpg;*.jpeg)\0*.png;*.webp;*.jpg;*.jpeg\0All Files (*.*)\0*.*\0\0",
         false,
     )
 }

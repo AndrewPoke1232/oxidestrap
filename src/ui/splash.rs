@@ -3,10 +3,48 @@ use std::thread;
 use eframe::egui;
 
 use crate::config::AppConfig;
-use crate::launcher::fast_launch::{FastLaunchEngine, StageState};
+use crate::launcher::fast_launch::{
+    FastLaunchEngine, LaunchUpdateCheckOutcome, StageState,
+};
 use crate::launcher::protocol::LaunchParams;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplashPhase {
+    CheckingUpdate,
+    UpdatePrompt {
+        current_version: String,
+        latest_version: String,
+        channel: String,
+    },
+    InstallingUpdate {
+        target_version: Option<String>,
+        channel: String,
+        can_fallback_previous: bool,
+    },
+    InstallFailed {
+        error: String,
+        target_version: Option<String>,
+        channel: String,
+        can_fallback_previous: bool,
+    },
+    Launching,
+}
+
+impl SplashPhase {
+    pub fn is_interactive_wait(&self) -> bool {
+        matches!(
+            self,
+            SplashPhase::UpdatePrompt { .. } | SplashPhase::InstallFailed { .. }
+        )
+    }
+
+    pub fn is_installing(&self) -> bool {
+        matches!(self, SplashPhase::InstallingUpdate { .. })
+    }
+}
+
 pub struct SplashState {
+    pub phase: SplashPhase,
     pub progress: f32,
     pub status: String,
     pub handshake_info: String,
@@ -27,6 +65,7 @@ pub(crate) struct SplashCrashGuard {
 pub struct SplashApp {
     state: Arc<Mutex<SplashState>>,
     config: AppConfig,
+    launch_params: LaunchParams,
     is_studio: bool,
     safe_mode: bool,
     preview_mode: bool,
@@ -37,6 +76,7 @@ pub struct SplashApp {
     rendered_frames: u32,
     icon_tex: Option<egui::TextureHandle>,
     is_closing: bool,
+    viewport_expanded_for_prompt: bool,
     pending_crash_guard: Option<SplashCrashGuard>,
     egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
 }
@@ -102,6 +142,16 @@ impl SplashApp {
         cmd.spawn()
     }
 
+    /// Spawns the Splash Window directly in Install & Play mode (downloads latest Roblox Player
+    /// or Roblox Studio inside the Splash Window and immediately launches the new version).
+    pub fn spawn_install_and_play_loader(is_studio: bool) -> std::io::Result<std::process::Child> {
+        if is_studio {
+            Self::spawn_loader_process_with_args(&["--splash-studio", "--install-and-play"])
+        } else {
+            Self::spawn_loader_process_with_args(&["--splash", "--install-and-play"])
+        }
+    }
+
     /// Opens a safe visual preview of the Player or Studio Splash HUD without launching Roblox.
     pub fn run_preview(is_studio: bool, config: AppConfig) -> Result<(), eframe::Error> {
         let params = if is_studio {
@@ -116,7 +166,313 @@ impl SplashApp {
         Self::run_internal(params, config, false)
     }
 
-    fn spawn_launch_worker(
+    fn wake_ui(slot: &Arc<Mutex<Option<egui::Context>>>) {
+        if let Ok(guard) = slot.lock() {
+            if let Some(ref c) = *guard {
+                c.request_repaint();
+            }
+        }
+    }
+
+    fn run_launch_on_current_thread(
+        state: &Arc<Mutex<SplashState>>,
+        egui_ctx_slot: &Arc<Mutex<Option<egui::Context>>>,
+        params: &LaunchParams,
+        config: &AppConfig,
+        start_time: std::time::Instant,
+        auto_profile_applied: bool,
+        explicit_player_ver: Option<(String, std::path::PathBuf)>,
+        explicit_studio_ver: Option<crate::launcher::updater::RobloxStudioInfo>,
+        suppress_update_toast: bool,
+    ) {
+        let is_studio = params.is_studio;
+        if let Ok(mut s) = state.lock() {
+            s.phase = SplashPhase::Launching;
+            s.finished = false;
+            s.error = None;
+            s.stages = [
+                StageState::Active,
+                StageState::Pending,
+                StageState::Pending,
+                StageState::Pending,
+            ];
+        }
+        Self::wake_ui(egui_ctx_slot);
+
+        let res = if is_studio {
+            FastLaunchEngine::launch_studio_with_telemetry_for_version(
+                params,
+                config,
+                explicit_studio_ver,
+                suppress_update_toast,
+                |pct, msg, stage_states| {
+                    if let Ok(mut s) = state.lock() {
+                        s.phase = SplashPhase::Launching;
+                        s.progress = pct;
+                        s.status = msg.to_string();
+                        s.stages = stage_states;
+                    }
+                    Self::wake_ui(egui_ctx_slot);
+                },
+            )
+        } else {
+            FastLaunchEngine::launch_with_telemetry_for_version(
+                params,
+                config,
+                explicit_player_ver,
+                suppress_update_toast,
+                |pct, msg, stage_states| {
+                    if let Ok(mut s) = state.lock() {
+                        s.phase = SplashPhase::Launching;
+                        s.progress = pct;
+                        s.status = msg.to_string();
+                        s.stages = stage_states;
+                    }
+                    Self::wake_ui(egui_ctx_slot);
+                },
+            )
+        };
+
+        let elapsed = start_time.elapsed().as_millis() as u64;
+        match res {
+            Ok(result) => {
+                if !is_studio && auto_profile_applied {
+                    if let Some(pid) = result.child_pid {
+                        crate::profiles::ProfileManager::register_auto_profile_pid(pid);
+                    } else {
+                        let _ = crate::profiles::ProfileManager::release_auto_profile_pid(None);
+                    }
+                }
+                if let Ok(mut s) = state.lock() {
+                    s.phase = SplashPhase::Launching;
+                    s.progress = 1.0;
+                    for st in &mut s.stages {
+                        if *st == StageState::Active || *st == StageState::Pending {
+                            *st = StageState::Done;
+                        }
+                    }
+                    s.elapsed_ms = Some(elapsed);
+                    s.status = if is_studio {
+                        match result.child_pid {
+                            Some(pid) => format!("Roblox Studio spawned (PID {}) in {}ms", pid, elapsed),
+                            None => format!("Roblox Studio launched in {}ms!", elapsed),
+                        }
+                    } else {
+                        match result.child_pid {
+                            Some(pid) => format!("Roblox client spawned (PID {}) in {}ms", pid, elapsed),
+                            None => format!("Roblox launched in {}ms!", elapsed),
+                        }
+                    };
+                    s.finished = true;
+                    s.child_pid = result.child_pid;
+                }
+                Self::wake_ui(egui_ctx_slot);
+
+                if !is_studio {
+                    if let Some(pid) = result.child_pid {
+                        if !crate::launcher::process::is_watcher_running(pid) {
+                            let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(
+                                pid,
+                                params.safe_mode,
+                            );
+                        }
+                    }
+                } else if !crate::launcher::gpu_driver::is_test_harness_active()
+                    && !params.safe_mode
+                {
+                    if let Some(pid) = result.child_pid {
+                        if !crate::launcher::process::is_watcher_running(pid) {
+                            let _ = crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher(pid);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if !is_studio && auto_profile_applied {
+                    let _ = crate::profiles::ProfileManager::release_auto_profile_pid(None);
+                }
+                if let Ok(mut s) = state.lock() {
+                    s.phase = SplashPhase::Launching;
+                    for st in &mut s.stages {
+                        if *st == StageState::Active {
+                            *st = StageState::Failed;
+                        }
+                    }
+                    s.elapsed_ms = Some(elapsed);
+                    s.error = Some(err);
+                    s.finished = true;
+                }
+                Self::wake_ui(egui_ctx_slot);
+            }
+        }
+    }
+
+    fn run_install_then_launch_on_current_thread(
+        state: &Arc<Mutex<SplashState>>,
+        egui_ctx_slot: &Arc<Mutex<Option<egui::Context>>>,
+        params: &LaunchParams,
+        config: &AppConfig,
+        auto_profile_applied: bool,
+        target_version: Option<String>,
+        channel: String,
+        can_fallback_previous: bool,
+    ) {
+        let is_studio = params.is_studio;
+        if let Ok(mut s) = state.lock() {
+            s.phase = SplashPhase::InstallingUpdate {
+                target_version: target_version.clone(),
+                channel: channel.clone(),
+                can_fallback_previous,
+            };
+            s.progress = 0.05;
+            s.error = None;
+            s.finished = false;
+            s.elapsed_ms = None;
+            s.stages = [
+                StageState::Done,
+                StageState::Active,
+                StageState::Pending,
+                StageState::Pending,
+            ];
+            s.status = match &target_version {
+                Some(ver) if is_studio => format!("Installing Roblox Studio ({})...", ver),
+                Some(ver) => format!("Installing Roblox Player ({})...", ver),
+                None if is_studio => "Fetching & installing latest Roblox Studio...".to_string(),
+                None => "Fetching & installing latest Roblox Player...".to_string(),
+            };
+        }
+        Self::wake_ui(egui_ctx_slot);
+
+        let on_progress = |pct: f32, msg: &str| {
+            if let Ok(mut s) = state.lock() {
+                s.progress = pct.clamp(0.05, 0.99);
+                s.status = msg.to_string();
+                s.stages = [
+                    StageState::Done,
+                    StageState::Active,
+                    StageState::Pending,
+                    StageState::Pending,
+                ];
+            }
+            Self::wake_ui(egui_ctx_slot);
+        };
+
+        if is_studio {
+            let install_res = match target_version.as_deref() {
+                Some(ver) => {
+                    crate::launcher::updater::RobloxStudioUpdater::download_and_install_studio(
+                        ver,
+                        on_progress,
+                    )
+                    .map(|dir| (ver.to_string(), dir))
+                }
+                None => {
+                    crate::launcher::updater::RobloxStudioUpdater::install_latest_studio(on_progress)
+                }
+            };
+            match install_res {
+                Ok((ver, dir)) => {
+                    let exe_path = dir.join("RobloxStudioBeta.exe");
+                    let info = crate::launcher::updater::RobloxStudioInfo {
+                        version_dir: dir,
+                        exe_path,
+                        version_name: ver.clone(),
+                    };
+                    if let Ok(mut s) = state.lock() {
+                        s.progress = 0.12;
+                        s.status = format!("Installed Roblox Studio ({})! Launching new build...", ver);
+                        s.stages = [
+                            StageState::Done,
+                            StageState::Done,
+                            StageState::Active,
+                            StageState::Pending,
+                        ];
+                    }
+                    Self::wake_ui(egui_ctx_slot);
+                    Self::run_launch_on_current_thread(
+                        state,
+                        egui_ctx_slot,
+                        params,
+                        config,
+                        std::time::Instant::now(),
+                        auto_profile_applied,
+                        None,
+                        Some(info),
+                        true,
+                    );
+                }
+                Err(err) => {
+                    if let Ok(mut s) = state.lock() {
+                        s.phase = SplashPhase::InstallFailed {
+                            error: err,
+                            target_version,
+                            channel,
+                            can_fallback_previous,
+                        };
+                        s.stages[1] = StageState::Failed;
+                        s.status = "Roblox Studio update installation failed.".to_string();
+                    }
+                    Self::wake_ui(egui_ctx_slot);
+                }
+            }
+        } else {
+            let install_res = match target_version.as_deref() {
+                Some(ver) => {
+                    crate::launcher::updater::RobloxUpdater::download_and_install_for_channel(
+                        ver,
+                        &channel,
+                        on_progress,
+                    )
+                    .map(|dir| (ver.to_string(), dir))
+                }
+                None => crate::launcher::updater::RobloxUpdater::install_latest_for_channel(
+                    &channel,
+                    on_progress,
+                ),
+            };
+            match install_res {
+                Ok((ver, dir)) => {
+                    if let Ok(mut s) = state.lock() {
+                        s.progress = 0.12;
+                        s.status = format!("Installed Roblox ({})! Launching new version...", ver);
+                        s.stages = [
+                            StageState::Done,
+                            StageState::Done,
+                            StageState::Active,
+                            StageState::Pending,
+                        ];
+                    }
+                    Self::wake_ui(egui_ctx_slot);
+                    Self::run_launch_on_current_thread(
+                        state,
+                        egui_ctx_slot,
+                        params,
+                        config,
+                        std::time::Instant::now(),
+                        auto_profile_applied,
+                        Some((ver, dir)),
+                        None,
+                        true,
+                    );
+                }
+                Err(err) => {
+                    if let Ok(mut s) = state.lock() {
+                        s.phase = SplashPhase::InstallFailed {
+                            error: err,
+                            target_version,
+                            channel,
+                            can_fallback_previous,
+                        };
+                        s.stages[1] = StageState::Failed;
+                        s.status = "Roblox update installation failed.".to_string();
+                    }
+                    Self::wake_ui(egui_ctx_slot);
+                }
+            }
+        }
+    }
+
+    fn spawn_preflight_worker(
         state: Arc<Mutex<SplashState>>,
         egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
         params: LaunchParams,
@@ -124,114 +480,142 @@ impl SplashApp {
         start_time: std::time::Instant,
         auto_profile_applied: bool,
     ) {
-        let is_studio = params.is_studio;
         thread::spawn(move || {
-            let wake_ui = |slot: &Arc<Mutex<Option<egui::Context>>>| {
-                if let Ok(guard) = slot.lock() {
-                    if let Some(ref c) = *guard {
-                        c.request_repaint();
+            let is_studio = params.is_studio;
+            if let Ok(mut s) = state.lock() {
+                s.phase = SplashPhase::CheckingUpdate;
+                s.progress = 0.08;
+                s.status = if is_studio {
+                    "Checking Roblox Studio CDN for updates...".to_string()
+                } else {
+                    "Checking Roblox CDN for updates...".to_string()
+                };
+                s.stages = [
+                    StageState::Active,
+                    StageState::Pending,
+                    StageState::Pending,
+                    StageState::Pending,
+                ];
+            }
+            Self::wake_ui(&egui_ctx_slot);
+
+            let outcome = FastLaunchEngine::check_launch_update_status(
+                &params,
+                &config,
+                std::time::Duration::from_millis(2500),
+            );
+
+            match outcome {
+                LaunchUpdateCheckOutcome::UpdateAvailable {
+                    current_version,
+                    latest_version,
+                    channel,
+                } => {
+                    if params.install_and_play_update {
+                        Self::run_install_then_launch_on_current_thread(
+                            &state,
+                            &egui_ctx_slot,
+                            &params,
+                            &config,
+                            auto_profile_applied,
+                            Some(latest_version),
+                            channel,
+                            true,
+                        );
+                    } else {
+                        if let Ok(mut s) = state.lock() {
+                            s.phase = SplashPhase::UpdatePrompt {
+                                current_version,
+                                latest_version,
+                                channel,
+                            };
+                            s.progress = 0.25;
+                            s.status = if is_studio {
+                                "A new Roblox Studio update is available.".to_string()
+                            } else {
+                                "A new Roblox update is available.".to_string()
+                            };
+                        }
+                        Self::wake_ui(&egui_ctx_slot);
                     }
                 }
-            };
-
-            let res = if is_studio {
-                FastLaunchEngine::launch_studio_with_telemetry(
-                    &params,
-                    &config,
-                    |pct, msg, stage_states| {
-                        if let Ok(mut s) = state.lock() {
-                            s.progress = pct;
-                            s.status = msg.to_string();
-                            s.stages = stage_states;
-                        }
-                        wake_ui(&egui_ctx_slot);
-                    },
-                )
-            } else {
-                FastLaunchEngine::launch_with_telemetry(
-                    &params,
-                    &config,
-                    |pct, msg, stage_states| {
-                        if let Ok(mut s) = state.lock() {
-                            s.progress = pct;
-                            s.status = msg.to_string();
-                            s.stages = stage_states;
-                        }
-                        wake_ui(&egui_ctx_slot);
-                    },
-                )
-            };
-
-            let elapsed = start_time.elapsed().as_millis() as u64;
-            match res {
-                Ok(result) => {
-                    if !is_studio && auto_profile_applied {
-                        if let Some(pid) = result.child_pid {
-                            crate::profiles::ProfileManager::register_auto_profile_pid(pid);
-                        } else {
-                            let _ = crate::profiles::ProfileManager::release_auto_profile_pid(None);
-                        }
-                    }
-                    if let Ok(mut s) = state.lock() {
-                        s.progress = 1.0;
-                        for st in &mut s.stages {
-                            if *st == StageState::Active || *st == StageState::Pending {
-                                *st = StageState::Done;
-                            }
-                        }
-                        s.elapsed_ms = Some(elapsed);
-                        s.status = if is_studio {
-                            match result.child_pid {
-                                Some(pid) => format!("Roblox Studio spawned (PID {}) in {}ms", pid, elapsed),
-                                None => format!("Roblox Studio launched in {}ms!", elapsed),
-                            }
-                        } else {
-                            match result.child_pid {
-                                Some(pid) => format!("Roblox client spawned (PID {}) in {}ms", pid, elapsed),
-                                None => format!("Roblox launched in {}ms!", elapsed),
-                            }
-                        };
-                        s.finished = true;
-                        s.child_pid = result.child_pid;
-                    }
-                    wake_ui(&egui_ctx_slot);
-
-                    if !is_studio {
-                        if let Some(pid) = result.child_pid {
-                            if !crate::launcher::process::is_watcher_running(pid) {
-                                let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(
-                                    pid,
-                                    params.safe_mode,
-                                );
-                            }
-                        }
-                    } else if !crate::launcher::gpu_driver::is_test_harness_active()
-                        && !params.safe_mode
-                    {
-                        if let Some(pid) = result.child_pid {
-                            if !crate::launcher::process::is_watcher_running(pid) {
-                                let _ = crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher(pid);
-                            }
-                        }
-                    }
+                LaunchUpdateCheckOutcome::MissingLocal {
+                    latest_version,
+                    channel,
+                } => {
+                    Self::run_install_then_launch_on_current_thread(
+                        &state,
+                        &egui_ctx_slot,
+                        &params,
+                        &config,
+                        auto_profile_applied,
+                        latest_version,
+                        channel,
+                        false,
+                    );
                 }
-                Err(err) => {
-                    if !is_studio && auto_profile_applied {
-                        let _ = crate::profiles::ProfileManager::release_auto_profile_pid(None);
-                    }
-                    if let Ok(mut s) = state.lock() {
-                        for st in &mut s.stages {
-                            if *st == StageState::Active {
-                                *st = StageState::Failed;
-                            }
-                        }
-                        s.elapsed_ms = Some(elapsed);
-                        s.error = Some(err);
-                        s.finished = true;
-                    }
-                    wake_ui(&egui_ctx_slot);
+                LaunchUpdateCheckOutcome::UpToDate | LaunchUpdateCheckOutcome::Skipped => {
+                    Self::run_launch_on_current_thread(
+                        &state,
+                        &egui_ctx_slot,
+                        &params,
+                        &config,
+                        start_time,
+                        auto_profile_applied,
+                        None,
+                        None,
+                        false,
+                    );
                 }
             }
+        });
+    }
+
+    fn spawn_launch_worker(
+        state: Arc<Mutex<SplashState>>,
+        egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+        params: LaunchParams,
+        config: AppConfig,
+        start_time: std::time::Instant,
+        auto_profile_applied: bool,
+        suppress_update_toast: bool,
+    ) {
+        thread::spawn(move || {
+            Self::run_launch_on_current_thread(
+                &state,
+                &egui_ctx_slot,
+                &params,
+                &config,
+                start_time,
+                auto_profile_applied,
+                None,
+                None,
+                suppress_update_toast,
+            );
+        });
+    }
+
+    fn spawn_install_and_launch_worker(
+        state: Arc<Mutex<SplashState>>,
+        egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+        params: LaunchParams,
+        config: AppConfig,
+        auto_profile_applied: bool,
+        target_version: Option<String>,
+        channel: String,
+        can_fallback_previous: bool,
+    ) {
+        thread::spawn(move || {
+            Self::run_install_then_launch_on_current_thread(
+                &state,
+                &egui_ctx_slot,
+                &params,
+                &config,
+                auto_profile_applied,
+                target_version,
+                channel,
+                can_fallback_previous,
+            );
         });
     }
 
@@ -288,6 +672,11 @@ impl SplashApp {
             format!("{}...", handshake_summary)
         };
         let state = Arc::new(Mutex::new(SplashState {
+            phase: if preview_mode {
+                SplashPhase::Launching
+            } else {
+                SplashPhase::CheckingUpdate
+            },
             progress: 0.08,
             status: initial_status,
             handshake_info: handshake_summary,
@@ -310,7 +699,7 @@ impl SplashApp {
         thread::spawn(crate::ui::style::StyleManager::prewarm_system_fonts);
 
         if !preview_mode && pending_crash_guard.is_none() {
-            Self::spawn_launch_worker(
+            Self::spawn_preflight_worker(
                 Arc::clone(&state),
                 Arc::clone(&egui_ctx_slot),
                 params.clone(),
@@ -373,6 +762,8 @@ impl SplashApp {
 
         let state_for_app = Arc::clone(&state);
         let ctx_slot_for_app = Arc::clone(&egui_ctx_slot);
+        let params_for_app = params.clone();
+        let expanded_initial = pending_crash_guard.is_some();
         eframe::run_native(
             title,
             options,
@@ -385,6 +776,7 @@ impl SplashApp {
                 Ok(Box::new(SplashApp {
                     state: state_for_app,
                     config,
+                    launch_params: params_for_app,
                     is_studio,
                     safe_mode,
                     preview_mode,
@@ -394,6 +786,7 @@ impl SplashApp {
                     rendered_frames: 0,
                     icon_tex: None,
                     is_closing: false,
+                    viewport_expanded_for_prompt: expanded_initial,
                     pending_crash_guard,
                     egui_ctx_slot: ctx_slot_for_app,
                 }))
@@ -491,7 +884,7 @@ impl SplashApp {
             .map(|t| t.elapsed().as_secs_f32())
             .unwrap_or(0.0);
 
-        let (progress, status, handshake_info, stages, elapsed_ms, finished, error) = if self.preview_mode {
+        let (phase, progress, status, handshake_info, stages, elapsed_ms, finished, error) = if self.preview_mode {
             let cycle = elapsed % 5.4;
             let base_handshake = self.state.lock().map(|s| s.handshake_info.clone()).unwrap_or_default();
             let (p, msg, stage_arr, done) = if cycle < 0.85 {
@@ -551,10 +944,11 @@ impl SplashApp {
                 (1.0, m, [StageState::Done; 4], true)
             };
             let ms = if done { Some(148) } else { None };
-            (p, msg.to_string(), base_handshake, stage_arr, ms, done, None)
+            (SplashPhase::Launching, p, msg.to_string(), base_handshake, stage_arr, ms, done, None)
         } else {
             let s = self.state.lock().unwrap();
             (
+                s.phase.clone(),
                 s.progress,
                 s.status.clone(),
                 s.handshake_info.clone(),
@@ -565,14 +959,29 @@ impl SplashApp {
             )
         };
 
-        let visual_progress = if finished {
+        // Smoothly expand/compact splash height when entering or exiting inline interactive prompts
+        let want_expanded = self.pending_crash_guard.is_some() || phase.is_interactive_wait();
+        if want_expanded != self.viewport_expanded_for_prompt {
+            self.viewport_expanded_for_prompt = want_expanded;
+            let next_size = if want_expanded {
+                egui::vec2(540.0, 360.0)
+            } else if self.is_studio {
+                egui::vec2(526.0, 290.0)
+            } else {
+                egui::vec2(510.0, 278.0)
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(next_size));
+        }
+
+        let visual_progress = if finished && phase == SplashPhase::Launching {
             1.0_f32
         } else {
             progress.clamp(0.0, 0.99)
         };
 
-        // Auto-close promptly once splash has genuinely rendered and held visibly for at least min_visible_time
+        // Auto-close promptly only in Launching phase once splash has rendered visibly for min_visible_time
         if self.pending_crash_guard.is_none()
+            && phase == SplashPhase::Launching
             && splash_ready_to_auto_close(
                 self.preview_mode,
                 self.rendered_frames,
@@ -586,10 +995,11 @@ impl SplashApp {
             return;
         }
 
-        // Worker wakes UI immediately via request_repaint(); keep pumping frames until min_visible_time passes
+        // Worker wakes UI immediately via request_repaint(); keep pumping frames while active/animating
         if self.preview_mode {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         } else if self.pending_crash_guard.is_none()
+            && !phase.is_interactive_wait()
             && (!finished || self.rendered_frames < 2 || visible_elapsed < min_visible_time)
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
@@ -599,6 +1009,7 @@ impl SplashApp {
         self.render_bottom_bar(ctx);
         self.render_splash_body(
             ctx,
+            phase,
             visual_progress,
             &status,
             &handshake_info,
@@ -719,6 +1130,7 @@ impl SplashApp {
     fn render_splash_body(
         &mut self,
         ctx: &egui::Context,
+        phase: SplashPhase,
         visual_progress: f32,
         status: &str,
         handshake_info: &str,
@@ -883,9 +1295,9 @@ impl SplashApp {
                                 let _ = self.config.save();
                             }
                             if let Ok(mut s) = self.state.lock() {
-                                s.status = "Crash Doctor repaired flags; launching Roblox...".to_string();
+                                s.status = "Crash Doctor repaired flags; checking updates & launching...".to_string();
                             }
-                            Self::spawn_launch_worker(
+                            Self::spawn_preflight_worker(
                                 Arc::clone(&self.state),
                                 Arc::clone(&self.egui_ctx_slot),
                                 guard.params.clone(),
@@ -905,7 +1317,7 @@ impl SplashApp {
                             if let Ok(mut s) = self.state.lock() {
                                 s.status = "Launching despite Crash Doctor warning...".to_string();
                             }
-                            Self::spawn_launch_worker(
+                            Self::spawn_preflight_worker(
                                 Arc::clone(&self.state),
                                 Arc::clone(&self.egui_ctx_slot),
                                 guard.params.clone(),
@@ -927,6 +1339,192 @@ impl SplashApp {
                 if !action_taken {
                     self.pending_crash_guard = Some(guard);
                 }
+            } else if let SplashPhase::UpdatePrompt {
+                ref current_version,
+                ref latest_version,
+                ref channel,
+            } = phase
+            {
+                let cur_ver = current_version.clone();
+                let new_ver = latest_version.clone();
+                let chan = channel.clone();
+                ui.group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let title = if self.is_studio {
+                            "New Roblox Studio Update Available"
+                        } else {
+                            "New Roblox Update Available"
+                        };
+                        ui.colored_label(
+                            palette.accent_primary,
+                            egui::RichText::new(title).size(14.5).strong(),
+                        );
+                        Self::render_menu_blue_pill(ui, "UPDATE READY", &palette);
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!("Installed:  {}", cur_ver))
+                            .size(11.5)
+                            .monospace()
+                            .color(palette.text_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("Latest:     {}", new_ver))
+                            .size(11.5)
+                            .monospace()
+                            .strong()
+                            .color(egui::Color32::from_rgb(80, 235, 145)),
+                    );
+                    if !self.is_studio && !chan.eq_ignore_ascii_case("LIVE") {
+                        ui.label(
+                            egui::RichText::new(format!("Channel: {}", chan))
+                                .size(11.0)
+                                .color(palette.accent_secondary),
+                        );
+                    }
+                    ui.add_space(5.0);
+                    ui.label(
+                        egui::RichText::new(if self.is_studio {
+                            "Install the new Roblox Studio build inside this splash window and open it automatically, or skip to open your current build now."
+                        } else {
+                            "Install the new Roblox build inside this splash window and launch straight into it, or skip to play your current version right now."
+                        })
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let install_label = if self.is_studio {
+                            "Install & Open New Studio"
+                        } else {
+                            "Install & Play New Version"
+                        };
+                        let install_btn = egui::Button::new(
+                            egui::RichText::new(install_label)
+                                .size(12.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(16, 18, 26)),
+                        )
+                        .fill(egui::Color32::from_rgb(75, 238, 155))
+                        .min_size(egui::vec2(205.0, 30.0));
+                        if ui.add(install_btn).clicked() {
+                            Self::spawn_install_and_launch_worker(
+                                Arc::clone(&self.state),
+                                Arc::clone(&self.egui_ctx_slot),
+                                self.launch_params.clone(),
+                                self.config.clone(),
+                                self.auto_profile_applied,
+                                Some(new_ver.clone()),
+                                chan.clone(),
+                                true,
+                            );
+                        }
+
+                        let skip_label = if self.is_studio {
+                            "Skip (Open Current Studio)"
+                        } else {
+                            "Skip (Play Current Version)"
+                        };
+                        let skip_btn = egui::Button::new(
+                            egui::RichText::new(skip_label).size(12.0),
+                        )
+                        .min_size(egui::vec2(185.0, 30.0));
+                        if ui.add(skip_btn).clicked() {
+                            Self::spawn_launch_worker(
+                                Arc::clone(&self.state),
+                                Arc::clone(&self.egui_ctx_slot),
+                                self.launch_params.clone(),
+                                self.config.clone(),
+                                std::time::Instant::now(),
+                                self.auto_profile_applied,
+                                true,
+                            );
+                        }
+
+                        if ui
+                            .add_sized([74.0, 30.0], egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            self.cancel_launch(ctx);
+                        }
+                    });
+                });
+            } else if let SplashPhase::InstallFailed {
+                error: ref install_err,
+                ref target_version,
+                ref channel,
+                can_fallback_previous,
+            } = phase
+            {
+                let err_copy = install_err.clone();
+                let target_copy = target_version.clone();
+                let chan_copy = channel.clone();
+                ui.group(|ui| {
+                    let heading = if self.is_studio {
+                        "Roblox Studio Update Failed"
+                    } else {
+                        "Roblox Update Failed"
+                    };
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 95, 95),
+                        egui::RichText::new(heading).size(14.0).strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(err_copy)
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let retry_btn = egui::Button::new(
+                            egui::RichText::new("Retry Install")
+                                .strong()
+                                .color(egui::Color32::from_rgb(16, 18, 26)),
+                        )
+                        .fill(palette.accent_primary)
+                        .min_size(egui::vec2(120.0, 28.0));
+                        if ui.add(retry_btn).clicked() {
+                            Self::spawn_install_and_launch_worker(
+                                Arc::clone(&self.state),
+                                Arc::clone(&self.egui_ctx_slot),
+                                self.launch_params.clone(),
+                                self.config.clone(),
+                                self.auto_profile_applied,
+                                target_copy.clone(),
+                                chan_copy.clone(),
+                                can_fallback_previous,
+                            );
+                        }
+                        if can_fallback_previous {
+                            let fallback_label = if self.is_studio {
+                                "Open Previous Studio Anyway"
+                            } else {
+                                "Play Previous Version Anyway"
+                            };
+                            if ui
+                                .add_sized([200.0, 28.0], egui::Button::new(fallback_label))
+                                .clicked()
+                            {
+                                Self::spawn_launch_worker(
+                                    Arc::clone(&self.state),
+                                    Arc::clone(&self.egui_ctx_slot),
+                                    self.launch_params.clone(),
+                                    self.config.clone(),
+                                    std::time::Instant::now(),
+                                    self.auto_profile_applied,
+                                    true,
+                                );
+                            }
+                        }
+                        if ui
+                            .add_sized([74.0, 28.0], egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            self.cancel_launch(ctx);
+                        }
+                    });
+                });
             } else if let Some(err) = error {
                 ui.group(|ui| {
                     let prefix = if self.is_studio { "Studio Launch Error" } else { "Launch Error" };
@@ -937,7 +1535,19 @@ impl SplashApp {
                     }
                 });
             } else {
-                let heading = if self.is_studio {
+                let heading = if phase.is_installing() {
+                    if self.is_studio {
+                        "Installing New Roblox Studio Version..."
+                    } else {
+                        "Installing New Roblox Version..."
+                    }
+                } else if phase == SplashPhase::CheckingUpdate {
+                    if self.is_studio {
+                        "Checking Roblox Studio Updates..."
+                    } else {
+                        "Checking Roblox Updates..."
+                    }
+                } else if self.is_studio {
                     "Launching Roblox Studio..."
                 } else {
                     "Launching Roblox Client..."
@@ -955,16 +1565,22 @@ impl SplashApp {
                                         .strong()
                                         .color(palette.title_color),
                                 );
-                                if self.is_studio {
+                                if phase.is_installing() {
+                                    Self::render_menu_blue_pill(ui, "INSTALLING UPDATE", &palette);
+                                } else if self.is_studio {
                                     Self::render_menu_blue_pill(ui, "ROBLOX STUDIO", &palette);
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let status_color = if finished {
+                                    let status_color = if finished && phase == SplashPhase::Launching {
                                         egui::Color32::from_rgb(80, 220, 120)
                                     } else {
                                         palette.accent_primary
                                     };
-                                    let badge_text = if finished {
+                                    let badge_text = if phase.is_installing() {
+                                        "Updating".to_string()
+                                    } else if phase == SplashPhase::CheckingUpdate {
+                                        "Checking".to_string()
+                                    } else if finished {
                                         match elapsed_ms {
                                             Some(ms) => format!("Ready ({}ms)", ms),
                                             None => "Ready".to_string(),
@@ -1016,7 +1632,9 @@ impl SplashApp {
             ui.add_space(8.0);
 
             ui.group(|ui| {
-                let labels: [&str; 4] = if self.is_studio {
+                let labels: [&str; 4] = if phase.is_installing() || phase.is_interactive_wait() {
+                    ["Check Update", "Download & Install", "Apply Flags & Mods", "Launch New Build"]
+                } else if self.is_studio {
                     ["Studio URI", "Studio Flags", "Engine XML", "Studio Spawn"]
                 } else {
                     ["URI Handshake", "FastFlags & GPU", "Asset Mods", "Client Spawn"]
@@ -1084,6 +1702,7 @@ mod tests {
 
         for is_studio in [false, true] {
             let state = Arc::new(Mutex::new(SplashState {
+                phase: SplashPhase::Launching,
                 progress: 1.0,
                 status: "Spawned".to_string(),
                 handshake_info: "Ready".to_string(),
@@ -1096,6 +1715,7 @@ mod tests {
             let mut splash = SplashApp {
                 state,
                 config: AppConfig::default(),
+                launch_params: LaunchParams::default(),
                 is_studio,
                 safe_mode: false,
                 preview_mode: false,
@@ -1105,6 +1725,7 @@ mod tests {
                 rendered_frames: 0,
                 icon_tex: None,
                 is_closing: false,
+                viewport_expanded_for_prompt: false,
                 pending_crash_guard: None,
                 egui_ctx_slot: Arc::new(Mutex::new(None)),
             };
@@ -1181,6 +1802,7 @@ mod tests {
         assert!(!issues.is_empty());
 
         let state = Arc::new(Mutex::new(SplashState {
+            phase: SplashPhase::Launching,
             progress: 0.08,
             status: "Pre-launch Crash Doctor detected critical FastFlag risks.".to_string(),
             handshake_info: "Place #1818".to_string(),
@@ -1198,6 +1820,7 @@ mod tests {
         let mut splash = SplashApp {
             state,
             config: active_cfg,
+            launch_params: LaunchParams::parse("roblox://experiences/start?placeId=1818"),
             is_studio: false,
             safe_mode: false,
             preview_mode: false,
@@ -1207,6 +1830,7 @@ mod tests {
             rendered_frames: 3,
             icon_tex: None,
             is_closing: false,
+            viewport_expanded_for_prompt: true,
             pending_crash_guard: Some(SplashCrashGuard {
                 issues,
                 flags_text,
@@ -1305,5 +1929,85 @@ mod tests {
             "Concurrent unbound launch must inspect original_config rather than active bound profile's ClientAppSettings.json on disk, got: {:?}",
             issues
         );
+    }
+
+    #[test]
+    fn test_splash_update_prompt_and_installing_phases_block_auto_close() {
+        for (phase, is_studio) in [
+            (
+                SplashPhase::UpdatePrompt {
+                    current_version: "version-old001".to_string(),
+                    latest_version: "version-new002".to_string(),
+                    channel: "LIVE".to_string(),
+                },
+                false,
+            ),
+            (
+                SplashPhase::UpdatePrompt {
+                    current_version: "version-studio-old".to_string(),
+                    latest_version: "version-studio-new".to_string(),
+                    channel: "LIVE".to_string(),
+                },
+                true,
+            ),
+            (
+                SplashPhase::InstallingUpdate {
+                    target_version: Some("version-new002".to_string()),
+                    channel: "LIVE".to_string(),
+                    can_fallback_previous: true,
+                },
+                false,
+            ),
+            (
+                SplashPhase::InstallFailed {
+                    error: "Connection reset".to_string(),
+                    target_version: Some("version-new002".to_string()),
+                    channel: "LIVE".to_string(),
+                    can_fallback_previous: true,
+                },
+                false,
+            ),
+        ] {
+            let state = Arc::new(Mutex::new(SplashState {
+                phase,
+                progress: 0.45,
+                status: "Updating...".to_string(),
+                handshake_info: "Place #1818".to_string(),
+                stages: [
+                    StageState::Done,
+                    StageState::Active,
+                    StageState::Pending,
+                    StageState::Pending,
+                ],
+                elapsed_ms: None,
+                finished: true, // even if finished were true, non-Launching phase MUST NOT auto-close
+                error: None,
+                child_pid: None,
+            }));
+            let mut splash = SplashApp {
+                state,
+                config: AppConfig::default(),
+                launch_params: LaunchParams::parse("roblox://experiences/start?placeId=1818"),
+                is_studio,
+                safe_mode: false,
+                preview_mode: false,
+                auto_profile_applied: false,
+                start_time: std::time::Instant::now() - std::time::Duration::from_secs(3),
+                first_painted_at: Some(std::time::Instant::now() - std::time::Duration::from_secs(3)),
+                rendered_frames: 5,
+                icon_tex: None,
+                is_closing: false,
+                viewport_expanded_for_prompt: false,
+                pending_crash_guard: None,
+                egui_ctx_slot: Arc::new(Mutex::new(None)),
+            };
+            let ctx = egui::Context::default();
+            crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                splash.update_ui(ctx);
+            });
+            assert!(!out.shapes.is_empty());
+            assert!(!splash.is_closing, "Interactive/installing splash phases must never auto-close");
+        }
     }
 }

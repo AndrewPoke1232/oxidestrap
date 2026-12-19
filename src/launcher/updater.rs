@@ -358,13 +358,23 @@ impl RobloxUpdater {
     }
 
     pub fn fetch_latest_version_for_channel(channel: &str) -> Result<ClientVersionResponse, String> {
+        Self::fetch_latest_version_for_channel_with_timeout(
+            channel,
+            std::time::Duration::from_secs(8),
+        )
+    }
+
+    pub fn fetch_latest_version_for_channel_with_timeout(
+        channel: &str,
+        timeout: std::time::Duration,
+    ) -> Result<ClientVersionResponse, String> {
         let url = Self::version_api_url_for_channel(channel);
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
         let resp = agent
             .get(&url)
             .set("User-Agent", "OxideStrap/1.0 (Windows NT 10.0; Win64; x64; RobloxBootstrapper)")
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(timeout)
             .call()
             .map_err(|e| format!("Network request failed ({}): {}", url, e))?;
 
@@ -837,6 +847,7 @@ impl RobloxUpdater {
         fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
         let package_list = Self::fetch_package_list_for_channel(version_hash, channel);
+        let total_pkgs = package_list.len().max(1);
         let cdn_primary = Self::cdn_base_for_channel(channel);
         let completed_counter = std::sync::atomic::AtomicUsize::new(0);
 
@@ -851,100 +862,129 @@ impl RobloxUpdater {
             let _ = fs::create_dir_all(&extract_root);
         }
 
-        progress_cb(0.15, "Downloading & extracting packages in parallel...");
+        progress_cb(
+            0.15,
+            &format!("Downloading & extracting {} Roblox packages in parallel...", total_pkgs),
+        );
 
         use rayon::prelude::*;
+        let (prog_tx, prog_rx) = std::sync::mpsc::channel::<(f32, String)>();
         let target_dir_ref = &target_dir;
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
         let agent_ref = &agent;
         let cdn_primary_ref = &cdn_primary;
-        let results: Result<(), String> = package_list.par_iter().try_for_each(|pkg_name| {
-            let url = format!("{}/{}-{}", cdn_primary_ref, version_hash, pkg_name);
-            let response = match agent_ref
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(60))
-                .call()
-            {
-                Ok(res) => res,
-                Err(_e) if cdn_primary_ref != Self::CDN_BASE => {
-                    let root_url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
-                    match agent_ref
-                        .get(&root_url)
+        let counter_ref = &completed_counter;
+        let results: Result<(), String> = std::thread::scope(|scope| {
+            let tx_worker = prog_tx;
+            let worker = scope.spawn(move || {
+                let res = package_list.par_iter().try_for_each(|pkg_name| {
+                    let url = format!("{}/{}-{}", cdn_primary_ref, version_hash, pkg_name);
+                    let response = match agent_ref
+                        .get(&url)
                         .timeout(std::time::Duration::from_secs(60))
                         .call()
                     {
                         Ok(res) => res,
-                        Err(_) => return Ok(()),
-                    }
-                }
-                Err(_e) => {
-                    let fallback_name = if pkg_name == "RobloxApp.zip" {
-                        Some("RobloxPlayer.zip")
-                    } else if pkg_name == "RobloxPlayer.zip" {
-                        Some("RobloxApp.zip")
-                    } else if pkg_name == "content-textures.zip" {
-                        Some("content-textures2.zip")
-                    } else if pkg_name == "content-textures2.zip" {
-                        Some("content-textures.zip")
-                    } else {
-                        None
+                        Err(_e) if cdn_primary_ref != Self::CDN_BASE => {
+                            let root_url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
+                            match agent_ref
+                                .get(&root_url)
+                                .timeout(std::time::Duration::from_secs(60))
+                                .call()
+                            {
+                                Ok(res) => res,
+                                Err(_) => return Ok(()),
+                            }
+                        }
+                        Err(_e) => {
+                            let fallback_name = if pkg_name == "RobloxApp.zip" {
+                                Some("RobloxPlayer.zip")
+                            } else if pkg_name == "RobloxPlayer.zip" {
+                                Some("RobloxApp.zip")
+                            } else if pkg_name == "content-textures.zip" {
+                                Some("content-textures2.zip")
+                            } else if pkg_name == "content-textures2.zip" {
+                                Some("content-textures.zip")
+                            } else {
+                                None
+                            };
+
+                            if let Some(alt) = fallback_name {
+                                let alt_url = format!("{}/{}-{}", cdn_primary_ref, version_hash, alt);
+                                match agent_ref.get(&alt_url).timeout(std::time::Duration::from_secs(60)).call() {
+                                    Ok(res) => res,
+                                    Err(_) => return Ok(()),
+                                }
+                            } else {
+                                return Ok(());
+                            }
+                        }
                     };
 
-                    if let Some(alt) = fallback_name {
-                        let alt_url = format!("{}/{}-{}", cdn_primary_ref, version_hash, alt);
-                        match agent_ref.get(&alt_url).timeout(std::time::Duration::from_secs(60)).call() {
-                            Ok(res) => res,
-                            Err(_) => return Ok(()),
-                        }
+                    let mut bytes = Vec::new();
+                    if let Err(e) = response.into_reader().read_to_end(&mut bytes) {
+                        return Err(format!("Failed to read {}: {}", pkg_name, e));
+                    }
+
+                    let cursor = Cursor::new(bytes);
+                    let mut archive = ZipArchive::new(cursor)
+                        .map_err(|e| format!("Zip error in {}: {}", pkg_name, e))?;
+
+                    let sub_dir = Self::package_destination(pkg_name);
+                    let extract_root = if sub_dir.is_empty() {
+                        target_dir_ref.clone()
                     } else {
-                        return Ok(());
-                    }
-                }
-            };
+                        target_dir_ref.join(sub_dir)
+                    };
 
-            let mut bytes = Vec::new();
-            if let Err(e) = response.into_reader().read_to_end(&mut bytes) {
-                return Err(format!("Failed to read {}: {}", pkg_name, e));
-            }
+                    for i in 0..archive.len() {
+                        let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+                        let rel_name = match file.enclosed_name() {
+                            Some(path) => path.to_path_buf(),
+                            None => continue,
+                        };
 
-            let cursor = Cursor::new(bytes);
-            let mut archive = ZipArchive::new(cursor).map_err(|e| format!("Zip error in {}: {}", pkg_name, e))?;
+                        let outpath = extract_root.join(rel_name);
 
-            let sub_dir = Self::package_destination(pkg_name);
-            let extract_root = if sub_dir.is_empty() {
-                target_dir_ref.clone()
-            } else {
-                target_dir_ref.join(sub_dir)
-            };
-
-            for i in 0..archive.len() {
-                let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-                let rel_name = match file.enclosed_name() {
-                    Some(path) => path.to_path_buf(),
-                    None => continue,
-                };
-
-                let outpath = extract_root.join(rel_name);
-
-                if file.is_dir() {
-                    fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
-                } else {
-                    if let Some(p) = outpath.parent() {
-                        if !p.exists() {
-                            let _ = fs::create_dir_all(p);
+                        if file.is_dir() {
+                            fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
+                        } else {
+                            if let Some(p) = outpath.parent() {
+                                if !p.exists() {
+                                    let _ = fs::create_dir_all(p);
+                                }
+                            }
+                            let mut outfile = File::create(&outpath).map_err(|e| e.to_string())?;
+                            io::copy(&mut file, &mut outfile).map_err(|e| e.to_string())?;
                         }
                     }
-                    let mut outfile = File::create(&outpath).map_err(|e| e.to_string())?;
-                    io::copy(&mut file, &mut outfile).map_err(|e| e.to_string())?;
-                }
-            }
 
-            let _ = completed_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(())
+                    let done = counter_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let pct = (0.15 + 0.82 * (done as f32 / total_pkgs as f32)).clamp(0.15, 0.98);
+                    let _ = tx_worker.send((
+                        pct,
+                        format!("Extracted Roblox package ({}/{}) - {}", done, total_pkgs, pkg_name),
+                    ));
+                    Ok(())
+                });
+                drop(tx_worker);
+                res
+            });
+
+            while let Ok((pct, msg)) = prog_rx.recv() {
+                progress_cb(pct, &msg);
+            }
+            worker
+                .join()
+                .unwrap_or_else(|_| Err("Package installer worker panicked".to_string()))
         });
 
         results?;
+
+        if !target_dir.join("RobloxPlayerBeta.exe").is_file() {
+            return Err("Roblox installation finished without RobloxPlayerBeta.exe.".to_string());
+        }
 
         progress_cb(1.0, "Roblox installation completed!");
         let _ = Self::ensure_app_settings_xml(&target_dir);
@@ -1359,6 +1399,12 @@ impl RobloxStudioUpdater {
 
     /// Queries Roblox CDN for the latest official 64-bit Roblox Studio version (`WindowsStudio64`, with `WindowsStudio` fallback).
     pub fn fetch_latest_studio_version() -> Result<ClientVersionResponse, String> {
+        Self::fetch_latest_studio_version_with_timeout(std::time::Duration::from_secs(8))
+    }
+
+    pub fn fetch_latest_studio_version_with_timeout(
+        timeout: std::time::Duration,
+    ) -> Result<ClientVersionResponse, String> {
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
 
@@ -1369,7 +1415,7 @@ impl RobloxStudioUpdater {
                     "User-Agent",
                     concat!("OxideStrap/", env!("CARGO_PKG_VERSION"), " (Windows NT 10.0; Win64; x64; RobloxStudioBootstrapper)"),
                 )
-                .timeout(std::time::Duration::from_secs(8))
+                .timeout(timeout)
                 .call()
                 .map_err(|e| format!("Network request failed: {}", e))?;
 

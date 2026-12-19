@@ -739,7 +739,140 @@ impl Installer {
         std::env::current_exe().unwrap_or(installed)
     }
 
-    fn write_windows_lnk_file(shortcut_path: &Path, target_exe: &Path, invoke_taskbar_verb: bool) -> bool {
+    #[cfg(windows)]
+    fn com_write_lnk_file(
+        shortcut_path: &Path,
+        target_exe: &Path,
+        ico_path: &Path,
+        work_dir: &Path,
+        description: &str,
+    ) -> bool {
+        use std::ffi::{c_void, OsStr};
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::core::{GUID, HRESULT};
+        use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+        // Official Microsoft SDK IShellLinkW (ShObjIdl_core.h) and IPersistFile (ObjIdl.h) vtables
+        #[repr(C)]
+        struct IShellLinkWVtbl {
+            query_interface:
+                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            get_path: usize,
+            get_id_list: usize,
+            set_id_list: usize,
+            get_description: usize,
+            set_description: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+            get_working_directory: usize,
+            set_working_directory: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+            get_arguments: usize,
+            set_arguments: usize,
+            get_hotkey: usize,
+            set_hotkey: usize,
+            get_show_cmd: usize,
+            set_show_cmd: usize,
+            get_icon_location: usize,
+            set_icon_location: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT,
+            set_relative_path: usize,
+            resolve: usize,
+            set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct IPersistFileVtbl {
+            query_interface:
+                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            get_class_id: usize,
+            is_dirty: usize,
+            load: usize,
+            save: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ShellLinkObj {
+            vtbl: *const IShellLinkWVtbl,
+        }
+        #[repr(C)]
+        struct PersistFileObj {
+            vtbl: *const IPersistFileVtbl,
+        }
+
+        const CLSID_SHELL_LINK: GUID = GUID {
+            data1: 0x00021401,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+        const IID_ISHELL_LINK_W: GUID = GUID {
+            data1: 0x000214F9,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+        const IID_IPERSIST_FILE: GUID = GUID {
+            data1: 0x0000010B,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+
+        let lnk_w: Vec<u16> = OsStr::new(shortcut_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let exe_w: Vec<u16> = OsStr::new(target_exe)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ico_w: Vec<u16> = OsStr::new(ico_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dir_w: Vec<u16> = OsStr::new(work_dir)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let desc_w: Vec<u16> = description
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        Self::run_on_sta_com(move || unsafe {
+            let mut sl_ptr: *mut c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ISHELL_LINK_W,
+                &mut sl_ptr,
+            );
+            if hr < 0 || sl_ptr.is_null() {
+                return false;
+            }
+            let vtbl = &*(*(sl_ptr as *mut ShellLinkObj)).vtbl;
+            let _ = (vtbl.set_path)(sl_ptr, exe_w.as_ptr());
+            let _ = (vtbl.set_working_directory)(sl_ptr, dir_w.as_ptr());
+            let _ = (vtbl.set_description)(sl_ptr, desc_w.as_ptr());
+            let _ = (vtbl.set_icon_location)(sl_ptr, ico_w.as_ptr(), 0);
+
+            let mut pf_ptr: *mut c_void = std::ptr::null_mut();
+            let mut saved = false;
+            if (vtbl.query_interface)(sl_ptr, &IID_IPERSIST_FILE, &mut pf_ptr) >= 0
+                && !pf_ptr.is_null()
+            {
+                let pf_vtbl = &*(*(pf_ptr as *mut PersistFileObj)).vtbl;
+                saved = (pf_vtbl.save)(pf_ptr, lnk_w.as_ptr(), 1) >= 0;
+                (pf_vtbl.release)(pf_ptr);
+            }
+            (vtbl.release)(sl_ptr);
+            saved
+        })
+    }
+
+    fn write_windows_lnk_file(shortcut_path: &Path, target_exe: &Path) -> bool {
         #[cfg(test)]
         {
             let is_sandbox = TEST_DESKTOP_DIR.with(|d| d.borrow().is_some())
@@ -763,61 +896,21 @@ impl Installer {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(Paths::oxidestrap_dir);
 
-        let pin_snippet = if invoke_taskbar_verb {
-            format!(
-                "try {{ \
-                    $sh = New-Object -ComObject Shell.Application; \
-                    $folder = $sh.Namespace('{parent}'); \
-                    if ($folder) {{ \
-                        $item = $folder.ParseName('{fname}'); \
-                        if ($item) {{ \
-                            foreach ($v in $item.Verbs()) {{ \
-                                $vn = $v.Name.Replace('&','').ToLower(); \
-                                if ($vn -like '*taskbar*' -and $vn -notlike '*unpin*') {{ $v.DoIt() }} \
-                            }} \
-                        }} \
-                    }} \
-                }} catch {{}}",
-                parent = shortcut_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_string_lossy()
-                    .replace('\'', "''"),
-                fname = shortcut_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .replace('\'', "''"),
-            )
-        } else {
-            String::new()
-        };
-
-        let script = format!(
-            "$ws = New-Object -ComObject WScript.Shell; \
-             $s = $ws.CreateShortcut('{lnk}'); \
-             $s.TargetPath = '{exe}'; \
-             $s.IconLocation = '{ico},0'; \
-             $s.Description = 'OxideStrap Roblox Bootstrapper & Launcher'; \
-             $s.WorkingDirectory = '{workdir}'; \
-             $s.Save(); {pin}",
-            lnk = shortcut_path.to_string_lossy().replace('\'', "''"),
-            exe = target_exe.to_string_lossy().replace('\'', "''"),
-            ico = ico_path.to_string_lossy().replace('\'', "''"),
-            workdir = work_dir.to_string_lossy().replace('\'', "''"),
-            pin = pin_snippet,
-        );
-
-        let mut cmd = std::process::Command::new("powershell.exe");
-        cmd.args(["-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", &script]);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            // 0x08000000: Suppresses console allocation in CreateProcessW to eliminate window flashing
-            cmd.creation_flags(0x08000000);
+            Self::com_write_lnk_file(
+                shortcut_path,
+                target_exe,
+                &ico_path,
+                &work_dir,
+                "OxideStrap Roblox Bootstrapper & Launcher",
+            ) && shortcut_path.is_file()
         }
-        let _ = cmd.status();
-        shortcut_path.is_file()
+        #[cfg(not(windows))]
+        {
+            let _ = (ico_path, work_dir);
+            false
+        }
     }
 
     /// Creates or refreshes the OxideStrap shortcut on the user's Desktop (`OxideStrap.lnk`, with `.url` fallback).
@@ -832,14 +925,14 @@ impl Installer {
         let lnk_path = desktop.join("OxideStrap.lnk");
         let url_path = desktop.join("OxideStrap.url");
 
-        if Self::write_windows_lnk_file(&lnk_path, target_exe, false) {
+        if Self::write_windows_lnk_file(&lnk_path, target_exe) {
             if url_path.exists() {
                 let _ = fs::remove_file(&url_path);
             }
             return Ok(lnk_path);
         }
 
-        // Fallback to InternetShortcut (.url) if COM WScript.Shell is restricted
+        // Fallback to InternetShortcut (.url) if COM IShellLinkW is restricted
         let exe_str = target_exe.to_string_lossy();
         let content = format!(
             "[InternetShortcut]\nURL=file:///{}\nIconIndex=0\nIconFile={}\n",
@@ -862,7 +955,7 @@ impl Installer {
         if Self::is_taskbar_test_sandbox() {
             fs::create_dir_all(&taskbar_dir)
                 .map_err(|e| format!("Failed to access Taskbar pinned directory: {}", e))?;
-            if !Self::write_windows_lnk_file(&taskbar_lnk, target_exe, false) {
+            if !Self::write_windows_lnk_file(&taskbar_lnk, target_exe) {
                 return Err("Failed to create Taskbar shortcut (.lnk).".to_string());
             }
             return Ok(taskbar_lnk);
@@ -871,7 +964,7 @@ impl Installer {
         let _ = Self::create_start_menu_shortcut(target_exe);
 
         if Self::has_taskbar_shortcut() {
-            let _ = Self::write_windows_lnk_file(&taskbar_lnk, target_exe, false);
+            let _ = Self::write_windows_lnk_file(&taskbar_lnk, target_exe);
             #[cfg(windows)]
             unsafe {
                 windows_sys::Win32::UI::Shell::SHChangeNotify(0x08000000, 0, std::ptr::null(), std::ptr::null());
@@ -882,7 +975,7 @@ impl Installer {
         // Remove any stale unpinned orphan .lnk sitting in User Pinned\TaskBar before trying COM pin
         let _ = Self::remove_taskbar_shortcut();
 
-        // Attempt 1: Native Windows COM IPinnedList3::Modify(PLMC_EXPLORER=4) on Start Menu shortcut
+        // Native Windows COM IPinnedList3::Modify(PLMC_EXPLORER=4) on Start Menu shortcut
         #[cfg(windows)]
         {
             if let Some(programs_dir) = Self::get_start_menu_programs_dir() {
@@ -896,19 +989,11 @@ impl Installer {
             }
         }
 
-        // Attempt 2: Shell.Application verb fallback on non-TaskBar Start Menu shortcut / staging shortcut
-        if !Self::has_taskbar_shortcut() {
-            if let Some(programs_dir) = Self::get_start_menu_programs_dir() {
-                let start_lnk = programs_dir.join("OxideStrap.lnk");
-                let _ = Self::write_windows_lnk_file(&start_lnk, target_exe, true);
-            }
-        }
-
         // Verify live registration rather than blindly reporting success
         if Self::has_taskbar_shortcut() {
             let _ = fs::create_dir_all(&taskbar_dir);
             if !taskbar_lnk.exists() {
-                let _ = Self::write_windows_lnk_file(&taskbar_lnk, target_exe, false);
+                let _ = Self::write_windows_lnk_file(&taskbar_lnk, target_exe);
             }
             #[cfg(windows)]
             unsafe {
@@ -955,29 +1040,7 @@ impl Installer {
         if let Some(programs_dir) = Self::get_start_menu_programs_dir() {
             if programs_dir.is_dir() {
                 let shortcut_path = programs_dir.join("OxideStrap.lnk");
-                let ico_path = Paths::icon_ico_file();
-                let script = format!(
-                    "$ws = New-Object -ComObject WScript.Shell; \
-                     $s = $ws.CreateShortcut('{lnk}'); \
-                     $s.TargetPath = '{exe}'; \
-                     $s.IconLocation = '{ico},0'; \
-                     $s.Description = 'OxideStrap Roblox Bootstrapper & Launcher'; \
-                     $s.WorkingDirectory = '{workdir}'; \
-                     $s.Save();",
-                    lnk = shortcut_path.to_string_lossy().replace('\'', "''"),
-                    exe = target_exe.to_string_lossy().replace('\'', "''"),
-                    ico = ico_path.to_string_lossy().replace('\'', "''"),
-                    workdir = Paths::oxidestrap_dir().to_string_lossy().replace('\'', "''"),
-                );
-                let mut cmd = std::process::Command::new("powershell.exe");
-                cmd.args(["-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", &script]);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    // 0x08000000: Suppresses console allocation in CreateProcessW to eliminate window flashing
-                    cmd.creation_flags(0x08000000);
-                }
-                let _ = cmd.status();
+                let _ = Self::write_windows_lnk_file(&shortcut_path, target_exe);
             }
         }
         Ok(())
@@ -1108,5 +1171,32 @@ mod tests {
         }
         assert!(Installer::favorites_bytes_contain_shortcut(&u16_blob, "oxidestrap.lnk"));
         assert!(!Installer::favorites_bytes_contain_shortcut(&u16_blob, "notepad.lnk"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_native_com_lnk_creation_writes_valid_shell_link_header() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_com_lnk_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lnk = dir.join("OxideStrap.lnk");
+        let exe = std::env::current_exe().unwrap();
+        let ok = Installer::com_write_lnk_file(
+            &lnk,
+            &exe,
+            &exe,
+            &dir,
+            "OxideStrap Native COM Shortcut Test",
+        );
+        assert!(ok, "IShellLinkW/IPersistFile should create a .lnk file cleanly");
+        let bytes = fs::read(&lnk).expect("read .lnk");
+        assert!(
+            bytes.len() >= 76 && bytes[0..4] == [0x4C, 0x00, 0x00, 0x00],
+            "native COM .lnk must start with MS-SHLLINK 0x4C header"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

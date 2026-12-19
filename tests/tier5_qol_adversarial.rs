@@ -2847,7 +2847,7 @@ fn test_tier5_adv_29_smart_fps_maximize_clears_contradictory_disable_flags() {
         assert!(CrashDoctor::diagnose_prelaunch_critical_flags(&cfg, Some(&opt_json)).is_empty());
     }
 
-    // 4. MainWindow UI click on "Smart Unlock & Optimize" clears contradictory DisableDirect3D11
+    // 4. MainWindow UI click on unified "Maximize FPS & Minimize Latency" clears contradictory DisableDirect3D11
     {
         let sandbox = QolTestSandbox::with_prefix("t5_smart_fps_clear_disable");
         let _harness = sandbox.enter_in_process_harness();
@@ -2875,9 +2875,17 @@ fn test_tier5_adv_29_smart_fps_maximize_clears_contradictory_disable_flags() {
         let mut win = MainWindow::new();
         let size = egui::vec2(1200.0, 3200.0);
         let out0 = run_frame(&ctx, &mut win, size, vec![]);
-        let _out1 = click_text(&ctx, &mut win, size, &out0, "Smart Unlock & Optimize");
+        let _out1 = click_text(&ctx, &mut win, size, &out0, "Maximize FPS & Minimize Latency");
 
-        assert_eq!(win.current_config().rendering_api, RenderingApi::Direct3D11);
+        assert_eq!(
+            win.current_config().target_fps,
+            oxidestrap::config::UNLIMITED_FPS
+        );
+        assert!(win.current_config().disable_crash_handler);
+        assert!(matches!(
+            win.current_config().rendering_api,
+            RenderingApi::Vulkan | RenderingApi::Direct3D11
+        ));
         let editor_map =
             FastFlagManager::parse_flags_map_lenient(win.flags_editor_text()).unwrap();
         let mods_disk_path = oxidestrap::config::Paths::oxidestrap_mods_client_settings_file();
@@ -2885,10 +2893,17 @@ fn test_tier5_adv_29_smart_fps_maximize_clears_contradictory_disable_flags() {
             FastFlagManager::parse_flags_map_lenient(&fs::read_to_string(&mods_disk_path).unwrap())
                 .unwrap();
         assert_eq!(editor_map, disk_map);
-        assert_eq!(
-            editor_map.get("FFlagDebugGraphicsPreferD3D11"),
-            Some(&serde_json::json!("True"))
-        );
+        if win.current_config().rendering_api == RenderingApi::Vulkan {
+            assert_eq!(
+                editor_map.get("FFlagDebugGraphicsPreferVulkan"),
+                Some(&serde_json::json!("True"))
+            );
+        } else {
+            assert_eq!(
+                editor_map.get("FFlagDebugGraphicsPreferD3D11"),
+                Some(&serde_json::json!("True"))
+            );
+        }
         assert!(!editor_map
             .keys()
             .any(|k| k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")));
@@ -3058,7 +3073,7 @@ fn test_tier5_adv_30_smart_fps_restore_to_automatic_does_not_leak_disable_vulkan
         }));
     }
 
-    // 2. MainWindow UI roundtrip: "Smart Unlock & Optimize" -> "Undo / Restore Previous Settings"
+    // 2. MainWindow UI roundtrip: "Maximize FPS & Minimize Latency" -> "Undo / Restore Previous Settings"
     {
         let sandbox = QolTestSandbox::with_prefix("t5_smart_fps_restore_auto");
         let _harness = sandbox.enter_in_process_harness();
@@ -3066,6 +3081,7 @@ fn test_tier5_adv_30_smart_fps_restore_to_automatic_does_not_leak_disable_vulkan
         cfg.startup_tab = StartupTab::Dashboard;
         cfg.rendering_api = RenderingApi::Automatic;
         cfg.target_fps = 60;
+        cfg.disable_crash_handler = false;
         cfg.autosave_enabled = true;
         cfg.save().unwrap();
 
@@ -3082,8 +3098,9 @@ fn test_tier5_adv_30_smart_fps_restore_to_automatic_does_not_leak_disable_vulkan
         let size = egui::vec2(1200.0, 3200.0);
 
         let out0 = run_frame(&ctx, &mut win, size, vec![]);
-        let _out_maximized = click_text(&ctx, &mut win, size, &out0, "Smart Unlock & Optimize");
+        let _out_maximized = click_text(&ctx, &mut win, size, &out0, "Maximize FPS & Minimize Latency");
         assert!(win.current_config().smart_fps_backup.is_some());
+        assert!(win.current_config().disable_crash_handler);
         assert!(win
             .flags_editor_text()
             .contains("FFlagDebugGraphicsDisableVulkan"));
@@ -3099,6 +3116,7 @@ fn test_tier5_adv_30_smart_fps_restore_to_automatic_does_not_leak_disable_vulkan
 
         assert_eq!(win.current_config().rendering_api, RenderingApi::Automatic);
         assert_eq!(win.current_config().target_fps, 60);
+        assert!(!win.current_config().disable_crash_handler);
         assert!(win.current_config().smart_fps_backup.is_none());
 
         let disk_cfg = AppConfig::load();

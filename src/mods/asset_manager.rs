@@ -722,6 +722,7 @@ impl AssetModManager {
 
     /// Returns the normalized `(hx, hy)` cursor hotspot inside `[0.0..=1.0]` for aligning the texture
     /// cleanly to the pointer. Roblox renders `ArrowCursor.png` centered at `(width/2, height/2)`.
+    #[allow(dead_code)]
     pub fn detect_cursor_hotspot_norm(
         width: u32,
         height: u32,
@@ -755,41 +756,87 @@ impl AssetModManager {
         }
     }
 
-    /// Loads RGBA preview pixels `(width, height, rgba, source_label)` for the active cursor theme.
-    pub fn load_cursor_preview_rgba(
+    /// Loads full decoded cursor frames (static or animated `.cur`/`.ani`/`.gif`/`.ico`/`.png`/`.webp`/`.jpg`)
+    /// along with a human-readable source label for Mods Hub live previews and the Studio Monitor-Hz overlay.
+    pub fn load_cursor_asset_for_preview(
         config: &AppConfig,
-    ) -> Result<(u32, u32, Vec<u8>, String), String> {
+    ) -> Result<(crate::mods::cursor_decoder::DecodedCursorAsset, String), String> {
+        use crate::mods::cursor_decoder::{
+            decode_cursor_asset_bytes, DecodedCursorAsset, DecodedCursorFrame,
+        };
+
         match config.cursor_theme {
             CursorTheme::Classic2006 => {
                 let (w, h, rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Classic2006)
                     .ok_or_else(|| "Failed to decode authentic Classic 2006 cursor".to_string())?;
-                Ok((w, h, rgba, "Classic 2006 Authentic Roblox Cursor".to_string()))
+                Ok((
+                    DecodedCursorAsset {
+                        format_label: "PNG",
+                        frames: vec![DecodedCursorFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            delay_ms: 0,
+                            native_hotspot: None,
+                        }],
+                        is_animated: false,
+                    },
+                    "Classic 2006 Authentic Roblox Cursor".to_string(),
+                ))
             }
             CursorTheme::Crosshair => {
                 let (w, h, rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Crosshair)
                     .ok_or_else(|| "Failed to build Crosshair preview".to_string())?;
-                Ok((w, h, rgba, "Precision Cyan Crosshair Built-in".to_string()))
+                Ok((
+                    DecodedCursorAsset {
+                        format_label: "PNG",
+                        frames: vec![DecodedCursorFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            delay_ms: 0,
+                            native_hotspot: None,
+                        }],
+                        is_animated: false,
+                    },
+                    "Precision Cyan Crosshair Built-in".to_string(),
+                ))
             }
             CursorTheme::Custom => {
                 let path_str = config
                     .custom_cursor_path
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "No custom .png cursor selected yet.".to_string())?;
+                    .ok_or_else(|| {
+                        "No custom cursor file (.cur, .ani, .gif, .png, .ico) selected yet."
+                            .to_string()
+                    })?;
                 let path = Path::new(path_str);
                 let bytes = fs::read(path)
                     .map_err(|e| format!("Could not read cursor file: {}", e))?;
-                let (w, h, rgba) = Self::decode_png_rgba(&bytes)?;
+                let asset = decode_cursor_asset_bytes(&bytes)?;
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Custom.png");
-                Ok((w, h, rgba, format!("Custom File: {}", name)))
+                    .unwrap_or("CustomCursor");
+                let label = if asset.is_animated {
+                    format!(
+                        "Custom {} ({} frames): {}",
+                        asset.format_label,
+                        asset.frames.len(),
+                        name
+                    )
+                } else {
+                    format!("Custom File: {}", name)
+                };
+                Ok((asset, label))
             }
             CursorTheme::Default => {
                 if !crate::launcher::gpu_driver::is_test_harness_active() {
                     if let Some((_, ver_dir)) =
-                        crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(config)
+                        crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(
+                            config,
+                        )
                     {
                         let cursors = ver_dir
                             .join("content")
@@ -804,10 +851,19 @@ impl AssetModManager {
                                     if let Ok((w, h, rgba)) = Self::decode_png_rgba(&bytes) {
                                         if w > 4 && h > 4 {
                                             return Ok((
-                                                w,
-                                                h,
-                                                rgba,
-                                                "Vanilla Roblox Default (ArrowCursor.png)".to_string(),
+                                                DecodedCursorAsset {
+                                                    format_label: "PNG",
+                                                    frames: vec![DecodedCursorFrame {
+                                                        width: w,
+                                                        height: h,
+                                                        rgba,
+                                                        delay_ms: 0,
+                                                        native_hotspot: None,
+                                                    }],
+                                                    is_animated: false,
+                                                },
+                                                "Vanilla Roblox Default (ArrowCursor.png)"
+                                                    .to_string(),
                                             ));
                                         }
                                     }
@@ -816,7 +872,6 @@ impl AssetModManager {
                         }
                     }
                 }
-                // Fallback neutral dark Roblox-style pointer preview when local Roblox files are absent
                 let (w, h, mut rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Classic2006)
                     .unwrap_or((64, 64, vec![0; 64 * 64 * 4]));
                 for px in rgba.chunks_exact_mut(4) {
@@ -830,9 +885,34 @@ impl AssetModManager {
                         px[2] = 250;
                     }
                 }
-                Ok((w, h, rgba, "Vanilla Roblox Default (Preview)".to_string()))
+                Ok((
+                    DecodedCursorAsset {
+                        format_label: "PNG",
+                        frames: vec![DecodedCursorFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            delay_ms: 0,
+                            native_hotspot: None,
+                        }],
+                        is_animated: false,
+                    },
+                    "Vanilla Roblox Default (Preview)".to_string(),
+                ))
             }
         }
+    }
+
+    /// Loads RGBA preview pixels `(width, height, rgba, source_label)` for the active cursor theme.
+    #[allow(dead_code)]
+    pub fn load_cursor_preview_rgba(
+        config: &AppConfig,
+    ) -> Result<(u32, u32, Vec<u8>, String), String> {
+        let (asset, label) = Self::load_cursor_asset_for_preview(config)?;
+        let frame = asset
+            .frame_at(config.custom_cursor_frame_index)
+            .ok_or_else(|| "Decoded cursor contained zero frames.".to_string())?;
+        Ok((frame.width, frame.height, frame.rgba.clone(), label))
     }
 
     /// Generates a valid 1x1 fully transparent RGBA PNG used to hide Roblox's
@@ -849,6 +929,115 @@ impl AssetModManager {
             .clone()
     }
 
+    /// Returns true when the active configuration points to a valid multi-frame animated
+    /// custom cursor (`.ani` or `.gif` with > 1 frame) that requires the Win32 animated overlay.
+    pub fn is_animated_custom_cursor(config: &AppConfig) -> bool {
+        if config.cursor_theme != CursorTheme::Custom {
+            return false;
+        }
+        let Some(path_str) = config.custom_cursor_path.as_deref() else {
+            return false;
+        };
+        let path = Path::new(path_str);
+        if !path.is_file() {
+            return false;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        let could_be_animated =
+            (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"ACON")
+                || (bytes.len() >= 6 && (&bytes[0..6] == b"GIF89a" || &bytes[0..6] == b"GIF87a"));
+        if !could_be_animated {
+            return false;
+        }
+        crate::mods::cursor_decoder::decode_cursor_asset_bytes(&bytes)
+            .map(|asset| asset.is_animated)
+            .unwrap_or(false)
+    }
+
+    /// Returns true when OxideStrap's external Win32 cursor overlay should render the cursor
+    /// (and blank Roblox's static `ArrowCursor.png` so it never ghosts behind the live overlay).
+    pub fn should_use_cursor_overlay(config: &AppConfig, is_studio: bool) -> bool {
+        if is_studio && config.monitor_hz_cursor_overlay {
+            return true;
+        }
+        Self::is_animated_custom_cursor(config)
+    }
+
+    const OVERLAY_EXTRA_HOVER_CURSORS: [(&'static str, &'static str, bool); 4] = [
+        ("DragCursor.png", "extra_DragCursor.png", true),
+        (
+            "Cursors/DragDetector/HoverCursor.png",
+            "extra_DragDetector_HoverCursor.png",
+            false,
+        ),
+        (
+            "Cursors/DragDetector/ActivatedCursor.png",
+            "extra_DragDetector_ActivatedCursor.png",
+            false,
+        ),
+        ("advCursor-openedHand.png", "extra_advCursor-openedHand.png", false),
+    ];
+
+    /// Blanks or cleanly restores Roblox's ClickDetector/DragDetector software hover cursors
+    /// so they never conflict on top of OxideStrap's live animated / Monitor-Hz cursor overlay.
+    fn sync_overlay_hover_cursors(
+        version_dir: &Path,
+        backup_dir: &Path,
+        blank_png: Option<&[u8]>,
+    ) {
+        let textures_dir = version_dir.join("content").join("textures");
+        if !textures_dir.is_dir() {
+            return;
+        }
+        if let Some(blank) = blank_png {
+            let _ = fs::create_dir_all(backup_dir);
+            for (rel_path, bak_name, create_if_missing) in Self::OVERLAY_EXTRA_HOVER_CURSORS {
+                let target = textures_dir.join(rel_path);
+                let bak = backup_dir.join(bak_name);
+                let created_marker = backup_dir.join(format!(".created_{}", bak_name));
+                if target.is_file() {
+                    if !bak.exists() && !created_marker.exists() {
+                        if fs::copy(&target, &bak).is_ok() {
+                            let _ = Self::clear_readonly_if_set(&bak);
+                        }
+                    }
+                    if fs::read(&target).ok().as_deref() != Some(blank) {
+                        let _ = Self::clear_readonly_if_set(&target);
+                        let _ = fs::write(&target, blank);
+                    }
+                } else if create_if_missing {
+                    if !bak.exists() && !created_marker.exists() {
+                        let _ = fs::write(&created_marker, b"1");
+                    }
+                    if fs::read(&target).ok().as_deref() != Some(blank) {
+                        let _ = Self::clear_readonly_if_set(&target);
+                        let _ = fs::write(&target, blank);
+                    }
+                }
+            }
+        } else if backup_dir.exists() {
+            for (rel_path, bak_name, _) in Self::OVERLAY_EXTRA_HOVER_CURSORS {
+                let target = textures_dir.join(rel_path);
+                let bak = backup_dir.join(bak_name);
+                let created_marker = backup_dir.join(format!(".created_{}", bak_name));
+                if bak.is_file() {
+                    let _ = Self::clear_readonly_if_set(&target);
+                    if fs::copy(&bak, &target).is_ok() {
+                        let _ = Self::clear_readonly_if_set(&target);
+                    }
+                } else if created_marker.is_file() {
+                    if target.is_file() {
+                        let _ = Self::clear_readonly_if_set(&target);
+                        let _ = fs::remove_file(&target);
+                    }
+                    let _ = fs::remove_file(&created_marker);
+                }
+            }
+        }
+    }
+
     pub fn apply_cursor_theme(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
         let cursors_dir = version_dir
             .join("content")
@@ -861,21 +1050,19 @@ impl AssetModManager {
         let backup_dir = cursors_dir.join(".backup_cursors");
         let is_studio_dir = version_dir.join("RobloxStudioBeta.exe").exists();
 
-        // Monitor-Hz Hardware-Paced Cursor Overlay (Roblox Studio only, never Player):
-        // Back up vanilla Studio cursors first, then write transparent 1x1 PNGs so Studio's
-        // Play-Solo/viewport software cursor does not ghost behind the monitor-Hz overlay cursor.
-        if config.monitor_hz_cursor_overlay && is_studio_dir {
+        // External Win32 Cursor Overlay (Studio Monitor-Hz mode OR animated .ani/.gif in Player & Studio):
+        // Back up vanilla cursors first, then write transparent 1x1 PNGs so Roblox's static
+        // arrow & ClickDetector/DragDetector software cursors never ghost behind the live overlay.
+        if Self::should_use_cursor_overlay(config, is_studio_dir) {
             let blank = Self::transparent_1x1_cursor_png();
             if !blank.is_empty() {
-                if !backup_dir.exists() {
-                    let _ = fs::create_dir_all(&backup_dir);
-                    for file_name in Self::TARGET_CURSOR_FILES {
-                        let orig = cursors_dir.join(file_name);
-                        let b = backup_dir.join(file_name);
-                        if orig.is_file() && !b.exists() {
-                            if fs::copy(&orig, &b).is_ok() {
-                                let _ = Self::clear_readonly_if_set(&b);
-                            }
+                let _ = fs::create_dir_all(&backup_dir);
+                for file_name in Self::TARGET_CURSOR_FILES {
+                    let orig = cursors_dir.join(file_name);
+                    let b = backup_dir.join(file_name);
+                    if orig.is_file() && !b.exists() {
+                        if fs::copy(&orig, &b).is_ok() {
+                            let _ = Self::clear_readonly_if_set(&b);
                         }
                     }
                 }
@@ -886,9 +1073,13 @@ impl AssetModManager {
                         let _ = fs::write(&dst, &blank);
                     }
                 }
+                Self::sync_overlay_hover_cursors(version_dir, &backup_dir, Some(&blank));
                 return Ok(());
             }
         }
+
+        // Overlay is off: restore any ClickDetector/DragDetector hover cursors blanked earlier.
+        Self::sync_overlay_hover_cursors(version_dir, &backup_dir, None);
 
         if config.cursor_theme == CursorTheme::Default {
             if backup_dir.exists() {
@@ -919,7 +1110,21 @@ impl AssetModManager {
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
                 .and_then(|p| fs::read(&p).ok())
-                .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+                .and_then(|bytes| {
+                    let asset =
+                        crate::mods::cursor_decoder::decode_cursor_asset_bytes(&bytes).ok()?;
+                    let frame = asset.frame_at(config.custom_cursor_frame_index)?;
+                    let (_, baked_png) =
+                        crate::mods::cursor_decoder::bake_roblox_centered_cursor_png(
+                            frame,
+                            config.custom_cursor_hotspot_mode,
+                            config.custom_cursor_hotspot_x,
+                            config.custom_cursor_hotspot_y,
+                            config.custom_cursor_size_px,
+                        )
+                        .ok()?;
+                    Some(baked_png)
+                })
                 .map(|bytes| [("ArrowCursor.png", bytes.clone()), ("ArrowFarCursor.png", bytes)]),
             CursorTheme::Default => None,
         };
@@ -948,10 +1153,14 @@ impl AssetModManager {
         Ok(())
     }
 
-    /// Synchronizes the opt-in Monitor-Hz cursor overlay transparent PNGs for a single Studio directory.
-    /// When disabled and `apply_mods_to_studio` is false, restores Studio's vanilla cursor backups cleanly.
+    /// Synchronizes cursor theme & overlay transparent PNGs for a single Studio directory.
+    /// Applies custom/animated cursors or Monitor-Hz overlay to Studio even when `apply_mods_to_studio`
+    /// is false, and restores Studio's vanilla cursor backups cleanly when reset to Default + overlay off.
     pub fn sync_studio_cursor_overlay(studio_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
-        if config.monitor_hz_cursor_overlay || config.apply_mods_to_studio {
+        if config.monitor_hz_cursor_overlay
+            || config.apply_mods_to_studio
+            || config.cursor_theme != CursorTheme::Default
+        {
             Self::apply_cursor_theme(studio_dir, config)
         } else {
             let mut vanilla_cfg = AppConfig::default();
@@ -2581,6 +2790,52 @@ mod tests {
         AssetModManager::apply_cursor_theme(&temp_root.join("version"), &cfg).unwrap();
         assert_eq!(fs::read(cursors_dir.join("ArrowCursor.png")).unwrap(), b"vanilla_arrow");
 
+        // Custom Windows .cur with native hotspot (4, 2) bakes tip pixel onto exact Roblox center!
+        let mut cur_buf = Vec::new();
+        let wi = 32usize;
+        let hi = 32usize;
+        let dib_size = 40 + wi * 4 * hi + ((wi + 31) / 32) * 4 * hi;
+        cur_buf.extend_from_slice(&0u16.to_le_bytes());
+        cur_buf.extend_from_slice(&2u16.to_le_bytes()); // .cur
+        cur_buf.extend_from_slice(&1u16.to_le_bytes());
+        cur_buf.push(32);
+        cur_buf.push(32);
+        cur_buf.push(0);
+        cur_buf.push(0);
+        cur_buf.extend_from_slice(&4u16.to_le_bytes()); // native hotspot X = 4
+        cur_buf.extend_from_slice(&2u16.to_le_bytes()); // native hotspot Y = 2
+        cur_buf.extend_from_slice(&(dib_size as u32).to_le_bytes());
+        cur_buf.extend_from_slice(&22u32.to_le_bytes());
+        cur_buf.extend_from_slice(&40u32.to_le_bytes());
+        cur_buf.extend_from_slice(&(wi as i32).to_le_bytes());
+        cur_buf.extend_from_slice(&((hi * 2) as i32).to_le_bytes());
+        cur_buf.extend_from_slice(&1u16.to_le_bytes());
+        cur_buf.extend_from_slice(&32u16.to_le_bytes());
+        cur_buf.extend_from_slice(&[0u8; 24]);
+        for src_row in 0..hi {
+            for x in 0..wi {
+                // y = 2 -> bottom-up src_row = hi - 1 - 2 = 29, x = 4
+                if src_row == hi - 3 && x == 4 {
+                    cur_buf.extend_from_slice(&[255, 10, 200, 255]); // BGRA -> RGBA(200,10,255,255)
+                } else {
+                    cur_buf.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        cur_buf.extend_from_slice(&vec![0xFFu8; ((wi + 31) / 32) * 4 * hi]);
+
+        let cur_path = temp_root.join("precision.cur");
+        fs::write(&cur_path, &cur_buf).unwrap();
+        cfg.cursor_theme = CursorTheme::Custom;
+        cfg.custom_cursor_path = Some(cur_path.to_string_lossy().to_string());
+        cfg.custom_cursor_hotspot_mode = crate::config::CursorHotspotMode::Auto;
+        AssetModManager::apply_cursor_theme(&temp_root.join("version"), &cfg).unwrap();
+        let baked_bytes = fs::read(cursors_dir.join("ArrowCursor.png")).unwrap();
+        let (bw, bh, brgba) = AssetModManager::decode_png_rgba(&baked_bytes).unwrap();
+        assert_eq!((bw, bh), (60, 60)); // half = max(4, 28, 2, 30) = 30 -> 60x60
+        let cidx = ((bh as usize / 2) * bw as usize + (bw as usize / 2)) * 4;
+        assert_eq!(&brgba[cidx..cidx + 4], &[200, 10, 255, 255]);
+
         let _ = fs::remove_dir_all(&temp_root);
     }
 
@@ -3053,6 +3308,53 @@ mod tests {
             fs::read(s_cursors.join("ArrowCursor.png")).unwrap(),
             vanilla_bytes
         );
+
+        // Animated .ani custom cursor auto-blanks BOTH Player and Studio (even with monitor_hz_cursor_overlay=false)
+        // including ClickDetector/DragDetector hover sprites so nothing conflicts on top of the live overlay.
+        let p_drag_dir = player_ver.join("content").join("textures").join("Cursors").join("DragDetector");
+        fs::create_dir_all(&p_drag_dir).unwrap();
+        let hover_orig = b"VANILLA_HOVER_CURSOR".to_vec();
+        fs::write(p_drag_dir.join("HoverCursor.png"), &hover_orig).unwrap();
+
+        let win_ani = std::path::Path::new(r"C:\Windows\Cursors\aero_busy.ani");
+        if win_ani.is_file() {
+            cfg.cursor_theme = CursorTheme::Custom;
+            cfg.custom_cursor_path = Some(win_ani.to_string_lossy().to_string());
+            assert!(AssetModManager::is_animated_custom_cursor(&cfg));
+            assert!(AssetModManager::should_use_cursor_overlay(&cfg, false));
+            assert!(AssetModManager::should_use_cursor_overlay(&cfg, true));
+
+            AssetModManager::apply_cursor_theme(&player_ver, &cfg).unwrap();
+            AssetModManager::sync_studio_cursor_overlay(&studio_ver, &cfg).unwrap();
+            let (pw, ph, prgba) =
+                AssetModManager::decode_png_rgba(&fs::read(p_cursors.join("ArrowCursor.png")).unwrap())
+                    .unwrap();
+            let (sw, sh, srgba) =
+                AssetModManager::decode_png_rgba(&fs::read(s_cursors.join("ArrowCursor.png")).unwrap())
+                    .unwrap();
+            assert_eq!((pw, ph, prgba), (1, 1, vec![0, 0, 0, 0]));
+            assert_eq!((sw, sh, srgba), (1, 1, vec![0, 0, 0, 0]));
+
+            // ClickDetector DragCursor.png (created transparent) & DragDetector HoverCursor.png (blanked)
+            let p_drag_cursor = player_ver.join("content").join("textures").join("DragCursor.png");
+            let (dw, dh, drgba) =
+                AssetModManager::decode_png_rgba(&fs::read(&p_drag_cursor).unwrap()).unwrap();
+            assert_eq!((dw, dh, drgba), (1, 1, vec![0, 0, 0, 0]));
+            let (hw, hh, hrgba) =
+                AssetModManager::decode_png_rgba(&fs::read(p_drag_dir.join("HoverCursor.png")).unwrap())
+                    .unwrap();
+            assert_eq!((hw, hh, hrgba), (1, 1, vec![0, 0, 0, 0]));
+
+            // Switching back to Default restores both Player and Studio vanilla backups & removes created DragCursor.png
+            cfg.cursor_theme = CursorTheme::Default;
+            cfg.custom_cursor_path = None;
+            AssetModManager::apply_cursor_theme(&player_ver, &cfg).unwrap();
+            AssetModManager::sync_studio_cursor_overlay(&studio_ver, &cfg).unwrap();
+            assert_eq!(fs::read(p_cursors.join("ArrowCursor.png")).unwrap(), vanilla_bytes);
+            assert_eq!(fs::read(s_cursors.join("ArrowCursor.png")).unwrap(), vanilla_bytes);
+            assert_eq!(fs::read(p_drag_dir.join("HoverCursor.png")).unwrap(), hover_orig);
+            assert!(!p_drag_cursor.exists(), "created DragCursor.png must be removed on restore");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -44,6 +44,10 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         .iter()
         .skip(1)
         .any(|a| a.eq_ignore_ascii_case("--skip-crash-guard"));
+    let install_and_play_update = args
+        .iter()
+        .skip(1)
+        .any(|a| a.eq_ignore_ascii_case("--install-and-play"));
 
     let positional: Vec<&str> = args
         .iter()
@@ -52,6 +56,7 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         .filter(|a| {
             !a.eq_ignore_ascii_case("--safe-mode")
                 && !a.eq_ignore_ascii_case("--skip-crash-guard")
+                && !a.eq_ignore_ascii_case("--install-and-play")
         })
         .collect();
 
@@ -60,6 +65,7 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         let mut params = LaunchParams::from_studio_place(place_path);
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
+        params.install_and_play_update = install_and_play_update;
         return Some(CliLaunchIntent::LaunchSplash(params));
     }
 
@@ -67,6 +73,7 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         let params = LaunchParams {
             safe_mode,
             skip_crash_guard,
+            install_and_play_update,
             ..Default::default()
         };
         return Some(CliLaunchIntent::LaunchSplash(params));
@@ -79,6 +86,7 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         let mut params = LaunchParams::parse(uri_arg);
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
+        params.install_and_play_update = install_and_play_update;
         return Some(CliLaunchIntent::LaunchSplash(params));
     }
 
@@ -90,6 +98,7 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
             let mut params = LaunchParams::parse(uri_arg);
             params.safe_mode = safe_mode;
             params.skip_crash_guard = skip_crash_guard;
+            params.install_and_play_update = install_and_play_update;
             return Some(CliLaunchIntent::LaunchSplash(params));
         }
     }
@@ -112,6 +121,7 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         };
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
+        params.install_and_play_update = install_and_play_update;
         return Some(CliLaunchIntent::LaunchSplash(params));
     }
 
@@ -123,6 +133,7 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         let mut params = LaunchParams::from_studio_place(Some(std::path::Path::new(clean)));
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
+        params.install_and_play_update = install_and_play_update;
         return Some(CliLaunchIntent::LaunchSplash(params));
     }
 
@@ -130,6 +141,7 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         let params = LaunchParams {
             safe_mode: true,
             skip_crash_guard,
+            install_and_play_update,
             ..Default::default()
         };
         return Some(CliLaunchIntent::LaunchSplash(params));
@@ -439,6 +451,19 @@ mod tests {
             Some(CliLaunchIntent::LaunchSplash(p)) => {
                 assert!(!p.safe_mode);
                 assert!(p.skip_crash_guard);
+                assert!(!p.install_and_play_update);
+            }
+            other => panic!("Unexpected intent: {:?}", other),
+        }
+
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            "--splash-studio",
+            "--install-and-play",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.is_studio);
+                assert!(p.install_and_play_update);
             }
             other => panic!("Unexpected intent: {:?}", other),
         }

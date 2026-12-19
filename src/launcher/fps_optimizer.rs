@@ -84,6 +84,10 @@ impl HardwareFpsSpecs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmartFpsMode {
+    /// Unified 1-Click Max FPS + Lowest Latency preset: Uncapped (9999) + Vulkan (with safe D3D11 fallback)
+    /// + Disable Roblox Crash Handler + all OS/CPU/Timer/Memory/Power/GameMode/GPU/Input/Network optimizations
+    /// with 100% native visuals preserved and 1-click Undo.
+    UnifiedMaxFpsVulkan,
     /// Unlocks FPS + OS/CPU/Timer/Memory/Power/3-Vendor-GPU acceleration with ZERO visual downgrades.
     LosslessZeroDowngrade,
     /// Minimizes click-to-photon input lag with VRR/zero-saturation headroom cap, GPU Ultra Low Latency,
@@ -91,6 +95,41 @@ pub enum SmartFpsMode {
     UltraLowInputLag,
     /// Legacy hardware-tiered Smart Unlock (may disable MSAA, Post-FX, or 3D Grass on weaker GPUs).
     BalancedHardwareAuto,
+}
+
+/// Returns `true` when `gpu_name` identifies a software-only fallback display adapter incapable of hardware Vulkan.
+pub fn is_software_only_gpu_name(gpu_name: &str) -> bool {
+    let lower = gpu_name.to_ascii_lowercase();
+    lower.contains("microsoft basic")
+        || lower.contains("remote display")
+        || lower.contains("hyper-v video")
+}
+
+/// Pure deterministic Vulkan runtime eligibility check (unit-testable without touching host DLLs).
+pub fn vulkan_runtime_supported_for_specs(specs: &HardwareFpsSpecs, vulkan_dll_present: bool) -> bool {
+    vulkan_dll_present && !is_software_only_gpu_name(&specs.gpu_name)
+}
+
+/// Probes whether the current machine has a hardware GPU adapter and a local `vulkan-1.dll` ICD loader.
+pub fn probe_vulkan_runtime_available(specs: &HardwareFpsSpecs) -> bool {
+    if is_software_only_gpu_name(&specs.gpu_name) {
+        return false;
+    }
+    if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let vk_dll = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("vulkan-1.dll");
+        vulkan_runtime_supported_for_specs(specs, vk_dll.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 /// Computes a deterministic VRR / zero-saturation headroom FPS cap below the display's max Hz
@@ -424,6 +463,71 @@ impl SmartFpsOptimizer {
         }
     }
 
+    /// Computes the unified 1-click Maximum FPS + Lowest Latency plan:
+    /// Uncapped (`9999`), Vulkan (with safe Direct3D 11 fallback when no Vulkan runtime exists),
+    /// Roblox Crash Handler disabled, and ALL OS/CPU/Timer/Memory/Power/GameMode/GPU/Input/Network
+    /// optimizations enabled while keeping 100% native visuals and the 1-10 in-game Graphics slider unlocked.
+    pub fn compute_unified_max_fps_vulkan_plan_for_specs(
+        specs: &HardwareFpsSpecs,
+        config: &AppConfig,
+    ) -> SmartFpsPlan {
+        let base = Self::compute_plan_for_specs(specs, &config.rendering_api);
+        let hz = specs.max_monitor_hz.max(60);
+        let use_vulkan = probe_vulkan_runtime_available(specs);
+        let chosen_api = if use_vulkan {
+            RenderingApi::Vulkan
+        } else {
+            RenderingApi::Direct3D11
+        };
+        let api_note = if use_vulkan {
+            "Vulkan + DXGI Layered Flip"
+        } else {
+            "Direct3D 11 (safe fallback: Vulkan runtime unavailable)"
+        };
+        let summary = format!(
+            "Unified Max FPS & Min Latency: Uncapped (9999 FPS) on {} for your {} Hz display with 100% native visuals preserved, Roblox Crash Handler disabled, 0.5ms timer, P-core/X3D pinning, working-set protection, Best Performance power + Windows Game Mode, 1:1 raw mouse, FSO compat cleanup, GPU Ultra Low Latency/Max Perf, and Max Responsiveness tuning.",
+            api_note, hz
+        );
+        SmartFpsPlan {
+            tier: base.tier,
+            specs: specs.clone(),
+            target_fps: UNLIMITED_FPS,
+            rendering_api: chosen_api,
+            lighting_technology: config.lighting_technology.clone(),
+            texture_quality: config.texture_quality.clone(),
+            msaa_antialiasing: config.msaa_antialiasing.clone(),
+            disable_post_fx: config.disable_post_fx,
+            disable_terrain_grass: config.disable_terrain_grass,
+            high_priority_process: true,
+            high_res_timer_enabled: true,
+            boost_profile: NetworkBoostProfile::MaxResponsiveness,
+            plain_english_summary: summary,
+        }
+    }
+
+    /// Runs live hardware detection and applies the unified 1-click Uncapped + Vulkan + CrashHandler-Off preset.
+    pub fn apply_unified_max_fps_vulkan(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        let specs = Self::detect_hardware_specs();
+        Self::apply_unified_max_fps_vulkan_with_specs(current_flags_json, config, &specs)
+    }
+
+    /// Deterministic unified 1-click Max FPS + Lowest Latency variant using pre-supplied hardware specs.
+    pub fn apply_unified_max_fps_vulkan_with_specs(
+        current_flags_json: &str,
+        config: &mut AppConfig,
+        specs: &HardwareFpsSpecs,
+    ) -> Result<(SmartFpsPlan, String), String> {
+        Self::apply_smart_maximize_fps_with_mode_and_specs(
+            current_flags_json,
+            config,
+            specs,
+            SmartFpsMode::UnifiedMaxFpsVulkan,
+        )
+    }
+
     /// Runs live hardware detection and applies the deterministic Ultra-Low Input Lag preset.
     pub fn apply_ultra_low_input_lag(
         current_flags_json: &str,
@@ -493,6 +597,9 @@ impl SmartFpsOptimizer {
         mode: SmartFpsMode,
     ) -> Result<(SmartFpsPlan, String), String> {
         let plan = match mode {
+            SmartFpsMode::UnifiedMaxFpsVulkan => {
+                Self::compute_unified_max_fps_vulkan_plan_for_specs(specs, config)
+            }
             SmartFpsMode::LosslessZeroDowngrade => {
                 Self::compute_lossless_plan_for_specs(specs, config)
             }
@@ -534,6 +641,10 @@ impl SmartFpsOptimizer {
                 network_prediction_mode: staged_cfg.network_prediction_mode.clone(),
                 physics_send_rate: staged_cfg.physics_send_rate.clone(),
                 active_network_boost: staged_cfg.active_network_boost.clone(),
+                disable_crash_handler: staged_cfg.disable_crash_handler,
+                high_throughput_packets: staged_cfg.high_throughput_packets,
+                auto_windows_game_mode: staged_cfg.auto_windows_game_mode,
+                vulkan_dxgi_layered_present: staged_cfg.vulkan_dxgi_layered_present,
             });
         }
 
@@ -562,7 +673,17 @@ impl SmartFpsOptimizer {
         staged_cfg.gpu_driver_max_perf_enabled = true;
         staged_cfg.set_gpu_low_latency_mode(GpuLowLatencyMode::Ultra);
         staged_cfg.enforce_dedicated_gpu = true;
-        if mode == SmartFpsMode::UltraLowInputLag {
+        if mode == SmartFpsMode::UnifiedMaxFpsVulkan {
+            staged_cfg.disable_crash_handler = true;
+            staged_cfg.disable_mouse_accel_while_playing = true;
+            staged_cfg.vrr_low_latency_cap_enabled = false;
+            staged_cfg.clean_conflicting_fullscreen_compat = true;
+            staged_cfg.auto_windows_game_mode = true;
+            staged_cfg.vulkan_dxgi_layered_present = true;
+            staged_cfg.network_prediction_mode = NetworkPredictionMode::LowLatency;
+            staged_cfg.physics_send_rate = PhysicsSendRate::Hz60;
+            staged_cfg.high_throughput_packets = true;
+        } else if mode == SmartFpsMode::UltraLowInputLag {
             staged_cfg.disable_mouse_accel_while_playing = true;
             staged_cfg.vrr_low_latency_cap_enabled = specs.max_monitor_hz >= 100;
             staged_cfg.clean_conflicting_fullscreen_compat = true;
@@ -576,8 +697,12 @@ impl SmartFpsOptimizer {
             plan.plain_english_summary
         ));
 
-        // In BalancedHardwareAuto mode, scrub contradictory rendering prefer/disable flags when API changed
-        if mode == SmartFpsMode::BalancedHardwareAuto {
+        // When switching RenderingApi (BalancedHardwareAuto or UnifiedMaxFpsVulkan), scrub contradictory
+        // rendering prefer/disable flags from custom_flags so CrashDoctor reports zero conflicts.
+        if matches!(
+            mode,
+            SmartFpsMode::BalancedHardwareAuto | SmartFpsMode::UnifiedMaxFpsVulkan
+        ) {
             staged_cfg.custom_flags.retain(|k, _| {
                 if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
                     || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
@@ -587,11 +712,7 @@ impl SmartFpsOptimizer {
                 {
                     return false;
                 }
-                if matches!(
-                    staged_cfg.rendering_api,
-                    RenderingApi::Direct3D11 | RenderingApi::Direct3D10
-                ) && k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
-                {
+                if k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11") {
                     return false;
                 }
                 true
@@ -706,6 +827,10 @@ impl SmartFpsOptimizer {
         staged_cfg.network_prediction_mode = backup.network_prediction_mode;
         staged_cfg.physics_send_rate = backup.physics_send_rate;
         staged_cfg.active_network_boost = backup.active_network_boost.clone();
+        staged_cfg.disable_crash_handler = backup.disable_crash_handler;
+        staged_cfg.high_throughput_packets = backup.high_throughput_packets;
+        staged_cfg.auto_windows_game_mode = backup.auto_windows_game_mode;
+        staged_cfg.vulkan_dxgi_layered_present = backup.vulkan_dxgi_layered_present;
         staged_cfg.smart_fps_summary = None;
 
         staged_cfg.custom_flags.retain(|k, _| {
@@ -1286,5 +1411,142 @@ mod tests {
         assert!(!restored_json.contains("DFIntClientPacketMaxDelayMs"));
         assert!(!restored_json.contains("DFIntS2PhysicsSenderRate"));
         assert!(cfg.smart_fps_backup.is_none());
+    }
+
+    #[test]
+    fn test_unified_max_fps_vulkan_applies_all_optimizations_and_roundtrips_undo() {
+        let rig = HardwareFpsSpecs {
+            cpu_brand: "AMD Ryzen 7 9800X3D".to_string(),
+            cpu_threads: 16,
+            has_avx2: true,
+            total_ram_mb: 32768,
+            avail_ram_mb: 24000,
+            gpu_name: "NVIDIA GeForce RTX 5060 Ti".to_string(),
+            gpu_vram_mb: 16384,
+            gpu_is_dedicated: true,
+            gpu_vendor: "NVIDIA".to_string(),
+            max_monitor_hz: 165,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 144;
+        cfg.rendering_api = RenderingApi::Direct3D11;
+        cfg.lighting_technology = LightingTech::FutureIsBright;
+        cfg.texture_quality = TextureQuality::High;
+        cfg.msaa_antialiasing = MsaaLevel::X2;
+        cfg.disable_post_fx = false;
+        cfg.disable_terrain_grass = false;
+        cfg.disable_crash_handler = false;
+        cfg.disable_mouse_accel_while_playing = false;
+        cfg.vrr_low_latency_cap_enabled = true; // stale VRR flag must be cleared when uncapped
+        cfg.clean_conflicting_fullscreen_compat = false;
+        cfg.auto_windows_game_mode = false;
+        cfg.vulkan_dxgi_layered_present = false;
+        cfg.high_throughput_packets = false;
+        cfg.set_gpu_low_latency_mode(GpuLowLatencyMode::Off);
+        cfg.custom_flags.insert(
+            "FFlagDebugGraphicsPreferD3D11".to_string(),
+            serde_json::json!("True"),
+        );
+        cfg.custom_flags.insert(
+            "FFlagDebugGraphicsDisableVulkan".to_string(),
+            serde_json::json!("True"),
+        );
+
+        let initial_json = r#"{
+            "DFIntTaskSchedulerTargetFps": 144,
+            "FFlagDebugGraphicsPreferD3D11": "True",
+            "FFlagDebugGraphicsDisableVulkan": "True"
+        }"#;
+
+        let (plan, updated_json) =
+            SmartFpsOptimizer::apply_unified_max_fps_vulkan_with_specs(initial_json, &mut cfg, &rig)
+                .expect("unified max FPS vulkan preset must succeed");
+
+        assert_eq!(plan.target_fps, UNLIMITED_FPS);
+        assert_eq!(cfg.target_fps, UNLIMITED_FPS);
+        assert_eq!(plan.rendering_api, RenderingApi::Vulkan);
+        assert_eq!(cfg.rendering_api, RenderingApi::Vulkan);
+        assert!(cfg.disable_crash_handler);
+        assert!(cfg.disable_mouse_accel_while_playing);
+        assert!(!cfg.vrr_low_latency_cap_enabled);
+        assert!(cfg.clean_conflicting_fullscreen_compat);
+        assert!(cfg.auto_windows_game_mode);
+        assert!(cfg.vulkan_dxgi_layered_present);
+        assert!(cfg.high_throughput_packets);
+        assert!(cfg.pin_p_cores_enabled);
+        assert!(cfg.sub_ms_timer_enabled);
+        assert!(cfg.protect_memory_priority);
+        assert!(cfg.auto_best_performance_power);
+        assert!(cfg.gpu_driver_max_perf_enabled);
+        assert!(cfg.enforce_dedicated_gpu);
+        assert_eq!(cfg.effective_gpu_low_latency_mode(), GpuLowLatencyMode::Ultra);
+        assert_eq!(cfg.network_prediction_mode, NetworkPredictionMode::LowLatency);
+        assert_eq!(cfg.physics_send_rate, PhysicsSendRate::Hz60);
+        assert_eq!(cfg.active_network_boost.as_deref(), Some("MaxResponsiveness"));
+        // Native visuals preserved
+        assert_eq!(cfg.lighting_technology, LightingTech::FutureIsBright);
+        assert_eq!(cfg.texture_quality, TextureQuality::High);
+        assert_eq!(cfg.msaa_antialiasing, MsaaLevel::X2);
+        assert!(!cfg.disable_post_fx);
+        assert!(!cfg.disable_terrain_grass);
+
+        // Generated flags cleanly prefer Vulkan with zero D3D11/CrashDoctor conflicts
+        assert!(updated_json.contains("\"DFIntTaskSchedulerTargetFps\": 9999"));
+        assert!(updated_json.contains("\"FFlagDebugGraphicsPreferVulkan\": \"True\""));
+        assert!(!updated_json.contains("\"FFlagDebugGraphicsPreferD3D11\": \"True\""));
+        assert!(
+            crate::launcher::crash_doctor::CrashDoctor::diagnose_prelaunch_critical_flags(
+                &cfg,
+                Some(&updated_json),
+            )
+            .is_empty(),
+            "Unified Max FPS Vulkan must produce zero CrashDoctor critical conflicts"
+        );
+
+        // 1-click Undo restores every single original setting cleanly
+        let _restored_json = SmartFpsOptimizer::restore_previous_settings(&updated_json, &mut cfg)
+            .expect("restore must succeed");
+        assert_eq!(cfg.target_fps, 144);
+        assert_eq!(cfg.rendering_api, RenderingApi::Direct3D11);
+        assert!(!cfg.disable_crash_handler);
+        assert!(!cfg.disable_mouse_accel_while_playing);
+        assert!(cfg.vrr_low_latency_cap_enabled);
+        assert!(!cfg.clean_conflicting_fullscreen_compat);
+        assert!(!cfg.auto_windows_game_mode);
+        assert!(!cfg.vulkan_dxgi_layered_present);
+        assert!(!cfg.high_throughput_packets);
+        assert_eq!(cfg.effective_gpu_low_latency_mode(), GpuLowLatencyMode::Off);
+        assert!(cfg.smart_fps_backup.is_none());
+    }
+
+    #[test]
+    fn test_unified_max_fps_falls_back_to_d3d11_without_vulkan_runtime() {
+        let software_gpu = HardwareFpsSpecs {
+            cpu_brand: "Virtual CPU".to_string(),
+            cpu_threads: 4,
+            has_avx2: false,
+            total_ram_mb: 8192,
+            avail_ram_mb: 4096,
+            gpu_name: "Microsoft Basic Render Driver".to_string(),
+            gpu_vram_mb: 0,
+            gpu_is_dedicated: false,
+            gpu_vendor: "Generic".to_string(),
+            max_monitor_hz: 60,
+        };
+        assert!(is_software_only_gpu_name(&software_gpu.gpu_name));
+        assert!(!vulkan_runtime_supported_for_specs(&software_gpu, true));
+        assert!(!vulkan_runtime_supported_for_specs(&software_gpu, false));
+
+        let mut cfg = AppConfig::default();
+        let (plan, _) = SmartFpsOptimizer::apply_unified_max_fps_vulkan_with_specs(
+            r#"{"DFIntTaskSchedulerTargetFps": 60}"#,
+            &mut cfg,
+            &software_gpu,
+        )
+        .expect("fallback plan must succeed");
+        assert_eq!(plan.target_fps, UNLIMITED_FPS);
+        assert_eq!(plan.rendering_api, RenderingApi::Direct3D11);
+        assert!(cfg.disable_crash_handler);
     }
 }

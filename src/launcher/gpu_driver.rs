@@ -42,6 +42,7 @@ pub struct GpuTuningPolicy {
     pub low_latency_mode: GpuLowLatencyMode,
     pub enforce_dgpu: bool,
     pub clean_fso_compat: bool,
+    pub vulkan_dxgi_layered_present: bool,
 }
 
 impl Default for GpuTuningPolicy {
@@ -51,17 +52,22 @@ impl Default for GpuTuningPolicy {
             low_latency_mode: GpuLowLatencyMode::Ultra,
             enforce_dgpu: true,
             clean_fso_compat: true,
+            vulkan_dxgi_layered_present: false,
         }
     }
 }
 
 impl GpuTuningPolicy {
     pub fn from_config(cfg: &crate::config::AppConfig) -> Self {
+        let ll = cfg.effective_gpu_low_latency_mode();
         Self {
             max_perf: cfg.gpu_driver_max_perf_enabled,
-            low_latency_mode: cfg.effective_gpu_low_latency_mode(),
+            low_latency_mode: ll,
             enforce_dgpu: cfg.enforce_dedicated_gpu,
             clean_fso_compat: cfg.clean_conflicting_fullscreen_compat,
+            vulkan_dxgi_layered_present: cfg.rendering_api == crate::config::RenderingApi::Vulkan
+                && cfg.vulkan_dxgi_layered_present
+                && ll != GpuLowLatencyMode::Off,
         }
     }
 
@@ -71,6 +77,7 @@ impl GpuTuningPolicy {
             low_latency_mode: GpuLowLatencyMode::Off,
             enforce_dgpu: false,
             clean_fso_compat: false,
+            vulkan_dxgi_layered_present: false,
         }
     }
 
@@ -81,11 +88,12 @@ impl GpuTuningPolicy {
             GpuLowLatencyMode::Ultra => '2',
         };
         format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
             if self.max_perf { '1' } else { '0' },
             ll_digit,
             if self.enforce_dgpu { '1' } else { '0' },
             if self.clean_fso_compat { '1' } else { '0' },
+            if self.vulkan_dxgi_layered_present { '1' } else { '0' },
         )
     }
 }
@@ -1078,6 +1086,8 @@ pub(crate) mod nvapi_drs {
     pub const PRERENDERLIMIT_ID: u32 = 0x007BA09E; // Max Pre-Rendered Frames (1 = Low Latency)
     pub const ULTRA_LOW_LATENCY_ENABLED_ID: u32 = 0x10835000; // Ultra Low Latency Enabled (0=Off, 1=On)
     pub const ULTRA_LOW_LATENCY_CPL_STATE_ID: u32 = 0x0005F543; // Low Latency Mode CPL State (0=Off, 1=On, 2=Ultra)
+    pub const OGL_CPL_PREFER_DXPRESENT_ID: u32 = 0x20D690F8; // Vulkan/OpenGL Present Method
+    pub const OGL_CPL_PREFER_DXPRESENT_PREFER_ENABLED: u32 = 0x00000001; // "Prefer layered on DXGI Swapchain"
     pub const ULTRA_LOW_LATENCY_CPL_OFF: u32 = 0;
     pub const ULTRA_LOW_LATENCY_CPL_ON: u32 = 1;
     pub const ULTRA_LOW_LATENCY_CPL_ULTRA: u32 = 2;
@@ -1446,6 +1456,13 @@ pub(crate) mod nvapi_drs {
                         sync_dword_override(PRERENDERLIMIT_ID, ll_enable, 1);
                         sync_dword_override(ULTRA_LOW_LATENCY_ENABLED_ID, ll_enable, ull_enabled_val);
                         sync_dword_override(ULTRA_LOW_LATENCY_CPL_STATE_ID, ll_enable, ull_cpl_val);
+                        // Route Vulkan through Windows DXGI Flip-Model / Independent Flip when Vulkan + Low Latency is active;
+                        // deletes the override back to NVIDIA Auto on Undo or D3D11 switch.
+                        sync_dword_override(
+                            OGL_CPL_PREFER_DXPRESENT_ID,
+                            policy.vulkan_dxgi_layered_present,
+                            OGL_CPL_PREFER_DXPRESENT_PREFER_ENABLED,
+                        );
 
                         if profile_dirty {
                             updated_profiles += 1;
@@ -2748,7 +2765,21 @@ mod tests {
         {
             assert_eq!(nvapi_drs::ULTRA_LOW_LATENCY_ENABLED_ID, 0x10835000);
             assert_eq!(nvapi_drs::ULTRA_LOW_LATENCY_CPL_STATE_ID, 0x0005F543);
+            assert_eq!(nvapi_drs::OGL_CPL_PREFER_DXPRESENT_ID, 0x20D690F8);
+            assert_eq!(nvapi_drs::OGL_CPL_PREFER_DXPRESENT_PREFER_ENABLED, 0x00000001);
             assert_eq!(nvapi_drs::ID_DRS_GET_SETTING_EX, 0xEA99498D);
+
+            let mut vk_cfg = crate::config::AppConfig::default();
+            vk_cfg.rendering_api = crate::config::RenderingApi::Vulkan;
+            vk_cfg.vulkan_dxgi_layered_present = true;
+            vk_cfg.set_gpu_low_latency_mode(GpuLowLatencyMode::Ultra);
+            let p_vk = GpuTuningPolicy::from_config(&vk_cfg);
+            assert!(p_vk.vulkan_dxgi_layered_present);
+
+            vk_cfg.rendering_api = crate::config::RenderingApi::Direct3D11;
+            let p_dx = GpuTuningPolicy::from_config(&vk_cfg);
+            assert!(!p_dx.vulkan_dxgi_layered_present);
+            assert_ne!(p_vk.sig_tag(), p_dx.sig_tag());
             assert_eq!(nvapi_drs::ID_DRS_SET_SETTING_EX, 0x8A2CF5F5);
             assert_eq!(nvapi_drs::ID_DRS_DELETE_PROFILE_SETTING_EX, 0xD20D29DF);
             assert_eq!(

@@ -148,6 +148,25 @@ impl Default for CursorTheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CursorHotspotMode {
+    /// Uses native `.cur`/`.ani` hotspot header when present, otherwise auto-detects
+    /// tight top-left arrow tips vs already-centered Roblox sprites.
+    Auto,
+    /// Anchors click point at the top-left corner `(0, 0)` of the cursor image.
+    TopLeft,
+    /// Anchors click point at the exact center `(w/2, h/2)` of the cursor image.
+    Center,
+    /// Uses the user's custom normalized click point `(custom_cursor_hotspot_x, custom_cursor_hotspot_y)`.
+    Custom,
+}
+
+impl Default for CursorHotspotMode {
+    fn default() -> Self {
+        CursorHotspotMode::Auto
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum UiTheme {
     OxideMidnight,
@@ -713,6 +732,14 @@ pub struct SmartFpsBackup {
     pub network_prediction_mode: NetworkPredictionMode,
     #[serde(default)]
     pub physics_send_rate: PhysicsSendRate,
+    #[serde(default)]
+    pub disable_crash_handler: bool,
+    #[serde(default)]
+    pub high_throughput_packets: bool,
+    #[serde(default = "default_true")]
+    pub auto_windows_game_mode: bool,
+    #[serde(default = "default_true")]
+    pub vulkan_dxgi_layered_present: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -901,6 +928,10 @@ pub struct AppConfig {
 
     // Notification & Update Automation
     pub auto_alert_roblox_update: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_roblox_player: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_roblox_studio: bool,
 
     // Independent Roblox Studio FastFlags Profile
     pub studio_custom_flags: HashMap<String, serde_json::Value>,
@@ -925,6 +956,16 @@ pub struct AppConfig {
     pub hide_server_ip: bool,
     pub cursor_theme: CursorTheme,
     pub custom_cursor_path: Option<String>,
+    #[serde(default)]
+    pub custom_cursor_hotspot_mode: CursorHotspotMode,
+    #[serde(default)]
+    pub custom_cursor_hotspot_x: f32,
+    #[serde(default)]
+    pub custom_cursor_hotspot_y: f32,
+    #[serde(default)]
+    pub custom_cursor_size_px: u32,
+    #[serde(default)]
+    pub custom_cursor_frame_index: usize,
     pub disabled_mod_packs: Vec<String>,
     pub mod_pack_order: Vec<String>,
     pub apply_mods_to_studio: bool,
@@ -1008,6 +1049,10 @@ pub struct AppConfig {
     pub vrr_low_latency_cap_enabled: bool,
     #[serde(default = "default_true")]
     pub clean_conflicting_fullscreen_compat: bool,
+    #[serde(default = "default_true")]
+    pub auto_windows_game_mode: bool,
+    #[serde(default = "default_true")]
+    pub vulkan_dxgi_layered_present: bool,
 
     // Experimental: Monitor-Hz Hardware-Paced Click-Through Cursor Overlay (Roblox Studio Only)
     #[serde(default)]
@@ -1068,6 +1113,8 @@ impl Default for AppConfig {
 
             // Notification & Update Automation
             auto_alert_roblox_update: true,
+            auto_update_roblox_player: true,
+            auto_update_roblox_studio: true,
 
             // Independent Studio Flags & Player Version Pinning
             studio_custom_flags: HashMap::new(),
@@ -1090,6 +1137,11 @@ impl Default for AppConfig {
             hide_server_ip: false,
             cursor_theme: CursorTheme::Default,
             custom_cursor_path: None,
+            custom_cursor_hotspot_mode: CursorHotspotMode::Auto,
+            custom_cursor_hotspot_x: 0.0,
+            custom_cursor_hotspot_y: 0.0,
+            custom_cursor_size_px: 0,
+            custom_cursor_frame_index: 0,
             disabled_mod_packs: Vec::new(),
             mod_pack_order: Vec::new(),
             apply_mods_to_studio: false,
@@ -1147,6 +1199,8 @@ impl Default for AppConfig {
             disable_mouse_accel_while_playing: false,
             vrr_low_latency_cap_enabled: false,
             clean_conflicting_fullscreen_compat: true,
+            auto_windows_game_mode: true,
+            vulkan_dxgi_layered_present: true,
             monitor_hz_cursor_overlay: false,
             enable_crash_reports: true,
             auto_send_crash_reports: false,
@@ -1342,6 +1396,8 @@ pub struct AppState {
     pub saved_amd_adlx_snapshot: Option<AmdAdlxSessionSnapshot>,
     #[serde(default)]
     pub previous_mouse_params: Option<[u32; 3]>,
+    #[serde(default)]
+    pub previous_game_mode_enabled: Option<Option<u32>>,
     #[serde(default)]
     pub last_unread_crash_report_id: Option<String>,
     #[serde(skip)]

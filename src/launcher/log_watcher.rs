@@ -241,6 +241,11 @@ pub fn find_latest_roblox_log_with_filter(logs_dir: &Path, filter: LogTargetFilt
             if path.is_file() {
                 if let Some(ext) = path.extension() {
                     if ext.eq_ignore_ascii_case("log") {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            if name.to_ascii_lowercase().contains("crashhandler") {
+                                continue;
+                            }
+                        }
                         if let Ok(meta) = entry.metadata() {
                             if let Ok(mod_time) = meta.modified() {
                                 if latest_any.as_ref().map_or(true, |(_, t)| mod_time > *t) {
@@ -1922,5 +1927,26 @@ mod tests {
         let redos_re = SimpleRegex::compile("(a+)+b", true).unwrap();
         assert!(!redos_re.is_match(&"a".repeat(200)));
         assert!(redos_re.is_match(&format!("{}b", "a".repeat(200))));
+    }
+
+    #[test]
+    fn test_find_latest_roblox_log_skips_crash_handler_logs() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_log_filter_crashhandler_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let player_log = dir.join("0.751.0_Player_ABC_last.log");
+        let crash_log = dir.join("0.751.0_Player_ABC_CrashHandler_last.log");
+        std::fs::write(&player_log, "player session").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&crash_log, "crash handler session").unwrap();
+
+        let picked = find_latest_roblox_log_with_filter(&dir, LogTargetFilter::PlayerOnly);
+        assert_eq!(picked.as_deref(), Some(player_log.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

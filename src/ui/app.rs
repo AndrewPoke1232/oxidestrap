@@ -455,7 +455,7 @@ pub struct MainWindow {
     ),
     pub(in crate::ui) cursor_preview_cache: Option<(
         String,
-        Result<(u32, u32, String, [f32; 2], egui::TextureHandle), String>,
+        Result<crate::ui::tabs::mods_panel::CursorPreviewData, String>,
     )>,
     pub(in crate::ui) audio_preview: crate::mods::audio_preview::AudioPreviewPlayer,
     pub(in crate::ui) qol: crate::ui::tabs::QolUiState,
@@ -659,6 +659,7 @@ impl MainWindow {
             std::thread::spawn(|| {
                 crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
                 crate::launcher::perf_runtime::recover_stale_mouse_accel_if_idle();
+                crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
                 crate::launcher::gpu_driver::amd_adlx::recover_stale_amd_adlx_if_idle();
             });
             let _ = crate::launcher::process::configure_crash_handler_for_installed(win.config.disable_crash_handler);
@@ -697,6 +698,7 @@ impl MainWindow {
             std::thread::spawn(|| {
                 crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
                 crate::launcher::perf_runtime::recover_stale_mouse_accel_if_idle();
+                crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
                 crate::launcher::gpu_driver::amd_adlx::recover_stale_amd_adlx_if_idle();
             });
         }
@@ -3527,14 +3529,21 @@ impl MainWindow {
         }
     }
 
+    fn trigger_unified_max_fps(&mut self) {
+        self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::UnifiedMaxFpsVulkan);
+    }
+
+    #[allow(dead_code)]
     fn trigger_lossless_maximize_fps(&mut self) {
         self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade);
     }
 
+    #[allow(dead_code)]
     fn trigger_ultra_low_input_lag(&mut self) {
         self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::UltraLowInputLag);
     }
 
+    #[allow(dead_code)]
     fn trigger_smart_maximize_fps(&mut self) {
         self.trigger_smart_fps_mode(crate::launcher::fps_optimizer::SmartFpsMode::BalancedHardwareAuto);
     }
@@ -3545,6 +3554,9 @@ impl MainWindow {
         }
         self.cached_hw_specs = SmartFpsOptimizer::detect_hardware_specs();
         let res = match mode {
+            crate::launcher::fps_optimizer::SmartFpsMode::UnifiedMaxFpsVulkan => {
+                SmartFpsOptimizer::apply_unified_max_fps_vulkan(&self.flags_editor_text, &mut self.config)
+            }
             crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade => {
                 SmartFpsOptimizer::apply_lossless_maximize_fps(&self.flags_editor_text, &mut self.config)
             }
@@ -3582,16 +3594,30 @@ impl MainWindow {
                 if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config) {
                     let _ = FastFlagManager::apply_to_version(path, &self.config);
                 }
+                let _ = crate::launcher::process::configure_crash_handler_for_installed(
+                    self.config.disable_crash_handler,
+                );
+                self.cached_perf_diag = None;
                 let _ = self.config.save();
                 self.last_saved_config = self.config.clone();
                 self.refresh_flags_disk_timestamp();
 
                 let fps_str = if plan.target_fps >= crate::config::UNLIMITED_FPS {
-                    "Uncapped (Max Throughput)".to_string()
+                    "Uncapped (9999 FPS)".to_string()
                 } else {
                     format!("{} FPS", plan.target_fps)
                 };
+                let api_str = match plan.rendering_api {
+                    crate::config::RenderingApi::Vulkan => "Vulkan",
+                    crate::config::RenderingApi::Direct3D11 => "Direct3D 11",
+                    crate::config::RenderingApi::Direct3D10 => "Direct3D 10",
+                    crate::config::RenderingApi::Automatic => "Automatic",
+                };
                 let label = match mode {
+                    crate::launcher::fps_optimizer::SmartFpsMode::UnifiedMaxFpsVulkan => format!(
+                        "Maximized FPS & Minimized Latency ({} + {} + Crash Handler Off + All Optimizations)!",
+                        fps_str, api_str
+                    ),
                     crate::launcher::fps_optimizer::SmartFpsMode::LosslessZeroDowngrade => format!(
                         "Zero-Downgrade FPS Boost applied ({} -> {}, 100% Native Visuals)!",
                         plan.tier.display_name(),
@@ -3637,6 +3663,10 @@ impl MainWindow {
                 if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config) {
                     let _ = FastFlagManager::apply_to_version(path, &self.config);
                 }
+                let _ = crate::launcher::process::configure_crash_handler_for_installed(
+                    self.config.disable_crash_handler,
+                );
+                self.cached_perf_diag = None;
                 let _ = self.config.save();
                 self.last_saved_config = self.config.clone();
                 self.refresh_flags_disk_timestamp();
@@ -3653,9 +3683,7 @@ impl MainWindow {
     }
 
     fn render_smart_fps_card(&mut self, ui: &mut egui::Ui) {
-        let mut do_lossless = false;
-        let mut do_ultra_low_lag = false;
-        let mut do_maximize = false;
+        let mut do_unified = false;
         let mut do_restore = false;
         let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let is_default_midnight = self.config.active_custom_theme().is_none()
@@ -3679,7 +3707,7 @@ impl MainWindow {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new("1-Click Smart FPS Maximizer & Unlocker (Easy Auto-Tune for Your PC)")
+                        egui::RichText::new("1-Click Smart FPS Maximizer & Unlocker (All-In-One Max FPS + Lowest Latency)")
                             .strong()
                             .size(13.0)
                             .color(headline_color),
@@ -3687,7 +3715,7 @@ impl MainWindow {
                     if self.config.smart_fps_backup.is_some() {
                         ui.colored_label(
                             palette.accent_secondary,
-                            egui::RichText::new("[ACTIVE - TUNED FOR YOUR HARDWARE]")
+                            egui::RichText::new("[ACTIVE - MAX FPS + VULKAN + LOW LATENCY]")
                                 .size(11.0)
                                 .strong(),
                         );
@@ -3697,7 +3725,7 @@ impl MainWindow {
                 ui.add_space(2.0);
                 ui.label(
                     egui::RichText::new(
-                        "Not sure how to unlock or boost FPS? Click Maximize FPS below -- OxideStrap reads your CPU, RAM, Graphics Card, and Monitor Hz to unlock FPS safely without overheating weak laptops or locking your in-game Roblox Graphics slider.",
+                        "One click unlocks Uncapped FPS (9999), switches to Vulkan (with automatic D3D11 safety fallback), disables Roblox Crash Handler, and enables every OS/CPU/Timer/Memory/Power/Game Mode/GPU/Input/Network optimization while preserving 100% native visuals and your 1-10 in-game Graphics slider.",
                     )
                     .size(11.0)
                     .color(palette.text_muted),
@@ -3716,68 +3744,32 @@ impl MainWindow {
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let lossless_btn = egui::Button::new(
-                        egui::RichText::new("[Zero-Downgrade FPS Boost] 100% Native Visuals")
+                    let unified_btn = egui::Button::new(
+                        egui::RichText::new("[Maximize FPS & Minimize Latency] Uncapped + Vulkan + All Optimizations")
                             .size(12.5)
                             .strong()
                             .color(egui::Color32::from_rgb(16, 16, 22)),
                     )
                     .fill(cta_fill)
-                    .min_size(egui::vec2(315.0, 30.0));
+                    .min_size(egui::vec2(465.0, 32.0));
 
                     if ui
-                        .add(lossless_btn)
+                        .add(unified_btn)
                         .on_hover_text(
-                            "Unlocks hardware-safe FPS and enables 0.5ms scheduler timer, Hybrid P-Core / AMD X3D V-Cache pinning, working-set protection, Best Performance power (AC only), and 3-vendor NVIDIA/AMD/Intel low-latency & max-perf driver sync WITHOUT downgrading Lighting, Textures, MSAA, Post-FX, or 3D Grass.",
+                            "Applies ALL optimizations in one click: Uncapped 9999 FPS (FastFlags + GlobalBasicSettings XML), Vulkan + NVIDIA DXGI Layered Swapchain Flip (safe D3D11 fallback if Vulkan unavailable), Disable Roblox Crash Handler, 0.5ms kernel timer, P-Core/X3D V-Cache pinning, Working-Set memory protection, Best Performance power + Windows Game Mode, 3-vendor GPU Ultra Low Latency & Max Perf, session 1:1 raw mouse linearity, FSO compat cleanup, and Max Responsiveness engine tuning (100% Native Visuals, 1-click Undo).",
                         )
                         .clicked()
                     {
-                        do_lossless = true;
-                    }
-
-                    let ultra_lag_btn = egui::Button::new(
-                        egui::RichText::new("[Ultra-Low Input Lag] Zero-Queue Preset")
-                            .size(12.0)
-                            .strong()
-                            .color(egui::Color32::from_rgb(16, 18, 26)),
-                    )
-                    .fill(egui::Color32::from_rgb(100, 210, 255))
-                    .min_size(egui::vec2(265.0, 30.0));
-
-                    if ui
-                        .add(ultra_lag_btn)
-                        .on_hover_text(
-                            "Minimizes click-to-photon latency with ZERO visual downgrades and LOWER GPU/CPU load: sets a VRR/zero-saturation headroom FPS cap (preventing 99% GPU queue buildup), GPU Ultra Low Latency (NVIDIA Ultra / Intel Boost / AMD Anti-Lag + Enhanced Sync Off), 0.5ms timer, session 1:1 raw mouse linearity, FSO compat cleanup, and LowLatency/60Hz net replication.",
-                        )
-                        .clicked()
-                    {
-                        do_ultra_low_lag = true;
-                    }
-
-                    let max_btn = egui::Button::new(
-                        egui::RichText::new("[Maximize FPS] Smart Unlock & Optimize for My PC")
-                            .size(12.0)
-                            .strong(),
-                    )
-                    .min_size(egui::vec2(290.0, 30.0));
-
-                    if ui
-                        .add(max_btn)
-                        .on_hover_text(
-                            "Hardware-tiered auto-tune: may disable heavy MSAA, Post-FX, or 3D Grass on entry/mid GPUs for extra FPS while keeping your 1-10 in-game Roblox Graphics slider unlocked.",
-                        )
-                        .clicked()
-                    {
-                        do_maximize = true;
+                        do_unified = true;
                     }
 
                     if self.config.smart_fps_backup.is_some() {
                         if ui
                             .add_sized(
-                                [195.0, 30.0],
+                                [205.0, 32.0],
                                 egui::Button::new("Undo / Restore Previous Settings"),
                             )
-                            .on_hover_text("Revert back to the exact FPS and Graphics settings you had before clicking Maximize FPS")
+                            .on_hover_text("Revert back to the exact FPS, Rendering API, Crash Handler, and optimization settings you had before clicking Maximize FPS")
                             .clicked()
                         {
                             do_restore = true;
@@ -3794,15 +3786,131 @@ impl MainWindow {
                 }
             });
 
-        if do_lossless {
-            self.trigger_lossless_maximize_fps();
-        } else if do_ultra_low_lag {
-            self.trigger_ultra_low_input_lag();
-        } else if do_maximize {
-            self.trigger_smart_maximize_fps();
+        if do_unified {
+            self.trigger_unified_max_fps();
         } else if do_restore {
             self.trigger_restore_smart_fps();
         }
+    }
+
+    fn spawn_install_and_play_splash(&mut self, is_studio: bool) {
+        let _ = self.config.save();
+        if self.config.autosave_enabled {
+            let _ = self.save_active_editor_flags();
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            self.status_msg = Some((
+                if is_studio {
+                    "Roblox Studio Splash Installer started (test harness)!".to_string()
+                } else {
+                    "Roblox Player Splash Installer started (test harness)!".to_string()
+                },
+                false,
+                Instant::now(),
+            ));
+            return;
+        }
+        match crate::ui::splash::SplashApp::spawn_install_and_play_loader(is_studio) {
+            Ok(_) => {
+                self.status_msg = Some((
+                    if is_studio {
+                        "Opened Splash Window to install & launch the latest Roblox Studio!".to_string()
+                    } else {
+                        "Opened Splash Window to install & launch the latest Roblox Player!".to_string()
+                    },
+                    false,
+                    Instant::now(),
+                ));
+            }
+            Err(e) => {
+                self.status_msg = Some((
+                    format!("Failed to start Splash Installer: {}", e),
+                    true,
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
+    fn render_auto_update_controls_row(&mut self, ui: &mut egui::Ui) {
+        let both_on = self.config.auto_update_roblox_player && self.config.auto_update_roblox_studio;
+        let any_on = self.config.auto_update_roblox_player || self.config.auto_update_roblox_studio;
+        let is_installing_player = self.install_task_active.load(std::sync::atomic::Ordering::SeqCst);
+        let is_installing_studio = self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst);
+
+        ui.horizontal_wrapped(|ui| {
+            let (toggle_lbl, toggle_fill, toggle_txt_color) = if both_on {
+                (
+                    "Auto-Update Player & Studio: ON",
+                    egui::Color32::from_rgb(56, 175, 110),
+                    egui::Color32::from_rgb(12, 16, 20),
+                )
+            } else if any_on {
+                (
+                    "Auto-Update Player & Studio: PARTIAL",
+                    egui::Color32::from_rgb(205, 160, 60),
+                    egui::Color32::from_rgb(16, 16, 20),
+                )
+            } else {
+                (
+                    "Auto-Update Player & Studio: OFF",
+                    egui::Color32::from_rgb(65, 72, 90),
+                    egui::Color32::from_rgb(230, 235, 245),
+                )
+            };
+
+            let toggle_btn = egui::Button::new(
+                egui::RichText::new(toggle_lbl)
+                    .size(11.5)
+                    .strong()
+                    .color(toggle_txt_color),
+            )
+            .fill(toggle_fill);
+
+            if ui
+                .add(toggle_btn)
+                .on_hover_text(
+                    "When ON, launching a Roblox game or Roblox Studio automatically checks for newer builds in the Splash Window and lets you choose Install & Play (live Splash progress -> launches new version) or Skip (play current version).",
+                )
+                .clicked()
+            {
+                let next = !both_on;
+                self.config.auto_update_roblox_player = next;
+                self.config.auto_update_roblox_studio = next;
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+                self.status_msg = Some((
+                    if next {
+                        "Auto-Update ON for Roblox Player & Studio (Splash will prompt Install & Play or Skip on new builds).".to_string()
+                    } else {
+                        "Auto-Update OFF for Roblox Player & Studio (launches installed version directly).".to_string()
+                    },
+                    false,
+                    Instant::now(),
+                ));
+            }
+
+            let upd_both_btn = egui::Button::new(
+                egui::RichText::new("Update Player & Studio Now").size(11.5),
+            );
+            if ui
+                .add_enabled(!is_installing_player || !is_installing_studio, upd_both_btn)
+                .on_hover_text("Check and download the latest official Roblox Player and Roblox Studio builds now")
+                .clicked()
+            {
+                if !is_installing_player {
+                    self.start_install_task();
+                }
+                if !is_installing_studio {
+                    self.start_studio_install_task();
+                }
+                self.status_msg = Some((
+                    "Updating Roblox Player and Roblox Studio from setup.rbxcdn.com...".to_string(),
+                    false,
+                    Instant::now(),
+                ));
+            }
+        });
     }
 
     fn render_shortcut_buttons_inline(&mut self, ui: &mut egui::Ui) {
@@ -4150,10 +4258,10 @@ impl MainWindow {
         if self.config.autosave_enabled {
             let _ = self.save_active_editor_flags();
         }
-        if crate::launcher::updater::RobloxUpdater::find_local_studio().is_none() {
-            self.start_studio_install_task();
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            self.cached_studio_running = true;
             self.status_msg = Some((
-                "Roblox Studio is not installed yet -- downloading & installing Roblox Studio from setup.rbxcdn.com now...".to_string(),
+                "Roblox Studio splash launcher started (test harness)!".to_string(),
                 false,
                 Instant::now(),
             ));
@@ -6190,6 +6298,7 @@ impl MainWindow {
                     }
                 });
 
+                let mut spawn_player_splash_update = false;
                 if let Some(ref res) = self.roblox_update_checked {
                     ui.add_space(2.0);
                     match res {
@@ -6211,6 +6320,20 @@ impl MainWindow {
                                     if ui.add_enabled(!is_installing, update_btn).clicked() {
                                         self.start_install_task();
                                     }
+                                    let splash_play_btn = egui::Button::new(
+                                        egui::RichText::new("Install & Play (Splash)")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(16, 18, 26)),
+                                    )
+                                    .fill(egui::Color32::from_rgb(75, 238, 155));
+                                    if ui
+                                        .add_enabled(!is_installing, splash_play_btn)
+                                        .on_hover_text("Install the new Roblox version inside the Splash Window and automatically open it once done")
+                                        .clicked()
+                                    {
+                                        spawn_player_splash_update = true;
+                                    }
                                 });
                             }
                         }
@@ -6221,6 +6344,9 @@ impl MainWindow {
                             );
                         }
                     }
+                }
+                if spawn_player_splash_update {
+                    self.spawn_install_and_play_splash(false);
                 }
             });
             ui.end_row();
@@ -6295,6 +6421,7 @@ impl MainWindow {
                     }
                 });
 
+                let mut spawn_studio_splash_update = false;
                 if let Some(ref res) = self.studio_update_checked {
                     ui.add_space(2.0);
                     match res {
@@ -6327,6 +6454,20 @@ impl MainWindow {
                                     if ui.add_enabled(!is_installing_studio, upd_studio_btn).clicked() {
                                         self.start_studio_install_task();
                                     }
+                                    let splash_studio_btn = egui::Button::new(
+                                        egui::RichText::new("Install & Open (Splash)")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(16, 18, 26)),
+                                    )
+                                    .fill(egui::Color32::from_rgb(75, 238, 155));
+                                    if ui
+                                        .add_enabled(!is_installing_studio, splash_studio_btn)
+                                        .on_hover_text("Install the new Roblox Studio build inside the Splash Window and automatically open Studio once done")
+                                        .clicked()
+                                    {
+                                        spawn_studio_splash_update = true;
+                                    }
                                 });
                             }
                         }
@@ -6338,7 +6479,14 @@ impl MainWindow {
                         }
                     }
                 }
+                if spawn_studio_splash_update {
+                    self.spawn_install_and_play_splash(true);
+                }
             });
+            ui.end_row();
+
+            ui.label("Auto-Update (Player & Studio):");
+            self.render_auto_update_controls_row(ui);
             ui.end_row();
 
             ui.label("Shortcuts (Desktop / Taskbar):");
@@ -11453,6 +11601,63 @@ impl MainWindow {
 
         self.render_tray_companion_card(ui);
 
+        ui.add_space(10.0);
+        if ui
+            .checkbox(
+                &mut self.config.auto_windows_game_mode,
+                "Auto Windows Game Mode During Sessions (Crash-Safe Auto-Restore)",
+            )
+            .changed()
+        {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+        }
+        ui.label(egui::RichText::new("Ensures Windows Game Mode (AutoGameModeEnabled=1) is active during Roblox Player and Studio sessions to suppress background Windows preemptions for tighter 1% low frametimes, restoring your prior setting on exit.").weak());
+
+        ui.add_space(6.0);
+        if ui
+            .checkbox(
+                &mut self.config.vulkan_dxgi_layered_present,
+                "NVIDIA Vulkan DXGI Layered Swapchain (Low-Latency Independent Flip / VRR)",
+            )
+            .changed()
+        {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+            self.cached_perf_diag = None;
+            if !crate::launcher::gpu_driver::is_test_harness_active() {
+                let policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(&self.config);
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force_with_policy(
+                    self.config.target_fps,
+                    policy,
+                );
+            }
+        }
+        ui.label(egui::RichText::new("When Vulkan is active on NVIDIA GPUs, configures NVAPI OGL_CPL_PREFER_DXPRESENT=Prefer Layered on DXGI Swapchain so borderless/windowed Vulkan gets Independent Flip & VRR presentation.").weak());
+
+        ui.add_space(6.0);
+        if ui
+            .checkbox(
+                &mut self.config.auto_update_roblox_player,
+                "Auto-Update Roblox Player on Launch (Splash Prompt: Install & Play or Skip)",
+            )
+            .changed()
+        {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+        }
+        ui.add_space(4.0);
+        if ui
+            .checkbox(
+                &mut self.config.auto_update_roblox_studio,
+                "Auto-Update Roblox Studio on Launch (Splash Prompt: Install & Open or Skip)",
+            )
+            .changed()
+        {
+            let _ = self.config.save();
+            self.last_saved_config = self.config.clone();
+        }
+
         // Poll background on-demand micro-benchmark if running
         if let Some(ref rx) = self.latency_bench_rx {
             match rx.try_recv() {
@@ -11893,6 +12098,41 @@ impl MainWindow {
         ui.separator();
         ui.add_space(12.0);
 
+        ui.heading("Auto-Update Roblox Player & Roblox Studio");
+        ui.add_space(4.0);
+        ui.label("When enabled, launching a Roblox game or Roblox Studio automatically checks for newer versions in the Splash Window and lets you choose Install & Play (live Splash install -> opens new version) or Skip.");
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            self.render_auto_update_controls_row(ui);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.config.auto_update_roblox_player,
+                        "Auto-Update Roblox Player on Launch",
+                    )
+                    .changed()
+                {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.auto_update_roblox_studio,
+                        "Auto-Update Roblox Studio on Launch",
+                    )
+                    .changed()
+                {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+            });
+        });
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(12.0);
+
         ui.heading("Vanilla Roblox Client Deployment");
         ui.add_space(4.0);
         ui.label("Download, install, and check for updates to the official 64-bit Roblox player directly from setup.rbxcdn.com.");
@@ -11916,6 +12156,7 @@ impl MainWindow {
             ui.add_space(8.0);
         }
 
+        let mut spawn_inst_player_splash = false;
         if let Some(ref client_res) = self.roblox_update_checked {
             match client_res {
                 Ok(latest_hash) => {
@@ -11946,6 +12187,15 @@ impl MainWindow {
                                 if ui.add_enabled(!is_installing, upd_btn).clicked() {
                                     self.start_install_task();
                                 }
+                                let splash_btn = egui::Button::new(
+                                    egui::RichText::new("Install & Play (Splash)")
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(16, 18, 26)),
+                                )
+                                .fill(egui::Color32::from_rgb(75, 238, 155));
+                                if ui.add_enabled(!is_installing, splash_btn).clicked() {
+                                    spawn_inst_player_splash = true;
+                                }
                             });
                         });
                         ui.add_space(8.0);
@@ -11959,6 +12209,9 @@ impl MainWindow {
                     ui.add_space(6.0);
                 }
             }
+        }
+        if spawn_inst_player_splash {
+            self.spawn_install_and_play_splash(false);
         }
 
         ui.horizontal_wrapped(|ui| {
@@ -12020,6 +12273,7 @@ impl MainWindow {
             ui.add_space(8.0);
         }
 
+        let mut spawn_inst_studio_splash = false;
         if let Some(ref studio_res) = self.studio_update_checked {
             match studio_res {
                 Ok(latest_studio_hash) => {
@@ -12051,6 +12305,15 @@ impl MainWindow {
                                 if ui.add_enabled(!is_installing_studio, upd_s_btn).clicked() {
                                     self.start_studio_install_task();
                                 }
+                                let splash_s_btn = egui::Button::new(
+                                    egui::RichText::new("Install & Open (Splash)")
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(16, 18, 26)),
+                                )
+                                .fill(egui::Color32::from_rgb(75, 238, 155));
+                                if ui.add_enabled(!is_installing_studio, splash_s_btn).clicked() {
+                                    spawn_inst_studio_splash = true;
+                                }
                             });
                         });
                         ui.add_space(8.0);
@@ -12064,6 +12327,9 @@ impl MainWindow {
                     ui.add_space(6.0);
                 }
             }
+        }
+        if spawn_inst_studio_splash {
+            self.spawn_install_and_play_splash(true);
         }
 
         ui.horizontal_wrapped(|ui| {
