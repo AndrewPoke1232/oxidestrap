@@ -82,7 +82,14 @@ impl MainWindow {
             Ok(uri) => {
                 let _ = self.config.save();
                 let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
-                if std::process::Command::new(exe).arg(&uri).spawn().is_err() {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg(&uri);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0000_0020); // NORMAL_PRIORITY_CLASS
+                }
+                if cmd.spawn().is_err() {
                     let _ = open::that(&uri);
                 }
                 self.cached_roblox_running = true;
@@ -336,6 +343,7 @@ impl MainWindow {
                                 self.state = imported_state;
                                 self.available_profiles = ProfileManager::list_profiles();
                                 self.cursor_preview_cache = None;
+                                self.cursor_maker_preview = None;
                                 self.reload_studio_flags_after_import();
                                 self.invalidate_version_and_pack_caches();
                                 self.refresh_after_config_replace();

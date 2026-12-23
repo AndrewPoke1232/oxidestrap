@@ -18,3 +18,15 @@ pub const CURSOR_2006_ARROW_PNG: &'static [u8] =
     include_bytes!("cursors/from2006/ArrowCursor.png");
 pub const CURSOR_2006_ARROW_FAR_PNG: &'static [u8] =
     include_bytes!("cursors/from2006/ArrowFarCursor.png");
+
+/// Authentic Classic 2013-2021 ("2019") Angular Roblox cursor PNGs (64x64 RGBA, center-aligned tip)
+pub const CURSOR_2013_ARROW_PNG: &'static [u8] =
+    include_bytes!("cursors/from2013/ArrowCursor.png");
+pub const CURSOR_2013_ARROW_FAR_PNG: &'static [u8] =
+    include_bytes!("cursors/from2013/ArrowFarCursor.png");
+
+/// Authentic Legacy High-Contrast Angular Roblox cursor PNGs (64x64 RGBA, pure black / pure white)
+pub const CURSOR_2013_HC_ARROW_PNG: &'static [u8] =
+    include_bytes!("cursors/from2013_hc/ArrowCursor.png");
+pub const CURSOR_2013_HC_ARROW_FAR_PNG: &'static [u8] =
+    include_bytes!("cursors/from2013_hc/ArrowFarCursor.png");

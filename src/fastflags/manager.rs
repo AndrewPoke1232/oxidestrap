@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
@@ -6,7 +6,7 @@ use crate::config::{
     AppConfig, LightingTech, MenuStyle, MsaaLevel, NetworkPredictionMode, Paths, PhysicsSendRate,
     RenderingApi, TextureQuality,
 };
-use crate::fastflags::catalog::{FlagScope, OnlineFlagItem};
+use crate::fastflags::catalog::{CompactFlagCatalog, FlagScope, OnlineFlagItem};
 
 /// Presets that can be modified via the UI controls
 #[derive(Debug, Clone, PartialEq)]
@@ -329,7 +329,7 @@ impl FastFlagManager {
             false
         };
 
-        // 2. Rendering Backend (Vulkan / Direct3D 11 / Direct3D 10 / Automatic — strictly preserved!)
+        // 2. Rendering Backend (Vulkan / Direct3D 11 / Direct3D 10 / Automatic - strictly preserved!)
         match config.rendering_api {
             RenderingApi::Automatic => {}
             RenderingApi::Direct3D11 => {
@@ -1813,14 +1813,8 @@ impl FastFlagManager {
         None
     }
 
-    /// Returns `Some(reason)` if a FastFlag key is incompatible with Roblox Player
-    /// (Studio-only ribbon/debugger/scripteditor/plugin keywords, Studio-scoped catalog flag,
-    /// fake myth flag, or deprecated/crash-prone graphics flag).
-    pub fn player_incompatible_reason(
-        key: &str,
-        catalog: Option<&[OnlineFlagItem]>,
-    ) -> Option<&'static str> {
-        let lower = key.to_ascii_lowercase();
+    #[inline]
+    fn is_studio_only_keyword(lower: &str) -> bool {
         const STUDIO_ONLY_SUBSTRINGS: &[&str] = &[
             "studio",
             "ribbon",
@@ -1829,22 +1823,16 @@ impl FastFlagManager {
             "debugger",
             "robloxplugin",
         ];
-        if STUDIO_ONLY_SUBSTRINGS.iter().any(|kw| lower.contains(kw)) {
-            return Some("Studio-only flag");
-        }
-        if let Some(items) = catalog {
-            if items
-                .iter()
-                .any(|item| item.name.eq_ignore_ascii_case(key) && item.scope == FlagScope::Studio)
-            {
-                return Some("Studio-scoped catalog flag");
-            }
-        }
+        STUDIO_ONLY_SUBSTRINGS.iter().any(|kw| lower.contains(kw))
+    }
+
+    #[inline]
+    fn player_incompatible_reason_post_catalog(key: &str, lower: &str) -> Option<&'static str> {
         if Self::is_fake_community_flag(key) {
             return Some("Fake/placebo community flag");
         }
         if matches!(
-            lower.as_str(),
+            lower,
             "fflagdebuggraphicspreferopengl"
                 | "fflagdebuggraphicsprefermetal"
                 | "fflagdebugdisablegpucrashhandling"
@@ -1855,12 +1843,99 @@ impl FastFlagManager {
         None
     }
 
-    /// Computes a sorted side-by-side diff report comparing live Player vs Studio FastFlag maps.
-    pub fn compute_player_studio_diff(
+    #[allow(dead_code)]
+    fn collect_studio_scoped_matches_for_keys<'a, I>(
+        items: &[OnlineFlagItem],
+        candidate_keys: I,
+    ) -> HashSet<String>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut wanted: HashSet<String> = HashSet::new();
+        for key in candidate_keys {
+            let lower = key.to_ascii_lowercase();
+            if !Self::is_studio_only_keyword(&lower) {
+                wanted.insert(lower);
+            }
+        }
+        if wanted.is_empty() {
+            return HashSet::new();
+        }
+
+        let mut matched = HashSet::new();
+        let mut scratch = String::with_capacity(64);
+        for item in items {
+            if item.scope != FlagScope::Studio {
+                continue;
+            }
+            scratch.clear();
+            scratch.push_str(&item.name);
+            scratch.make_ascii_lowercase();
+            if wanted.contains(scratch.as_str()) {
+                matched.insert(scratch.clone());
+                if matched.len() == wanted.len() {
+                    break;
+                }
+            }
+        }
+        matched
+    }
+
+    /// Returns `Some(reason)` if a FastFlag key is incompatible with Roblox Player
+    /// (Studio-only ribbon/debugger/scripteditor/plugin keywords, Studio-scoped catalog flag,
+    /// fake myth flag, or deprecated/crash-prone graphics flag).
+    #[allow(dead_code)]
+    pub fn player_incompatible_reason(
+        key: &str,
+        catalog: Option<&[OnlineFlagItem]>,
+    ) -> Option<&'static str> {
+        let lower = key.to_ascii_lowercase();
+        if Self::is_studio_only_keyword(&lower) {
+            return Some("Studio-only flag");
+        }
+        if let Some(items) = catalog {
+            if items.len() > 256 {
+                if let Ok(idx) = items.binary_search_by(|item| item.name.as_str().cmp(key)) {
+                    if items[idx].scope == FlagScope::Studio {
+                        return Some("Studio-scoped catalog flag");
+                    }
+                }
+            }
+            if items
+                .iter()
+                .any(|item| item.scope == FlagScope::Studio && item.name.eq_ignore_ascii_case(key))
+            {
+                return Some("Studio-scoped catalog flag");
+            }
+        }
+        Self::player_incompatible_reason_post_catalog(key, &lower)
+    }
+
+    /// O(log N) variant of `player_incompatible_reason` backed by `CompactFlagCatalog`.
+    pub fn player_incompatible_reason_compact(
+        key: &str,
+        catalog: Option<&CompactFlagCatalog>,
+    ) -> Option<&'static str> {
+        let lower = key.to_ascii_lowercase();
+        if Self::is_studio_only_keyword(&lower) {
+            return Some("Studio-only flag");
+        }
+        if let Some(compact) = catalog {
+            if compact.has_studio_scope_ci(key) {
+                return Some("Studio-scoped catalog flag");
+            }
+        }
+        Self::player_incompatible_reason_post_catalog(key, &lower)
+    }
+
+    fn compute_player_studio_diff_with<F>(
         player_map: &serde_json::Map<String, Value>,
         studio_map: &serde_json::Map<String, Value>,
-        catalog: Option<&[OnlineFlagItem]>,
-    ) -> FlagSyncDiffReport {
+        mut player_incompat: F,
+    ) -> FlagSyncDiffReport
+    where
+        F: FnMut(&str) -> Option<&'static str>,
+    {
         let mut all_keys = BTreeSet::new();
         for k in player_map.keys() {
             all_keys.insert(k.clone());
@@ -1899,7 +1974,7 @@ impl FastFlagManager {
                 None
             };
             let incompatible_for_player = if s_val.is_some() {
-                Self::player_incompatible_reason(&key, catalog)
+                player_incompat(&key)
             } else {
                 None
             };
@@ -1921,6 +1996,49 @@ impl FastFlagManager {
             });
         }
         report
+    }
+
+    /// Computes a sorted side-by-side diff report comparing live Player vs Studio FastFlag maps.
+    /// Uses a single-pass O(K + N) Studio-scope lookup when `catalog` has >256 entries,
+    /// avoiding O(K * N) repeated linear scans across 29,000+ flags.
+    #[allow(dead_code)]
+    pub fn compute_player_studio_diff(
+        player_map: &serde_json::Map<String, Value>,
+        studio_map: &serde_json::Map<String, Value>,
+        catalog: Option<&[OnlineFlagItem]>,
+    ) -> FlagSyncDiffReport {
+        if let Some(items) = catalog {
+            if items.len() > 256 {
+                let matched_studio = Self::collect_studio_scoped_matches_for_keys(
+                    items,
+                    studio_map.keys().map(String::as_str),
+                );
+                return Self::compute_player_studio_diff_with(player_map, studio_map, |key| {
+                    let lower = key.to_ascii_lowercase();
+                    if Self::is_studio_only_keyword(&lower) {
+                        return Some("Studio-only flag");
+                    }
+                    if matched_studio.contains(lower.as_str()) {
+                        return Some("Studio-scoped catalog flag");
+                    }
+                    Self::player_incompatible_reason_post_catalog(key, &lower)
+                });
+            }
+        }
+        Self::compute_player_studio_diff_with(player_map, studio_map, |key| {
+            Self::player_incompatible_reason(key, catalog)
+        })
+    }
+
+    /// O(K log N) zero-allocation side-by-side diff report backed by `CompactFlagCatalog`.
+    pub fn compute_player_studio_diff_compact(
+        player_map: &serde_json::Map<String, Value>,
+        studio_map: &serde_json::Map<String, Value>,
+        catalog: Option<&CompactFlagCatalog>,
+    ) -> FlagSyncDiffReport {
+        Self::compute_player_studio_diff_with(player_map, studio_map, |key| {
+            Self::player_incompatible_reason_compact(key, catalog)
+        })
     }
 
     /// Copies compatible FastFlags from `player_map` into `studio_map` (either selected keys or all keys),
@@ -1953,25 +2071,21 @@ impl FastFlagManager {
         result
     }
 
-    /// Copies compatible FastFlags from `studio_map` into `player_map` (either selected keys or all keys),
-    /// skipping Player-incompatible keys and sanitizing the destination map.
-    pub fn sync_studio_to_player_map(
+    fn sync_studio_to_player_map_with<F>(
         studio_map: &serde_json::Map<String, Value>,
         player_map: &mut serde_json::Map<String, Value>,
-        selected_keys: Option<&[String]>,
-        catalog: Option<&[OnlineFlagItem]>,
-    ) -> FlagSyncCopyResult {
+        keys_to_visit: Vec<String>,
+        mut player_incompat: F,
+    ) -> FlagSyncCopyResult
+    where
+        F: FnMut(&str) -> Option<&'static str>,
+    {
         let mut result = FlagSyncCopyResult::default();
-        let keys_to_visit: Vec<String> = match selected_keys {
-            Some(sel) => sel.to_vec(),
-            None => studio_map.keys().cloned().collect::<BTreeSet<_>>().into_iter().collect(),
-        };
-
         for key in keys_to_visit {
             let Some(val) = studio_map.get(&key) else {
                 continue;
             };
-            if let Some(reason) = Self::player_incompatible_reason(&key, catalog) {
+            if let Some(reason) = player_incompat(&key) {
                 result.skipped_incompatible.push((key, reason));
                 continue;
             }
@@ -1982,6 +2096,65 @@ impl FastFlagManager {
         Self::sanitize_flags_map(player_map);
         Self::scrub_fake_community_flags(player_map);
         result
+    }
+
+    /// Copies compatible FastFlags from `studio_map` into `player_map` (either selected keys or all keys),
+    /// skipping Player-incompatible keys and sanitizing the destination map.
+    #[allow(dead_code)]
+    pub fn sync_studio_to_player_map(
+        studio_map: &serde_json::Map<String, Value>,
+        player_map: &mut serde_json::Map<String, Value>,
+        selected_keys: Option<&[String]>,
+        catalog: Option<&[OnlineFlagItem]>,
+    ) -> FlagSyncCopyResult {
+        let keys_to_visit: Vec<String> = match selected_keys {
+            Some(sel) => sel.to_vec(),
+            None => studio_map.keys().cloned().collect::<BTreeSet<_>>().into_iter().collect(),
+        };
+
+        if let Some(items) = catalog {
+            if items.len() > 256 {
+                let matched_studio = Self::collect_studio_scoped_matches_for_keys(
+                    items,
+                    keys_to_visit.iter().map(String::as_str),
+                );
+                return Self::sync_studio_to_player_map_with(
+                    studio_map,
+                    player_map,
+                    keys_to_visit,
+                    |key| {
+                        let lower = key.to_ascii_lowercase();
+                        if Self::is_studio_only_keyword(&lower) {
+                            return Some("Studio-only flag");
+                        }
+                        if matched_studio.contains(lower.as_str()) {
+                            return Some("Studio-scoped catalog flag");
+                        }
+                        Self::player_incompatible_reason_post_catalog(key, &lower)
+                    },
+                );
+            }
+        }
+
+        Self::sync_studio_to_player_map_with(studio_map, player_map, keys_to_visit, |key| {
+            Self::player_incompatible_reason(key, catalog)
+        })
+    }
+
+    /// O(K log N) variant of `sync_studio_to_player_map` backed by `CompactFlagCatalog`.
+    pub fn sync_studio_to_player_map_compact(
+        studio_map: &serde_json::Map<String, Value>,
+        player_map: &mut serde_json::Map<String, Value>,
+        selected_keys: Option<&[String]>,
+        catalog: Option<&CompactFlagCatalog>,
+    ) -> FlagSyncCopyResult {
+        let keys_to_visit: Vec<String> = match selected_keys {
+            Some(sel) => sel.to_vec(),
+            None => studio_map.keys().cloned().collect::<BTreeSet<_>>().into_iter().collect(),
+        };
+        Self::sync_studio_to_player_map_with(studio_map, player_map, keys_to_visit, |key| {
+            Self::player_incompatible_reason_compact(key, catalog)
+        })
     }
 
     /// Prettifies and organizes a FastFlags JSON string by logical category (FPS, Network, Graphics, Lighting, Interface, Custom)
@@ -1998,15 +2171,10 @@ impl FastFlagManager {
         }
     }
 
-    /// Synchronizes Roblox's native GlobalBasicSettings_13.xml (and Studio's GlobalBasicSettings_13_Studio.xml)
-    /// plus per-application GPU VSync / DirectX presentation overrides so target FPS above monitor Hz is respected.
-    pub fn update_global_basic_settings(target_fps: u32) -> std::io::Result<()> {
-        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(target_fps);
-        if crate::launcher::gpu_driver::is_test_harness_active() {
-            return Ok(());
-        }
-
-        let roblox_root = Paths::roblox_dir();
+    fn update_global_basic_settings_in_root(
+        target_fps: u32,
+        roblox_root: &Path,
+    ) -> std::io::Result<()> {
         let settings_path = roblox_root.join("GlobalBasicSettings_13.xml");
         let res = Self::update_global_basic_settings_at(target_fps, &settings_path);
 
@@ -2018,20 +2186,28 @@ impl FastFlagManager {
         res
     }
 
-    /// Applies native `GlobalBasicSettings_13.xml` `UserGameSettings` engine optimizations
-    /// (`FramerateCap`, `GraphicsOptimizationMode`, `ReducedMotion`, `VignetteEnabled`,
-    /// `MicroProfilerWebServerEnabled`, `OnScreenProfilerEnabled`) plus DirectX presentation tuning
-    /// for the active 1-Click Player-Favored Boost profile.
-    pub fn apply_engine_xml_boost_profile(
-        target_fps: u32,
-        profile: Option<NetworkBoostProfile>,
-    ) -> std::io::Result<()> {
-        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(target_fps);
+    /// Synchronizes Roblox's native GlobalBasicSettings_13.xml (and Studio's GlobalBasicSettings_13_Studio.xml)
+    /// without re-running per-application GPU VSync / DirectX presentation sync.
+    pub fn update_global_basic_settings_xml_only(target_fps: u32) -> std::io::Result<()> {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return Ok(());
         }
 
-        let roblox_root = Paths::roblox_dir();
+        Self::update_global_basic_settings_in_root(target_fps, &Paths::roblox_dir())
+    }
+
+    /// Synchronizes Roblox's native GlobalBasicSettings_13.xml (and Studio's GlobalBasicSettings_13_Studio.xml)
+    /// plus per-application GPU VSync / DirectX presentation overrides so target FPS above monitor Hz is respected.
+    pub fn update_global_basic_settings(target_fps: u32) -> std::io::Result<()> {
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(target_fps);
+        Self::update_global_basic_settings_xml_only(target_fps)
+    }
+
+    fn apply_engine_xml_boost_profile_in_root(
+        target_fps: u32,
+        profile: Option<NetworkBoostProfile>,
+        roblox_root: &Path,
+    ) -> std::io::Result<()> {
         let settings_path = roblox_root.join("GlobalBasicSettings_13.xml");
         let res = Self::apply_engine_xml_boost_profile_at(target_fps, profile, &settings_path);
 
@@ -2041,6 +2217,31 @@ impl FastFlagManager {
         }
 
         res
+    }
+
+    /// Applies native `GlobalBasicSettings_13.xml` `UserGameSettings` engine optimizations
+    /// without re-running per-application GPU presentation sync (for callers that already ran GPU sync).
+    pub fn apply_engine_xml_boost_profile_xml_only(
+        target_fps: u32,
+        profile: Option<NetworkBoostProfile>,
+    ) -> std::io::Result<()> {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Ok(());
+        }
+
+        Self::apply_engine_xml_boost_profile_in_root(target_fps, profile, &Paths::roblox_dir())
+    }
+
+    /// Applies native `GlobalBasicSettings_13.xml` `UserGameSettings` engine optimizations
+    /// (`FramerateCap`, `GraphicsOptimizationMode`, `ReducedMotion`, `VignetteEnabled`,
+    /// `MicroProfilerWebServerEnabled`, `OnScreenProfilerEnabled`) plus DirectX presentation tuning
+    /// for the active 1-Click Player-Favored Boost profile.
+    pub fn apply_engine_xml_boost_profile(
+        target_fps: u32,
+        profile: Option<NetworkBoostProfile>,
+    ) -> std::io::Result<()> {
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(target_fps);
+        Self::apply_engine_xml_boost_profile_xml_only(target_fps, profile)
     }
 
     fn upsert_xml_property(xml: &str, tag_type: &str, prop_name: &str, val_str: &str) -> String {
@@ -2212,8 +2413,7 @@ impl FastFlagManager {
         crate::config::AppState::load_raw().managed_custom_flag_keys
     }
 
-    fn sync_managed_custom_flag_keys(config: &AppConfig) {
-        let desired = Self::managed_custom_flag_keys_for_config(config);
+    fn sync_managed_custom_flag_keys_with_desired(desired: Vec<String>) {
         let _lock = crate::config::ConfigFileLock::acquire();
         let mut state = crate::config::AppState::load_raw();
         if state.managed_custom_flag_keys != desired {
@@ -2231,6 +2431,11 @@ impl FastFlagManager {
                 }
             }
         }
+    }
+
+    fn sync_managed_custom_flag_keys(config: &AppConfig) {
+        let desired = Self::managed_custom_flag_keys_for_config(config);
+        Self::sync_managed_custom_flag_keys_with_desired(desired);
     }
 
     fn mirror_live_flags_to_secondary_targets(
@@ -2304,6 +2509,9 @@ impl FastFlagManager {
             serde_json::Map::new()
         };
 
+        let desired_managed_keys = Self::managed_custom_flag_keys_for_config(config);
+        let mut managed_keys_unchanged = false;
+
         if preserve_unmanaged_disk_flags {
             // 1. Purge all preset keys unconditionally (case-insensitively) so obsolete choices do not linger
             Self::remove_keys_ci(
@@ -2346,7 +2554,9 @@ impl FastFlagManager {
                 flags.retain(|k, _| !Self::is_booster_managed_flag(k));
             }
             // Purge custom/profile keys previously written by OxideStrap that are no longer active
-            for prev_key in Self::load_managed_custom_flag_keys() {
+            let prev_managed_keys = Self::load_managed_custom_flag_keys();
+            managed_keys_unchanged = prev_managed_keys == desired_managed_keys;
+            for prev_key in prev_managed_keys {
                 flags.remove(&prev_key);
             }
             Self::scrub_fake_community_flags(&mut flags);
@@ -2370,7 +2580,9 @@ impl FastFlagManager {
             crate::config::atomic_write_file(&target_file, &serialized)?;
         }
 
-        Self::sync_managed_custom_flag_keys(config);
+        if !managed_keys_unchanged {
+            Self::sync_managed_custom_flag_keys_with_desired(desired_managed_keys);
+        }
 
         // Mirror to other locations atomically if they exist or differ (only when targeting a live Roblox version installation)
         let is_live_roblox = version_dir.starts_with(Paths::roblox_versions_dir())
@@ -3901,6 +4113,257 @@ mod tests {
         assert!(content.contains("<bool name=\"MicroProfilerWebServerEnabled\">false</bool>"));
         assert!(content.contains("<bool name=\"OnScreenProfilerEnabled\">false</bool>"));
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_update_global_basic_settings_xml_only_and_boost_in_root() {
+        // Public xml_only wrappers return Ok cleanly under test harness without touching host files
+        assert!(FastFlagManager::update_global_basic_settings_xml_only(240).is_ok());
+        assert!(FastFlagManager::apply_engine_xml_boost_profile_xml_only(
+            360,
+            Some(NetworkBoostProfile::CompetitiveHitReg),
+        )
+        .is_ok());
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "test_xml_only_in_root_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let player_xml = temp_root.join("GlobalBasicSettings_13.xml");
+        let studio_xml = temp_root.join("GlobalBasicSettings_13_Studio.xml");
+
+        // When Studio XML does not exist yet, only Player XML is created
+        FastFlagManager::update_global_basic_settings_in_root(240, &temp_root).unwrap();
+        assert!(player_xml.is_file());
+        assert!(!studio_xml.exists());
+        assert!(fs::read_to_string(&player_xml)
+            .unwrap()
+            .contains("<int name=\"FramerateCap\">240</int>"));
+
+        // When Studio XML exists, both Player and Studio XML are synchronized together
+        fs::write(
+            &studio_xml,
+            "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60</int></Properties></Item></roblox>",
+        )
+        .unwrap();
+        FastFlagManager::apply_engine_xml_boost_profile_in_root(
+            360,
+            Some(NetworkBoostProfile::MaxResponsiveness),
+            &temp_root,
+        )
+        .unwrap();
+        let p_after = fs::read_to_string(&player_xml).unwrap();
+        let s_after = fs::read_to_string(&studio_xml).unwrap();
+        assert!(p_after.contains("<int name=\"FramerateCap\">360</int>"));
+        assert!(p_after.contains("<bool name=\"MicroProfilerWebServerEnabled\">false</bool>"));
+        assert!(s_after.contains("<int name=\"FramerateCap\">360</int>"));
+        assert!(s_after.contains("<bool name=\"OnScreenProfilerEnabled\">false</bool>"));
+
+        let mod_p = fs::metadata(&player_xml).unwrap().modified().unwrap();
+        let mod_s = fs::metadata(&studio_xml).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        FastFlagManager::apply_engine_xml_boost_profile_in_root(
+            360,
+            Some(NetworkBoostProfile::MaxResponsiveness),
+            &temp_root,
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&player_xml).unwrap().modified().unwrap(), mod_p);
+        assert_eq!(fs::metadata(&studio_xml).unwrap().modified().unwrap(), mod_s);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_apply_to_version_skips_state_rewrite_when_managed_keys_unchanged() {
+        struct SandboxGuard(PathBuf);
+        impl Drop for SandboxGuard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "test_managed_keys_skip_rewrite_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ox_dir = root.join("ox");
+        let ver_dir = root.join("version-test-001");
+        fs::create_dir_all(&ox_dir).unwrap();
+        fs::create_dir_all(&ver_dir).unwrap();
+        let _guard = SandboxGuard(root);
+        Paths::set_test_oxidestrap_dir(Some(ox_dir));
+
+        let mut cfg = AppConfig::default();
+        cfg.custom_flags
+            .insert("FFlagCustomAlpha".to_string(), json!("True"));
+        cfg.custom_flags
+            .insert("FFlagCustomBeta".to_string(), json!("False"));
+
+        // First apply persists managed_custom_flag_keys into state.json
+        FastFlagManager::apply_to_version(&ver_dir, &cfg).unwrap();
+        let state_path = Paths::state_file();
+        assert!(state_path.is_file());
+        assert_eq!(
+            crate::config::AppState::load_raw().managed_custom_flag_keys,
+            vec!["FFlagCustomAlpha".to_string(), "FFlagCustomBeta".to_string()]
+        );
+
+        let state_mtime_1 = fs::metadata(&state_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // Second apply with identical managed keys must skip rewriting state.json completely
+        FastFlagManager::apply_to_version(&ver_dir, &cfg).unwrap();
+        let state_mtime_2 = fs::metadata(&state_path).unwrap().modified().unwrap();
+        assert_eq!(
+            state_mtime_2, state_mtime_1,
+            "state.json must not be rewritten when managed_custom_flag_keys is unchanged"
+        );
+
+        // Removing a managed key must purge it from ClientAppSettings.json AND update state.json
+        cfg.custom_flags.remove("FFlagCustomBeta");
+        FastFlagManager::apply_to_version(&ver_dir, &cfg).unwrap();
+        let flags_text = fs::read_to_string(
+            ver_dir.join("ClientSettings").join("ClientAppSettings.json"),
+        )
+        .unwrap();
+        assert!(flags_text.contains("FFlagCustomAlpha"));
+        assert!(!flags_text.contains("FFlagCustomBeta"));
+        assert_eq!(
+            crate::config::AppState::load_raw().managed_custom_flag_keys,
+            vec!["FFlagCustomAlpha".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_player_studio_diff_and_sync_parity_large_and_compact_mixed_case() {
+        use crate::fastflags::catalog::{CompactFlagCatalog, FlagCategory, FlagScope, OnlineFlagItem};
+
+        // Build >300-item catalog (triggers the >256 fast path) with mixed-case Studio/Player/Shared keys
+        let mut items: Vec<OnlineFlagItem> = (0..320)
+            .map(|i| OnlineFlagItem {
+                name: format!("FFlagBulkCatalogEntry{:04}", i),
+                category: FlagCategory::Debug,
+                scope: if i % 5 == 0 {
+                    FlagScope::Studio
+                } else if i % 2 == 0 {
+                    FlagScope::Player
+                } else {
+                    FlagScope::Shared
+                },
+                description: "Synthetic catalog flag".to_string(),
+                default_val_str: "False".to_string(),
+                flag_type: "Bool".to_string(),
+            })
+            .collect();
+        items.push(OnlineFlagItem {
+            name: "FFlagDockWidgetLayoutEngineV3".to_string(),
+            category: FlagCategory::Debug,
+            scope: FlagScope::Studio,
+            description: "Studio-only dock flag without studio keyword".to_string(),
+            default_val_str: "True".to_string(),
+            flag_type: "Bool".to_string(),
+        });
+        items.push(OnlineFlagItem {
+            name: "FFlagSharedRenderPathV2".to_string(),
+            category: FlagCategory::Graphics,
+            scope: FlagScope::Shared,
+            description: "Shared render flag".to_string(),
+            default_val_str: "True".to_string(),
+            flag_type: "Bool".to_string(),
+        });
+        items.push(OnlineFlagItem {
+            name: "FFlagPlayerOnlyHudV2".to_string(),
+            category: FlagCategory::Debug,
+            scope: FlagScope::Player,
+            description: "Player flag".to_string(),
+            default_val_str: "True".to_string(),
+            flag_type: "Bool".to_string(),
+        });
+
+        let compact = CompactFlagCatalog::from_online_items(items.clone());
+
+        let mut player_map = serde_json::Map::new();
+        player_map.insert("FFlagSharedRenderPathV2".to_string(), json!("True"));
+        player_map.insert("FFlagPlayerOnlyHudV2".to_string(), json!("True"));
+
+        let mut studio_map = serde_json::Map::new();
+        // Mixed-case match against Studio-scoped catalog entry (no "studio" substring!)
+        studio_map.insert("fflagdockwidgetlayoutenginev3".to_string(), json!("True"));
+        // Uppercase match against bulk Studio entry #0005
+        studio_map.insert("FFLAGBULKCATALOGENTRY0005".to_string(), json!("True"));
+        // Keyword-based Studio-only flag
+        studio_map.insert("FFlagStudioRibbonCustomTest".to_string(), json!("True"));
+        // Compatible Shared flag (different value)
+        studio_map.insert("FFlagSharedRenderPathV2".to_string(), json!("False"));
+        // Compatible Player-scoped bulk entry #0002
+        studio_map.insert("fflagbulkcatalogentry0002".to_string(), json!("True"));
+        // Deprecated graphics flag
+        studio_map.insert("FFlagDebugGraphicsPreferOpenGL".to_string(), json!("True"));
+
+        // Direct single-key parity across every key in studio_map
+        for key in studio_map.keys() {
+            let linear_ref = {
+                let lower = key.to_ascii_lowercase();
+                if FastFlagManager::is_studio_only_keyword(&lower) {
+                    Some("Studio-only flag")
+                } else if items
+                    .iter()
+                    .any(|it| it.name.eq_ignore_ascii_case(key) && it.scope == FlagScope::Studio)
+                {
+                    Some("Studio-scoped catalog flag")
+                } else {
+                    FastFlagManager::player_incompatible_reason_post_catalog(key, &lower)
+                }
+            };
+            assert_eq!(
+                FastFlagManager::player_incompatible_reason(key, Some(&items)),
+                linear_ref,
+                "player_incompatible_reason mismatch for {}",
+                key
+            );
+            assert_eq!(
+                FastFlagManager::player_incompatible_reason_compact(key, Some(&compact)),
+                linear_ref,
+                "player_incompatible_reason_compact mismatch for {}",
+                key
+            );
+        }
+
+        // Diff parity: unsorted slice (>256) vs CompactFlagCatalog
+        let diff_slice = FastFlagManager::compute_player_studio_diff(&player_map, &studio_map, Some(&items));
+        let diff_compact = FastFlagManager::compute_player_studio_diff_compact(&player_map, &studio_map, Some(&compact));
+
+        assert_eq!(diff_slice.same_count, diff_compact.same_count);
+        assert_eq!(diff_slice.different_count, diff_compact.different_count);
+        assert_eq!(diff_slice.only_player_count, diff_compact.only_player_count);
+        assert_eq!(diff_slice.only_studio_count, diff_compact.only_studio_count);
+        assert_eq!(diff_slice.excluded_for_studio_count, diff_compact.excluded_for_studio_count);
+        assert_eq!(diff_slice.excluded_for_player_count, diff_compact.excluded_for_player_count);
+        assert_eq!(diff_slice.entries.len(), diff_compact.entries.len());
+        for (a, b) in diff_slice.entries.iter().zip(diff_compact.entries.iter()) {
+            assert_eq!(a.key, b.key);
+            assert_eq!(a.status, b.status);
+            assert_eq!(a.incompatible_for_studio, b.incompatible_for_studio);
+            assert_eq!(a.incompatible_for_player, b.incompatible_for_player);
+        }
+        // 4 studio keys must be flagged incompatible for Player:
+        // fflagdockwidgetlayoutenginev3, FFLAGBULKCATALOGENTRY0005, FFlagStudioRibbonCustomTest, FFlagDebugGraphicsPreferOpenGL
+        assert_eq!(diff_compact.excluded_for_player_count, 4);
+
+        // Sync parity: sync_studio_to_player_map vs sync_studio_to_player_map_compact
+        let mut dst_slice = player_map.clone();
+        let mut dst_compact = player_map.clone();
+        let res_slice = FastFlagManager::sync_studio_to_player_map(&studio_map, &mut dst_slice, None, Some(&items));
+        let res_compact = FastFlagManager::sync_studio_to_player_map_compact(&studio_map, &mut dst_compact, None, Some(&compact));
+        assert_eq!(res_slice.copied_keys, res_compact.copied_keys);
+        assert_eq!(res_slice.skipped_incompatible, res_compact.skipped_incompatible);
+        assert_eq!(dst_slice, dst_compact);
     }
 }
 

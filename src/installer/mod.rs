@@ -67,16 +67,11 @@ impl Installer {
             let _ = fs::create_dir_all(parent);
         }
 
-        if target_exe.is_file() {
-            if let Ok(dst_meta) = fs::metadata(target_exe) {
-                if dst_meta.len() == payload_bytes.len() as u64 {
-                    if let Ok(dst_bytes) = fs::read(target_exe) {
-                        if dst_bytes == payload_bytes {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
+        if target_exe.is_file()
+            && crate::mods::asset_manager::file_equals_slice_streaming(target_exe, payload_bytes)
+                .unwrap_or(false)
+        {
+            return Ok(());
         }
 
         match fs::write(target_exe, payload_bytes) {
@@ -158,18 +153,13 @@ impl Installer {
             return Ok(());
         }
 
-        // If target already exists, check if it is already an identical binary
-        if target_exe.is_file() {
-            if let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(current_exe), fs::metadata(target_exe)) {
-                if src_meta.len() == dst_meta.len() {
-                    if let (Ok(src_bytes), Ok(dst_bytes)) = (fs::read(current_exe), fs::read(target_exe)) {
-                        if src_bytes == dst_bytes {
-                            // Target binary is already identical. No write needed.
-                            return Ok(());
-                        }
-                    }
-                }
-            }
+        // If target already exists, check if it is already an identical binary (streaming 64 KB chunks)
+        if target_exe.is_file()
+            && crate::mods::asset_manager::files_equal_streaming(current_exe, target_exe)
+                .unwrap_or(false)
+        {
+            // Target binary is already identical. No write needed.
+            return Ok(());
         }
 
         // Attempt direct copy

@@ -710,15 +710,17 @@ fn test_tier1_f6_03_dashboard_bottom_bar_retains_launch_button() {
 fn test_tier1_f6_04_dashboard_bottom_bar_retains_cleaner_button() {
     let app_rs = fs::read_to_string("src/ui/app.rs").expect("Failed to read src/ui/app.rs");
 
-    if let Some(pos) = app_rs.find("fn render_dashboard") {
-        let dashboard_slice = &app_rs[pos..];
-        let end_pos = dashboard_slice.find("fn render_fastflags").unwrap_or(dashboard_slice.len());
-        let dashboard_body = &dashboard_slice[..end_pos];
+    if let Some(pos) = app_rs.find("fn render_setup_cache_and_storage") {
+        let cleaner_slice = &app_rs[pos..];
+        let end_pos = cleaner_slice.find("fn render_about_donate").unwrap_or(cleaner_slice.len());
+        let cleaner_body = &cleaner_slice[..end_pos];
 
         assert!(
-            dashboard_body.contains("\"Clean Roblox Cache & Logs\""),
-            "Dashboard bottom action bar must retain 'Clean Roblox Cache & Logs' button"
+            cleaner_body.contains("\"Clean Roblox Cache & Logs\""),
+            "Setup & Maintenance -> Cache & Storage must retain 'Clean Roblox Cache & Logs' button"
         );
+    } else {
+        panic!("Missing render_setup_cache_and_storage in src/ui/app.rs");
     }
 }
 

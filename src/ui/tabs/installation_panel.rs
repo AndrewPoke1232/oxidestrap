@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -8,6 +8,45 @@ use crate::launcher::cleaner::RobloxCleaner;
 use crate::launcher::updater::RobloxUpdater;
 use crate::tray::TrayCompanion;
 use crate::ui::app::MainWindow;
+
+const TRAY_RUNNING_CACHE_ID: &str = "oxidestrap_tray_running_ttl_cache";
+const TRAY_RUNNING_CACHE_TTL: Duration = Duration::from_secs(2);
+
+fn cached_bool_ttl_probe<F: FnOnce() -> bool>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    ttl: Duration,
+    force_refresh: bool,
+    probe: F,
+) -> bool {
+    if !force_refresh {
+        if let Some((cached_val, checked_at)) = ctx.data_mut(|d| d.get_temp::<(bool, Instant)>(id))
+        {
+            if checked_at.elapsed() < ttl {
+                return cached_val;
+            }
+        }
+    }
+    let val = probe();
+    ctx.data_mut(|d| d.insert_temp(id, (val, Instant::now())));
+    val
+}
+
+fn cached_is_tray_running(ctx: &egui::Context) -> bool {
+    cached_bool_ttl_probe(
+        ctx,
+        egui::Id::new(TRAY_RUNNING_CACHE_ID),
+        TRAY_RUNNING_CACHE_TTL,
+        false,
+        TrayCompanion::is_tray_running,
+    )
+}
+
+fn invalidate_tray_running_cache(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<(bool, Instant)>(egui::Id::new(TRAY_RUNNING_CACHE_ID));
+    });
+}
 
 impl MainWindow {
     pub(in crate::ui) fn render_channel_and_pruner_controls(&mut self, ui: &mut egui::Ui) {
@@ -116,7 +155,7 @@ impl MainWindow {
     pub(in crate::ui) fn render_tray_companion_card(&mut self, ui: &mut egui::Ui) {
         ui.add_space(14.0);
         ui.group(|ui| {
-            let tray_active = TrayCompanion::is_tray_running();
+            let tray_active = cached_is_tray_running(ui.ctx());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("Persistent System Tray Companion")
@@ -148,6 +187,7 @@ impl MainWindow {
                     "Start System Tray Companion"
                 };
                 if ui.add_enabled(!tray_active, egui::Button::new(label)).clicked() {
+                    invalidate_tray_running_cache(ui.ctx());
                     match TrayCompanion::spawn_background_tray() {
                         Ok(_) => {
                             self.status_msg = Some((
@@ -162,6 +202,7 @@ impl MainWindow {
                     }
                 }
                 if tray_active && ui.button("Stop Tray Companion").clicked() {
+                    invalidate_tray_running_cache(ui.ctx());
                     if TrayCompanion::stop_background_tray() {
                         self.status_msg = Some((
                             "Stopped OxideStrap System Tray Companion.".to_string(),
@@ -221,5 +262,37 @@ impl MainWindow {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tray_running_ttl_cache_avoids_repeated_probes_and_invalidates() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new(TRAY_RUNNING_CACHE_ID);
+        let mut probe_calls = 0usize;
+
+        let first = cached_bool_ttl_probe(&ctx, id, Duration::from_secs(2), false, || {
+            probe_calls += 1;
+            true
+        });
+        let second = cached_bool_ttl_probe(&ctx, id, Duration::from_secs(2), false, || {
+            probe_calls += 1;
+            false
+        });
+        assert!(first);
+        assert!(second, "Within 2s TTL, cached tray state must be returned without re-probing");
+        assert_eq!(probe_calls, 1);
+
+        invalidate_tray_running_cache(&ctx);
+        let third = cached_bool_ttl_probe(&ctx, id, Duration::from_secs(2), false, || {
+            probe_calls += 1;
+            false
+        });
+        assert!(!third, "Invalidation must force an immediate fresh probe");
+        assert_eq!(probe_calls, 2);
     }
 }

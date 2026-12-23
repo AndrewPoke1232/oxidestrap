@@ -1,19 +1,19 @@
 //! Universal Custom Cursor Decoder & Roblox Center-Hotspot Rebaker
 //!
 //! Pure-Rust, zero-new-dependency decoder for:
-//! - Windows Static Cursors (`.cur`) & Icons (`.ico`) — embedded PNG or DIB (32/24/8/4/1-bpp + AND mask),
+//! - Windows Static Cursors (`.cur`) & Icons (`.ico`) - embedded PNG or DIB (32/24/8/4/1-bpp + AND mask),
 //!   preserving exact native `(wHotspotX, wHotspotY)` click coordinates from `ICONDIRENTRY`.
-//! - Windows Animated Cursors (`.ani`) — RIFF `ACON` container (`anih`, `rate`, `seq `, `LIST 'fram'`).
-//! - Animated & Static GIFs (`.gif`) — full frame compositing & per-frame timing via `image::codecs::gif`.
+//! - Windows Animated Cursors (`.ani`) - RIFF `ACON` container (`anih`, `rate`, `seq `, `LIST 'fram'`).
+//! - Animated & Static GIFs (`.gif`) - streaming frame compositing & per-frame timing via `image::codecs::gif`.
 //! - Standard Images (`.png`, `.jpg`/`.jpeg`, `.webp`).
 //!
 //! Also provides deterministic center-hotspot rebaking so any custom cursor's click tip `(hx, hy)`
 //! lands on the exact canvas center `(W/2, H/2)` where Roblox anchors `ArrowCursor.png` and `ArrowFarCursor.png`.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, DynamicImage, ImageFormat, RgbaImage};
+use image::{AnimationDecoder, ImageDecoder};
 
 use crate::config::CursorHotspotMode;
 
@@ -79,6 +79,254 @@ fn read_i32_le(buf: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+fn read_exact_bytes<R: Read>(reader: &mut R, mut dst: &mut [u8]) -> std::io::Result<bool> {
+    while !dst.is_empty() {
+        match reader.read(dst) {
+            Ok(0) => return Ok(false),
+            Ok(n) => dst = &mut dst[n..],
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn skip_exact_bytes<R: Read>(reader: &mut R, mut remaining: usize) -> std::io::Result<bool> {
+    let mut scratch = [0u8; 256];
+    while remaining > 0 {
+        let step = remaining.min(scratch.len());
+        if !read_exact_bytes(reader, &mut scratch[..step])? {
+            return Ok(false);
+        }
+        remaining -= step;
+    }
+    Ok(true)
+}
+
+fn skip_gif_sub_blocks<R: Read>(reader: &mut R) -> std::io::Result<bool> {
+    let mut len_buf = [0u8; 1];
+    loop {
+        if !read_exact_bytes(reader, &mut len_buf)? {
+            return Ok(false);
+        }
+        let block_len = len_buf[0] as usize;
+        if block_len == 0 {
+            return Ok(true);
+        }
+        if !skip_exact_bytes(reader, block_len)? {
+            return Ok(false);
+        }
+    }
+}
+
+/// Counts GIF image descriptor (`0x2C`) frames via header-only block scanning without decoding LZW pixels,
+/// stopping early once `cap` frames are observed.
+pub fn count_gif_frames_capped<R: Read>(mut reader: R, cap: usize) -> Option<usize> {
+    if cap == 0 {
+        return Some(0);
+    }
+    let mut header = [0u8; 6];
+    if !read_exact_bytes(&mut reader, &mut header).ok()? {
+        return None;
+    }
+    if &header != b"GIF89a" && &header != b"GIF87a" {
+        return None;
+    }
+    let mut lsd = [0u8; 7];
+    if !read_exact_bytes(&mut reader, &mut lsd).ok()? {
+        return None;
+    }
+    let gct_flag = (lsd[4] & 0x80) != 0;
+    if gct_flag {
+        let gct_bytes = 3usize << ((lsd[4] & 0x07) as usize + 1);
+        if !skip_exact_bytes(&mut reader, gct_bytes).ok()? {
+            return None;
+        }
+    }
+
+    let mut frame_count = 0usize;
+    let mut intro = [0u8; 1];
+    while read_exact_bytes(&mut reader, &mut intro).ok().unwrap_or(false) {
+        match intro[0] {
+            0x3B => break, // GIF Trailer
+            0x00 => continue, // Benign padding byte
+            0x2C => {
+                // Image Descriptor
+                frame_count += 1;
+                if frame_count >= cap {
+                    return Some(frame_count);
+                }
+                let mut desc = [0u8; 9];
+                if !read_exact_bytes(&mut reader, &mut desc).ok().unwrap_or(false) {
+                    break;
+                }
+                if (desc[8] & 0x80) != 0 {
+                    let lct_bytes = 3usize << ((desc[8] & 0x07) as usize + 1);
+                    if !skip_exact_bytes(&mut reader, lct_bytes).ok().unwrap_or(false) {
+                        break;
+                    }
+                }
+                // LZW minimum code size byte
+                let mut lzw_min = [0u8; 1];
+                if !read_exact_bytes(&mut reader, &mut lzw_min).ok().unwrap_or(false) {
+                    break;
+                }
+                if !skip_gif_sub_blocks(&mut reader).ok().unwrap_or(false) {
+                    break;
+                }
+            }
+            0x21 => {
+                // Extension block: 1-byte label + length-prefixed sub-blocks terminated by 0x00
+                let mut label = [0u8; 1];
+                if !read_exact_bytes(&mut reader, &mut label).ok().unwrap_or(false) {
+                    break;
+                }
+                if !skip_gif_sub_blocks(&mut reader).ok().unwrap_or(false) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if frame_count > 0 {
+        Some(frame_count)
+    } else {
+        None
+    }
+}
+
+/// Fast header-only GIF frame count across an in-memory GIF slice.
+pub fn count_gif_frames_in_bytes(bytes: &[u8]) -> Option<usize> {
+    count_gif_frames_capped(Cursor::new(bytes), usize::MAX)
+}
+
+/// Header-only check whether a Windows RIFF `ACON` (`.ani`) stream contains >1 animation frame/step.
+/// Parses `anih` (`nFrames`/`nSteps`) directly without reading cursor bitmap payloads.
+pub fn ani_has_multiple_frames_reader<R: Read + Seek>(reader: &mut R) -> bool {
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut header = [0u8; 12];
+    if !read_exact_bytes(reader, &mut header).ok().unwrap_or(false) {
+        return false;
+    }
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"ACON" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
+    let riff_end = 8u64.saturating_add(riff_size);
+
+    let mut pos: u64 = 12;
+    let mut fram_list_bounds: Option<(u64, u64)> = None;
+    let mut chunk_hdr = [0u8; 8];
+
+    while pos.saturating_add(8) <= riff_end {
+        if reader.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        if !read_exact_bytes(reader, &mut chunk_hdr).ok().unwrap_or(false) {
+            break;
+        }
+        let chunk_id = &chunk_hdr[0..4];
+        let chunk_size = u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+        let data_start = pos.saturating_add(8);
+        let data_end = data_start.saturating_add(chunk_size);
+        if data_end > riff_end {
+            break;
+        }
+
+        if chunk_id == b"anih" && chunk_size >= 36 {
+            let mut anih = [0u8; 36];
+            if read_exact_bytes(reader, &mut anih).ok().unwrap_or(false) {
+                let n_frames = u32::from_le_bytes([anih[4], anih[5], anih[6], anih[7]]);
+                let n_steps = u32::from_le_bytes([anih[8], anih[9], anih[10], anih[11]]);
+                return n_steps > 1 || n_frames > 1;
+            }
+            return false;
+        } else if chunk_id == b"LIST" && chunk_size >= 4 && fram_list_bounds.is_none() {
+            let mut list_type = [0u8; 4];
+            if read_exact_bytes(reader, &mut list_type).ok().unwrap_or(false) && &list_type == b"fram" {
+                fram_list_bounds = Some((data_start.saturating_add(4), data_end));
+            }
+        }
+
+        let padded_next = data_end.saturating_add(chunk_size & 1);
+        if padded_next <= pos {
+            break;
+        }
+        pos = padded_next;
+    }
+
+    // Fallback for malformed .ani files missing `anih`: count `icon` chunks inside `LIST 'fram'`
+    if let Some((mut fpos, fend)) = fram_list_bounds {
+        let mut icon_count = 0usize;
+        while fpos.saturating_add(8) <= fend {
+            if reader.seek(SeekFrom::Start(fpos)).is_err() {
+                break;
+            }
+            if !read_exact_bytes(reader, &mut chunk_hdr).ok().unwrap_or(false) {
+                break;
+            }
+            let sub_size = u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+            let sub_end = fpos.saturating_add(8).saturating_add(sub_size);
+            if sub_end > fend {
+                break;
+            }
+            if &chunk_hdr[0..4] == b"icon" {
+                icon_count += 1;
+                if icon_count > 1 {
+                    return true;
+                }
+            }
+            let padded_next = sub_end.saturating_add(sub_size & 1);
+            if padded_next <= fpos {
+                break;
+            }
+            fpos = padded_next;
+        }
+    }
+
+    false
+}
+
+/// Validates image dimensions from header bytes BEFORE pixel allocation, then decodes RGBA8 with strict limits.
+fn decode_bounded_static_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let probe = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Unsupported or invalid cursor image: {}", e))?;
+    let (w, h) = probe
+        .into_dimensions()
+        .map_err(|e| format!("Unsupported or invalid cursor image: {}", e))?;
+    if w == 0 || h == 0 || w > MAX_CURSOR_SINGLE_DIM || h > MAX_CURSOR_SINGLE_DIM {
+        return Err(format!(
+            "Cursor image dimensions ({}x{}) are out of safe bounds (1..={}).",
+            w, h, MAX_CURSOR_SINGLE_DIM
+        ));
+    }
+
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Unsupported or invalid cursor image: {}", e))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CURSOR_SINGLE_DIM);
+    limits.max_image_height = Some(MAX_CURSOR_SINGLE_DIM);
+    reader.limits(limits);
+
+    let img = reader
+        .decode()
+        .map_err(|e| format!("Unsupported or invalid cursor image: {}", e))?;
+    let rgba = img.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0 || rh == 0 || rw > MAX_CURSOR_SINGLE_DIM || rh > MAX_CURSOR_SINGLE_DIM {
+        return Err(format!(
+            "Cursor image dimensions ({}x{}) are out of safe bounds (1..={}).",
+            rw, rh, MAX_CURSOR_SINGLE_DIM
+        ));
+    }
+    Ok((rw, rh, rgba.into_raw()))
+}
+
 /// Decodes any supported cursor file (`.cur`, `.ani`, `.gif`, `.ico`, `.png`, `.jpg`, `.webp`)
 /// strictly by magic bytes with bounded memory & frame caps.
 pub fn decode_cursor_asset_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
@@ -129,23 +377,14 @@ pub fn decode_cursor_asset_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, Str
         "IMG"
     };
 
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("Unsupported or invalid cursor image: {}", e))?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 || w > MAX_CURSOR_SINGLE_DIM || h > MAX_CURSOR_SINGLE_DIM {
-        return Err(format!(
-            "Cursor image dimensions ({}x{}) are out of safe bounds (1..={}).",
-            w, h, MAX_CURSOR_SINGLE_DIM
-        ));
-    }
+    let (w, h, rgba) = decode_bounded_static_rgba(bytes)?;
 
     Ok(DecodedCursorAsset {
         format_label,
         frames: vec![DecodedCursorFrame {
             width: w,
             height: h,
-            rgba: rgba.into_raw(),
+            rgba,
             delay_ms: 0,
             native_hotspot: None,
         }],
@@ -247,17 +486,8 @@ pub fn decode_cur_or_ico_bytes(bytes: &[u8]) -> Result<DecodedCursorFrame, Strin
     for e in entries {
         let payload = &bytes[e.offset..e.offset + e.size];
         let decoded = if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
-            image::load_from_memory(payload)
+            decode_bounded_static_rgba(payload)
                 .map_err(|err| format!("Embedded PNG error: {}", err))
-                .and_then(|img| {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    if w == 0 || h == 0 || w > MAX_CURSOR_SINGLE_DIM || h > MAX_CURSOR_SINGLE_DIM {
-                        Err("Embedded PNG cursor has invalid dimensions.".to_string())
-                    } else {
-                        Ok((w, h, rgba.into_raw()))
-                    }
-                })
         } else {
             decode_ico_dib_payload(payload, e.width, e.height)
         };
@@ -558,30 +788,50 @@ pub fn decode_ani_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
         (((j as f64) * (1000.0 / 60.0)).round() as u32).clamp(20, 5000)
     };
 
-    let step_indices: Vec<usize> = if !seq.is_empty() {
-        seq.into_iter()
+    let ordered_frames: Vec<DecodedCursorFrame> = if seq.is_empty() {
+        let mut frames = raw_frames;
+        for (step_idx, frame) in frames.iter_mut().enumerate() {
+            let step_jiffies = rates.get(step_idx).copied().unwrap_or(default_jiffies);
+            frame.delay_ms = jiffies_to_ms(step_jiffies);
+        }
+        frames
+    } else {
+        let step_indices: Vec<usize> = seq
+            .into_iter()
             .filter_map(|i| {
                 let idx = i as usize;
                 if idx < raw_frames.len() { Some(idx) } else { None }
             })
             .take(MAX_CURSOR_ANIM_FRAMES)
-            .collect()
-    } else {
-        (0..raw_frames.len()).collect()
-    };
+            .collect();
 
-    let mut ordered_frames: Vec<DecodedCursorFrame> = Vec::with_capacity(step_indices.len().max(1));
-    for (step_idx, &frame_idx) in step_indices.iter().enumerate() {
-        let mut frame = raw_frames[frame_idx].clone();
-        let step_jiffies = rates.get(step_idx).copied().unwrap_or(default_jiffies);
-        frame.delay_ms = jiffies_to_ms(step_jiffies);
-        ordered_frames.push(frame);
-    }
-    if ordered_frames.is_empty() {
-        let mut f = raw_frames.remove(0);
-        f.delay_ms = jiffies_to_ms(default_jiffies);
-        ordered_frames.push(f);
-    }
+        if step_indices.is_empty() {
+            let mut f = raw_frames.remove(0);
+            f.delay_ms = jiffies_to_ms(default_jiffies);
+            vec![f]
+        } else {
+            // Track remaining uses so the last reference moves without cloning frame pixels.
+            let mut remaining_uses = vec![0usize; raw_frames.len()];
+            for &fi in &step_indices {
+                remaining_uses[fi] += 1;
+            }
+            let mut slots: Vec<Option<DecodedCursorFrame>> =
+                raw_frames.into_iter().map(Some).collect();
+            let mut out = Vec::with_capacity(step_indices.len());
+            for (step_idx, &frame_idx) in step_indices.iter().enumerate() {
+                remaining_uses[frame_idx] = remaining_uses[frame_idx].saturating_sub(1);
+                let mut frame = if remaining_uses[frame_idx] == 0 {
+                    slots[frame_idx].take().expect("ani frame slot present")
+                } else {
+                    slots[frame_idx].as_ref().expect("ani frame slot present").clone()
+                };
+                let step_jiffies = rates.get(step_idx).copied().unwrap_or(default_jiffies);
+                frame.delay_ms = jiffies_to_ms(step_jiffies);
+                out.push(frame);
+            }
+            out
+        }
+    };
 
     let is_animated = ordered_frames.len() > 1;
     Ok(DecodedCursorAsset {
@@ -591,24 +841,25 @@ pub fn decode_ani_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
     })
 }
 
-/// Decodes single- or multi-frame GIF bytes using `image::codecs::gif::GifDecoder`,
-/// preserving frame disposal compositing and clamping/subsampling long GIFs cleanly.
+/// Decodes single- or multi-frame GIF bytes using streaming `GifDecoder::into_frames()`,
+/// checking dimensions upfront and subsampling long GIFs one frame at a time without OOM spikes.
 pub fn decode_gif_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
     let decoder = GifDecoder::new(Cursor::new(bytes))
         .map_err(|e| format!("Failed to decode GIF cursor header: {}", e))?;
-    let raw_frames = decoder
-        .into_frames()
-        .collect_frames()
-        .map_err(|e| format!("Failed to decode GIF cursor frames: {}", e))?;
-    if raw_frames.is_empty() {
-        return Err("GIF cursor contains zero frames.".to_string());
+    let (gif_w, gif_h) = decoder.dimensions();
+    if gif_w == 0 || gif_h == 0 || gif_w > MAX_CURSOR_SINGLE_DIM || gif_h > MAX_CURSOR_SINGLE_DIM {
+        return Err(format!("GIF cursor dimensions ({}x{}) out of bounds.", gif_w, gif_h));
     }
 
-    let stride = ((raw_frames.len() + MAX_CURSOR_ANIM_FRAMES - 1) / MAX_CURSOR_ANIM_FRAMES).max(1);
-    let mut frames = Vec::with_capacity((raw_frames.len() / stride).max(1));
+    let estimated_total = count_gif_frames_in_bytes(bytes).unwrap_or(1).max(1);
+    let stride = ((estimated_total + MAX_CURSOR_ANIM_FRAMES - 1) / MAX_CURSOR_ANIM_FRAMES).max(1);
+    let expected_kept = ((estimated_total + stride - 1) / stride).clamp(1, MAX_CURSOR_ANIM_FRAMES);
+    let mut frames = Vec::with_capacity(expected_kept);
     let mut pending_ms: u32 = 0;
 
-    for (idx, frame) in raw_frames.into_iter().enumerate() {
+    for (idx, frame_res) in decoder.into_frames().enumerate() {
+        let frame = frame_res
+            .map_err(|e| format!("Failed to decode GIF cursor frames: {}", e))?;
         let (num, den) = frame.delay().numer_denom_ms();
         let raw_ms = if den == 0 {
             100.0
@@ -622,7 +873,7 @@ pub fn decode_gif_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
         };
         pending_ms = pending_ms.saturating_add(frame_ms);
 
-        if idx % stride == 0 {
+        if idx % stride == 0 && frames.len() < MAX_CURSOR_ANIM_FRAMES {
             let rgba_img = frame.into_buffer();
             let (w, h) = rgba_img.dimensions();
             if w == 0 || h == 0 || w > MAX_CURSOR_SINGLE_DIM || h > MAX_CURSOR_SINGLE_DIM {
@@ -637,6 +888,10 @@ pub fn decode_gif_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
             });
             pending_ms = 0;
         }
+    }
+
+    if frames.is_empty() {
+        return Err("GIF cursor contains zero frames.".to_string());
     }
     if pending_ms > 0 {
         if let Some(last) = frames.last_mut() {
@@ -752,7 +1007,11 @@ pub fn scale_cursor_frame(
 ) -> Result<(u32, u32, Vec<u8>, u32, u32), String> {
     let w = frame.width;
     let h = frame.height;
-    if w == 0 || h == 0 || frame.rgba.len() < (w as usize) * (h as usize) * 4 {
+    let expected_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "Cursor frame dimensions overflow.".to_string())?;
+    if w == 0 || h == 0 || frame.rgba.len() < expected_len {
         return Err("Cursor frame buffer is invalid.".to_string());
     }
     let max_dim = w.max(h);
@@ -771,7 +1030,7 @@ pub fn scale_cursor_frame(
     let scale = (desired_max as f64) / (max_dim as f64);
     let sw = ((w as f64 * scale).round() as u32).max(1);
     let sh = ((h as f64 * scale).round() as u32).max(1);
-    let img = RgbaImage::from_raw(w, h, frame.rgba.clone())
+    let img = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, &frame.rgba[..expected_len])
         .ok_or_else(|| "Failed to wrap RGBA cursor buffer for scaling.".to_string())?;
     let filter = if sw > w || sh > h {
         // Keep pixel-art / small Windows cursors crisp when enlarged
@@ -835,13 +1094,21 @@ pub fn bake_roblox_centered_cursor_rgba(
 }
 
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder};
+
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
         .ok_or_else(|| "Invalid RGBA buffer dimensions for PNG encoding.".to_string())?;
-    let mut out = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(img)
-        .write_to(&mut out, ImageFormat::Png)
+    if width == 0 || height == 0 || rgba.len() != expected_len {
+        return Err("Invalid RGBA buffer dimensions for PNG encoding.".to_string());
+    }
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out)
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| format!("Failed to encode cursor PNG: {}", e))?;
-    Ok(out.into_inner())
+    Ok(out)
 }
 
 pub fn bake_roblox_centered_cursor_png(
@@ -860,6 +1127,7 @@ pub fn bake_roblox_centered_cursor_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::RgbaImage;
 
     fn build_synthetic_cur_32bpp(
         w: u8,
@@ -1192,5 +1460,75 @@ mod tests {
             .expect("bake aero_busy.ani frame 0");
             assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         }
+    }
+
+    #[test]
+    fn test_streaming_gif_decode_subsampling_timing_parity_and_header_scanners() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame};
+
+        // 75-frame animated GIF (> MAX_CURSOR_ANIM_FRAMES=60 -> stride=2 -> 38 kept frames)
+        let mut gif_bytes = Vec::new();
+        let mut expected_total_ms: u32 = 0;
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            for i in 0..75u32 {
+                let mut img = RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]));
+                img.put_pixel(0, 0, image::Rgba([(i * 3) as u8, 120, 255, 255]));
+                // Alternate 40ms / 60ms (exact centiseconds in GIF format)
+                let delay = if i % 2 == 0 { 40 } else { 60 };
+                expected_total_ms += delay;
+                enc.encode_frame(Frame::from_parts(
+                    img,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(delay, 1),
+                ))
+                .unwrap();
+            }
+        }
+
+        assert_eq!(count_gif_frames_in_bytes(&gif_bytes), Some(75));
+        assert_eq!(count_gif_frames_capped(Cursor::new(&gif_bytes), 2), Some(2));
+
+        let decoded = decode_gif_bytes(&gif_bytes).expect("streaming GIF decode");
+        assert!(decoded.is_animated);
+        assert_eq!(decoded.frames.len(), 38);
+        assert!(decoded.frames.len() <= MAX_CURSOR_ANIM_FRAMES);
+        let decoded_total_ms: u32 = decoded.frames.iter().map(|f| f.delay_ms).sum();
+        assert_eq!(decoded_total_ms, expected_total_ms);
+
+        // Single-frame GIF header scanner reports 1 frame
+        let mut static_gif = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut static_gif);
+            let img = RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255]));
+            enc.encode_frame(Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(100, 1)))
+                .unwrap();
+        }
+        assert_eq!(count_gif_frames_in_bytes(&static_gif), Some(1));
+        assert_eq!(count_gif_frames_capped(Cursor::new(&static_gif), 2), Some(1));
+
+        // ANI header-only reader distinguishes 1-frame vs multi-frame without decoding bitmaps
+        let f0 = build_synthetic_cur_32bpp(32, 32, 1, 1, [0, 0, 255, 255], false);
+        let f1 = build_synthetic_cur_32bpp(32, 32, 2, 2, [0, 255, 0, 255], false);
+        let ani_single = build_synthetic_ani(&[f0.clone()], &[6], &[0]);
+        let ani_multi = build_synthetic_ani(&[f0, f1], &[6, 6], &[]);
+        assert!(!ani_has_multiple_frames_reader(&mut Cursor::new(&ani_single)));
+        assert!(ani_has_multiple_frames_reader(&mut Cursor::new(&ani_multi)));
+
+        // Direct move path in decode_ani_bytes when seq is empty preserves delays & pixels
+        let ani_no_seq = decode_ani_bytes(&ani_multi).expect("decode ani without seq");
+        assert!(ani_no_seq.is_animated);
+        assert_eq!(ani_no_seq.frames.len(), 2);
+        assert_eq!(ani_no_seq.frames[0].delay_ms, 100);
+        assert_eq!(ani_no_seq.frames[1].delay_ms, 100);
+
+        // Oversized PNG (2049x1) is rejected upfront by into_dimensions() BEFORE decoding pixels
+        let oversized_rgba = vec![0u8; (MAX_CURSOR_SINGLE_DIM as usize + 1) * 4];
+        let oversized_png = encode_rgba_to_png(MAX_CURSOR_SINGLE_DIM + 1, 1, &oversized_rgba)
+            .expect("encode oversized test png");
+        let err = decode_cursor_asset_bytes(&oversized_png).unwrap_err();
+        assert!(err.contains("out of safe bounds"));
     }
 }

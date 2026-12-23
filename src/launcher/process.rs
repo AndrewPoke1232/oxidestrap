@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
 };
 
 #[link(name = "kernel32")]
@@ -221,22 +221,34 @@ pub fn find_roblox_studio_pids() -> Vec<u32> {
 }
 
 /// Scans running processes ONCE (a single `CreateToolhelp32Snapshot` kernel call) and returns
-/// `(roblox_player_pids, roblox_studio_pids)`, cutting process-table lock overhead in half.
-pub fn find_player_and_studio_pids_single_snapshot() -> (Vec<u32>, Vec<u32>) {
+/// `(player_pids, studio_pids, crash_handler_pids)`, refreshing both `PROCESS_CACHE` and
+/// `STUDIO_PROCESS_CACHE` so subsequent cached queries avoid redundant kernel snapshots.
+pub fn find_player_studio_and_crash_pids_single_snapshot() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
-        let player = MOCK_ROBLOX_PIDS
+        let mock = MOCK_ROBLOX_PIDS
             .read()
             .ok()
             .and_then(|g| g.clone())
             .unwrap_or_default();
-        return (player, Vec::new());
+        let now = Instant::now();
+        if let Ok(mut guard) = PROCESS_CACHE.lock() {
+            *guard = Some((now, mock.clone()));
+        }
+        if let Ok(mut guard) = STUDIO_PROCESS_CACHE.lock() {
+            *guard = Some((now, Vec::new()));
+        }
+        return (mock.clone(), Vec::new(), mock);
     }
 
     let mut player_pids = Vec::new();
     let mut studio_pids = Vec::new();
+    let mut crash_pids = Vec::new();
+    let mut snap_ok = false;
+
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot != INVALID_HANDLE_VALUE {
+            snap_ok = true;
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
 
@@ -252,6 +264,8 @@ pub fn find_player_and_studio_pids_single_snapshot() -> (Vec<u32>, Vec<u32>) {
                         player_pids.push(entry.th32ProcessID);
                     } else if eq_utf16_ascii_case(exe, "robloxstudiobeta.exe") {
                         studio_pids.push(entry.th32ProcessID);
+                    } else if eq_utf16_ascii_case(exe, "robloxcrashhandler.exe") {
+                        crash_pids.push(entry.th32ProcessID);
                     }
 
                     if Process32NextW(snapshot, &mut entry) == 0 {
@@ -261,14 +275,31 @@ pub fn find_player_and_studio_pids_single_snapshot() -> (Vec<u32>, Vec<u32>) {
             }
 
             CloseHandle(snapshot);
-            return (player_pids, studio_pids);
         }
     }
 
-    (
-        find_pids_by_exe_k32_fallback("robloxplayerbeta.exe"),
-        find_pids_by_exe_k32_fallback("robloxstudiobeta.exe"),
-    )
+    if !snap_ok {
+        player_pids = find_pids_by_exe_k32_fallback("robloxplayerbeta.exe");
+        studio_pids = find_pids_by_exe_k32_fallback("robloxstudiobeta.exe");
+        crash_pids = find_pids_by_exe_k32_fallback("robloxcrashhandler.exe");
+    }
+
+    let now = Instant::now();
+    if let Ok(mut guard) = PROCESS_CACHE.lock() {
+        *guard = Some((now, player_pids.clone()));
+    }
+    if let Ok(mut guard) = STUDIO_PROCESS_CACHE.lock() {
+        *guard = Some((now, studio_pids.clone()));
+    }
+
+    (player_pids, studio_pids, crash_pids)
+}
+
+/// Scans running processes ONCE (a single `CreateToolhelp32Snapshot` kernel call) and returns
+/// `(roblox_player_pids, roblox_studio_pids)`, cutting process-table lock overhead in half.
+pub fn find_player_and_studio_pids_single_snapshot() -> (Vec<u32>, Vec<u32>) {
+    let (player_pids, studio_pids, _) = find_player_studio_and_crash_pids_single_snapshot();
+    (player_pids, studio_pids)
 }
 
 /// Minimum interval (seconds) between full ToolHelp32 secondary-PID discovery scans during gameplay.
@@ -566,12 +597,61 @@ pub fn disable_high_resolution_timer() {
     }
 }
 
+#[cfg(windows)]
+const PROCESS_IO_PRIORITY: u32 = 33;
+#[cfg(windows)]
+const IO_PRIORITY_VERY_LOW: u32 = 0;
+#[cfg(windows)]
+const IO_PRIORITY_NORMAL: u32 = 2;
+
+#[cfg(windows)]
+type NtSetInformationProcessFn = unsafe extern "system" fn(
+    process_handle: HANDLE,
+    process_information_class: u32,
+    process_information: *const core::ffi::c_void,
+    process_information_length: u32,
+) -> i32;
+
+#[cfg(windows)]
+fn cached_nt_set_information_process() -> Option<NtSetInformationProcessFn> {
+    static FN: OnceLock<Option<NtSetInformationProcessFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        if ntdll.is_null() {
+            return None;
+        }
+        GetProcAddress(ntdll, b"NtSetInformationProcess\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, NtSetInformationProcessFn>(p))
+    })
+}
+
+/// Applies an unprivileged Windows I/O priority hint (`ProcessIoPriority = 33`) on an open
+/// `PROCESS_SET_INFORMATION` handle (including the `GetCurrentProcess()` pseudo-handle `-1`).
+/// Non-zero `NTSTATUS` values are treated gracefully as non-fatal no-ops returning `false`.
+#[cfg(windows)]
+fn apply_io_priority_on_handle(handle: HANDLE, io_prio: u32) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let Some(nt_set) = cached_nt_set_information_process() else {
+        return false;
+    };
+    let prio = io_prio;
+    unsafe {
+        nt_set(
+            handle,
+            PROCESS_IO_PRIORITY,
+            &prio as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+    }
+}
+
 /// Sets Roblox process CPU scheduling priority class to ABOVE_NORMAL_PRIORITY_CLASS (0x00008000),
 /// enables foreground input quantum boosts (`SetProcessPriorityBoost`), and disables Windows 10/11
 #[cfg(windows)]
 unsafe fn disable_power_throttling_on_handle(handle: HANDLE) -> bool {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-
     #[repr(C)]
     struct ProcessPowerThrottlingState {
         version: u32,
@@ -579,32 +659,21 @@ unsafe fn disable_power_throttling_on_handle(handle: HANDLE) -> bool {
         state_mask: u32,
     }
 
-    type SetProcessInformationFn = unsafe extern "system" fn(
-        h_process: HANDLE,
-        process_information_class: i32,
-        process_information: *const core::ffi::c_void,
-        process_information_size: u32,
-    ) -> i32;
-
     // ProcessPowerThrottling = 4 (Windows 8+ / Windows 10 / Windows 11)
     // ControlMask: 0x1 (EXECUTION_SPEED -> HighQoS P-core lock) | 0x4 (IGNORE_TIMER_RESOLUTION -> honor 1ms timer)
     // StateMask: 0 (both throttling modes explicitly disabled)
-    let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-    if !k32.is_null() {
-        if let Some(proc_addr) = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr()) {
-            let set_proc_info: SetProcessInformationFn = std::mem::transmute(proc_addr);
-            let high_qos = ProcessPowerThrottlingState {
-                version: 1,
-                control_mask: 0x1 | 0x4,
-                state_mask: 0,
-            };
-            return set_proc_info(
-                handle,
-                4,
-                &high_qos as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
-            ) != 0;
-        }
+    if let Some(set_proc_info) = crate::launcher::perf_runtime::cached_set_process_information() {
+        let high_qos = ProcessPowerThrottlingState {
+            version: 1,
+            control_mask: 0x1 | 0x4,
+            state_mask: 0,
+        };
+        return set_proc_info(
+            handle,
+            4,
+            &high_qos as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0;
     }
     false
 }
@@ -664,6 +733,9 @@ pub fn apply_lossless_process_qos(pid: u32, config: &crate::config::AppConfig) -
                 let _ = SetProcessPriorityBoost(handle, 0);
             }
             if disable_power_throttling_on_handle(handle) {
+                any_ok = true;
+            }
+            if apply_io_priority_on_handle(handle, IO_PRIORITY_NORMAL) {
                 any_ok = true;
             }
             if config.protect_memory_priority
@@ -730,51 +802,228 @@ pub fn maintain_lossless_qos_for_targets(
     maintain_lossless_qos_fast(primary_pid, include_studio, true, config);
 }
 
-/// Demotes OxideStrap's background `--tray` companion process to `BELOW_NORMAL_PRIORITY_CLASS`
-/// and `MEMORY_PRIORITY_LOW` so it never preempts Roblox threads or retains excess working-set RAM.
-pub fn demote_current_process_for_background_tray() {
-    if cfg!(test)
-        || TEST_SAFETY_GUARD.load(Ordering::SeqCst)
+#[cfg(windows)]
+type SetThreadInformationFn = unsafe extern "system" fn(
+    h_thread: HANDLE,
+    thread_information_class: i32,
+    thread_information: *const core::ffi::c_void,
+    thread_information_size: u32,
+) -> i32;
+
+#[cfg(windows)]
+fn cached_set_thread_information() -> Option<SetThreadInformationFn> {
+    static FN: OnceLock<Option<SetThreadInformationFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if k32.is_null() {
+            return None;
+        }
+        GetProcAddress(k32, b"SetThreadInformation\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, SetThreadInformationFn>(p))
+    })
+}
+
+#[cfg(windows)]
+type SetProcessWorkingSetSizeExFn = unsafe extern "system" fn(
+    h_process: HANDLE,
+    dw_minimum_working_set_size: usize,
+    dw_maximum_working_set_size: usize,
+    flags: u32,
+) -> i32;
+
+#[cfg(windows)]
+fn cached_set_process_working_set_size_ex() -> Option<SetProcessWorkingSetSizeExFn> {
+    static FN: OnceLock<Option<SetProcessWorkingSetSizeExFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if k32.is_null() {
+            return None;
+        }
+        GetProcAddress(k32, b"SetProcessWorkingSetSizeEx\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, SetProcessWorkingSetSizeExFn>(p))
+    })
+}
+
+fn is_qos_os_mutation_blocked() -> bool {
+    cfg!(test)
+        || is_test_safety_guard_active()
         || crate::launcher::gpu_driver::is_test_harness_active()
-    {
+}
+
+pub(crate) fn compute_process_eco_qos_masks(
+    enable_execution_speed: bool,
+    ignore_timer_resolution: bool,
+) -> (u32, u32) {
+    let mut control_mask: u32 = 0x1;
+    let mut state_mask: u32 = if enable_execution_speed { 0x1 } else { 0 };
+    if ignore_timer_resolution {
+        control_mask |= 0x4;
+        state_mask |= 0x4;
+    }
+    (control_mask, state_mask)
+}
+
+/// Enables or clears Windows 11 Efficiency Mode (EcoQoS) on the CURRENT thread only
+/// via dynamically resolved `kernel32!SetThreadInformation(ThreadPowerThrottling = 1)`.
+/// Used on background polling threads inside `--watch` without affecting in-process cursor overlay threads.
+pub fn set_current_thread_eco_qos(enable: bool) {
+    if is_qos_os_mutation_blocked() {
         return;
     }
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+
+        #[repr(C)]
+        struct ThreadPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        const THREAD_POWER_THROTTLING: i32 = 1;
+        if let Some(set_thread_info) = cached_set_thread_information() {
+            let state = ThreadPowerThrottlingState {
+                version: 1,
+                control_mask: 0x1,
+                state_mask: if enable { 0x1 } else { 0 },
+            };
+            let _ = set_thread_info(
+                GetCurrentThread(),
+                THREAD_POWER_THROTTLING,
+                &state as *const ThreadPowerThrottlingState as *const core::ffi::c_void,
+                std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enable;
+    }
+}
+
+/// Configures Windows 11 Efficiency Mode (EcoQoS) on the CURRENT process via
+/// `SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling = 4, ...)`.
+pub fn set_current_process_eco_qos(enable_execution_speed: bool, ignore_timer_resolution: bool) {
+    if is_qos_os_mutation_blocked() {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        const PROCESS_POWER_THROTTLING: i32 = 4;
+        if let Some(set_proc_info) = crate::launcher::perf_runtime::cached_set_process_information()
+        {
+            let (control_mask, state_mask) =
+                compute_process_eco_qos_masks(enable_execution_speed, ignore_timer_resolution);
+            let state = ProcessPowerThrottlingState {
+                version: 1,
+                control_mask,
+                state_mask,
+            };
+            let _ = set_proc_info(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                &state as *const ProcessPowerThrottlingState as *const core::ffi::c_void,
+                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enable_execution_speed, ignore_timer_resolution);
+    }
+}
+
+/// Restores normal interactive QoS on the CURRENT process (`NORMAL_PRIORITY_CLASS`,
+/// clears `EXECUTION_SPEED`, restores `MEMORY_PRIORITY_NORMAL = 5` and `IO_PRIORITY_NORMAL = 2`).
+/// Ensures GUI/splash/launcher processes spawned from `--tray` never inherit EcoQoS or low I/O priority.
+pub fn restore_current_process_normal_qos() {
+    if is_qos_os_mutation_blocked() {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass};
+
+        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+        let cur = GetCurrentProcess();
+        let _ = SetPriorityClass(cur, NORMAL_PRIORITY_CLASS);
+        set_current_process_eco_qos(false, false);
+        let _ = crate::launcher::perf_runtime::apply_memory_priority_normal_on_handle(cur);
+        let _ = apply_io_priority_on_handle(cur, IO_PRIORITY_NORMAL);
+    }
+}
+
+/// Asks Windows Memory Manager to trim unused private working-set pages from the CURRENT process only
+/// using documented `kernel32!SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0)`.
+pub fn trim_current_process_working_set() {
+    if is_qos_os_mutation_blocked() {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        if let Some(set_ws) = cached_set_process_working_set_size_ex() {
+            let _ = set_ws(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        }
+    }
+}
+
+fn demote_current_process_background_qos(memory_priority: u32) {
+    if is_qos_os_mutation_blocked() {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
         };
 
         let cur = GetCurrentProcess();
         let _ = SetPriorityClass(cur, BELOW_NORMAL_PRIORITY_CLASS);
-
-        #[repr(C)]
-        struct MemoryPriorityInformation {
-            memory_priority: u32,
-        }
-        type SetProcessInformationFn =
-            unsafe extern "system" fn(HANDLE, u32, *const core::ffi::c_void, u32) -> i32;
-
-        const PROCESS_MEMORY_PRIORITY: u32 = 0;
-        const MEMORY_PRIORITY_LOW: u32 = 2;
-
-        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-        if !k32.is_null() {
-            if let Some(addr) = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr()) {
-                let set_info: SetProcessInformationFn = std::mem::transmute(addr);
-                let info = MemoryPriorityInformation {
-                    memory_priority: MEMORY_PRIORITY_LOW,
-                };
-                let _ = set_info(
-                    cur,
-                    PROCESS_MEMORY_PRIORITY,
-                    &info as *const MemoryPriorityInformation as *const core::ffi::c_void,
-                    std::mem::size_of::<MemoryPriorityInformation>() as u32,
-                );
-            }
-        }
+        let _ = crate::launcher::perf_runtime::apply_memory_priority_on_handle(cur, memory_priority);
+        let _ = apply_io_priority_on_handle(cur, IO_PRIORITY_VERY_LOW);
     }
+    #[cfg(not(windows))]
+    {
+        let _ = memory_priority;
+    }
+}
+
+/// Demotes OxideStrap's background `--tray` companion process to `BELOW_NORMAL_PRIORITY_CLASS`,
+/// `MEMORY_PRIORITY_VERY_LOW (1)`, `IoPriorityVeryLow (0)`, and full Windows 11 EcoQoS
+/// (`EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`) so idle tray RAM and wakeups stay near zero.
+pub fn demote_current_process_for_background_tray() {
+    const MEMORY_PRIORITY_VERY_LOW: u32 = 1;
+    demote_current_process_background_qos(MEMORY_PRIORITY_VERY_LOW);
+    set_current_process_eco_qos(true, true);
+}
+
+/// Demotes OxideStrap's background `--watch` companion process to `BELOW_NORMAL_PRIORITY_CLASS`,
+/// `MEMORY_PRIORITY_LOW (2)`, and `IoPriorityVeryLow (0)` WITHOUT process-wide `EXECUTION_SPEED`
+/// or `IGNORE_TIMER_RESOLUTION` so the in-process cursor overlay and 0.5ms kernel timer stay crisp.
+pub fn demote_current_process_for_background_watcher() {
+    const MEMORY_PRIORITY_LOW: u32 = 2;
+    demote_current_process_background_qos(MEMORY_PRIORITY_LOW);
+}
+
+/// Demotes OxideStrap's short-lived `--notify-overlay` HUD process to `BELOW_NORMAL_PRIORITY_CLASS`,
+/// `MEMORY_PRIORITY_LOW (2)`, and `IoPriorityVeryLow (0)` so toast banners never preempt Roblox.
+pub fn demote_current_process_for_overlay_hud() {
+    const MEMORY_PRIORITY_LOW: u32 = 2;
+    demote_current_process_background_qos(MEMORY_PRIORITY_LOW);
 }
 
 /// Re-asserts HighQoS power-throttling opt-out across active Roblox processes so Windows 11
@@ -879,6 +1128,49 @@ pub fn is_window_minimized_for_pid(pid: u32) -> Option<bool> {
     #[cfg(not(windows))]
     {
         let _ = pid;
+        None
+    }
+}
+
+/// Resolves the primary Roblox `WINDOWSCLIENT` window handle (`HWND as isize`) for `pid`,
+/// returning the first visible window (or any non-null client window) for O(1) cached probes.
+pub fn find_primary_client_hwnd_for_pid(pid: u32) -> Option<isize> {
+    if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let wins = find_client_windows_for_pid(pid);
+        let preferred = wins
+            .iter()
+            .find(|&&(hwnd, _, _)| !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 })
+            .or_else(|| wins.iter().find(|&&(hwnd, _, _)| !hwnd.is_null()));
+        preferred.map(|&(hwnd, _, _)| hwnd as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// O(1) cached Win32 `HWND` validity, visibility, and minimized-state probe.
+/// Returns `None` if `hwnd == 0` or the window is no longer valid (`IsWindow == 0`),
+/// otherwise returns `Some((is_visible, is_iconic))`.
+pub fn check_cached_hwnd_state(hwnd: isize) -> Option<(bool, bool)> {
+    if hwnd == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    unsafe {
+        let raw = hwnd as HWND;
+        if IsWindow(raw) == 0 {
+            return None;
+        }
+        Some((IsWindowVisible(raw) != 0, IsIconic(raw) != 0))
+    }
+    #[cfg(not(windows))]
+    {
         None
     }
 }
@@ -1389,8 +1681,10 @@ fn clean_orphan_roblox_processes_with_age(min_age: Duration, enforce_on_exit: bo
 
         for pid in &pids {
             let has_visible = process_has_visible_window(*pid);
-            let is_tray_mode = !has_visible && is_tray_launch_process(*pid);
-            if is_tray_mode {
+            if has_visible {
+                continue;
+            }
+            if is_tray_launch_process(*pid) {
                 eprintln!(
                     "[OxideStrap] Cleaned Roblox `--launch-to-tray` orphan process (PID {}, enforce_exit={})",
                     pid, enforce_on_exit
@@ -1410,7 +1704,7 @@ fn clean_orphan_roblox_processes_with_age(min_age: Duration, enforce_on_exit: bo
                     if should_terminate_orphan_player_process_with_mode(
                         elapsed,
                         min_age,
-                        has_visible,
+                        false,
                         has_active_session,
                         has_watcher,
                         enforce_on_exit,
@@ -2131,5 +2425,47 @@ mod tests {
 
         // Without known primary PID, always allow discovery
         assert!(should_run_full_qos_discovery(None, 0));
+    }
+
+    #[test]
+    fn test_cached_hwnd_helpers_and_io_priority_guards() {
+        let _guard = ProcessTestGuard::acquire();
+        assert_eq!(check_cached_hwnd_state(0), None);
+        assert_eq!(check_cached_hwnd_state(0x7FFF_1234), None);
+
+        assert_eq!(find_primary_client_hwnd_for_pid(0), None);
+        assert_eq!(find_primary_client_hwnd_for_pid(4), None);
+
+        set_test_safety_guard(true);
+        assert_eq!(find_primary_client_hwnd_for_pid(std::process::id()), None);
+
+        // Background watcher/tray/overlay/EcoQoS/trim helpers no-op cleanly under test harness
+        demote_current_process_for_background_watcher();
+        demote_current_process_for_background_tray();
+        demote_current_process_for_overlay_hud();
+        restore_current_process_normal_qos();
+        set_current_thread_eco_qos(true);
+        set_current_thread_eco_qos(false);
+        set_current_process_eco_qos(true, true);
+        set_current_process_eco_qos(false, false);
+        trim_current_process_working_set();
+
+        // Verify pure EcoQoS control/state masks
+        assert_eq!(compute_process_eco_qos_masks(true, true), (0x5, 0x5));
+        assert_eq!(compute_process_eco_qos_masks(true, false), (0x1, 0x1));
+        assert_eq!(compute_process_eco_qos_masks(false, false), (0x1, 0x0));
+        assert_eq!(compute_process_eco_qos_masks(false, true), (0x5, 0x4));
+
+        // Verify single-snapshot 3-tuple helper returns consistent player/studio/crash PIDs and refreshes cache
+        set_mock_roblox_pids(Some(vec![55001, 55002]));
+        let (p_pids, s_pids, c_pids) = find_player_studio_and_crash_pids_single_snapshot();
+        assert_eq!(p_pids, vec![55001, 55002]);
+        assert!(s_pids.is_empty());
+        assert_eq!(c_pids, vec![55001, 55002]);
+
+        #[cfg(windows)]
+        {
+            assert!(!apply_io_priority_on_handle(std::ptr::null_mut(), IO_PRIORITY_NORMAL));
+        }
     }
 }

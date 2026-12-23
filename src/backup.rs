@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,6 +13,7 @@ use crate::config::{atomic_write_file_strict, AppConfig, AppState, ConfigFileLoc
 const MAX_BACKUP_ENTRIES: usize = 10_000;
 const MAX_BACKUP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BACKUP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+const BACKUP_STREAM_BUF_SIZE: usize = 64 * 1024;
 
 static BACKUP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -26,6 +27,7 @@ pub struct BackupPaths {
     pub profiles_dir: PathBuf,
     pub mods_dir: PathBuf,
     pub themes_dir: PathBuf,
+    pub cursors_dir: PathBuf,
 }
 
 impl BackupPaths {
@@ -39,6 +41,7 @@ impl BackupPaths {
             profiles_dir: Paths::profiles_dir(),
             mods_dir: Paths::mods_dir(),
             themes_dir: Paths::themes_dir(),
+            cursors_dir: Paths::cursors_dir(),
         }
     }
 
@@ -53,6 +56,7 @@ impl BackupPaths {
             profiles_dir: root.join("profiles"),
             mods_dir: root.join("mods"),
             themes_dir: root.join("themes"),
+            cursors_dir: root.join("cursors"),
         }
     }
 }
@@ -161,8 +165,9 @@ impl BackupManager {
     ) -> Result<BackupSummary, String> {
         let file = File::create(tmp_zip_path)
             .map_err(|e| format!("Failed to create backup zip file: {}", e))?;
-        let mut writer = ZipWriter::new(file);
+        let mut writer = ZipWriter::new(BufWriter::with_capacity(BACKUP_STREAM_BUF_SIZE, file));
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut copy_buf = vec![0u8; BACKUP_STREAM_BUF_SIZE];
 
         let mut summary = BackupSummary {
             favorite_servers_count: state.favorite_servers.len(),
@@ -203,6 +208,7 @@ impl BackupManager {
             &mut used_asset_names,
             &mut written_entries,
             &mut summary.custom_assets_count,
+            &mut copy_buf,
         )?;
         manifest.custom_assets.sound = Self::bundle_custom_asset(
             &mut writer,
@@ -213,6 +219,7 @@ impl BackupManager {
             &mut used_asset_names,
             &mut written_entries,
             &mut summary.custom_assets_count,
+            &mut copy_buf,
         )?;
         manifest.custom_assets.cursor = Self::bundle_custom_asset(
             &mut writer,
@@ -223,13 +230,19 @@ impl BackupManager {
             &mut used_asset_names,
             &mut written_entries,
             &mut summary.custom_assets_count,
+            &mut copy_buf,
         )?;
 
         // 3. studio_flags.json (if present)
         if paths.studio_flags_file.is_file() {
-            let bytes = fs::read(&paths.studio_flags_file)
-                .map_err(|e| format!("Failed to read studio_flags.json: {}", e))?;
-            Self::zip_write_bytes(&mut writer, options, "studio_flags.json", &bytes, &mut written_entries)?;
+            Self::zip_write_file_streaming(
+                &mut writer,
+                options,
+                "studio_flags.json",
+                &paths.studio_flags_file,
+                &mut written_entries,
+                &mut copy_buf,
+            )?;
             summary.included_studio_flags = true;
         }
 
@@ -262,6 +275,7 @@ impl BackupManager {
                             &mut used_asset_names,
                             &mut written_entries,
                             &mut summary.custom_assets_count,
+                            &mut copy_buf,
                         )?;
                         Self::bundle_custom_asset(
                             &mut writer,
@@ -272,6 +286,7 @@ impl BackupManager {
                             &mut used_asset_names,
                             &mut written_entries,
                             &mut summary.custom_assets_count,
+                            &mut copy_buf,
                         )?;
                         Self::bundle_custom_asset(
                             &mut writer,
@@ -282,6 +297,7 @@ impl BackupManager {
                             &mut used_asset_names,
                             &mut written_entries,
                             &mut summary.custom_assets_count,
+                            &mut copy_buf,
                         )?;
                     }
                     let entry_name = format!("profiles/{}", fname);
@@ -300,18 +316,35 @@ impl BackupManager {
                 &paths.mods_dir,
                 &mut written_entries,
                 &mut summary.mod_files_count,
+                &mut copy_buf,
             )?;
         }
 
         // 5b. themes/ (custom theme background images & animated GIFs)
         if paths.themes_dir.is_dir() {
-            Self::export_themes_tree(
+            Self::export_dir_tree_under_prefix(
                 &mut writer,
                 options,
                 &paths.themes_dir,
                 &paths.themes_dir,
+                "themes",
                 &mut written_entries,
                 &mut summary.custom_assets_count,
+                &mut copy_buf,
+            )?;
+        }
+
+        // 5c. cursors/ (saved custom multi-state cursor theme files)
+        if paths.cursors_dir.is_dir() {
+            Self::export_dir_tree_under_prefix(
+                &mut writer,
+                options,
+                &paths.cursors_dir,
+                &paths.cursors_dir,
+                "cursors",
+                &mut written_entries,
+                &mut summary.custom_assets_count,
+                &mut copy_buf,
             )?;
         }
 
@@ -326,14 +359,17 @@ impl BackupManager {
             &mut written_entries,
         )?;
 
-        writer
+        let mut buf_writer = writer
             .finish()
             .map_err(|e| format!("Failed to finalize backup zip archive: {}", e))?;
+        buf_writer
+            .flush()
+            .map_err(|e| format!("Failed to flush backup zip archive: {}", e))?;
         Ok(summary)
     }
 
-    fn zip_write_bytes(
-        writer: &mut ZipWriter<File>,
+    fn zip_write_bytes<W: Write + Seek>(
+        writer: &mut ZipWriter<W>,
         options: SimpleFileOptions,
         entry_name: &str,
         bytes: &[u8],
@@ -349,6 +385,39 @@ impl BackupManager {
         writer
             .write_all(bytes)
             .map_err(|e| format!("Failed to write zip entry {}: {}", norm, e))?;
+        Ok(())
+    }
+
+    fn zip_write_file_streaming<W: Write + Seek>(
+        writer: &mut ZipWriter<W>,
+        options: SimpleFileOptions,
+        entry_name: &str,
+        src_path: &Path,
+        written: &mut HashSet<String>,
+        copy_buf: &mut [u8],
+    ) -> Result<(), String> {
+        let norm = entry_name.replace('\\', "/");
+        if !written.insert(norm.clone()) {
+            return Ok(());
+        }
+        let mut src = File::open(src_path)
+            .map_err(|e| format!("Failed to open file {:?} for backup: {}", src_path, e))?;
+        writer
+            .start_file(&norm, options)
+            .map_err(|e| format!("Failed to start zip entry {}: {}", norm, e))?;
+        loop {
+            let n = match src.read(copy_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(format!("Failed to read file {:?} for backup: {}", src_path, e));
+                }
+            };
+            writer
+                .write_all(&copy_buf[..n])
+                .map_err(|e| format!("Failed to write zip entry {}: {}", norm, e))?;
+        }
         Ok(())
     }
 
@@ -368,8 +437,8 @@ impl BackupManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn bundle_custom_asset(
-        writer: &mut ZipWriter<File>,
+    fn bundle_custom_asset<W: Write + Seek>(
+        writer: &mut ZipWriter<W>,
         options: SimpleFileOptions,
         raw_path: Option<&str>,
         kind: &str,
@@ -377,6 +446,7 @@ impl BackupManager {
         used_names: &mut HashSet<String>,
         written_entries: &mut HashSet<String>,
         count: &mut usize,
+        copy_buf: &mut [u8],
     ) -> Result<Option<String>, String> {
         let Some(path_str) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
@@ -388,8 +458,6 @@ impl BackupManager {
         if !src.is_file() || Self::is_blocked_binary_ext(src) {
             return Ok(None);
         }
-        let bytes = fs::read(src)
-            .map_err(|e| format!("Failed to read custom {} asset {:?}: {}", kind, src, e))?;
         let raw_name = src
             .file_name()
             .and_then(|n| n.to_str())
@@ -404,19 +472,20 @@ impl BackupManager {
         }
         used_names.insert(candidate.to_ascii_lowercase());
 
-        Self::zip_write_bytes(writer, options, &candidate, &bytes, written_entries)?;
+        Self::zip_write_file_streaming(writer, options, &candidate, src, written_entries, copy_buf)?;
         remapped_paths.insert(path_str.to_string(), candidate.clone());
         *count += 1;
         Ok(Some(candidate))
     }
 
-    fn export_mods_tree(
-        writer: &mut ZipWriter<File>,
+    fn export_mods_tree<W: Write + Seek>(
+        writer: &mut ZipWriter<W>,
         options: SimpleFileOptions,
         mods_root: &Path,
         current_dir: &Path,
         written_entries: &mut HashSet<String>,
         mod_files_count: &mut usize,
+        copy_buf: &mut [u8],
     ) -> Result<(), String> {
         let mut entries: Vec<PathBuf> = fs::read_dir(current_dir)
             .map_err(|e| format!("Failed to scan mods dir {:?}: {}", current_dir, e))?
@@ -427,7 +496,15 @@ impl BackupManager {
 
         for path in entries {
             if path.is_dir() {
-                Self::export_mods_tree(writer, options, mods_root, &path, written_entries, mod_files_count)?;
+                Self::export_mods_tree(
+                    writer,
+                    options,
+                    mods_root,
+                    &path,
+                    written_entries,
+                    mod_files_count,
+                    copy_buf,
+                )?;
             } else if path.is_file() {
                 if Self::is_blocked_binary_ext(&path)
                     || crate::mods::asset_manager::AssetModManager::is_corrupt_placeholder(&path)
@@ -437,9 +514,14 @@ impl BackupManager {
                 if let Ok(rel) = path.strip_prefix(mods_root) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     let entry_name = format!("mods/{}", rel_str);
-                    let bytes = fs::read(&path)
-                        .map_err(|e| format!("Failed to read mod file {:?}: {}", path, e))?;
-                    Self::zip_write_bytes(writer, options, &entry_name, &bytes, written_entries)?;
+                    Self::zip_write_file_streaming(
+                        writer,
+                        options,
+                        &entry_name,
+                        &path,
+                        written_entries,
+                        copy_buf,
+                    )?;
                     *mod_files_count += 1;
                 }
             }
@@ -447,16 +529,19 @@ impl BackupManager {
         Ok(())
     }
 
-    fn export_themes_tree(
-        writer: &mut ZipWriter<File>,
+    #[allow(clippy::too_many_arguments)]
+    fn export_dir_tree_under_prefix<W: Write + Seek>(
+        writer: &mut ZipWriter<W>,
         options: SimpleFileOptions,
-        themes_root: &Path,
+        root: &Path,
         current_dir: &Path,
+        zip_prefix: &str,
         written_entries: &mut HashSet<String>,
-        theme_files_count: &mut usize,
+        files_count: &mut usize,
+        copy_buf: &mut [u8],
     ) -> Result<(), String> {
         let mut entries: Vec<PathBuf> = fs::read_dir(current_dir)
-            .map_err(|e| format!("Failed to scan themes dir {:?}: {}", current_dir, e))?
+            .map_err(|e| format!("Failed to scan {} dir {:?}: {}", zip_prefix, current_dir, e))?
             .flatten()
             .map(|e| e.path())
             .collect();
@@ -464,29 +549,81 @@ impl BackupManager {
 
         for path in entries {
             if path.is_dir() {
-                Self::export_themes_tree(
+                Self::export_dir_tree_under_prefix(
                     writer,
                     options,
-                    themes_root,
+                    root,
                     &path,
+                    zip_prefix,
                     written_entries,
-                    theme_files_count,
+                    files_count,
+                    copy_buf,
                 )?;
             } else if path.is_file() {
                 if Self::is_blocked_binary_ext(&path) {
                     continue;
                 }
-                if let Ok(rel) = path.strip_prefix(themes_root) {
+                if let Ok(rel) = path.strip_prefix(root) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    let entry_name = format!("themes/{}", rel_str);
-                    let bytes = fs::read(&path)
-                        .map_err(|e| format!("Failed to read theme file {:?}: {}", path, e))?;
-                    Self::zip_write_bytes(writer, options, &entry_name, &bytes, written_entries)?;
-                    *theme_files_count += 1;
+                    let entry_name = format!("{}/{}", zip_prefix, rel_str);
+                    Self::zip_write_file_streaming(
+                        writer,
+                        options,
+                        &entry_name,
+                        &path,
+                        written_entries,
+                        copy_buf,
+                    )?;
+                    *files_count += 1;
                 }
             }
         }
         Ok(())
+    }
+
+    fn extract_backup_entry_streaming_bounded<R: Read>(
+        entry: &mut R,
+        out_path: &Path,
+        rel: &Path,
+        copy_buf: &mut [u8],
+        max_entry_bytes: u64,
+        max_total_bytes: u64,
+        extracted_total: &mut u64,
+    ) -> Result<(), String> {
+        let out_file = File::create(out_path)
+            .map_err(|e| format!("Failed to stage extracted file {:?}: {}", rel, e))?;
+        let mut writer = BufWriter::with_capacity(BACKUP_STREAM_BUF_SIZE, out_file);
+        let mut entry_written: u64 = 0;
+
+        loop {
+            let n = match entry.read(copy_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Failed to extract zip entry {:?}: {}", rel, e)),
+            };
+            entry_written = entry_written.saturating_add(n as u64);
+            if entry_written > max_entry_bytes {
+                return Err(format!(
+                    "Backup entry {:?} exceeded size limit during decompression.",
+                    rel
+                ));
+            }
+            *extracted_total = extracted_total.saturating_add(n as u64);
+            if *extracted_total > max_total_bytes {
+                return Err(
+                    "Backup archive exceeded total uncompressed size limit during extraction."
+                        .to_string(),
+                );
+            }
+            writer
+                .write_all(&copy_buf[..n])
+                .map_err(|e| format!("Failed to stage extracted file {:?}: {}", rel, e))?;
+        }
+
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush staged file {:?}: {}", rel, e))
     }
 
     pub fn import_full_backup(
@@ -509,7 +646,7 @@ impl BackupManager {
 
         let file = File::open(zip_path)
             .map_err(|e| format!("Failed to open backup archive {:?}: {}", zip_path, e))?;
-        let mut archive = ZipArchive::new(file)
+        let mut archive = ZipArchive::new(BufReader::with_capacity(BACKUP_STREAM_BUF_SIZE, file))
             .map_err(|e| format!("Invalid or corrupted .zip archive: {}", e))?;
 
         if archive.len() > MAX_BACKUP_ENTRIES {
@@ -565,13 +702,14 @@ impl BackupManager {
         .map_err(|e| format!("Failed to create staging directory: {}", e))?;
         let staging_dir = &staging_guard.path;
 
-        // Phase 2: Bounded extraction into staging_dir
+        // Phase 2: Bounded streaming extraction into staging_dir (constant 64 KB buffer)
         let mut extracted_total: u64 = 0;
+        let mut copy_buf = vec![0u8; BACKUP_STREAM_BUF_SIZE];
         for (idx, rel_opt) in validated_entries {
             let Some(rel) = rel_opt else {
                 continue;
             };
-            let entry = archive
+            let mut entry = archive
                 .by_index(idx)
                 .map_err(|e| format!("Failed to read zip entry {}: {}", idx, e))?;
             let out_path = staging_dir.join(&rel);
@@ -582,20 +720,15 @@ impl BackupManager {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create staging dir {:?}: {}", parent, e))?;
             }
-            let mut limited = entry.take(MAX_BACKUP_ENTRY_BYTES + 1);
-            let mut buf = Vec::new();
-            limited
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to extract zip entry {:?}: {}", rel, e))?;
-            if buf.len() as u64 > MAX_BACKUP_ENTRY_BYTES {
-                return Err(format!("Backup entry {:?} exceeded size limit during decompression.", rel));
-            }
-            extracted_total = extracted_total.saturating_add(buf.len() as u64);
-            if extracted_total > MAX_BACKUP_TOTAL_BYTES {
-                return Err("Backup archive exceeded total uncompressed size limit during extraction.".to_string());
-            }
-            fs::write(&out_path, &buf)
-                .map_err(|e| format!("Failed to stage extracted file {:?}: {}", rel, e))?;
+            Self::extract_backup_entry_streaming_bounded(
+                &mut entry,
+                &out_path,
+                &rel,
+                &mut copy_buf,
+                MAX_BACKUP_ENTRY_BYTES,
+                MAX_BACKUP_TOTAL_BYTES,
+                &mut extracted_total,
+            )?;
         }
 
         // Phase 3: Parse & validate JSON payloads + remap custom asset paths inside staging_dir
@@ -813,6 +946,16 @@ impl BackupManager {
                 }
             }
         }
+        for cct in &mut cfg.custom_cursor_themes {
+            for role in crate::config::CursorRole::ALL {
+                let slot = cct.slot_mut(role);
+                if let Some(ref raw) = slot.path {
+                    if Self::is_unc_or_absolute_foreign_path(raw) {
+                        slot.path = None;
+                    }
+                }
+            }
+        }
     }
 
     fn load_state_from_path(path: &Path) -> AppState {
@@ -865,6 +1008,9 @@ impl BackupManager {
         }
         if paths.themes_dir.is_dir() {
             Self::copy_dir_recursive(&paths.themes_dir, &rollback_dir.join("themes"))?;
+        }
+        if paths.cursors_dir.is_dir() {
+            Self::copy_dir_recursive(&paths.cursors_dir, &rollback_dir.join("cursors"))?;
         }
         let live_custom_assets = paths.oxidestrap_dir.join("assets").join("custom");
         if live_custom_assets.is_dir() {
@@ -930,6 +1076,17 @@ impl BackupManager {
         let staged_themes = staging_dir.join("themes");
         if staged_themes.is_dir() {
             Self::copy_dir_recursive(&staged_themes, &paths.themes_dir)
+                .map_err(|e| e.to_string())?;
+        }
+
+        // 3c. Replace cursors/
+        if paths.cursors_dir.exists() {
+            fs::remove_dir_all(&paths.cursors_dir).map_err(|e| e.to_string())?;
+        }
+        fs::create_dir_all(&paths.cursors_dir).map_err(|e| e.to_string())?;
+        let staged_cursors = staging_dir.join("cursors");
+        if staged_cursors.is_dir() {
+            Self::copy_dir_recursive(&staged_cursors, &paths.cursors_dir)
                 .map_err(|e| e.to_string())?;
         }
 
@@ -1031,6 +1188,16 @@ impl BackupManager {
         if rollback_dir.join("themes").is_dir() {
             record_err(
                 Self::copy_dir_recursive(&rollback_dir.join("themes"), &paths.themes_dir)
+                    .map_err(|e| e.to_string()),
+            );
+        }
+
+        if paths.cursors_dir.exists() {
+            let _ = fs::remove_dir_all(&paths.cursors_dir);
+        }
+        if rollback_dir.join("cursors").is_dir() {
+            record_err(
+                Self::copy_dir_recursive(&rollback_dir.join("cursors"), &paths.cursors_dir)
                     .map_err(|e| e.to_string()),
             );
         }
@@ -1196,6 +1363,8 @@ impl BackupManager {
             || norm_lower.starts_with("mods/")
             || norm_lower == "themes"
             || norm_lower.starts_with("themes/")
+            || norm_lower == "cursors"
+            || norm_lower.starts_with("cursors/")
             || norm_lower == "assets"
             || norm_lower == "assets/custom"
             || norm_lower.starts_with("assets/custom/");
@@ -1639,5 +1808,81 @@ mod tests {
             fs::read(paths_b.themes_dir.join("nebula_01.gif")).unwrap(),
             gif_bytes
         );
+    }
+
+    #[test]
+    fn test_backup_streaming_multichunk_roundtrip_and_limit_enforcement() {
+        let (root_a, _ga) = make_sandbox("stream_src");
+        let (root_b, _gb) = make_sandbox("stream_dst");
+        let paths_a = BackupPaths::for_sandbox_dir(&root_a);
+        let paths_b = BackupPaths::for_sandbox_dir(&root_b);
+        fs::create_dir_all(paths_a.mods_dir.join("content/textures")).unwrap();
+
+        // > 140 KB mod asset tests multi-chunk 64 KB streaming on both export and import
+        let large_mod: Vec<u8> = (0..(150 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+        fs::write(
+            paths_a.mods_dir.join("content/textures/large_sky.png"),
+            &large_mod,
+        )
+        .unwrap();
+
+        let zip_path = root_a.join("streamed_backup.zip");
+        BackupManager::export_full_backup_in(
+            &paths_a,
+            &AppConfig::default(),
+            &AppState::default(),
+            &zip_path,
+        )
+        .unwrap();
+        BackupManager::import_full_backup_in(&paths_b, &AppConfig::default(), &zip_path).unwrap();
+        assert_eq!(
+            fs::read(paths_b.mods_dir.join("content/textures/large_sky.png")).unwrap(),
+            large_mod
+        );
+
+        // Verify chunk-by-chunk entry & total limits + staging cleanup on error
+        let staging_path = root_b.join(".streaming_limit_staging");
+        {
+            let _guard = TempDirGuard::new(staging_path.clone()).unwrap();
+            let mut copy_buf = vec![0u8; 4096];
+            let payload = vec![0x5Au8; 10_000];
+            let mut total = 0u64;
+
+            let err_entry = BackupManager::extract_backup_entry_streaming_bounded(
+                &mut std::io::Cursor::new(&payload),
+                &staging_path.join("oversized.bin"),
+                Path::new("oversized.bin"),
+                &mut copy_buf,
+                4_096,
+                50_000,
+                &mut total,
+            )
+            .unwrap_err();
+            assert!(err_entry.contains("exceeded size limit"));
+
+            total = 0;
+            BackupManager::extract_backup_entry_streaming_bounded(
+                &mut std::io::Cursor::new(&payload[..6_000]),
+                &staging_path.join("a.bin"),
+                Path::new("a.bin"),
+                &mut copy_buf,
+                10_000,
+                10_000,
+                &mut total,
+            )
+            .unwrap();
+            let err_total = BackupManager::extract_backup_entry_streaming_bounded(
+                &mut std::io::Cursor::new(&payload[..6_000]),
+                &staging_path.join("b.bin"),
+                Path::new("b.bin"),
+                &mut copy_buf,
+                10_000,
+                10_000,
+                &mut total,
+            )
+            .unwrap_err();
+            assert!(err_total.contains("total uncompressed size limit"));
+        }
+        assert!(!staging_path.exists());
     }
 }

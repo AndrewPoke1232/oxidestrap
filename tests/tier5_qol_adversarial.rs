@@ -1576,8 +1576,9 @@ fn test_tier5_adv_24_studio_uncap_preset_and_save_never_desync_breaking_flags() 
     win.replace_config_and_refresh(manual_cfg);
     let out_manual_ready = run_frame(&ctx, &mut win, size, vec![], egui::Modifiers::NONE);
 
-    // Focus the JSON TextEdit, select all, and paste JSON containing FFlagHandleAltEnterFullscreenManually
-    let _focused_editor = click_text(&ctx, &mut win, size, &out_manual_ready, "\"DFIntTaskSchedulerTargetFps\"");
+    // Focus the JSON TextEdit (switch to FastFlags Editor & Sync sub-tab), select all, and paste JSON
+    let out_editor = click_text(&ctx, &mut win, size, &out_manual_ready, "[FastFlags Editor & Sync]");
+    let _focused_editor = click_text(&ctx, &mut win, size, &out_editor, "\"DFIntTaskSchedulerTargetFps\"");
     let ctrl = egui::Modifiers::COMMAND;
     let _ = run_frame(
         &ctx,
@@ -1796,7 +1797,8 @@ fn test_tier5_adv_25_save_from_json_no_player_studio_isolation_and_sanitization(
         let mut win = MainWindow::new();
         let size = egui::vec2(1200.0, 3200.0);
         let out0 = run_frame(&ctx, &mut win, size, vec![], egui::Modifiers::NONE);
-        let _out_fps = click_text(&ctx, &mut win, size, &out0, "+ FPS Counter");
+        let out_ed = click_text(&ctx, &mut win, size, &out0, "[FastFlags Editor & Sync]");
+        let _out_fps = click_text(&ctx, &mut win, size, &out_ed, "+ FPS Counter");
 
         assert_eq!(
             fs::read_to_string(Paths::roblox_client_settings_file()).unwrap(),
@@ -1874,7 +1876,8 @@ fn test_tier5_adv_25_save_from_json_no_player_studio_isolation_and_sanitization(
         let mut win = MainWindow::new();
         let size = egui::vec2(1200.0, 3200.0);
         let out0 = run_frame(&ctx, &mut win, size, vec![], egui::Modifiers::NONE);
-        let _focus_editor = click_text(&ctx, &mut win, size, &out0, "\"DFIntTaskSchedulerTargetFps\"");
+        let out_ed = click_text(&ctx, &mut win, size, &out0, "[FastFlags Editor & Sync]");
+        let _focus_editor = click_text(&ctx, &mut win, size, &out_ed, "\"DFIntTaskSchedulerTargetFps\"");
         let ctrl = egui::Modifiers::COMMAND;
         let _ = run_frame(
             &ctx,
@@ -2125,7 +2128,8 @@ fn test_tier5_adv_26_no_player_restart_reload_resave_preserves_player_only_flags
     // 2. Re-save without editing, external disk poll, and Reload from Disk
     let size = egui::vec2(1200.0, 3200.0);
     let out0 = run_frame(&ctx, &mut win, size, vec![]);
-    let after_save = click_text(&ctx, &mut win, size, &out0, "Save to ClientAppSettings.json");
+    let out_ed = click_text(&ctx, &mut win, size, &out0, "[FastFlags Editor & Sync]");
+    let after_save = click_text(&ctx, &mut win, size, &out_ed, "Save to ClientAppSettings.json");
     win.check_external_flags_disk_update(&ctx);
     let _after_reload = click_text(&ctx, &mut win, size, &after_save, "Reload from Disk");
     win.check_external_flags_disk_update(&ctx);
@@ -3111,7 +3115,7 @@ fn test_tier5_adv_30_smart_fps_restore_to_automatic_does_not_leak_disable_vulkan
             &mut win,
             size,
             &out_maximized_settled,
-            "Undo / Restore Previous Settings",
+            "Undo / Restore",
         );
 
         assert_eq!(win.current_config().rendering_api, RenderingApi::Automatic);

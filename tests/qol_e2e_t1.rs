@@ -631,11 +631,13 @@ fn t1_f01_05_auto_profile_ui_and_prelaunch_hook_wired() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num1, ctrl_modifiers());
+    let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
+    let profiles_pos = find_text_center(&tab6, "[Profiles & Backups]").expect("[Profiles & Backups] sub-tab");
+    let out = click_pos_tall(&ctx, &mut win, profiles_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
         rendered.contains("Per-Game Auto-Profiles (PlaceId Rules):"),
-        "Dashboard must render PlaceId rules section:\n{}",
+        "Social & Profiles -> Profiles & Backups must render PlaceId rules section:\n{}",
         rendered
     );
     assert!(
@@ -1035,12 +1037,14 @@ fn t1_f04_01_backup_module_exported_and_ui_wired() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num1, ctrl_modifiers());
+    let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
+    let profiles_pos = find_text_center(&tab6, "[Profiles & Backups]").expect("[Profiles & Backups] sub-tab");
+    let out = click_pos_tall(&ctx, &mut win, profiles_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
         rendered.contains("Export Full Backup (.zip)...")
             && rendered.contains("Import Full Backup (.zip)..."),
-        "Dashboard must expose Export/Import Full Backup (.zip) UI buttons:\n{}",
+        "Social & Profiles -> Profiles & Backups must expose Export/Import Full Backup (.zip) UI buttons:\n{}",
         rendered
     );
 
@@ -1474,14 +1478,16 @@ fn t1_f05_04_updater_auto_pin_and_rollback_implementation_contract() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
+    let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
+    let ver_pos = find_text_center(&tab7, "[Versions & Rollback]").expect("[Versions & Rollback] sub-tab");
+    let out = click_pos_tall(&ctx, &mut win, ver_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
         rendered.contains("Previous Working Build:")
             && rendered.contains("version-prev-01")
             && (rendered.contains("Rollback to Previous Build")
                 || rendered.contains("Re-download & Rollback")),
-        "Installation tab must display Previous Working Build and 1-click rollback button:\n{}",
+        "Setup & Maintenance -> Versions & Rollback must display Previous Working Build and 1-click rollback button:\n{}",
         rendered
     );
 }
@@ -1692,11 +1698,11 @@ fn t1_f07_01_registry_and_installer_implement_tray_startup_contract() {
     let _harness = sandbox.enter_in_process_harness();
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
+    let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num8, ctrl_modifiers());
     let rendered = extract_egui_texts(&out);
     assert!(
         rendered.contains("Start Tray Companion automatically with Windows (Sign-in)"),
-        "Integrations tab must expose Windows startup toggle for Tray Companion:\n{}",
+        "Settings & About -> App Settings & Tray must expose Windows startup toggle for Tray Companion:\n{}",
         rendered
     );
 }
@@ -2116,8 +2122,8 @@ fn t1_f09_04_main_window_applies_startup_tab_on_headless_render() {
     let rendered = extract_egui_texts(&out);
 
     assert!(
-        rendered.contains("FastFlags & Graphics Tuning"),
-        "Expected frame-1 startup tab to render FastFlags heading, got:\n{}",
+        rendered.contains("Performance & FastFlags"),
+        "Expected frame-1 startup tab to render Performance & FastFlags heading, got:\n{}",
         rendered
     );
 }
@@ -2315,19 +2321,19 @@ fn t1_f10_05_themes_panel_exposes_scale_and_compact_controls() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out = send_key_frame(&ctx, &mut win, egui::Key::Num5, ctrl_modifiers());
+    let out = send_key_frame(&ctx, &mut win, egui::Key::Num8, ctrl_modifiers());
     let rendered = extract_egui_texts(&out);
 
     for expected in ["90%", "100%", "115%", "125%"] {
         assert!(
             rendered.contains(expected),
-            "Themes tab must render UI scale preset '{}'",
+            "Settings & About -> App Settings & Tray must render UI scale preset '{}'",
             expected
         );
     }
     assert!(
         rendered.to_ascii_lowercase().contains("compact"),
-        "Themes tab must render Compact Density control"
+        "Settings & About -> App Settings & Tray must render Compact Density control"
     );
     assert!(
         (ctx.zoom_factor() - 1.25).abs() < 0.01,
@@ -2350,13 +2356,13 @@ fn t1_f11_01_ctrl_1_through_8_switches_all_eight_tabs_headlessly() {
     let mut win = MainWindow::new();
 
     let tab_checks = [
-        (egui::Key::Num2, "FastFlags & Graphics Tuning"),
-        (egui::Key::Num3, "Developer Console (Live Output & Logs)"),
-        (egui::Key::Num4, "Mods & Asset Customization"),
+        (egui::Key::Num2, "Performance & FastFlags"),
+        (egui::Key::Num3, "Console & Crashes"),
+        (egui::Key::Num4, "Mods & Assets"),
         (egui::Key::Num5, "Active Theme:"),
-        (egui::Key::Num6, "Integrations & System Tweaks"),
-        (egui::Key::Num7, "Installation & Protocol Registration"),
-        (egui::Key::Num8, "Support & Donate / About"),
+        (egui::Key::Num6, "Social & Profiles"),
+        (egui::Key::Num7, "Setup & Maintenance"),
+        (egui::Key::Num8, "Settings & About"),
         (egui::Key::Num1, "System & Launch Overview"),
     ];
 
@@ -2812,11 +2818,13 @@ fn t1_f13_05_save_from_json_persists_to_fake_version_and_syncs_config() {
         ctrl_modifiers(),
         tall,
     );
-    let ff_out = run_window_frame_with_size(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE, tall);
+    let ff_tab = run_window_frame_with_size(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE, tall);
+    let ed_pos = find_text_center(&ff_tab, "[FastFlags Editor & Sync]").expect("[FastFlags Editor & Sync] sub-tab");
+    let ff_out = click_pos_tall(&ctx, &mut win, ed_pos);
     let ff_txt = extract_egui_texts(&ff_out);
     assert!(
         ff_txt.contains("Undo (Ctrl+Z)") && ff_txt.contains("Redo (Ctrl+Y)"),
-        "FastFlags tab must render Undo/Redo buttons:\n{}",
+        "FastFlags Editor & Sync sub-tab must render Undo/Redo buttons:\n{}",
         ff_txt
     );
 
@@ -3210,11 +3218,13 @@ fn t1_f15_05_corrupt_placeholder_detected_and_cleaned() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let mods_out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
+    let mods_tab = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
+    let fs_pos = find_text_center(&mods_tab, "[Fonts & Sounds]").expect("[Fonts & Sounds] sub-tab");
+    let mods_out = click_pos_tall(&ctx, &mut win, fs_pos);
     let rendered = extract_egui_texts(&mods_out);
     assert!(
         rendered.contains("Play Test Audio"),
-        "Mods tab (Ctrl+4) must expose 'Play Test Audio' button:\n{}",
+        "Mods & Assets -> Fonts & Sounds (Ctrl+4) must expose 'Play Test Audio' button:\n{}",
         rendered
     );
 }
@@ -3715,12 +3725,14 @@ fn t1_f18_03_clean_with_age_zero_purges_logs_and_preserves_protected_files() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
+    let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
+    let cache_pos = find_text_center(&tab7, "[Cache & Storage]").expect("[Cache & Storage] sub-tab");
+    let out = click_pos_tall(&ctx, &mut win, cache_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
         rendered.contains("HTTP / Texture Cache")
             && rendered.contains("Crash Dumps (.dmp/.mdmp)"),
-        "Installation tab must render selective cleaner checkboxes, got:\n{}",
+        "Setup & Maintenance -> Cache & Storage must render selective cleaner checkboxes, got:\n{}",
         rendered
     );
 }
@@ -3773,13 +3785,15 @@ fn t1_f18_04_log_retention_age_preserves_fresh_logs_under_threshold() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
+    let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
+    let cache_pos = find_text_center(&tab7, "[Cache & Storage]").expect("[Cache & Storage] sub-tab");
+    let out = click_pos_tall(&ctx, &mut win, cache_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
         rendered.contains("Log Retention Age:")
             && rendered.contains("Auto-clean before Roblox launch")
             && rendered.contains("Auto-clean after Roblox exit"),
-        "Installation tab must render retention and auto-clean controls, got:\n{}",
+        "Setup & Maintenance -> Cache & Storage must render retention and auto-clean controls, got:\n{}",
         rendered
     );
 }
@@ -4348,12 +4362,14 @@ fn t1_f21_04_parsed_overlay_banner_respects_privacy_masked_ip_and_ping() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
+    let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
+    let hud_pos = find_text_center(&tab6, "[Server HUD & Alerts]").expect("[Server HUD & Alerts] sub-tab");
+    let out = click_pos_tall(&ctx, &mut win, hud_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
         rendered.contains("High-Ping Alert Threshold (ms):")
             && rendered.contains("Show Active Server HUD"),
-        "Integrations tab must render high-ping threshold and Show Active Server HUD, got:\n{}",
+        "Social & Profiles -> Server HUD & Alerts must render high-ping threshold and Show Active Server HUD, got:\n{}",
         rendered
     );
 }
@@ -4434,7 +4450,9 @@ fn t1_f21_05_overlay_lifecycle_and_hud_reshow_ping_alert_wired() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let out_int = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
+    let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
+    let hud_pos = find_text_center(&tab6, "[Server HUD & Alerts]").expect("[Server HUD & Alerts] sub-tab");
+    let out_int = click_pos_tall(&ctx, &mut win, hud_pos);
     assert!(extract_egui_texts(&out_int).contains("Show Active Server HUD"));
 
     write_json_file(&Paths::server_state_file(), &in_game).expect("re-write InGame state");
@@ -4523,7 +4541,7 @@ fn t1_f22_03_error_index_navigation_over_filtered_entries() {
         egui::Modifiers::NONE,
         egui::vec2(1280.0, 2600.0),
     );
-    assert!(extract_egui_texts(&out_dash).contains("Developer Console [3E 1W]"));
+    assert!(extract_egui_texts(&out_dash).contains("Console & Crashes [3E 1W]"));
 
     let out_dev = send_key_frame_tall(&ctx, &mut win, egui::Key::Num3, ctrl_modifiers());
     let dev_txt = extract_egui_texts(&out_dev);

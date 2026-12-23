@@ -247,6 +247,70 @@ fn run_window_frames_tall(
     out
 }
 
+fn find_text_rect_in_shape(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Rect> {
+    match shape {
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                if let Some(r) = find_text_rect_in_shape(child, needle) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        egui::epaint::Shape::Text(ts) => {
+            if ts.galley.text().contains(needle) {
+                Some(ts.visual_bounding_rect())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn click_text_tall(
+    ctx: &egui::Context,
+    win: &mut MainWindow,
+    prev_out: &egui::FullOutput,
+    needle: &str,
+) -> egui::FullOutput {
+    let rect = prev_out
+        .shapes
+        .iter()
+        .find_map(|c| find_text_rect_in_shape(&c.shape, needle))
+        .unwrap_or_else(|| panic!("Could not find '{}' in frame", needle));
+    let pos = rect.center();
+    let _ = run_window_frame_tall(
+        ctx,
+        win,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_window_frame_tall(
+        ctx,
+        win,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+    );
+    run_window_frame_tall(ctx, win, Vec::new(), egui::Modifiers::NONE)
+}
+
 fn send_key_frame(
     ctx: &egui::Context,
     win: &mut MainWindow,
@@ -585,7 +649,8 @@ fn t3_03_f01_f04_place_profile_rules_and_profiles_round_trip_backup() {
 
         let ctx = create_headless_ctx();
         let mut win = MainWindow::new();
-        let frame = run_window_frames_tall(&ctx, &mut win, 2);
+        let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
+        let frame = click_text_tall(&ctx, &mut win, &tab6, "[Profiles & Backups]");
         let rendered = extract_egui_texts(&frame);
         assert!(rendered.contains("Export Full Backup (.zip)..."));
         assert!(rendered.contains("Import Full Backup (.zip)..."));
@@ -810,10 +875,12 @@ fn t3_06_f02_f05_safe_mode_preserves_pinned_and_previous_player_version() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let frame = run_window_frame_tall(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
+    let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
+    let frame = click_text_tall(&ctx, &mut win, &tab7, "[Versions & Rollback]");
     assert!(
-        extract_egui_texts(&frame).contains("Rollback to Previous Build"),
-        "Dashboard must render 1-click Rollback to Previous Build button"
+        extract_egui_texts(&frame).contains("Rollback to Previous Build")
+            || extract_egui_texts(&frame).contains("Re-download & Rollback"),
+        "Setup & Maintenance -> Versions & Rollback must render 1-click Rollback button"
     );
 
     // Config and state fields survive untouched
@@ -1326,7 +1393,8 @@ fn t3_12_f04_f17_zip_imported_mod_pack_archived_and_zip_slip_blocked() {
         let ctx = create_headless_ctx();
         let mut win = MainWindow::new();
         let tab4 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
-        assert!(extract_egui_texts(&tab4).contains("Import .zip Pack..."));
+        let packs = click_text_tall(&ctx, &mut win, &tab4, "[Mod Packs]");
+        assert!(extract_egui_texts(&packs).contains("Import .zip Pack..."));
     }
 }
 
@@ -1685,11 +1753,13 @@ fn t3_15_f05_f18_cleaner_never_deletes_pinned_or_previous_player_versions() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let frame = run_window_frame_tall(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
-    assert!(extract_egui_texts(&frame).contains("Rollback to Previous Build"));
-
     let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
-    let tab7_txt = extract_egui_texts(&tab7);
+    let ver_frame = click_text_tall(&ctx, &mut win, &tab7, "[Versions & Rollback]");
+    let ver_txt = extract_egui_texts(&ver_frame);
+    assert!(ver_txt.contains("Rollback to Previous Build") || ver_txt.contains("Re-download & Rollback"));
+
+    let cache_frame = click_text_tall(&ctx, &mut win, &ver_frame, "[Cache & Storage]");
+    let tab7_txt = extract_egui_texts(&cache_frame);
     assert!(tab7_txt.contains("Logs"));
     assert!(tab7_txt.contains("HTTP / Texture Cache"));
     assert!(tab7_txt.contains("Crash Dumps (.dmp/.mdmp)"));
@@ -1766,8 +1836,8 @@ fn t3_16_f06_f07_tray_autostart_config_and_cli_help_contract() {
 
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
-    let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
-    assert!(extract_egui_texts(&tab6)
+    let tab8 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num8, ctrl_modifiers());
+    assert!(extract_egui_texts(&tab8)
         .contains("Start Tray Companion automatically with Windows (Sign-in)"));
 }
 
@@ -2085,12 +2155,12 @@ fn t3_20_f07_f09_tray_autostart_coexists_with_window_geometry_and_startup_tab() 
     let frame = run_window_frame(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
     let rendered = extract_egui_texts(&frame);
     assert!(
-        rendered.contains("FastFlags & Graphics Tuning"),
-        "Startup tab FastFlags must render on frame 1, got:\n{}",
+        rendered.contains("Performance & FastFlags"),
+        "Startup tab Performance & FastFlags must render on frame 1, got:\n{}",
         rendered
     );
-    let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
-    assert!(extract_egui_texts(&tab6)
+    let tab8 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num8, ctrl_modifiers());
+    assert!(extract_egui_texts(&tab8)
         .contains("Start Tray Companion automatically with Windows (Sign-in)"));
 }
 
@@ -2514,13 +2584,13 @@ fn t3_25_f09_f11_startup_tab_persistence_aligns_with_tab_palette_navigation() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let f1 = run_window_frame(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
-    assert!(extract_egui_texts(&f1).contains("Developer Console (Live Output & Logs)"));
+    assert!(extract_egui_texts(&f1).contains("Console & Crashes"));
 
     let f2 = send_key_frame(&ctx, &mut win, egui::Key::Num2, ctrl_modifiers());
-    assert!(extract_egui_texts(&f2).contains("FastFlags & Graphics Tuning"));
+    assert!(extract_egui_texts(&f2).contains("Performance & FastFlags"));
 
     let f4 = send_key_frame(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
-    assert!(extract_egui_texts(&f4).contains("Mods & Asset Customization"));
+    assert!(extract_egui_texts(&f4).contains("Mods & Assets"));
 }
 
 // 26. Pairwise: F10 (UI Scale & Compact Density) x F11 (Global Hotkeys & Palette)
@@ -2544,17 +2614,17 @@ fn t3_26_f10_f11_ui_scale_compact_density_with_palette_launch_actions() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
 
-    let themes_out = send_key_frame(&ctx, &mut win, egui::Key::Num5, ctrl_modifiers());
+    let settings_out = send_key_frame(&ctx, &mut win, egui::Key::Num8, ctrl_modifiers());
     assert!(
         (ctx.zoom_factor() - 1.25).abs() < 1e-4,
         "ui_scale 1.25 must be active by frame 2, got {}",
         ctx.zoom_factor()
     );
-    let themes_txt = extract_egui_texts(&themes_out);
+    let settings_txt = extract_egui_texts(&settings_out);
     for expected in ["90%", "100%", "115%", "125%"] {
-        assert!(themes_txt.contains(expected), "Themes tab missing scale '{}'", expected);
+        assert!(settings_txt.contains(expected), "Settings tab missing scale '{}'", expected);
     }
-    assert!(themes_txt.to_ascii_lowercase().contains("compact"));
+    assert!(settings_txt.to_ascii_lowercase().contains("compact"));
 
     let f1_out = send_key_frame(&ctx, &mut win, egui::Key::F1, egui::Modifiers::NONE);
     let f1_txt = extract_egui_texts(&f1_out);
@@ -2582,7 +2652,8 @@ fn t3_27_f11_f12_ctrl_f_palette_focus_and_unified_fastflags_search() {
     let mut win = MainWindow::new();
 
     let tab2 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num2, ctrl_modifiers());
-    assert!(extract_egui_texts(&tab2).contains("FastFlags & Graphics Tuning"));
+    assert!(extract_egui_texts(&tab2).contains("Performance & FastFlags"));
+    let tab2_ed = click_text_tall(&ctx, &mut win, &tab2, "[FastFlags Editor & Sync]");
 
     let _ = send_key_frame_tall(&ctx, &mut win, egui::Key::F, ctrl_modifiers());
     assert!(
@@ -2598,6 +2669,7 @@ fn t3_27_f11_f12_ctrl_f_palette_focus_and_unified_fastflags_search() {
         "Typing 'wireframe' after Ctrl+F must filter to Wireframe Rendering, got:\n{}",
         filtered_txt
     );
+    let _ = tab2_ed;
 
     let catalog_hits = FlagCatalog::search("vulkan");
     assert!(!catalog_hits.is_empty());
@@ -2747,7 +2819,8 @@ fn t3_29_f12_f13_search_matched_preset_mutation_and_json_undo_restore() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab2 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num2, ctrl_modifiers());
-    let tab2_txt = extract_egui_texts(&tab2);
+    let tab2_ed = click_text_tall(&ctx, &mut win, &tab2, "[FastFlags Editor & Sync]");
+    let tab2_txt = extract_egui_texts(&tab2_ed);
     assert!(tab2_txt.contains("Unified FastFlags Search:"));
     assert!(tab2_txt.contains("Undo (Ctrl+Z)"));
     assert!(tab2_txt.contains("Redo (Ctrl+Y)"));
@@ -3028,8 +3101,10 @@ fn t3_33_f15_f16_sound_theme_and_conflicting_sound_mod_packs() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab4 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
-    let tab4_txt = extract_egui_texts(&tab4);
-    assert!(tab4_txt.contains("Play Test Audio"));
+    let tab4_fs = click_text_tall(&ctx, &mut win, &tab4, "[Fonts & Sounds]");
+    assert!(extract_egui_texts(&tab4_fs).contains("Play Test Audio"));
+    let tab4_packs = click_text_tall(&ctx, &mut win, &tab4_fs, "[Mod Packs]");
+    let tab4_txt = extract_egui_texts(&tab4_packs);
     assert!(tab4_txt.contains("Move Up"));
     assert!(tab4_txt.contains("Move Down"));
     assert!(tab4_txt.contains("Conflict Winner:"));
@@ -3084,9 +3159,10 @@ fn t3_34_f15_f17_zip_imported_sound_pack_passes_placeholder_validation() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab4 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
-    let tab4_txt = extract_egui_texts(&tab4);
-    assert!(tab4_txt.contains("Play Test Audio"));
-    assert!(tab4_txt.contains("Import .zip Pack..."));
+    let tab4_fs = click_text_tall(&ctx, &mut win, &tab4, "[Fonts & Sounds]");
+    assert!(extract_egui_texts(&tab4_fs).contains("Play Test Audio"));
+    let tab4_packs = click_text_tall(&ctx, &mut win, &tab4_fs, "[Mod Packs]");
+    assert!(extract_egui_texts(&tab4_packs).contains("Import .zip Pack..."));
 }
 
 // 35. Pairwise: F16 (Mod Pack Priority & Conflict) x F17 (.zip Mod Pack Importer)
@@ -3238,7 +3314,7 @@ fn t3_36_f18_f22_log_clean_preserves_fresh_log_for_dev_console_error_badge() {
         win.log_mirror().push_entry(entry);
     }
     let dash_frame = run_window_frame_tall(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
-    assert!(extract_egui_texts(&dash_frame).contains("Developer Console [1E 1W]"));
+    assert!(extract_egui_texts(&dash_frame).contains("Console & Crashes [1E 1W]"));
 
     let tab3 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num3, ctrl_modifiers());
     let tab3_txt = extract_egui_texts(&tab3);
@@ -3541,7 +3617,7 @@ fn t3_39_f22_f23_dev_console_error_jump_exclude_and_channel_pills() {
         win.log_mirror().push_entry(entry);
     }
     let dash_frame = run_window_frame_tall(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
-    assert!(extract_egui_texts(&dash_frame).contains("Developer Console [2E 1W]"));
+    assert!(extract_egui_texts(&dash_frame).contains("Console & Crashes [2E 1W]"));
 
     let tab3 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num3, ctrl_modifiers());
     let tab3_txt = extract_egui_texts(&tab3);

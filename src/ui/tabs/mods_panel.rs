@@ -1,27 +1,110 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{CursorHotspotMode, CursorTheme};
+use crate::config::{
+    CursorHotspotMode, CursorRole, CursorSlotConfig, CursorTheme, CustomCursorTheme,
+};
 use crate::launcher::cleaner::RobloxCleaner;
 use crate::mods::asset_manager::AssetModManager;
 use crate::mods::cursor_decoder;
+use crate::mods::cursor_studio::{
+    self, CursorMakerAnimation, CursorMakerShape, CursorMakerSpec,
+};
 use crate::ui::app::MainWindow;
 
-pub(in crate::ui) struct CursorPreviewFrameTex {
+const MAX_CURSOR_PREVIEW_DIM: u32 = 128;
+const CURSOR_STAT_CACHE_TTL: Duration = Duration::from_secs(1);
+const CURSOR_STAT_CACHE_MAX_ENTRIES: usize = 32;
+
+thread_local! {
+    static CURSOR_STAT_CACHE: RefCell<HashMap<PathBuf, (Instant, String)>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_cursor_file_meta_sig(path: &Path) -> String {
+    CURSOR_STAT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((checked_at, sig)) = cache.get(path) {
+            if checked_at.elapsed() < CURSOR_STAT_CACHE_TTL {
+                return sig.clone();
+            }
+        }
+        let sig = std::fs::metadata(path)
+            .ok()
+            .map(|m| {
+                let secs = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{}:{}", m.len(), secs)
+            })
+            .unwrap_or_default();
+        if cache.len() >= CURSOR_STAT_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (ts, _)| ts.elapsed() < CURSOR_STAT_CACHE_TTL);
+            if cache.len() >= CURSOR_STAT_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(path.to_path_buf(), (Instant::now(), sig.clone()));
+        sig
+    })
+}
+
+fn invalidate_cursor_stat_cache() {
+    CURSOR_STAT_CACHE.with(|cell| {
+        cell.borrow_mut().clear();
+    });
+}
+
+fn build_preview_color_image(frame: &cursor_decoder::DecodedCursorFrame) -> Arc<egui::ColorImage> {
+    let fw = frame.width.max(1);
+    let fh = frame.height.max(1);
+    let max_side = fw.max(fh);
+    if max_side > MAX_CURSOR_PREVIEW_DIM {
+        if let Some(rgba_img) = image::RgbaImage::from_raw(fw, fh, frame.rgba.clone()) {
+            let scale = (MAX_CURSOR_PREVIEW_DIM as f32) / (max_side as f32);
+            let nw = ((fw as f32) * scale).round().max(1.0) as u32;
+            let nh = ((fh as f32) * scale).round().max(1.0) as u32;
+            let resized = image::DynamicImage::ImageRgba8(rgba_img)
+                .resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+                .to_rgba8();
+            let (rw, rh) = resized.dimensions();
+            return Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                [rw as usize, rh as usize],
+                resized.as_raw(),
+            ));
+        }
+    }
+    Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+        [fw as usize, fh as usize],
+        &frame.rgba,
+    ))
+}
+
+pub(in crate::ui) struct DecodedPreviewFrame {
     pub width: u32,
     pub height: u32,
     pub delay_ms: u32,
     pub native_hotspot: Option<(u16, u16)>,
     pub auto_hotspot_px: (u32, u32),
-    pub tex: egui::TextureHandle,
+    pub image: Arc<egui::ColorImage>,
 }
 
 pub(in crate::ui) struct CursorPreviewData {
     pub format_label: String,
     pub source_label: String,
     pub is_animated: bool,
-    pub frames: Vec<CursorPreviewFrameTex>,
+    pub theme_has_overlay: bool,
+    pub frames: Vec<DecodedPreviewFrame>,
+    pub tex: egui::TextureHandle,
+    pub last_uploaded_frame_idx: usize,
     pub anim_playing: bool,
     pub anim_idx: usize,
     pub anim_last_step: Instant,
@@ -29,10 +112,27 @@ pub(in crate::ui) struct CursorPreviewData {
     pub last_test_click: Option<Instant>,
 }
 
+pub(in crate::ui) struct CursorMakerPreviewCache {
+    pub sig: String,
+    pub frames: Vec<Arc<egui::ColorImage>>,
+    pub tex: egui::TextureHandle,
+    pub last_uploaded_frame_idx: usize,
+    pub anim_idx: usize,
+    pub anim_last_step: Instant,
+}
+
 impl MainWindow {
-    pub(in crate::ui) fn render_mods_extra_panels(&mut self, ui: &mut egui::Ui) {
+    /// Handle file drops anywhere on the Mods & Assets tab by routing to Mod Packs automatically.
+    pub(in crate::ui) fn handle_mods_tab_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped_files.is_empty() {
+            self.qol.mods_sub_tab = crate::ui::tabs::ModsSubTab::ModPacks;
+            self.handle_mods_dropped_files(&dropped_files);
+        }
+    }
+
+    pub(in crate::ui) fn render_cursor_theme_section(&mut self, ui: &mut egui::Ui) {
         // --- Mouse Cursor Customization ---
-        ui.add_space(14.0);
         let prev_cursor_theme = self.config.cursor_theme.clone();
         let prev_cursor_path = self.config.custom_cursor_path.clone();
         let prev_cursor_overlay = self.config.monitor_hz_cursor_overlay;
@@ -41,6 +141,8 @@ impl MainWindow {
         let prev_hotspot_y = self.config.custom_cursor_hotspot_y;
         let prev_size_px = self.config.custom_cursor_size_px;
         let prev_frame_idx = self.config.custom_cursor_frame_index;
+        let prev_active_cursor_theme_id = self.config.active_custom_cursor_theme_id.clone();
+        let mut cursor_themes_changed = false;
 
         ui.group(|ui| {
             ui.label(
@@ -49,7 +151,7 @@ impl MainWindow {
                     .size(13.5),
             );
             ui.add_space(4.0);
-            ui.label("Customize Roblox's keyboard/mouse cursors cleanly with automatic vanilla backup & restore.");
+            ui.label("Customize Roblox's keyboard/mouse cursors cleanly with automatic vanilla backup & restore, including saved multi-state cursor themes that switch live on Hover/ClickDetector, Grab, Text I-Beam, and ShiftLock.");
             ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {
@@ -65,6 +167,22 @@ impl MainWindow {
                 );
                 ui.radio_value(
                     &mut self.config.cursor_theme,
+                    CursorTheme::Classic2013,
+                    "Classic 2013-2021 (Angular)",
+                )
+                .on_hover_text(
+                    "Authentic 2013-2021 vanilla Roblox dark-gray angular pointer (ArrowCursor & ArrowFarCursor) - the iconic 2019-era Roblox cursor.",
+                );
+                ui.radio_value(
+                    &mut self.config.cursor_theme,
+                    CursorTheme::Classic2013HighContrast,
+                    "Legacy High-Contrast Angular",
+                )
+                .on_hover_text(
+                    "Authentic legacy Roblox pure black & pure white high-contrast angular pointer (advCursor-default & advCursor-white).",
+                );
+                ui.radio_value(
+                    &mut self.config.cursor_theme,
                     CursorTheme::Crosshair,
                     "Precision Cyan Crosshair",
                 );
@@ -75,50 +193,322 @@ impl MainWindow {
                 );
             });
 
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Browse Cursor File (.cur, .ani, .gif, .png, .ico)...")
-                    .clicked()
-                {
-                    if let Some(p) = super::pick_cursor_file() {
-                        self.config.custom_cursor_path = Some(p.to_string_lossy().to_string());
-                        self.config.cursor_theme = CursorTheme::Custom;
-                        self.config.custom_cursor_hotspot_mode = CursorHotspotMode::Auto;
-                        self.config.custom_cursor_frame_index = 0;
+            if self.config.cursor_theme == CursorTheme::Custom {
+                // Keep active theme ID valid if a theme was removed externally
+                if let Some(ref aid) = self.config.active_custom_cursor_theme_id {
+                    if !self.config.custom_cursor_themes.iter().any(|t| &t.id == aid) {
+                        self.config.active_custom_cursor_theme_id = None;
                     }
                 }
-                if self.config.cursor_theme != CursorTheme::Default
-                    && ui.button("Reset to Vanilla Cursor").clicked()
-                {
-                    self.config.cursor_theme = CursorTheme::Default;
-                    self.config.custom_cursor_path = None;
-                    self.config.custom_cursor_hotspot_mode = CursorHotspotMode::Auto;
-                    self.config.custom_cursor_hotspot_x = 0.0;
-                    self.config.custom_cursor_hotspot_y = 0.0;
-                    self.config.custom_cursor_size_px = 0;
-                    self.config.custom_cursor_frame_index = 0;
+                if self.config.active_custom_cursor_theme_id.is_none() {
+                    self.qol.selected_cursor_role = CursorRole::Normal;
                 }
-            });
 
-            if self.config.cursor_theme == CursorTheme::Custom {
-                if let Some(ref p) = self.config.custom_cursor_path {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("Selected Cursor File:").strong().size(11.0));
-                        ui.monospace(egui::RichText::new(p).size(10.5));
-                    });
+                ui.add_space(6.0);
+                // --- Saved Multi-State Cursor Themes Row ---
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Cursor Theme:").strong().size(11.5));
+                    let selected_label = self
+                        .config
+                        .active_custom_cursor_theme()
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| "Single File (Quick)".to_string());
+                    egui::ComboBox::from_id_salt("custom_cursor_theme_selector")
+                        .selected_text(selected_label)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.active_custom_cursor_theme_id,
+                                    None,
+                                    "Single File (Quick)",
+                                )
+                                .clicked()
+                            {
+                                self.qol.selected_cursor_role = CursorRole::Normal;
+                            }
+                            let theme_choices: Vec<(String, String)> = self
+                                .config
+                                .custom_cursor_themes
+                                .iter()
+                                .map(|t| (t.id.clone(), t.name.clone()))
+                                .collect();
+                            for (tid, tname) in theme_choices {
+                                ui.selectable_value(
+                                    &mut self.config.active_custom_cursor_theme_id,
+                                    Some(tid),
+                                    tname,
+                                );
+                            }
+                        });
+
+                    if ui
+                        .button("+ New Multi-State Theme")
+                        .on_hover_text(
+                            "Create a saved cursor theme with separate icons/animations for Normal, Hover/ClickDetector, Grab, Text I-Beam, and ShiftLock",
+                        )
+                        .clicked()
+                    {
+                        let default_name = format!(
+                            "Cursor Theme {}",
+                            self.config.custom_cursor_themes.len() + 1
+                        );
+                        let mut theme = CustomCursorTheme::new_named(&default_name);
+                        // Seed Normal slot from existing quick custom cursor if present
+                        if let Some(ref existing) = self.config.custom_cursor_path {
+                            let p = std::path::Path::new(existing);
+                            if p.is_file() {
+                                let stored = crate::config::import_cursor_file_for_theme(p)
+                                    .unwrap_or_else(|_| existing.clone());
+                                theme.normal = CursorSlotConfig {
+                                    path: Some(stored),
+                                    hotspot_mode: self.config.custom_cursor_hotspot_mode,
+                                    hotspot_x: self.config.custom_cursor_hotspot_x,
+                                    hotspot_y: self.config.custom_cursor_hotspot_y,
+                                    size_px: self.config.custom_cursor_size_px,
+                                    frame_index: self.config.custom_cursor_frame_index,
+                                };
+                            }
+                        }
+                        let new_id = theme.id.clone();
+                        self.config.custom_cursor_themes.push(theme);
+                        self.config.active_custom_cursor_theme_id = Some(new_id);
+                        self.qol.selected_cursor_role = CursorRole::Normal;
+                        cursor_themes_changed = true;
+                        invalidate_cursor_stat_cache();
+                    }
+
+                    if let Some(active_id) = self.config.active_custom_cursor_theme_id.clone() {
+                        if let Some(idx) = self
+                            .config
+                            .custom_cursor_themes
+                            .iter()
+                            .position(|t| t.id == active_id)
+                        {
+                            ui.label(egui::RichText::new("Name:").size(11.0).weak());
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.config.custom_cursor_themes[idx].name,
+                                    )
+                                    .desired_width(135.0)
+                                    .hint_text("Theme Name"),
+                                )
+                                .changed()
+                            {
+                                cursor_themes_changed = true;
+                            }
+                            if ui
+                                .small_button("Delete Theme")
+                                .on_hover_text("Remove this saved custom cursor theme")
+                                .clicked()
+                            {
+                                self.config.custom_cursor_themes.remove(idx);
+                                self.config.active_custom_cursor_theme_id = self
+                                    .config
+                                    .custom_cursor_themes
+                                    .first()
+                                    .map(|t| t.id.clone());
+                                self.qol.selected_cursor_role = CursorRole::Normal;
+                                cursor_themes_changed = true;
+                                invalidate_cursor_stat_cache();
+                            }
+                        }
+                    }
+
+                    if ui.button("Reset to Vanilla Cursor").clicked() {
+                        self.config.cursor_theme = CursorTheme::Default;
+                        self.config.active_custom_cursor_theme_id = None;
+                        self.config.custom_cursor_path = None;
+                        self.config.custom_cursor_hotspot_mode = CursorHotspotMode::Auto;
+                        self.config.custom_cursor_hotspot_x = 0.0;
+                        self.config.custom_cursor_hotspot_y = 0.0;
+                        self.config.custom_cursor_size_px = 0;
+                        self.config.custom_cursor_frame_index = 0;
+                        self.qol.selected_cursor_role = CursorRole::Normal;
+                    }
+                });
+
+                // --- Per-Role Slot Tabs (Saved Theme) vs Single-File Browse ---
+                if let Some(active_id) = self.config.active_custom_cursor_theme_id.clone() {
+                    if let Some(idx) = self
+                        .config
+                        .custom_cursor_themes
+                        .iter()
+                        .position(|t| t.id == active_id)
+                    {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for role in CursorRole::ALL {
+                                let slot_path = self.config.custom_cursor_themes[idx]
+                                    .slot(role)
+                                    .path
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let badge = match slot_path {
+                                    Some(p) => {
+                                        let lower = p.to_ascii_lowercase();
+                                        if lower.ends_with(".ani") || lower.ends_with(".gif") {
+                                            " [ANIM]"
+                                        } else {
+                                            " [SET]"
+                                        }
+                                    }
+                                    None => "",
+                                };
+                                let tab_text = format!("{}{}", role.label(), badge);
+                                ui.selectable_value(
+                                    &mut self.qol.selected_cursor_role,
+                                    role,
+                                    tab_text,
+                                )
+                                .on_hover_text(role.hint());
+                            }
+                        });
+
+                        let role = self.qol.selected_cursor_role;
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(role.hint()).size(10.5).weak());
+                        ui.add_space(4.0);
+
+                        let slot_has_path =
+                            self.config.custom_cursor_themes[idx].slot(role).has_path();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button(format!(
+                                    "Browse {} File (.cur, .ani, .gif, .png, .ico)...",
+                                    role.label()
+                                ))
+                                .clicked()
+                            {
+                                if let Some(p) = super::pick_cursor_file() {
+                                    match crate::config::import_cursor_file_for_theme(&p) {
+                                        Ok(rel_name) => {
+                                            let slot = self.config.custom_cursor_themes[idx]
+                                                .slot_mut(role);
+                                            slot.path = Some(rel_name);
+                                            slot.hotspot_mode = CursorHotspotMode::Auto;
+                                            slot.hotspot_x = 0.0;
+                                            slot.hotspot_y = 0.0;
+                                            slot.frame_index = 0;
+                                            cursor_themes_changed = true;
+                                            invalidate_cursor_stat_cache();
+                                        }
+                                        Err(e) => {
+                                            self.status_msg = Some((e, true, Instant::now()));
+                                        }
+                                    }
+                                }
+                            }
+                            if slot_has_path && ui.button("Clear Slot").clicked() {
+                                *self.config.custom_cursor_themes[idx].slot_mut(role) =
+                                    CursorSlotConfig::default();
+                                cursor_themes_changed = true;
+                                invalidate_cursor_stat_cache();
+                            }
+                        });
+
+                        if let Some(ref p) = self.config.custom_cursor_themes[idx].slot(role).path {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{} File:", role.label()))
+                                        .strong()
+                                        .size(11.0),
+                                );
+                                ui.monospace(egui::RichText::new(p).size(10.5));
+                            });
+                        } else if role == CursorRole::Normal {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "[!] Pick a Normal cursor file above, or select Hover/Grab/I-Beam/ShiftLock tabs to customize specific states.",
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "[Optional] Leave {} empty to keep default behavior, or pick a .cur/.ani/.gif/.png/.ico to switch cursor live in-game.",
+                                    role.label()
+                                ))
+                                .size(10.5)
+                                .weak(),
+                            );
+                        }
+                    }
                 } else {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "[!] Click 'Browse Cursor File...' above to pick a .cur, .ani, .gif, .png, .ico, .webp, or .jpg cursor.",
-                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("Browse Cursor File (.cur, .ani, .gif, .png, .ico)...")
+                            .clicked()
+                        {
+                            if let Some(p) = super::pick_cursor_file() {
+                                self.config.custom_cursor_path =
+                                    Some(p.to_string_lossy().to_string());
+                                self.config.cursor_theme = CursorTheme::Custom;
+                                self.config.custom_cursor_hotspot_mode = CursorHotspotMode::Auto;
+                                self.config.custom_cursor_frame_index = 0;
+                                invalidate_cursor_stat_cache();
+                            }
+                        }
+                    });
+                    if let Some(ref p) = self.config.custom_cursor_path {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new("Selected Cursor File:").strong().size(11.0),
+                            );
+                            ui.monospace(egui::RichText::new(p).size(10.5));
+                        });
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "[!] Click 'Browse Cursor File...' above to pick a .cur, .ani, .gif, .png, .ico, .webp, or .jpg cursor, or click '+ New Multi-State Theme' for Hover/ClickDetector & ShiftLock icons.",
+                        );
+                    }
                 }
+            } else {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Browse Cursor File (.cur, .ani, .gif, .png, .ico)...")
+                        .clicked()
+                    {
+                        if let Some(p) = super::pick_cursor_file() {
+                            self.config.custom_cursor_path = Some(p.to_string_lossy().to_string());
+                            self.config.active_custom_cursor_theme_id = None;
+                            self.config.cursor_theme = CursorTheme::Custom;
+                            self.config.custom_cursor_hotspot_mode = CursorHotspotMode::Auto;
+                            self.config.custom_cursor_frame_index = 0;
+                            invalidate_cursor_stat_cache();
+                        }
+                    }
+                    if self.config.cursor_theme != CursorTheme::Default
+                        && ui.button("Reset to Vanilla Cursor").clicked()
+                    {
+                        self.config.cursor_theme = CursorTheme::Default;
+                        self.config.active_custom_cursor_theme_id = None;
+                        self.config.custom_cursor_path = None;
+                        self.config.custom_cursor_hotspot_mode = CursorHotspotMode::Auto;
+                        self.config.custom_cursor_hotspot_x = 0.0;
+                        self.config.custom_cursor_hotspot_y = 0.0;
+                        self.config.custom_cursor_size_px = 0;
+                        self.config.custom_cursor_frame_index = 0;
+                    }
+                });
+            }
+
+            // Deterministic Built-In Cursor & Crosshair Maker (static PNG or animated GIF)
+            ui.add_space(8.0);
+            if Self::render_cursor_maker_card(self, ui) {
+                cursor_themes_changed = true;
             }
 
             // Live Visual Cursor Preview, Interactive Click-Point (Hotspot) Adjuster & Click-Test Pads
             ui.add_space(8.0);
-            Self::render_cursor_live_preview(self, ui);
+            if Self::render_cursor_live_preview(self, ui) {
+                cursor_themes_changed = true;
+            }
 
             ui.add_space(8.0);
             ui.separator();
@@ -146,7 +536,9 @@ impl MainWindow {
             || (self.config.custom_cursor_hotspot_x - prev_hotspot_x).abs() > 1e-5
             || (self.config.custom_cursor_hotspot_y - prev_hotspot_y).abs() > 1e-5
             || self.config.custom_cursor_size_px != prev_size_px
-            || self.config.custom_cursor_frame_index != prev_frame_idx;
+            || self.config.custom_cursor_frame_index != prev_frame_idx
+            || self.config.active_custom_cursor_theme_id != prev_active_cursor_theme_id
+            || cursor_themes_changed;
 
         if cursor_changed {
             self.qol.cursor_config_dirty = true;
@@ -185,19 +577,38 @@ impl MainWindow {
                 }
             }
         }
+    }
 
-        // --- Modular Mod Packs Manager & Conflict Checker ---
-        ui.add_space(14.0);
-        if self.mod_packs_cache.2.elapsed() >= Duration::from_secs(2) {
+    pub(in crate::ui) fn render_mod_packs_section(&mut self, ui: &mut egui::Ui) {
+        // --- Custom Mod Directory & Modular Mod Packs Manager ---
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Custom Mod Directory").strong().size(13.0));
+            ui.add_space(4.0);
+            ui.label("Drop custom textures, fonts, sounds, cursors, or .zip mod packs anywhere on the Mods & Assets tab or OxideStrap mods folder to have them automatically installed and mirrored into Roblox on launch.");
+            ui.add_space(6.0);
+            if ui.button("Open Mods Folder").clicked() {
+                if let Err(e) = AssetModManager::open_mods_folder() {
+                    self.status_msg = Some((e, true, Instant::now()));
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Note: Custom fonts, sounds, and cursors configured in the other sub-tabs are managed automatically without manual file copying.",
+                )
+                .size(11.0)
+                .weak(),
+            );
+        });
+
+        ui.add_space(12.0);
+        let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+        if !pointer_down && self.mod_packs_cache.2.elapsed() >= Duration::from_secs(5) {
             let (packs, conflicts) = AssetModManager::scan_mod_packs(&self.config);
             self.mod_packs_cache = (packs, conflicts, Instant::now());
         }
 
         let is_hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
-        if !dropped_files.is_empty() {
-            self.handle_mods_dropped_files(&dropped_files);
-        }
 
         let group_stroke = if is_hovering_files {
             egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0, 210, 255))
@@ -445,6 +856,7 @@ impl MainWindow {
                         self.config.sound_theme = crate::config::SoundTheme::Default;
                         self.config.custom_sound_path = None;
                         self.config.cursor_theme = CursorTheme::Default;
+                        self.config.active_custom_cursor_theme_id = None;
                         self.config.custom_cursor_path = None;
                         self.config.custom_cursor_hotspot_mode = CursorHotspotMode::Auto;
                         self.config.custom_cursor_hotspot_x = 0.0;
@@ -452,6 +864,7 @@ impl MainWindow {
                         self.config.custom_cursor_size_px = 0;
                         self.config.custom_cursor_frame_index = 0;
                         self.config.monitor_hz_cursor_overlay = false;
+                        self.qol.selected_cursor_role = CursorRole::Normal;
                         for pack in &self.mod_packs_cache.0 {
                             if !self
                                 .config
@@ -556,31 +969,704 @@ impl MainWindow {
         }
     }
 
+    fn active_preview_cursor_role(&self) -> CursorRole {
+        if self.config.cursor_theme == CursorTheme::Custom
+            && self.config.active_custom_cursor_theme().is_some()
+        {
+            self.qol.selected_cursor_role
+        } else {
+            CursorRole::Normal
+        }
+    }
+
     fn cursor_preview_cache_key(&self) -> String {
-        let custom_meta = self
-            .config
-            .custom_cursor_path
-            .as_deref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| {
-                let secs = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                format!("{}:{}", m.len(), secs)
-            })
+        let role = self.active_preview_cursor_role();
+        let slot = self.config.effective_cursor_slot(role);
+        let slot_path = slot
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .unwrap_or("");
+        let custom_meta = slot
+            .as_ref()
+            .and_then(|s| s.resolve_path())
+            .map(|p| cached_cursor_file_meta_sig(&p))
             .unwrap_or_default();
+        // Include all 5 role slot paths so cached `theme_has_overlay` invalidates if any sibling slot changes
+        let mut all_slot_paths = String::new();
+        if self.config.cursor_theme == CursorTheme::Custom {
+            for r in CursorRole::ALL {
+                if !all_slot_paths.is_empty() {
+                    all_slot_paths.push(';');
+                }
+                if let Some(s) = self.config.effective_cursor_slot(r) {
+                    if let Some(ref p) = s.path {
+                        all_slot_paths.push_str(p);
+                    }
+                }
+            }
+        }
         format!(
-            "{:?}|{}|{}",
+            "{:?}|{}|{:?}|{}|{}|{}",
             self.config.cursor_theme,
-            self.config.custom_cursor_path.as_deref().unwrap_or(""),
-            custom_meta
+            self.config.active_custom_cursor_theme_id.as_deref().unwrap_or(""),
+            role,
+            slot_path,
+            custom_meta,
+            all_slot_paths
         )
     }
 
-    fn render_cursor_live_preview(window: &mut MainWindow, ui: &mut egui::Ui) {
+    fn read_editable_cursor_slot(&self, role: CursorRole) -> CursorSlotConfig {
+        if let Some(theme) = self.config.active_custom_cursor_theme() {
+            theme.slot(role).clone()
+        } else {
+            CursorSlotConfig {
+                path: self.config.custom_cursor_path.clone(),
+                hotspot_mode: self.config.custom_cursor_hotspot_mode,
+                hotspot_x: self.config.custom_cursor_hotspot_x,
+                hotspot_y: self.config.custom_cursor_hotspot_y,
+                size_px: self.config.custom_cursor_size_px,
+                frame_index: self.config.custom_cursor_frame_index,
+            }
+        }
+    }
+
+    fn write_editable_cursor_slot(&mut self, role: CursorRole, updated: CursorSlotConfig) {
+        if let Some(active_id) = self.config.active_custom_cursor_theme_id.clone() {
+            if let Some(theme) = self
+                .config
+                .custom_cursor_themes
+                .iter_mut()
+                .find(|t| t.id == active_id)
+            {
+                let slot = theme.slot_mut(role);
+                slot.hotspot_mode = updated.hotspot_mode;
+                slot.hotspot_x = updated.hotspot_x;
+                slot.hotspot_y = updated.hotspot_y;
+                slot.size_px = updated.size_px;
+                slot.frame_index = updated.frame_index;
+                return;
+            }
+        }
+        self.config.custom_cursor_hotspot_mode = updated.hotspot_mode;
+        self.config.custom_cursor_hotspot_x = updated.hotspot_x;
+        self.config.custom_cursor_hotspot_y = updated.hotspot_y;
+        self.config.custom_cursor_size_px = updated.size_px;
+        self.config.custom_cursor_frame_index = updated.frame_index;
+    }
+
+    pub(in crate::ui) fn apply_cursor_maker_to_active_target(&mut self) -> Result<String, String> {
+        let is_multi_state = self.config.cursor_theme == CursorTheme::Custom
+            && self.config.active_custom_cursor_theme().is_some();
+
+        if is_multi_state {
+            let active_id = self
+                .config
+                .active_custom_cursor_theme_id
+                .clone()
+                .ok_or_else(|| "No active custom cursor theme selected.".to_string())?;
+            let role = self.qol.selected_cursor_role;
+            let slot_tag = format!("{}_{:?}", active_id, role).to_ascii_lowercase();
+            let rel_name =
+                cursor_studio::export_to_cursors_dir(&self.config.cursor_maker_spec, &slot_tag)?;
+            if let Some(theme) = self
+                .config
+                .custom_cursor_themes
+                .iter_mut()
+                .find(|t| t.id == active_id)
+            {
+                let slot = theme.slot_mut(role);
+                slot.path = Some(rel_name.clone());
+                slot.hotspot_mode = CursorHotspotMode::Center;
+                slot.hotspot_x = 0.0;
+                slot.hotspot_y = 0.0;
+                slot.size_px = 0;
+                slot.frame_index = 0;
+            }
+            self.cursor_preview_cache = None;
+            invalidate_cursor_stat_cache();
+            Ok(rel_name)
+        } else {
+            let rel_name =
+                cursor_studio::export_to_cursors_dir(&self.config.cursor_maker_spec, "quick")?;
+            self.config.cursor_theme = CursorTheme::Custom;
+            self.config.active_custom_cursor_theme_id = None;
+            self.config.custom_cursor_path = Some(rel_name.clone());
+            self.config.custom_cursor_hotspot_mode = CursorHotspotMode::Center;
+            self.config.custom_cursor_hotspot_x = 0.0;
+            self.config.custom_cursor_hotspot_y = 0.0;
+            self.config.custom_cursor_size_px = 0;
+            self.config.custom_cursor_frame_index = 0;
+            self.qol.selected_cursor_role = CursorRole::Normal;
+            self.cursor_preview_cache = None;
+            invalidate_cursor_stat_cache();
+            Ok(rel_name)
+        }
+    }
+
+    fn render_cursor_maker_card(window: &mut MainWindow, ui: &mut egui::Ui) -> bool {
+        let mut applied_cursor = false;
+
+        if !window.qol.cursor_maker_open {
+            window.cursor_maker_preview = None;
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(18, 24, 36))
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgb(48, 72, 108),
+                ))
+                .rounding(6.0)
+                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Cursor & Crosshair Maker")
+                                .strong()
+                                .size(12.5)
+                                .color(egui::Color32::from_rgb(0, 225, 255)),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Make your own static or animated crosshair or custom-colored classic arrow right here (no image editor needed).",
+                            )
+                            .size(11.0)
+                            .weak(),
+                        );
+                        if ui.button("Open Cursor Maker").clicked() {
+                            window.qol.cursor_maker_open = true;
+                        }
+                    });
+                });
+            return false;
+        }
+
+        let is_multi_state = window.config.cursor_theme == CursorTheme::Custom
+            && window.config.active_custom_cursor_theme().is_some();
+        let active_role = window.qol.selected_cursor_role;
+
+        egui::Frame::none()
+            .fill(egui::Color32::from_rgb(16, 21, 32))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgb(48, 84, 124),
+            ))
+            .rounding(6.0)
+            .inner_margin(egui::Margin::same(10.0))
+            .show(ui, |ui| {
+                // Header row
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Cursor & Crosshair Maker")
+                            .strong()
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(0, 225, 255)),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Pick a starter or tweak the 3 simple steps below, then click Apply.",
+                        )
+                        .size(11.0)
+                        .weak(),
+                    );
+                    if ui.small_button("Hide Maker").clicked() {
+                        window.qol.cursor_maker_open = false;
+                        window.cursor_maker_preview = None;
+                    }
+                });
+
+                if !window.qol.cursor_maker_open {
+                    return;
+                }
+
+                ui.add_space(6.0);
+
+                // Quick 1-click starters row
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Quick Starters:").strong().size(11.0));
+                    if ui
+                        .small_button("Pro Cyan +")
+                        .on_hover_text("Clean cyan 4-line crosshair with center dot and outline")
+                        .clicked()
+                    {
+                        window.config.cursor_maker_spec =
+                            CursorMakerSpec::preset_pro_cyan_crosshair();
+                    }
+                    if ui
+                        .small_button("Minimal White Dot")
+                        .on_hover_text("Crisp white center dot with dark border")
+                        .clicked()
+                    {
+                        window.config.cursor_maker_spec =
+                            CursorMakerSpec::preset_minimal_white_dot();
+                    }
+                    if ui
+                        .small_button("Spinning Neon X")
+                        .on_hover_text("Smoothly spinning neon green X-crosshair (animated GIF)")
+                        .clicked()
+                    {
+                        window.config.cursor_maker_spec =
+                            CursorMakerSpec::preset_spinning_neon_ring();
+                    }
+                    if ui
+                        .small_button("Custom 2019 Arrow")
+                        .on_hover_text(
+                            "Sharp 2013-2021 angular pointer that you can recolor or animate",
+                        )
+                        .clicked()
+                    {
+                        window.config.cursor_maker_spec =
+                            CursorMakerSpec::preset_classic_2019_arrow();
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Ensure deterministic single-texture preview cache is up to date
+                let spec_sanitized = window.config.cursor_maker_spec.sanitized();
+                let sig = spec_sanitized.cache_signature();
+                let needs_rebuild = window
+                    .cursor_maker_preview
+                    .as_ref()
+                    .map_or(true, |c| c.sig != sig);
+                if needs_rebuild {
+                    let count = spec_sanitized.frame_count();
+                    let binary_alpha = spec_sanitized.is_animated();
+                    let mut frames = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let (w, h, rgba) =
+                            cursor_studio::render_frame_rgba(&spec_sanitized, i, count, binary_alpha);
+                        frames.push(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba,
+                        )));
+                    }
+                    if let Some(cache) = window.cursor_maker_preview.as_mut() {
+                        cache.sig = sig;
+                        cache.frames = frames;
+                        cache.anim_idx = 0;
+                        cache.anim_last_step = Instant::now();
+                        cache.tex.set(
+                            Arc::clone(&cache.frames[0]),
+                            egui::TextureOptions::NEAREST,
+                        );
+                        cache.last_uploaded_frame_idx = 0;
+                    } else {
+                        let tex = ui.ctx().load_texture(
+                            "cursor_maker_live_preview",
+                            Arc::clone(&frames[0]),
+                            egui::TextureOptions::NEAREST,
+                        );
+                        window.cursor_maker_preview = Some(CursorMakerPreviewCache {
+                            sig,
+                            frames,
+                            tex,
+                            last_uploaded_frame_idx: 0,
+                            anim_idx: 0,
+                            anim_last_step: Instant::now(),
+                        });
+                    }
+                }
+
+                // Step live preview animation without unnecessary GPU uploads or unfocused repaints
+                let maker_tex_id = if let Some(cache) = window.cursor_maker_preview.as_mut() {
+                    if spec_sanitized.is_animated() && cache.frames.len() > 1 {
+                        let delay_ms = spec_sanitized.frame_delay_ms().clamp(25, 250) as u64;
+                        if cache.anim_last_step.elapsed().as_millis() as u64 >= delay_ms {
+                            cache.anim_idx = (cache.anim_idx + 1) % cache.frames.len();
+                            cache.anim_last_step = Instant::now();
+                        }
+                        let should_animate = ui.ctx().input(|i| {
+                            i.viewport().focused.unwrap_or(true) || i.pointer.has_pointer()
+                        });
+                        if should_animate {
+                            ui.ctx()
+                                .request_repaint_after(Duration::from_millis(delay_ms.min(60)));
+                        }
+                    } else {
+                        cache.anim_idx = 0;
+                    }
+                    let idx = cache.anim_idx.min(cache.frames.len().saturating_sub(1));
+                    if idx != cache.last_uploaded_frame_idx {
+                        cache.tex.set(
+                            Arc::clone(&cache.frames[idx]),
+                            egui::TextureOptions::NEAREST,
+                        );
+                        cache.last_uploaded_frame_idx = idx;
+                    }
+                    Some(cache.tex.id())
+                } else {
+                    None
+                };
+
+                let mut apply_clicked = false;
+                let mut reset_clicked = false;
+
+                ui.horizontal_top(|ui| {
+                    // --- LEFT COLUMN: Live Zoomed Preview + Apply Button ---
+                    ui.vertical(|ui| {
+                        ui.set_width(188.0);
+                        ui.label(egui::RichText::new("Live Preview (2x Zoom)").strong().size(11.5));
+                        ui.add_space(4.0);
+
+                        let box_size = egui::vec2(128.0, 128.0);
+                        let (rect, _resp) = ui.allocate_exact_size(box_size, egui::Sense::hover());
+                        let (bg_col, grid_col) = match window.qol.cursor_maker_bg {
+                            1 => (
+                                egui::Color32::from_rgb(232, 236, 244),
+                                egui::Color32::from_rgb(214, 220, 232),
+                            ),
+                            2 => (
+                                egui::Color32::from_rgb(106, 166, 224),
+                                egui::Color32::from_rgb(92, 152, 212),
+                            ),
+                            _ => (
+                                egui::Color32::from_rgb(22, 26, 36),
+                                egui::Color32::from_rgb(30, 36, 50),
+                            ),
+                        };
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, 6.0, bg_col);
+                        let tile = 16.0_f32;
+                        for gy in 0..8 {
+                            for gx in 0..8 {
+                                if (gx + gy) % 2 == 1 {
+                                    let r = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            rect.left() + gx as f32 * tile,
+                                            rect.top() + gy as f32 * tile,
+                                        ),
+                                        egui::vec2(tile, tile),
+                                    );
+                                    painter.rect_filled(r, 0.0, grid_col);
+                                }
+                            }
+                        }
+
+                        if let Some(tex_id) = maker_tex_id {
+                            let uv = egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            );
+                            painter.image(tex_id, rect, uv, egui::Color32::WHITE);
+                        }
+
+                        if window.qol.cursor_maker_show_hotspot {
+                            let c = rect.center();
+                            let hs_stroke = egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(255, 70, 85, 215),
+                            );
+                            painter.line_segment(
+                                [egui::pos2(c.x - 7.0, c.y), egui::pos2(c.x - 2.0, c.y)],
+                                hs_stroke,
+                            );
+                            painter.line_segment(
+                                [egui::pos2(c.x + 2.0, c.y), egui::pos2(c.x + 7.0, c.y)],
+                                hs_stroke,
+                            );
+                            painter.line_segment(
+                                [egui::pos2(c.x, c.y - 7.0), egui::pos2(c.x, c.y - 2.0)],
+                                hs_stroke,
+                            );
+                            painter.line_segment(
+                                [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x, c.y + 7.0)],
+                                hs_stroke,
+                            );
+                        }
+                        painter.rect_stroke(
+                            rect,
+                            6.0,
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(65, 84, 118)),
+                        );
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Backdrop:").size(10.5).weak());
+                            ui.selectable_value(&mut window.qol.cursor_maker_bg, 0, "Dark");
+                            ui.selectable_value(&mut window.qol.cursor_maker_bg, 1, "Bright");
+                            ui.selectable_value(&mut window.qol.cursor_maker_bg, 2, "Sky");
+                        });
+                        ui.checkbox(
+                            &mut window.qol.cursor_maker_show_hotspot,
+                            "Show Click Point (+)",
+                        )
+                        .on_hover_text(
+                            "Shows the exact pixel where your mouse clicks land in Roblox (always locked cleanly to center).",
+                        );
+
+                        ui.add_space(4.0);
+                        if spec_sanitized.is_animated() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(100, 235, 190),
+                                format!(
+                                    "Output: Animated GIF ({} frames)",
+                                    spec_sanitized.frame_count()
+                                ),
+                            );
+                            ui.label(
+                                egui::RichText::new("Plays smoothly in Roblox & Studio")
+                                    .size(10.0)
+                                    .weak(),
+                            );
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(155, 205, 255),
+                                "Output: Still Picture (PNG)",
+                            );
+                            ui.label(
+                                egui::RichText::new("Zero extra CPU usage in-game")
+                                    .size(10.0)
+                                    .weak(),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        let apply_label = if is_multi_state {
+                            format!("Apply to \"{}\" Slot", active_role.label())
+                        } else {
+                            "Use This Cursor in Roblox".to_string()
+                        };
+                        let apply_btn = egui::Button::new(
+                            egui::RichText::new(apply_label)
+                                .strong()
+                                .color(egui::Color32::from_rgb(10, 16, 24)),
+                        )
+                        .fill(egui::Color32::from_rgb(0, 215, 245))
+                        .min_size(egui::vec2(180.0, 28.0));
+                        if ui
+                            .add(apply_btn)
+                            .on_hover_text(
+                                "Saves your custom cursor and activates it immediately in Roblox Player & Studio.",
+                            )
+                            .clicked()
+                        {
+                            apply_clicked = true;
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .small_button("Reset Maker")
+                            .on_hover_text("Reset the Cursor Maker sliders back to default")
+                            .clicked()
+                        {
+                            reset_clicked = true;
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // --- RIGHT COLUMN: 3 Plain-English Steps ---
+                    ui.vertical(|ui| {
+                        let spec = &mut window.config.cursor_maker_spec;
+
+                        // STEP 1: Shape
+                        ui.label(
+                            egui::RichText::new("Step 1: Choose a Shape")
+                                .strong()
+                                .size(11.5),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for shape in CursorMakerShape::ALL {
+                                ui.selectable_value(&mut spec.shape, shape, shape.label())
+                                    .on_hover_text(shape.hint());
+                            }
+                        });
+                        ui.label(egui::RichText::new(spec.shape.hint()).size(10.5).weak());
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // STEP 2: Size & Color (only show sliders relevant to the selected shape)
+                        ui.label(
+                            egui::RichText::new("Step 2: Adjust Size & Color")
+                                .strong()
+                                .size(11.5),
+                        );
+                        ui.add_space(3.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Color:").size(11.0));
+                            for (name, rgb) in CursorMakerSpec::COLOR_SWATCHES {
+                                let col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                let selected = spec.color_rgb == rgb;
+                                let text_col = if (rgb[0] as u32 * 299
+                                    + rgb[1] as u32 * 587
+                                    + rgb[2] as u32 * 114)
+                                    / 1000
+                                    > 140
+                                {
+                                    egui::Color32::from_rgb(16, 20, 28)
+                                } else {
+                                    egui::Color32::WHITE
+                                };
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(name).size(10.5).color(text_col),
+                                )
+                                .fill(col)
+                                .stroke(if selected {
+                                    egui::Stroke::new(2.0_f32, egui::Color32::WHITE)
+                                } else {
+                                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 70, 90))
+                                });
+                                if ui.add(btn).clicked() {
+                                    spec.color_rgb = rgb;
+                                }
+                            }
+                            ui.label(egui::RichText::new("Custom:").size(10.5).weak());
+                            ui.color_edit_button_srgb(&mut spec.color_rgb);
+                        });
+
+                        ui.add_space(4.0);
+
+                        if spec.shape.uses_arm_length() {
+                            ui.add(
+                                egui::Slider::new(&mut spec.arm_length, 3..=18)
+                                    .text("Line Length")
+                                    .suffix(" px"),
+                            );
+                        }
+                        if spec.shape.uses_thickness() {
+                            ui.add(
+                                egui::Slider::new(&mut spec.thickness, 1..=5)
+                                    .text("Line Thickness")
+                                    .suffix(" px"),
+                            );
+                        }
+                        if spec.shape.uses_center_gap() {
+                            ui.add(
+                                egui::Slider::new(&mut spec.center_gap, 0..=12)
+                                    .text("Center Gap")
+                                    .suffix(" px"),
+                            );
+                        }
+                        if spec.shape.uses_ring_radius() {
+                            ui.add(
+                                egui::Slider::new(&mut spec.ring_radius, 5..=20)
+                                    .text("Circle Size")
+                                    .suffix(" px"),
+                            );
+                        }
+                        if spec.shape.uses_arrow_scale() {
+                            ui.add(
+                                egui::Slider::new(&mut spec.arrow_scale, 70..=135)
+                                    .text("Arrow Size")
+                                    .suffix("%"),
+                            );
+                        }
+                        if spec.shape == CursorMakerShape::Dot {
+                            ui.add(
+                                egui::Slider::new(&mut spec.dot_size, 1..=6)
+                                    .text("Dot Size")
+                                    .suffix(" px"),
+                            );
+                        }
+
+                        if spec.shape.uses_center_dot_toggle() || spec.shape.uses_t_shape() {
+                            ui.horizontal_wrapped(|ui| {
+                                if spec.shape.uses_center_dot_toggle() {
+                                    ui.checkbox(&mut spec.show_center_dot, "Show Center Dot");
+                                    if spec.show_center_dot {
+                                        ui.add(
+                                            egui::Slider::new(&mut spec.dot_size, 1..=5)
+                                                .text("Dot Size")
+                                                .suffix(" px"),
+                                        );
+                                    }
+                                }
+                                if spec.shape.uses_t_shape() {
+                                    ui.checkbox(&mut spec.t_shape, "Hide Top Line (T-Shape)")
+                                        .on_hover_text(
+                                            "Hides the top crosshair arm so it never blocks targets above your aim point.",
+                                        );
+                                }
+                            });
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut spec.outline,
+                                "Outline (easier to see on bright maps)",
+                            );
+                            if spec.outline {
+                                ui.add(
+                                    egui::Slider::new(&mut spec.outline_thickness, 1..=3)
+                                        .text("Width")
+                                        .suffix(" px"),
+                                );
+                                ui.label(egui::RichText::new("Outline Color:").size(10.5).weak());
+                                ui.color_edit_button_srgb(&mut spec.outline_rgb);
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // STEP 3: Optional Animation
+                        ui.label(
+                            egui::RichText::new("Step 3: Animate It (Optional)")
+                                .strong()
+                                .size(11.5),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for anim in CursorMakerAnimation::ALL {
+                                ui.selectable_value(&mut spec.animation, anim, anim.label())
+                                    .on_hover_text(anim.hint());
+                            }
+                        });
+                        ui.label(egui::RichText::new(spec.animation.hint()).size(10.5).weak());
+
+                        if spec.is_animated() {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Slider::new(&mut spec.anim_speed, 0.5..=2.5)
+                                    .step_by(0.1)
+                                    .text("Animation Speed")
+                                    .suffix("x"),
+                            );
+                            if spec.animation.uses_strength() {
+                                let mut strength_pct =
+                                    (spec.anim_strength * 100.0).round().clamp(20.0, 150.0) as u32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut strength_pct, 20..=150)
+                                            .text("Effect Strength")
+                                            .suffix("%"),
+                                    )
+                                    .changed()
+                                {
+                                    spec.anim_strength = (strength_pct as f32) / 100.0;
+                                }
+                            }
+                        }
+                    });
+                });
+
+                if reset_clicked {
+                    window.config.cursor_maker_spec = CursorMakerSpec::default();
+                }
+
+                if apply_clicked {
+                    match window.apply_cursor_maker_to_active_target() {
+                        Ok(_rel_name) => {
+                            applied_cursor = true;
+                        }
+                        Err(e) => {
+                            window.status_msg = Some((e, true, Instant::now()));
+                        }
+                    }
+                }
+            });
+
+        applied_cursor
+    }
+
+    fn render_cursor_live_preview(window: &mut MainWindow, ui: &mut egui::Ui) -> bool {
+        let active_role = window.active_preview_cursor_role();
         let key = window.cursor_preview_cache_key();
         let needs_reload = window
             .cursor_preview_cache
@@ -588,44 +1674,55 @@ impl MainWindow {
             .map_or(true, |(cached_key, _)| cached_key != &key);
 
         if needs_reload {
-            let loaded = match AssetModManager::load_cursor_asset_for_preview(&window.config) {
+            let loaded = match AssetModManager::load_cursor_asset_for_preview_role(
+                &window.config,
+                active_role,
+            ) {
                 Ok((asset, source_label)) => {
-                    let mut frame_textures = Vec::with_capacity(asset.frames.len());
-                    for (idx, frame) in asset.frames.iter().enumerate() {
-                        let auto_hotspot_px = if window.config.cursor_theme == CursorTheme::Custom {
-                            cursor_decoder::detect_auto_hotspot_px(frame)
-                        } else {
-                            (frame.width / 2, frame.height / 2)
-                        };
-                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                            [frame.width as usize, frame.height as usize],
-                            &frame.rgba,
-                        );
+                    if asset.frames.is_empty() {
+                        Err("Cursor asset contains zero frames.".to_string())
+                    } else {
+                        let mut decoded_frames = Vec::with_capacity(asset.frames.len());
+                        for frame in &asset.frames {
+                            let auto_hotspot_px =
+                                if window.config.cursor_theme == CursorTheme::Custom {
+                                    cursor_decoder::detect_auto_hotspot_px(frame)
+                                } else {
+                                    (frame.width / 2, frame.height / 2)
+                                };
+                            let image = build_preview_color_image(frame);
+                            decoded_frames.push(DecodedPreviewFrame {
+                                width: frame.width,
+                                height: frame.height,
+                                delay_ms: frame.delay_ms,
+                                native_hotspot: frame.native_hotspot,
+                                auto_hotspot_px,
+                                image,
+                            });
+                        }
                         let tex = ui.ctx().load_texture(
-                            format!("cursor_preview_{}_{}", key, idx),
-                            color_img,
-                            egui::TextureOptions::NEAREST,
+                            format!("cursor_preview_{}", key),
+                            Arc::clone(&decoded_frames[0].image),
+                            egui::TextureOptions::LINEAR,
                         );
-                        frame_textures.push(CursorPreviewFrameTex {
-                            width: frame.width,
-                            height: frame.height,
-                            delay_ms: frame.delay_ms,
-                            native_hotspot: frame.native_hotspot,
-                            auto_hotspot_px,
+                        let theme_has_overlay = window.config.cursor_theme == CursorTheme::Custom
+                            && (asset.is_animated
+                                || AssetModManager::is_animated_custom_cursor(&window.config));
+                        Ok(CursorPreviewData {
+                            format_label: asset.format_label.to_string(),
+                            source_label,
+                            is_animated: asset.is_animated,
+                            theme_has_overlay,
+                            frames: decoded_frames,
                             tex,
-                        });
+                            last_uploaded_frame_idx: 0,
+                            anim_playing: true,
+                            anim_idx: 0,
+                            anim_last_step: Instant::now(),
+                            test_clicks: 0,
+                            last_test_click: None,
+                        })
                     }
-                    Ok(CursorPreviewData {
-                        format_label: asset.format_label.to_string(),
-                        source_label,
-                        is_animated: asset.is_animated,
-                        frames: frame_textures,
-                        anim_playing: true,
-                        anim_idx: 0,
-                        anim_last_step: Instant::now(),
-                        test_clicks: 0,
-                        last_test_click: None,
-                    })
                 }
                 Err(err) => Err(err),
             };
@@ -635,6 +1732,8 @@ impl MainWindow {
         let uv_full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let ppp = ui.ctx().pixels_per_point().max(1.0);
         let is_custom = window.config.cursor_theme == CursorTheme::Custom;
+        let mut slot_cfg = window.read_editable_cursor_slot(active_role);
+        let orig_slot_cfg = slot_cfg.clone();
 
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(16, 20, 30))
@@ -654,40 +1753,49 @@ impl MainWindow {
                                 data.anim_idx = (data.anim_idx + 1) % data.frames.len();
                                 data.anim_last_step = Instant::now();
                             }
-                            ui.ctx().request_repaint_after(Duration::from_millis(
-                                (cur_delay as u64).min(60),
-                            ));
+                            let should_animate = ui.ctx().input(|i| {
+                                i.viewport().focused.unwrap_or(true) || i.pointer.has_pointer()
+                            });
+                            if should_animate {
+                                ui.ctx().request_repaint_after(Duration::from_millis(
+                                    (cur_delay as u64).min(60),
+                                ));
+                            }
                         } else if !data.is_animated {
                             data.anim_idx = 0;
                         } else {
-                            data.anim_idx = window
-                                .config
-                                .custom_cursor_frame_index
-                                .min(data.frames.len() - 1);
+                            data.anim_idx = slot_cfg.frame_index.min(data.frames.len() - 1);
                         }
 
-                        if window.config.custom_cursor_frame_index >= data.frames.len() {
-                            window.config.custom_cursor_frame_index = 0;
+                        if slot_cfg.frame_index >= data.frames.len() {
+                            slot_cfg.frame_index = 0;
                         }
 
                         let display_idx = data.anim_idx.min(data.frames.len() - 1);
+                        if display_idx != data.last_uploaded_frame_idx {
+                            data.tex.set(
+                                Arc::clone(&data.frames[display_idx].image),
+                                egui::TextureOptions::LINEAR,
+                            );
+                            data.last_uploaded_frame_idx = display_idx;
+                        }
                         let fw = data.frames[display_idx].width.max(1);
                         let fh = data.frames[display_idx].height.max(1);
                         let native_hs = data.frames[display_idx].native_hotspot;
                         let auto_hs = data.frames[display_idx].auto_hotspot_px;
-                        let tex_id = data.frames[display_idx].tex.id();
+                        let tex_id = data.tex.id();
 
                         // Resolve effective click-point hotspot in source frame pixels
                         let (src_hx, src_hy) = if !is_custom {
                             (fw / 2, fh / 2)
                         } else {
-                            match window.config.custom_cursor_hotspot_mode {
+                            match slot_cfg.hotspot_mode {
                                 CursorHotspotMode::Auto => auto_hs,
                                 CursorHotspotMode::TopLeft => (0, 0),
                                 CursorHotspotMode::Center => (fw / 2, fh / 2),
                                 CursorHotspotMode::Custom => {
-                                    let nx = window.config.custom_cursor_hotspot_x.clamp(0.0, 1.0);
-                                    let ny = window.config.custom_cursor_hotspot_y.clamp(0.0, 1.0);
+                                    let nx = slot_cfg.hotspot_x.clamp(0.0, 1.0);
+                                    let ny = slot_cfg.hotspot_y.clamp(0.0, 1.0);
                                     (
                                         (nx * fw.saturating_sub(1) as f32).round() as u32,
                                         (ny * fh.saturating_sub(1) as f32).round() as u32,
@@ -698,8 +1806,8 @@ impl MainWindow {
 
                         // Compute effective scaled dimensions & baked Roblox canvas preview info
                         let max_dim = fw.max(fh);
-                        let desired_max = if is_custom && window.config.custom_cursor_size_px > 0 {
-                            window.config.custom_cursor_size_px.clamp(16, 96)
+                        let desired_max = if is_custom && slot_cfg.size_px > 0 {
+                            slot_cfg.size_px.clamp(16, 96)
                         } else if is_custom && max_dim > 80 {
                             48
                         } else {
@@ -844,7 +1952,8 @@ impl MainWindow {
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Live Cursor Preview [{}]",
+                                        "Live Cursor Preview -- {} [{}]",
+                                        active_role.label(),
                                         data.format_label
                                     ))
                                     .strong()
@@ -864,6 +1973,8 @@ impl MainWindow {
                                             "Live Animated Overlay: Auto-enabled for Player & Studio ({} frames, Windowed & Fullscreen)",
                                             data.frames.len()
                                         )
+                                    } else if data.theme_has_overlay {
+                                        "Live Multi-State Overlay: Switches cleanly between slots in Player & Studio".to_string()
                                     } else {
                                         format!(
                                             "Baked Roblox PNG: {} x {} px (click tip centered at {}, {})",
@@ -892,9 +2003,10 @@ impl MainWindow {
                             ui.separator();
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new(
-                                    "Click-Point (Hotspot) & Size Adjuster -- Click or drag on the cursor below to set the exact click tip",
-                                )
+                                egui::RichText::new(format!(
+                                    "Click-Point (Hotspot) & Size Adjuster ({}) -- Click or drag on the cursor below to set the exact click tip",
+                                    active_role.label()
+                                ))
                                 .strong()
                                 .size(11.5)
                                 .color(egui::Color32::from_rgb(120, 220, 255)),
@@ -1005,7 +2117,7 @@ impl MainWindow {
                                 );
 
                                 ui.vertical(|ui| {
-                                    let native_note = if window.config.custom_cursor_hotspot_mode
+                                    let native_note = if slot_cfg.hotspot_mode
                                         == CursorHotspotMode::Auto
                                         && native_hs.is_some()
                                     {
@@ -1024,17 +2136,17 @@ impl MainWindow {
                                     // Preset buttons
                                     ui.horizontal_wrapped(|ui| {
                                         ui.selectable_value(
-                                            &mut window.config.custom_cursor_hotspot_mode,
+                                            &mut slot_cfg.hotspot_mode,
                                             CursorHotspotMode::Auto,
                                             "Auto",
                                         );
                                         ui.selectable_value(
-                                            &mut window.config.custom_cursor_hotspot_mode,
+                                            &mut slot_cfg.hotspot_mode,
                                             CursorHotspotMode::TopLeft,
                                             "Top-Left (0,0)",
                                         );
                                         ui.selectable_value(
-                                            &mut window.config.custom_cursor_hotspot_mode,
+                                            &mut slot_cfg.hotspot_mode,
                                             CursorHotspotMode::Center,
                                             "Center",
                                         );
@@ -1080,14 +2192,13 @@ impl MainWindow {
 
                                     // Cursor size override (Auto vs 16-96px)
                                     ui.horizontal_wrapped(|ui| {
-                                        let mut auto_size = window.config.custom_cursor_size_px == 0;
+                                        let mut auto_size = slot_cfg.size_px == 0;
                                         if ui.checkbox(&mut auto_size, "Auto Size").changed() {
-                                            window.config.custom_cursor_size_px =
+                                            slot_cfg.size_px =
                                                 if auto_size { 0 } else { desired_max.clamp(16, 96) };
                                         }
                                         if !auto_size {
-                                            let mut sz_px =
-                                                window.config.custom_cursor_size_px.clamp(16, 96);
+                                            let mut sz_px = slot_cfg.size_px.clamp(16, 96);
                                             if ui
                                                 .add(
                                                     egui::Slider::new(&mut sz_px, 16..=96)
@@ -1095,7 +2206,7 @@ impl MainWindow {
                                                 )
                                                 .changed()
                                             {
-                                                window.config.custom_cursor_size_px = sz_px;
+                                                slot_cfg.size_px = sz_px;
                                             }
                                         }
                                     });
@@ -1111,8 +2222,7 @@ impl MainWindow {
                                                 data.anim_last_step = Instant::now();
                                             }
                                             let mut static_frame_1 =
-                                                (window.config.custom_cursor_frame_index + 1)
-                                                    .clamp(1, total_frames);
+                                                (slot_cfg.frame_index + 1).clamp(1, total_frames);
                                             if ui
                                                 .add(
                                                     egui::Slider::new(
@@ -1126,8 +2236,7 @@ impl MainWindow {
                                                 )
                                                 .changed()
                                             {
-                                                window.config.custom_cursor_frame_index =
-                                                    static_frame_1 - 1;
+                                                slot_cfg.frame_index = static_frame_1 - 1;
                                                 data.anim_playing = false;
                                                 data.anim_idx = static_frame_1 - 1;
                                             }
@@ -1139,14 +2248,13 @@ impl MainWindow {
                             if let Some((new_x, new_y)) = pending_custom_px {
                                 let cx = new_x.min(fw.saturating_sub(1));
                                 let cy = new_y.min(fh.saturating_sub(1));
-                                window.config.custom_cursor_hotspot_mode =
-                                    CursorHotspotMode::Custom;
-                                window.config.custom_cursor_hotspot_x = if fw > 1 {
+                                slot_cfg.hotspot_mode = CursorHotspotMode::Custom;
+                                slot_cfg.hotspot_x = if fw > 1 {
                                     (cx as f32) / ((fw - 1) as f32)
                                 } else {
                                     0.0
                                 };
-                                window.config.custom_cursor_hotspot_y = if fh > 1 {
+                                slot_cfg.hotspot_y = if fh > 1 {
                                     (cy as f32) / ((fh - 1) as f32)
                                 } else {
                                     0.0
@@ -1163,6 +2271,13 @@ impl MainWindow {
                     _ => {}
                 }
             });
+
+        if slot_cfg != orig_slot_cfg {
+            window.write_editable_cursor_slot(active_role, slot_cfg);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1181,7 +2296,7 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
             eframe::egui::CentralPanel::default().show(ctx, |ui| {
-                window.render_mods_extra_panels(ui);
+                window.render_cursor_theme_section(ui);
             });
         });
 
@@ -1193,6 +2308,47 @@ mod tests {
         assert_eq!((data.frames[0].width, data.frames[0].height), (80, 80));
         assert_eq!(data.frames[0].auto_hotspot_px, (40, 40));
         assert!(data.source_label.contains("Classic 2006"));
+    }
+
+    #[test]
+    fn test_multi_state_cursor_theme_ui_renders_role_slots_and_previews() {
+        let sb = ModsPanelTestSandbox::new("cursor_multi_theme");
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+
+        let cursors_dir = crate::config::Paths::cursors_dir();
+        std::fs::create_dir_all(&cursors_dir).unwrap();
+        let hover_png = cursors_dir.join("hover_demo.png");
+        image::RgbaImage::from_pixel(24, 24, image::Rgba([0, 210, 255, 255]))
+            .save(&hover_png)
+            .unwrap();
+
+        let mut theme = crate::config::CustomCursorTheme::new_named("SciFi Pack");
+        theme.hover.path = Some("hover_demo.png".to_string());
+        let tid = theme.id.clone();
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.cursor_theme = CursorTheme::Custom;
+        cfg.custom_cursor_themes = vec![theme];
+        cfg.active_custom_cursor_theme_id = Some(tid);
+
+        let mut window = crate::ui::app::MainWindow::new_fast_with_config(cfg, warm_slot);
+        window.qol.selected_cursor_role = crate::config::CursorRole::Hover;
+
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_cursor_theme_section(ui);
+            });
+        });
+
+        let cached = window
+            .cursor_preview_cache
+            .as_ref()
+            .expect("Hover slot preview cache must populate");
+        let data = cached.1.as_ref().expect("Hover PNG must decode");
+        assert_eq!((data.frames[0].width, data.frames[0].height), (24, 24));
+        assert!(data.source_label.contains("hover_demo.png"));
+        drop(sb);
     }
 
     struct ModsPanelTestSandbox {
@@ -1272,16 +2428,29 @@ mod tests {
             modifiers: raw.modifiers,
         });
         let _ = ctx.run(raw, |ctx| window.update_ui(ctx));
+        // 1. Fonts & Sounds sub-tab renders Play Test Audio
+        window.qol.mods_sub_tab = crate::ui::tabs::ModsSubTab::FontsSounds;
         let mut frame_raw = eframe::egui::RawInput::default();
         frame_raw.screen_rect = screen;
-        let out = ctx.run(frame_raw, |ctx| window.update_ui(ctx));
+        let out_fs = ctx.run(frame_raw, |ctx| window.update_ui(ctx));
+        let mut texts_fs = Vec::new();
+        for clipped in &out_fs.shapes {
+            collect_text_shapes(&clipped.shape, &mut texts_fs);
+        }
+        let joined_fs = texts_fs.join("\n");
+        assert!(joined_fs.contains("Play Test Audio"), "Missing Play Test Audio:\n{}", joined_fs);
+
+        // 2. Mod Packs sub-tab renders Import, Priority Move Up/Down & Conflict Winner
+        window.qol.mods_sub_tab = crate::ui::tabs::ModsSubTab::ModPacks;
+        let mut frame_raw2 = eframe::egui::RawInput::default();
+        frame_raw2.screen_rect = screen;
+        let out = ctx.run(frame_raw2, |ctx| window.update_ui(ctx));
 
         let mut texts = Vec::new();
         for clipped in &out.shapes {
             collect_text_shapes(&clipped.shape, &mut texts);
         }
         let joined = texts.join("\n");
-        assert!(joined.contains("Play Test Audio"), "Missing Play Test Audio:\n{}", joined);
         assert!(joined.contains("Import .zip Pack..."), "Missing Import .zip Pack:\n{}", joined);
         assert!(joined.contains("Move Up"), "Missing Move Up:\n{}", joined);
         assert!(joined.contains("Move Down"), "Missing Move Down:\n{}", joined);
@@ -1367,5 +2536,239 @@ mod tests {
         assert!(window.config.mod_pack_order.iter().any(|n| n == "DroppedZip"));
         assert!(window.config.mod_pack_order.iter().any(|n| n == "DroppedFolder"));
         assert!(window.config.mod_pack_order.iter().any(|n| n == "loose_crosshair"));
+    }
+
+    #[test]
+    fn test_cursor_preview_caches_theme_has_overlay_and_invalidates_on_slot_change() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+
+        let sb = ModsPanelTestSandbox::new("cursor_overlay_cache");
+        let cursors_dir = crate::config::Paths::cursors_dir();
+        std::fs::create_dir_all(&cursors_dir).unwrap();
+
+        let normal_png = cursors_dir.join("normal_static.png");
+        RgbaImage::from_pixel(24, 24, Rgba([220, 220, 255, 255]))
+            .save(&normal_png)
+            .unwrap();
+
+        let hover_gif = cursors_dir.join("hover_anim.gif");
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            let f0 = RgbaImage::from_pixel(16, 16, Rgba([255, 80, 80, 255]));
+            let f1 = RgbaImage::from_pixel(16, 16, Rgba([80, 220, 255, 255]));
+            enc.encode_frame(Frame::from_parts(f0, 0, 0, Delay::from_numer_denom_ms(100, 1)))
+                .unwrap();
+            enc.encode_frame(Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(100, 1)))
+                .unwrap();
+        }
+        std::fs::write(&hover_gif, &gif_bytes).unwrap();
+
+        let mut theme = crate::config::CustomCursorTheme::new_named("Overlay Cache Pack");
+        theme.normal.path = Some("normal_static.png".to_string());
+        let tid = theme.id.clone();
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.cursor_theme = CursorTheme::Custom;
+        cfg.custom_cursor_themes = vec![theme];
+        cfg.active_custom_cursor_theme_id = Some(tid);
+
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut window = crate::ui::app::MainWindow::new_fast_with_config(cfg, warm_slot);
+        window.qol.selected_cursor_role = crate::config::CursorRole::Normal;
+
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_cursor_theme_section(ui);
+            });
+        });
+
+        let key_before = window.cursor_preview_cache.as_ref().unwrap().0.clone();
+        let data_before = window.cursor_preview_cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert!(!data_before.is_animated);
+        assert!(!data_before.theme_has_overlay);
+
+        // Assign an animated GIF to the sibling Hover slot while still previewing Normal
+        window.config.custom_cursor_themes[0].hover.path = Some("hover_anim.gif".to_string());
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_cursor_theme_section(ui);
+            });
+        });
+
+        let key_after = window.cursor_preview_cache.as_ref().unwrap().0.clone();
+        let data_after = window.cursor_preview_cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert_ne!(key_before, key_after, "Cache key must invalidate when sibling role slot changes");
+        assert!(!data_after.is_animated);
+        assert!(data_after.theme_has_overlay, "Cached theme_has_overlay must detect animated sibling slot");
+        drop(sb);
+    }
+
+    #[test]
+    fn test_cursor_preview_reuses_single_texture_and_downscales_oversized_frames() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+
+        let sb = ModsPanelTestSandbox::new("cursor_single_tex");
+        let cursors_dir = crate::config::Paths::cursors_dir();
+        std::fs::create_dir_all(&cursors_dir).unwrap();
+
+        let big_gif = cursors_dir.join("big_anim_cursor.gif");
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            let f0 = RgbaImage::from_pixel(192, 160, Rgba([255, 60, 80, 255]));
+            let f1 = RgbaImage::from_pixel(192, 160, Rgba([40, 220, 255, 255]));
+            enc.encode_frame(Frame::from_parts(f0, 0, 0, Delay::from_numer_denom_ms(20, 1)))
+                .unwrap();
+            enc.encode_frame(Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(20, 1)))
+                .unwrap();
+        }
+        std::fs::write(&big_gif, &gif_bytes).unwrap();
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.cursor_theme = CursorTheme::Custom;
+        cfg.custom_cursor_path = Some(big_gif.to_string_lossy().to_string());
+
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut window = crate::ui::app::MainWindow::new_fast_with_config(cfg, warm_slot);
+
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_cursor_theme_section(ui);
+            });
+        });
+
+        // Directly verify build_preview_color_image downscales >128px frames to <=128px
+        let oversized = crate::mods::cursor_decoder::DecodedCursorFrame {
+            width: 192,
+            height: 160,
+            rgba: vec![255u8; 192 * 160 * 4],
+            delay_ms: 50,
+            native_hotspot: None,
+        };
+        let downscaled_img = super::build_preview_color_image(&oversized);
+        assert_eq!(downscaled_img.size, [128, 107]);
+
+        let tex_id_before = {
+            let data = window.cursor_preview_cache.as_ref().unwrap().1.as_ref().unwrap();
+            assert!(data.is_animated);
+            assert_eq!(data.frames.len(), 2);
+            assert!(data.frames[0].width > 0 && data.frames[0].height > 0);
+            assert!(
+                data.frames[0].image.size[0] <= 128 && data.frames[0].image.size[1] <= 128,
+                "Preview image must be pre-downscaled to <= 128x128, got {:?}",
+                data.frames[0].image.size
+            );
+            assert_eq!(data.last_uploaded_frame_idx, 0);
+            data.tex.id()
+        };
+
+        // Force animation step to frame 1 and re-render -> must reuse the exact same TextureHandle
+        if let Some((_, Ok(ref mut data))) = window.cursor_preview_cache {
+            data.anim_last_step = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        }
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_cursor_theme_section(ui);
+            });
+        });
+
+        let data_after = window.cursor_preview_cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert_eq!(data_after.last_uploaded_frame_idx, 1);
+        assert_eq!(
+            data_after.tex.id(),
+            tex_id_before,
+            "Cursor preview must update single TextureHandle in-place via tex.set"
+        );
+        drop(sb);
+    }
+
+    #[test]
+    fn test_cursor_maker_ui_renders_all_shapes_and_applies_static_and_animated() {
+        let sb = ModsPanelTestSandbox::new("cursor_maker_ui");
+        let cfg = crate::config::AppConfig::default();
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut window = crate::ui::app::MainWindow::new_fast_with_config(cfg, warm_slot);
+
+        let ctx = eframe::egui::Context::default();
+
+        // Collapsed state holds zero preview texture
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_cursor_theme_section(ui);
+            });
+        });
+        assert!(
+            window.cursor_maker_preview.is_none(),
+            "Closed Cursor Maker must not allocate preview textures"
+        );
+
+        // Open Maker and render every shape cleanly while reusing 1 single TextureHandle
+        window.qol.cursor_maker_open = true;
+        let mut first_tex_id = None;
+        for shape in crate::mods::cursor_studio::CursorMakerShape::ALL {
+            window.config.cursor_maker_spec.shape = shape;
+            let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    window.render_cursor_theme_section(ui);
+                });
+            });
+            let cache = window
+                .cursor_maker_preview
+                .as_ref()
+                .expect("Open Cursor Maker must populate live preview cache");
+            assert_eq!(cache.frames.len(), 1);
+            if let Some(prev_id) = first_tex_id {
+                assert_eq!(
+                    cache.tex.id(),
+                    prev_id,
+                    "Cursor Maker must reuse 1 TextureHandle across shape changes"
+                );
+            } else {
+                first_tex_id = Some(cache.tex.id());
+            }
+        }
+
+        // Apply static cursor -> saves maker_quick.png with Center hotspot
+        window.config.cursor_maker_spec =
+            crate::mods::cursor_studio::CursorMakerSpec::preset_pro_cyan_crosshair();
+        let rel_png = window
+            .apply_cursor_maker_to_active_target()
+            .expect("Static Cursor Maker apply must succeed");
+        assert_eq!(rel_png, "maker_quick.png");
+        assert_eq!(window.config.cursor_theme, CursorTheme::Custom);
+        assert_eq!(
+            window.config.custom_cursor_hotspot_mode,
+            crate::config::CursorHotspotMode::Center
+        );
+        assert!(crate::config::Paths::cursors_dir().join(&rel_png).is_file());
+
+        // Switch to animated spin -> renders 18 frames and applies maker_quick.gif
+        window.config.cursor_maker_spec =
+            crate::mods::cursor_studio::CursorMakerSpec::preset_spinning_neon_ring();
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_cursor_theme_section(ui);
+            });
+        });
+        assert_eq!(
+            window.cursor_maker_preview.as_ref().unwrap().frames.len(),
+            crate::mods::cursor_studio::CURSOR_MAKER_ANIM_FRAMES
+        );
+        let rel_gif = window
+            .apply_cursor_maker_to_active_target()
+            .expect("Animated Cursor Maker apply must succeed");
+        assert_eq!(rel_gif, "maker_quick.gif");
+        assert!(crate::config::Paths::cursors_dir().join(&rel_gif).is_file());
+        assert!(
+            crate::mods::asset_manager::AssetModManager::is_animated_custom_cursor(&window.config),
+            "Applied animated maker GIF must activate OxideStrap live cursor animation"
+        );
+
+        drop(sb);
     }
 }

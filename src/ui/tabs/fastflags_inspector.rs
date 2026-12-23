@@ -1,10 +1,67 @@
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
 
 use crate::fastflags::manager::FastFlagManager;
 use crate::ui::app::MainWindow;
+
+const INSPECTOR_PARSE_CACHE_ID: &str = "oxidestrap_fastflags_inspector_parse_cache";
+
+#[derive(Clone)]
+struct InspectorParsedCache {
+    text_hash: u64,
+    text_len: usize,
+    rows: Option<Arc<BTreeMap<String, (String, &'static str)>>>,
+}
+
+fn hash_editor_text(raw_json: &str) -> (u64, usize) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw_json.hash(&mut hasher);
+    (hasher.finish(), raw_json.len())
+}
+
+fn parse_inspector_rows(raw_json: &str) -> Option<BTreeMap<String, (String, &'static str)>> {
+    let cleaned = FastFlagManager::strip_json_comments(raw_json);
+    let map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&cleaned).ok()?;
+    let mut rows = BTreeMap::new();
+    for (k, v) in &map {
+        let sec = FastFlagManager::classify_flag_section(k).title();
+        let val_str = match v {
+            serde_json::Value::String(s) => format!("\"{}\"", s),
+            other => other.to_string(),
+        };
+        rows.insert(k.clone(), (val_str, sec));
+    }
+    Some(rows)
+}
+
+fn get_or_update_inspector_rows(
+    ctx: &egui::Context,
+    raw_json: &str,
+) -> Option<Arc<BTreeMap<String, (String, &'static str)>>> {
+    let (text_hash, text_len) = hash_editor_text(raw_json);
+    let cache_id = egui::Id::new(INSPECTOR_PARSE_CACHE_ID);
+    if let Some(cached) = ctx.data_mut(|d| d.get_temp::<InspectorParsedCache>(cache_id)) {
+        if cached.text_hash == text_hash && cached.text_len == text_len {
+            return cached.rows;
+        }
+    }
+    let rows = parse_inspector_rows(raw_json).map(Arc::new);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            InspectorParsedCache {
+                text_hash,
+                text_len,
+                rows: rows.clone(),
+            },
+        );
+    });
+    rows
+}
 
 impl MainWindow {
     pub(in crate::ui) fn render_active_overrides_inspector(&mut self, ui: &mut egui::Ui) {
@@ -27,9 +84,7 @@ impl MainWindow {
             }
 
             ui.add_space(4.0);
-            let cleaned = FastFlagManager::strip_json_comments(&self.flags_editor_text);
-            let parsed = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&cleaned);
-            let Ok(mut map) = parsed else {
+            let Some(all_rows) = get_or_update_inspector_rows(ui.ctx(), &self.flags_editor_text) else {
                 ui.colored_label(
                     egui::Color32::from_rgb(255, 115, 115),
                     "Fix JSON syntax in the editor below before inspecting individual keys.",
@@ -48,22 +103,13 @@ impl MainWindow {
                 if !self.qol.inspector_filter.is_empty() && ui.small_button("Clear").clicked() {
                     self.qol.inspector_filter.clear();
                 }
-                ui.weak(format!("{} active override(s)", map.len()));
+                ui.weak(format!("{} active override(s)", all_rows.len()));
             });
 
             let filter_q = self.qol.inspector_filter.trim().to_ascii_lowercase();
-            let mut rows: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
-            for (k, v) in &map {
-                if !filter_q.is_empty() && !k.to_ascii_lowercase().contains(&filter_q) {
-                    continue;
-                }
-                let sec = FastFlagManager::classify_flag_section(k).title();
-                let val_str = match v {
-                    serde_json::Value::String(s) => format!("\"{}\"", s),
-                    other => other.to_string(),
-                };
-                rows.insert(k.clone(), (val_str, sec));
-            }
+            let has_matches = all_rows
+                .keys()
+                .any(|k| filter_q.is_empty() || k.to_ascii_lowercase().contains(&filter_q));
 
             ui.add_space(4.0);
             let mut key_to_remove: Option<String> = None;
@@ -73,7 +119,7 @@ impl MainWindow {
                 .auto_shrink([false, false])
                 .drag_to_scroll(false)
                 .show(ui, |ui| {
-                    if rows.is_empty() {
+                    if !has_matches {
                         ui.weak("No matching active FastFlags found.");
                     } else {
                         egui::Grid::new("active_overrides_inspector_grid")
@@ -81,7 +127,12 @@ impl MainWindow {
                             .spacing([12.0, 4.0])
                             .striped(true)
                             .show(ui, |ui| {
-                                for (k, (val_str, sec)) in &rows {
+                                for (k, (val_str, sec)) in all_rows.iter() {
+                                    if !filter_q.is_empty()
+                                        && !k.to_ascii_lowercase().contains(&filter_q)
+                                    {
+                                        continue;
+                                    }
                                     ui.monospace(
                                         egui::RichText::new(k)
                                             .size(11.0)
@@ -107,17 +158,53 @@ impl MainWindow {
                 });
 
             if let Some(rm_key) = key_to_remove {
-                map.remove(&rm_key);
-                let formatted = FastFlagManager::format_flags_map_categorized(&map);
-                self.record_active_flags_mutation(formatted);
-                self.flags_syntax_error = None;
-                self.sync_and_autosave_live_editor();
-                self.status_msg = Some((
-                    format!("Removed FastFlag '{}' from editor.", rm_key),
-                    false,
-                    Instant::now(),
-                ));
+                let cleaned = FastFlagManager::strip_json_comments(&self.flags_editor_text);
+                if let Ok(mut map) =
+                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&cleaned)
+                {
+                    map.remove(&rm_key);
+                    let formatted = FastFlagManager::format_flags_map_categorized(&map);
+                    self.record_active_flags_mutation(formatted);
+                    self.flags_syntax_error = None;
+                    self.sync_and_autosave_live_editor();
+                    self.status_msg = Some((
+                        format!("Removed FastFlag '{}' from editor.", rm_key),
+                        false,
+                        Instant::now(),
+                    ));
+                }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fastflags_inspector_cache_reuses_arc_and_invalidates_on_change() {
+        let ctx = egui::Context::default();
+        let json_a = "// comment\n{\"DFIntTaskSchedulerTargetFps\": 240, \"FFlagDebugGraphicsPreferD3D11\": \"True\"}";
+
+        let first = get_or_update_inspector_rows(&ctx, json_a).expect("valid JSON must parse");
+        let second = get_or_update_inspector_rows(&ctx, json_a).expect("cached JSON must hit");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "Repeated inspector frames with unchanged text must reuse cached Arc without reparsing"
+        );
+        assert_eq!(first.len(), 2);
+        assert_eq!(first["DFIntTaskSchedulerTargetFps"].0, "240");
+        assert_eq!(first["FFlagDebugGraphicsPreferD3D11"].0, "\"True\"");
+
+        let json_b = "{\"DFIntTaskSchedulerTargetFps\": 360}";
+        let third = get_or_update_inspector_rows(&ctx, json_b).expect("edited JSON must reparse");
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.len(), 1);
+        assert_eq!(third["DFIntTaskSchedulerTargetFps"].0, "360");
+
+        let invalid = "{ broken json";
+        assert!(get_or_update_inspector_rows(&ctx, invalid).is_none());
+        assert!(get_or_update_inspector_rows(&ctx, invalid).is_none());
     }
 }

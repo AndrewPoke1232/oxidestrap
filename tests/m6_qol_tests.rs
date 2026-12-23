@@ -313,7 +313,7 @@ fn m6_item22_23_headless_dev_console_badge_jump_pills_and_regex_ui() {
     let out_dash = run_frame(&ctx, &mut win);
     let dash_txt = extract_texts(&out_dash);
     assert!(
-        dash_txt.contains("Developer Console [2E 1W]"),
+        dash_txt.contains("Console & Crashes [2E 1W]"),
         "Expected live [2E 1W] tab badge, got:\n{}",
         dash_txt
     );

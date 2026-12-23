@@ -121,19 +121,21 @@ impl MainWindow {
     /// was captured for Roblox Player, Roblox Studio, or an OxideStrap panic.
     pub(in crate::ui) fn render_dashboard_unread_crash_banner(&mut self, ui: &mut egui::Ui) {
         self.poll_crash_submit_result();
-        let unread_id = match self.state.last_unread_crash_report_id.clone() {
-            Some(id) if !id.trim().is_empty() => id,
-            _ => return,
-        };
+        if self
+            .state
+            .last_unread_crash_report_id
+            .as_deref()
+            .map_or(true, |id| id.trim().is_empty())
+        {
+            return;
+        }
         self.refresh_crash_reports_cache(false);
-        let report_opt = self
-            .qol
-            .cached_crash_reports
-            .0
-            .iter()
-            .find(|r| r.id == unread_id)
-            .cloned();
-        let Some(report) = report_opt else {
+        let Some(report_idx) = self
+            .state
+            .last_unread_crash_report_id
+            .as_deref()
+            .and_then(|uid| self.qol.cached_crash_reports.0.iter().position(|r| r.id == uid))
+        else {
             return;
         };
 
@@ -147,92 +149,99 @@ impl MainWindow {
         let mut do_copy = false;
         let mut do_dismiss = false;
 
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(48, 20, 24))
-            .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(235, 95, 95)))
-            .rounding(7.0)
-            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "[!] Crash Report Captured ({}): {} ({})",
-                            report.target.display_name(),
-                            report.crash_reason,
-                            report.exit_code_hex
-                        ))
-                        .strong()
-                        .size(12.5)
-                        .color(egui::Color32::from_rgb(255, 130, 125)),
-                    );
-                });
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new(format!("Probable Cause: {}", report.probable_cause))
-                        .size(11.0)
-                        .color(egui::Color32::from_rgb(245, 205, 185)),
-                );
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(ref sent_id) = report.uploaded_report_id {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(100, 245, 165),
-                            egui::RichText::new(format!("[Sent to Developers: {}]", sent_id)).strong(),
+        {
+            let report = &self.qol.cached_crash_reports.0[report_idx];
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(48, 20, 24))
+                .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(235, 95, 95)))
+                .rounding(7.0)
+                .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "[!] Crash Report Captured ({}): {} ({})",
+                                report.target.display_name(),
+                                report.crash_reason,
+                                report.exit_code_hex
+                            ))
+                            .strong()
+                            .size(12.5)
+                            .color(egui::Color32::from_rgb(255, 130, 125)),
                         );
-                    } else {
-                        let send_label = if is_sending {
-                            "Sending Report..."
+                    });
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(format!("Probable Cause: {}", report.probable_cause))
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(245, 205, 185)),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(ref sent_id) = report.uploaded_report_id {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(100, 245, 165),
+                                egui::RichText::new(format!("[Sent to Developers: {}]", sent_id)).strong(),
+                            );
                         } else {
-                            "[Send Report to Developers]"
-                        };
-                        let send_btn = egui::Button::new(
-                            egui::RichText::new(send_label)
-                                .strong()
-                                .color(egui::Color32::from_rgb(16, 16, 22)),
-                        )
-                        .fill(egui::Color32::from_rgb(80, 238, 165));
-                        if ui
-                            .add_enabled(!is_sending, send_btn)
-                            .on_hover_text(
-                                "Sends this privacy-redacted crash report straight to OxideStrap's developer inbox in 1 click -- no GitHub account required!",
+                            let send_label = if is_sending {
+                                "Sending Report..."
+                            } else {
+                                "[Send Report to Developers]"
+                            };
+                            let send_btn = egui::Button::new(
+                                egui::RichText::new(send_label)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(16, 16, 22)),
                             )
+                            .fill(egui::Color32::from_rgb(80, 238, 165));
+                            if ui
+                                .add_enabled(!is_sending, send_btn)
+                                .on_hover_text(
+                                    "Sends this privacy-redacted crash report straight to OxideStrap's developer inbox in 1 click -- no GitHub account required!",
+                                )
+                                .clicked()
+                            {
+                                do_send_devs = true;
+                            }
+                        }
+                        if ui.button("View Crash Report").clicked() {
+                            do_view = true;
+                        }
+                        if ui
+                            .button("Report on GitHub")
+                            .on_hover_text("Opens a pre-filled GitHub Issue on AndrewPoke1232/oxidestrap")
                             .clicked()
                         {
-                            do_send_devs = true;
+                            do_github = true;
                         }
-                    }
-                    if ui.button("View Crash Report").clicked() {
-                        do_view = true;
-                    }
-                    if ui
-                        .button("Report on GitHub")
-                        .on_hover_text("Opens a pre-filled GitHub Issue on AndrewPoke1232/oxidestrap")
-                        .clicked()
-                    {
-                        do_github = true;
-                    }
-                    if ui.button("Copy Report").clicked() {
-                        do_copy = true;
-                    }
-                    if ui.button("Dismiss").clicked() {
-                        do_dismiss = true;
-                    }
+                        if ui.button("Copy Report").clicked() {
+                            do_copy = true;
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            do_dismiss = true;
+                        }
+                    });
                 });
-            });
+        }
         ui.add_space(8.0);
 
         if do_send_devs {
+            let report = self.qol.cached_crash_reports.0[report_idx].clone();
             self.start_submit_crash_report_to_developers(&report);
         } else if do_github {
+            let report = self.qol.cached_crash_reports.0[report_idx].clone();
             self.open_github_crash_issue(ui, &report);
             self.mark_unread_crash_report_cleared();
         } else if do_view {
-            self.qol.selected_crash_report_id = Some(report.id.clone());
+            let report_id = self.qol.cached_crash_reports.0[report_idx].id.clone();
+            self.qol.selected_crash_report_id = Some(report_id);
             self.qol.dev_console_show_crash_reports = true;
             self.current_tab = ActiveTab::DeveloperConsole;
             self.mark_unread_crash_report_cleared();
         } else if do_copy {
-            ui.output_mut(|o| o.copied_text = report.format_markdown());
+            let md = self.qol.cached_crash_reports.0[report_idx].format_markdown();
+            ui.output_mut(|o| o.copied_text = md);
             self.status_msg = Some((
                 "Copied sanitized crash report (Markdown) to clipboard!".to_string(),
                 false,
@@ -246,7 +255,49 @@ impl MainWindow {
     pub(in crate::ui) fn render_crash_reports_view(&mut self, ui: &mut egui::Ui) {
         self.poll_crash_submit_result();
         self.refresh_crash_reports_cache(false);
-        let reports = self.qol.cached_crash_reports.0.clone();
+
+        // Crash Reporting Preferences (consolidated from Integrations alongside Crash Reports)
+        egui::Frame::none()
+            .fill(egui::Color32::from_rgb(17, 22, 32))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 56, 82)))
+            .rounding(6.0)
+            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Crash Reporting Preferences")
+                        .strong()
+                        .size(12.5)
+                        .color(egui::Color32::from_rgb(255, 165, 130)),
+                );
+                ui.add_space(3.0);
+                if ui
+                    .checkbox(
+                        &mut self.config.enable_crash_reports,
+                        "Automatic Crash Reports (Roblox Player, Studio & OxideStrap Panics)",
+                    )
+                    .on_hover_text(
+                        "Saves privacy-redacted local crash reports (exit code, FastFlags, hardware, Crashpad dump metadata, and log tail) with 1-click Send Report to Developers -- works even when RobloxCrashHandler.exe is disabled.",
+                    )
+                    .changed()
+                {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.auto_send_crash_reports,
+                        "Auto-Send Crash Reports to OxideStrap Developers (No Account Needed)",
+                    )
+                    .on_hover_text(
+                        "Optional opt-in: automatically submits redacted crash reports straight to OxideStrap's hardened developer crash inbox whenever Roblox Player or Studio crashes (usernames, cookies, and tokens are stripped both locally and on the server).",
+                    )
+                    .changed()
+                {
+                    let _ = self.config.save();
+                    self.last_saved_config = self.config.clone();
+                }
+            });
+        ui.add_space(6.0);
 
         // Top toolbar
         egui::Frame::none()
@@ -316,9 +367,10 @@ impl MainWindow {
                             let _ = open::that(&dir);
                         }
                     }
-                    if !reports.is_empty()
+                    let toolbar_report_count = self.qol.cached_crash_reports.0.len();
+                    if toolbar_report_count > 0
                         && ui
-                            .button(format!("Clear All ({})", reports.len()))
+                            .button(format!("Clear All ({})", toolbar_report_count))
                             .on_hover_text("Delete all locally saved crash report JSON files")
                             .clicked()
                     {
@@ -345,7 +397,7 @@ impl MainWindow {
 
         ui.add_space(8.0);
 
-        if reports.is_empty() {
+        if self.qol.cached_crash_reports.0.is_empty() {
             egui::Frame::none()
                 .fill(egui::Color32::from_rgb(18, 22, 32))
                 .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 52, 74)))
@@ -370,80 +422,84 @@ impl MainWindow {
             return;
         }
 
-        // Report selector list
+        // Report selector list (borrows cached_crash_reports directly with zero Vec<CrashReport> clone)
+        let total_reports = self.qol.cached_crash_reports.0.len();
         ui.label(
-            egui::RichText::new(format!("Saved Crash Reports ({} / 25 max):", reports.len()))
+            egui::RichText::new(format!("Saved Crash Reports ({} / 25 max):", total_reports))
                 .strong()
                 .size(12.0),
         );
         ui.add_space(4.0);
 
-        egui::ScrollArea::vertical()
-            .id_salt("crash_reports_list_scroll")
-            .max_height(155.0)
-            .show(ui, |ui| {
-                for rep in &reports {
-                    let selected =
-                        self.qol.selected_crash_report_id.as_deref() == Some(rep.id.as_str());
-                    let badge_color = match rep.target {
-                        CrashTarget::RobloxPlayer => egui::Color32::from_rgb(85, 235, 145),
-                        CrashTarget::RobloxStudio => egui::Color32::from_rgb(75, 220, 255),
-                        CrashTarget::OxideStrap => egui::Color32::from_rgb(255, 135, 200),
-                    };
-                    let tag = if rep.is_manual_snapshot {
-                        "SNAPSHOT"
-                    } else {
-                        "CRASH"
-                    };
-                    let row_label = format!(
-                        "[{}] [{}] {} | {} | {}",
-                        rep.target.display_name(),
-                        tag,
-                        rep.exit_code_hex,
-                        rep.crash_reason,
-                        rep.captured_at_utc.chars().take(19).collect::<String>()
-                    );
-                    let btn = egui::Button::new(
-                        egui::RichText::new(row_label)
-                            .size(11.0)
-                            .monospace()
-                            .color(if selected {
-                                egui::Color32::WHITE
-                            } else {
-                                badge_color
-                            }),
-                    )
-                    .fill(if selected {
-                        egui::Color32::from_rgb(44, 68, 112)
-                    } else {
-                        egui::Color32::from_rgb(20, 24, 35)
-                    })
-                    .min_size(egui::vec2(ui.available_width(), 24.0));
-                    if ui.add(btn).clicked() {
-                        self.qol.selected_crash_report_id = Some(rep.id.clone());
-                        if self.state.last_unread_crash_report_id.as_deref() == Some(rep.id.as_str())
-                        {
-                            self.mark_unread_crash_report_cleared();
+        let mut clicked_report_id: Option<String> = None;
+        {
+            let selected_id_ref = self.qol.selected_crash_report_id.as_deref();
+            egui::ScrollArea::vertical()
+                .id_salt("crash_reports_list_scroll")
+                .max_height(155.0)
+                .show(ui, |ui| {
+                    for rep in &self.qol.cached_crash_reports.0 {
+                        let selected = selected_id_ref == Some(rep.id.as_str());
+                        let badge_color = match rep.target {
+                            CrashTarget::RobloxPlayer => egui::Color32::from_rgb(85, 235, 145),
+                            CrashTarget::RobloxStudio => egui::Color32::from_rgb(75, 220, 255),
+                            CrashTarget::OxideStrap => egui::Color32::from_rgb(255, 135, 200),
+                        };
+                        let tag = if rep.is_manual_snapshot {
+                            "SNAPSHOT"
+                        } else {
+                            "CRASH"
+                        };
+                        let row_label = format!(
+                            "[{}] [{}] {} | {} | {}",
+                            rep.target.display_name(),
+                            tag,
+                            rep.exit_code_hex,
+                            rep.crash_reason,
+                            rep.captured_at_utc.chars().take(19).collect::<String>()
+                        );
+                        let btn = egui::Button::new(
+                            egui::RichText::new(row_label)
+                                .size(11.0)
+                                .monospace()
+                                .color(if selected {
+                                    egui::Color32::WHITE
+                                } else {
+                                    badge_color
+                                }),
+                        )
+                        .fill(if selected {
+                            egui::Color32::from_rgb(44, 68, 112)
+                        } else {
+                            egui::Color32::from_rgb(20, 24, 35)
+                        })
+                        .min_size(egui::vec2(ui.available_width(), 24.0));
+                        if ui.add(btn).clicked() {
+                            clicked_report_id = Some(rep.id.clone());
                         }
                     }
-                }
-            });
+                });
+        }
+        if let Some(clicked_id) = clicked_report_id {
+            if self.state.last_unread_crash_report_id.as_deref() == Some(clicked_id.as_str()) {
+                self.mark_unread_crash_report_cleared();
+            }
+            self.qol.selected_crash_report_id = Some(clicked_id);
+        }
 
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
 
-        let selected_report = self
+        let selected_idx = self
             .qol
             .selected_crash_report_id
             .as_deref()
-            .and_then(|id| reports.iter().find(|r| r.id == id))
-            .or_else(|| reports.first())
-            .cloned();
-
-        let Some(report) = selected_report else {
+            .and_then(|id| self.qol.cached_crash_reports.0.iter().position(|r| r.id == id))
+            .unwrap_or(0);
+        if selected_idx >= self.qol.cached_crash_reports.0.len() {
             return;
-        };
+        }
 
         let is_sending = self
             .qol
@@ -455,8 +511,11 @@ impl MainWindow {
         let mut do_open_file = false;
         let mut do_delete = false;
 
-        // Selected report actions header
-        ui.horizontal_wrapped(|ui| {
+        {
+            let report = &self.qol.cached_crash_reports.0[selected_idx];
+
+            // Selected report actions header
+            ui.horizontal_wrapped(|ui| {
             if let Some(ref sent_id) = report.uploaded_report_id {
                 ui.colored_label(
                     egui::Color32::from_rgb(100, 245, 165),
@@ -714,33 +773,40 @@ impl MainWindow {
                     );
                 }
             });
+        }
 
         if do_send_devs {
+            let report = self.qol.cached_crash_reports.0[selected_idx].clone();
             self.start_submit_crash_report_to_developers(&report);
         } else if do_github {
+            let report = self.qol.cached_crash_reports.0[selected_idx].clone();
             self.open_github_crash_issue(ui, &report);
         } else if do_copy {
-            ui.output_mut(|o| o.copied_text = report.format_markdown());
+            let md = self.qol.cached_crash_reports.0[selected_idx].format_markdown();
+            ui.output_mut(|o| o.copied_text = md);
             self.status_msg = Some((
                 "Copied full sanitized crash report (Markdown) to clipboard!".to_string(),
                 false,
                 Instant::now(),
             ));
         } else if do_open_file {
-            if let Some(p) = CrashReportManager::report_file_path(&report.id) {
+            if let Some(p) =
+                CrashReportManager::report_file_path(&self.qol.cached_crash_reports.0[selected_idx].id)
+            {
                 if !crate::launcher::gpu_driver::is_test_harness_active() {
                     let _ = open::that(&p);
                 }
             }
         } else if do_delete {
-            let _ = CrashReportManager::delete_report(&report.id);
-            if self.state.last_unread_crash_report_id.as_deref() == Some(report.id.as_str()) {
+            let del_id = self.qol.cached_crash_reports.0[selected_idx].id.clone();
+            let _ = CrashReportManager::delete_report(&del_id);
+            if self.state.last_unread_crash_report_id.as_deref() == Some(del_id.as_str()) {
                 self.mark_unread_crash_report_cleared();
             }
             self.qol.selected_crash_report_id = None;
             self.refresh_crash_reports_cache(true);
             self.status_msg = Some((
-                format!("Deleted crash report '{}'.", report.id),
+                format!("Deleted crash report '{}'.", del_id),
                 false,
                 Instant::now(),
             ));

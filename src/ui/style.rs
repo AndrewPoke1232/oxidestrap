@@ -1,9 +1,125 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use eframe::egui::{self, Color32, FontFamily, FontId, Rounding, Stroke, Visuals};
 
 static WINDOWS_EMOJI_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
 static WINDOWS_SYMBOL_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+static FONT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+const CONTEXT_FONT_STATE_ID: &str = "oxidestrap_context_font_state";
+const CONTEXT_PREVIEW_FONT_ID: &str = "oxidestrap_context_preview_font_snap";
+
+#[derive(Clone, Copy, Default)]
+struct ContextFontState {
+    preview_fonts_loaded: bool,
+    unicode_fonts_loaded: bool,
+    rebuilds: u32,
+}
+
+#[derive(Clone)]
+struct PreviewFontSnapshot {
+    font_theme: crate::config::FontTheme,
+    custom_font_path: Option<String>,
+}
+
+impl PreviewFontSnapshot {
+    fn from_config(config: &crate::config::AppConfig) -> Self {
+        Self {
+            font_theme: config.font_theme.clone(),
+            custom_font_path: config.custom_font_path.clone(),
+        }
+    }
+
+    fn to_minimal_config(&self) -> crate::config::AppConfig {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.font_theme = self.font_theme.clone();
+        cfg.custom_font_path = self.custom_font_path.clone();
+        cfg
+    }
+}
+
+/// Returns the monotonically increasing font generation counter incremented on every
+/// `StyleManager` font atlas update so galley caches know when to re-bake UVs.
+pub fn current_font_epoch() -> u64 {
+    FONT_EPOCH.load(Ordering::SeqCst)
+}
+
+#[cfg(windows)]
+fn map_readonly_file_static(path: &Path) -> Option<&'static [u8]> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+
+    unsafe {
+        let file = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if file == INVALID_HANDLE_VALUE || file.is_null() {
+            return None;
+        }
+
+        let mut file_size: i64 = 0;
+        if GetFileSizeEx(file, &mut file_size) == 0 || file_size <= 0 {
+            CloseHandle(file);
+            return None;
+        }
+        let Some(len) = usize::try_from(file_size).ok() else {
+            CloseHandle(file);
+            return None;
+        };
+
+        let mapping = CreateFileMappingW(
+            file,
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        CloseHandle(file);
+        if mapping.is_null() || mapping == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+        CloseHandle(mapping);
+        if view.Value.is_null() {
+            return None;
+        }
+
+        // Intentional process-lifetime read-only file mapping: Windows keeps the mapped view
+        // valid after closing file & mapping handles until process exit (0 KB private RAM).
+        Some(std::slice::from_raw_parts(view.Value as *const u8, len))
+    }
+}
+
+#[cfg(not(windows))]
+fn map_readonly_file_static(path: &Path) -> Option<&'static [u8]> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(Box::leak(bytes.into_boxed_slice()))
+}
 
 fn load_windows_system_font(filename: &str) -> Option<&'static [u8]> {
     let windir = std::env::var_os("WINDIR")
@@ -14,11 +130,8 @@ fn load_windows_system_font(filename: &str) -> Option<&'static [u8]> {
         PathBuf::from(r"C:\Windows\Fonts").join(filename),
     ];
     for path in &candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() {
-                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                return Some(leaked);
-            }
+        if let Some(mapped) = map_readonly_file_static(path) {
+            return Some(mapped);
         }
     }
     None
@@ -219,20 +332,49 @@ impl StyleManager {
         }
     }
 
-    /// Pre-loads Windows emoji/symbol fallback font buffers in parallel before GUI initialization.
-    pub fn prewarm_system_fonts() {
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                let _ = cached_emoji_font_bytes();
-            });
-            s.spawn(|| {
-                let _ = cached_symbol_font_bytes();
-            });
-        });
+    /// Returns the monotonically increasing font generation counter incremented on every
+    /// `StyleManager` font atlas update so galley caches know when to re-bake UVs.
+    pub fn current_font_epoch() -> u64 {
+        current_font_epoch()
     }
+
+    fn context_font_state(ctx: &egui::Context) -> ContextFontState {
+        ctx.data(|d| d.get_temp::<ContextFontState>(egui::Id::new(CONTEXT_FONT_STATE_ID)))
+            .unwrap_or_default()
+    }
+
+    fn set_context_fonts(
+        ctx: &egui::Context,
+        fonts: egui::FontDefinitions,
+        preview_loaded: bool,
+        unicode_loaded: bool,
+    ) {
+        ctx.set_fonts(fonts);
+        ctx.data_mut(|d| {
+            let id = egui::Id::new(CONTEXT_FONT_STATE_ID);
+            let prev_rebuilds = d
+                .get_temp::<ContextFontState>(id)
+                .map_or(0, |s| s.rebuilds);
+            d.insert_temp(
+                id,
+                ContextFontState {
+                    preview_fonts_loaded: preview_loaded,
+                    unicode_fonts_loaded: unicode_loaded,
+                    rebuilds: prev_rebuilds.saturating_add(1),
+                },
+            );
+        });
+        FONT_EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// No-op: Windows emoji/symbol fallback fonts are lazily memory-mapped on first non-ASCII text
+    /// instead of eagerly reading ~14.7 MB into private heap at boot.
+    #[allow(dead_code)]
+    pub fn prewarm_system_fonts() {}
 
     fn build_fonts_internal(
         include_preview_fonts: bool,
+        include_unicode_fonts: bool,
         config: Option<&crate::config::AppConfig>,
     ) -> egui::FontDefinitions {
         let mut fonts = egui::FontDefinitions::default();
@@ -253,22 +395,30 @@ impl StyleManager {
             );
         }
 
-        let has_emoji = if let Some(bytes) = cached_emoji_font_bytes() {
-            fonts.font_data.insert(
-                "SegoeUIEmoji".to_owned(),
-                egui::FontData::from_static(bytes),
-            );
-            true
+        let has_emoji = if include_unicode_fonts {
+            if let Some(bytes) = cached_emoji_font_bytes() {
+                fonts.font_data.insert(
+                    "SegoeUIEmoji".to_owned(),
+                    egui::FontData::from_static(bytes),
+                );
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
 
-        let has_symbol = if let Some(bytes) = cached_symbol_font_bytes() {
-            fonts.font_data.insert(
-                "SegoeUISymbol".to_owned(),
-                egui::FontData::from_static(bytes),
-            );
-            true
+        let has_symbol = if include_unicode_fonts {
+            if let Some(bytes) = cached_symbol_font_bytes() {
+                fonts.font_data.insert(
+                    "SegoeUISymbol".to_owned(),
+                    egui::FontData::from_static(bytes),
+                );
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -308,31 +458,102 @@ impl StyleManager {
             fonts
                 .families
                 .insert(FontFamily::Name(Self::PREVIEW_FONT_NAME.into()), preview_family);
+        } else {
+            let mut fallback_preview = vec!["NotoSans".to_owned()];
+            append_emoji_fallbacks(&mut fallback_preview, has_emoji, has_symbol);
+            fonts
+                .families
+                .insert(FontFamily::Name(Self::PREVIEW_FONT_NAME.into()), fallback_preview);
         }
 
         fonts
     }
 
+    /// Minimal ASCII font setup: loads NotoSans + default fonts while skipping preview fonts
+    /// (BuilderSans/Minecraft/custom) and Windows emoji/symbol system fonts.
+    pub fn setup_minimal_ascii_fonts(ctx: &egui::Context) {
+        let fonts = Self::build_fonts_internal(false, false, None);
+        Self::set_context_fonts(ctx, fonts, false, false);
+    }
+
+    /// Lightweight lazy boot font setup: defers preview fonts and memory-mapped Windows
+    /// emoji/symbol fonts until the Fonts preview sub-tab or non-ASCII text requires them.
+    pub fn setup_fonts_lazy_boot(ctx: &egui::Context, _config: &crate::config::AppConfig) {
+        Self::setup_minimal_ascii_fonts(ctx);
+    }
+
+    /// Lazily maps and attaches Windows emoji/symbol fallback fonts to `ctx` on first non-ASCII
+    /// text, preserving any already-loaded preview font configuration.
+    pub fn ensure_unicode_fonts_if_needed(ctx: &egui::Context, text: &str) {
+        if text.is_ascii() {
+            return;
+        }
+        let state = Self::context_font_state(ctx);
+        if state.unicode_fonts_loaded {
+            return;
+        }
+        let saved_cfg = if state.preview_fonts_loaded {
+            ctx.data(|d| {
+                d.get_temp::<PreviewFontSnapshot>(egui::Id::new(CONTEXT_PREVIEW_FONT_ID))
+            })
+            .map(|snap| snap.to_minimal_config())
+        } else {
+            None
+        };
+        let fonts = Self::build_fonts_internal(
+            state.preview_fonts_loaded,
+            true,
+            saved_cfg.as_ref(),
+        );
+        Self::set_context_fonts(ctx, fonts, state.preview_fonts_loaded, true);
+    }
+
+    /// Lazily loads preview fonts (`BuilderSans`, `Minecraft`, or custom font theme) on `ctx`
+    /// while preserving whether Unicode fallback fonts have already been attached.
+    pub fn ensure_preview_fonts_loaded(ctx: &egui::Context, config: &crate::config::AppConfig) {
+        let state = Self::context_font_state(ctx);
+        if state.preview_fonts_loaded {
+            return;
+        }
+        let snap = PreviewFontSnapshot::from_config(config);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new(CONTEXT_PREVIEW_FONT_ID), snap);
+        });
+        let fonts = Self::build_fonts_internal(true, state.unicode_fonts_loaded, Some(config));
+        Self::set_context_fonts(ctx, fonts, true, state.unicode_fonts_loaded);
+    }
+
+    #[allow(dead_code)]
     pub fn setup_fonts(ctx: &egui::Context) {
-        let fonts = Self::build_fonts_internal(true, None);
-        ctx.set_fonts(fonts);
+        let fonts = Self::build_fonts_internal(true, true, None);
+        Self::set_context_fonts(ctx, fonts, true, true);
     }
 
     /// Single-pass font setup including the configured preview font theme (avoids double Frame 1 font rebuild).
+    #[allow(dead_code)]
     pub fn setup_fonts_for_config(ctx: &egui::Context, config: &crate::config::AppConfig) {
-        let fonts = Self::build_fonts_internal(true, Some(config));
-        ctx.set_fonts(fonts);
+        let snap = PreviewFontSnapshot::from_config(config);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new(CONTEXT_PREVIEW_FONT_ID), snap);
+        });
+        let fonts = Self::build_fonts_internal(true, true, Some(config));
+        Self::set_context_fonts(ctx, fonts, true, true);
     }
 
-    /// Lightweight font setup for fast-boot splash windows (skips preview fonts like Minecraft/BuilderSans).
+    /// Lightweight font setup for fast-boot splash & overlay HUD windows (skips preview fonts
+    /// and eager system emoji/symbol fonts).
     pub fn setup_splash_fonts(ctx: &egui::Context) {
-        let fonts = Self::build_fonts_internal(false, None);
-        ctx.set_fonts(fonts);
+        Self::setup_minimal_ascii_fonts(ctx);
     }
 
     pub fn apply_preview_font(ctx: &egui::Context, config: &crate::config::AppConfig) {
-        let fonts = Self::build_fonts_internal(true, Some(config));
-        ctx.set_fonts(fonts);
+        let state = Self::context_font_state(ctx);
+        let snap = PreviewFontSnapshot::from_config(config);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new(CONTEXT_PREVIEW_FONT_ID), snap);
+        });
+        let fonts = Self::build_fonts_internal(true, state.unicode_fonts_loaded, Some(config));
+        Self::set_context_fonts(ctx, fonts, true, state.unicode_fonts_loaded);
     }
 
     pub fn preview_font(size: f32) -> FontId {
@@ -435,6 +656,24 @@ impl StyleManager {
             }
             style.interaction.selectable_labels = false;
         });
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("oxidestrap_applied_scale_density"),
+                (scale.to_bits(), compact_density),
+            );
+        });
+    }
+
+    pub fn is_ui_scale_and_density_applied(
+        ctx: &egui::Context,
+        ui_scale: f32,
+        compact_density: bool,
+    ) -> bool {
+        let scale = crate::config::sanitize_ui_scale(ui_scale);
+        ctx.data(|d| {
+            d.get_temp::<(u32, bool)>(egui::Id::new("oxidestrap_applied_scale_density"))
+                == Some((scale.to_bits(), compact_density))
+        })
     }
 
     pub fn title_font(size: f32) -> FontId {
@@ -569,6 +808,72 @@ mod tests {
         assert!((ctx.zoom_factor() - 1.15).abs() < 1e-5);
         assert_eq!(compact_2.item_spacing, compact_1.item_spacing);
         assert_eq!(compact_2.button_padding, compact_1.button_padding);
+    }
+
+    #[test]
+    fn test_lazy_minimal_ascii_fonts_unicode_upgrade_and_font_epoch() {
+        let ctx = egui::Context::default();
+        let cfg = AppConfig::default();
+
+        let e0 = current_font_epoch();
+        StyleManager::setup_minimal_ascii_fonts(&ctx);
+        let e1 = StyleManager::current_font_epoch();
+        assert!(e1 > e0, "setup_minimal_ascii_fonts must increment FONT_EPOCH");
+        let s1 = StyleManager::context_font_state(&ctx);
+        assert!(!s1.unicode_fonts_loaded);
+        assert!(!s1.preview_fonts_loaded);
+        assert_eq!(s1.rebuilds, 1);
+
+        // Pure ASCII text must be a zero-cost no-op (no font rebuild on this context)
+        StyleManager::ensure_unicode_fonts_if_needed(&ctx, "OxideStrap FastFlags 240 FPS");
+        let s1_after = StyleManager::context_font_state(&ctx);
+        assert!(!s1_after.unicode_fonts_loaded);
+        assert_eq!(s1_after.rebuilds, 1);
+
+        // Non-ASCII text lazily attaches memory-mapped emoji/symbol fonts once
+        StyleManager::ensure_unicode_fonts_if_needed(&ctx, "Roblox \u{1F525} Experience");
+        let e2 = StyleManager::current_font_epoch();
+        assert!(e2 > e1, "Non-ASCII text must trigger lazy unicode font attachment");
+        let s2 = StyleManager::context_font_state(&ctx);
+        assert!(s2.unicode_fonts_loaded);
+        assert!(!s2.preview_fonts_loaded);
+        assert_eq!(s2.rebuilds, 2);
+
+        // Second non-ASCII call on same context is a no-op
+        StyleManager::ensure_unicode_fonts_if_needed(&ctx, "Another \u{2694}\u{FE0F}");
+        assert_eq!(StyleManager::context_font_state(&ctx).rebuilds, 2);
+
+        // Lazy preview font load bumps epoch once and preserves unicode flag
+        StyleManager::ensure_preview_fonts_loaded(&ctx, &cfg);
+        let e3 = StyleManager::current_font_epoch();
+        assert!(e3 > e2);
+        let s3 = StyleManager::context_font_state(&ctx);
+        assert!(s3.preview_fonts_loaded);
+        assert!(s3.unicode_fonts_loaded);
+        assert_eq!(s3.rebuilds, 3);
+
+        StyleManager::ensure_preview_fonts_loaded(&ctx, &cfg);
+        assert_eq!(StyleManager::context_font_state(&ctx).rebuilds, 3);
+
+        // apply_preview_font always increments FONT_EPOCH
+        let mut cfg_mc = AppConfig::default();
+        cfg_mc.font_theme = FontTheme::Minecraft;
+        StyleManager::apply_preview_font(&ctx, &cfg_mc);
+        let e4 = StyleManager::current_font_epoch();
+        assert!(e4 > e3, "apply_preview_font must increment FONT_EPOCH");
+        assert_eq!(StyleManager::context_font_state(&ctx).rebuilds, 4);
+
+        // Layout renders cleanly across both ASCII and emoji after lazy upgrades
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts(|fonts| {
+                let g = fonts.layout_no_wrap(
+                    "Ready \u{1F525}".to_string(),
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+                assert!(!g.rows.is_empty());
+            });
+        });
     }
 }
 

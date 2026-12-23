@@ -731,30 +731,36 @@ fn redact_windows_user_paths(input: &str) -> String {
 }
 
 fn redact_sensitive_tokens(input: &str) -> String {
-    let markers = [
-        ".ROBLOSECURITY=",
-        ".ROBLOSECURITY:",
-        "authenticationTicket=",
-        "authenticationTicket\":",
-        "AuthTicket=",
-        "AuthTicket:",
+    const LOWER_MARKERS: [&str; 12] = [
+        ".roblosecurity=",
+        ".roblosecurity:",
+        "authenticationticket=",
+        "authenticationticket\":",
+        "authticket=",
+        "authticket:",
         "sentry_key=",
         "access_token=",
         "session_token=",
         "rbx_ticket=",
-        "Cookie:",
-        "Authorization:",
+        "cookie:",
+        "authorization:",
     ];
 
     let mut current = input.to_string();
-    for marker in markers {
+    let mut lower = current.to_ascii_lowercase();
+    for lower_marker in LOWER_MARKERS {
+        let Some(first_pos) = lower.find(lower_marker) else {
+            continue;
+        };
+        let marker_len = lower_marker.len();
         let mut next = String::with_capacity(current.len());
-        let lower_marker = marker.to_ascii_lowercase();
-        let mut rest = current.as_str();
-        while let Some(pos) = rest.to_ascii_lowercase().find(&lower_marker) {
-            next.push_str(&rest[..pos + marker.len()]);
+        let mut offset = 0usize;
+        let mut rel_pos = first_pos;
+        loop {
+            let match_end = offset + rel_pos + marker_len;
+            next.push_str(&current[offset..match_end]);
             next.push_str("[REDACTED]");
-            let after = &rest[pos + marker.len()..];
+            let after = &current[match_end..];
             // Skip token characters until whitespace or structural delimiter
             let mut skip = 0usize;
             let ab = after.as_bytes();
@@ -789,10 +795,15 @@ fn redact_sensitive_tokens(input: &str) -> String {
                     skip += 1;
                 }
             }
-            rest = &after[skip..];
+            offset = match_end + skip;
+            match lower[offset..].find(lower_marker) {
+                Some(p) => rel_pos = p,
+                None => break,
+            }
         }
-        next.push_str(rest);
+        next.push_str(&current[offset..]);
         current = next;
+        lower = current.to_ascii_lowercase();
     }
     current
 }
@@ -835,7 +846,7 @@ fn read_tail_utf8_lossy(path: &Path, max_bytes: u64) -> Option<String> {
         let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
     }
     let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
-    file.read_to_end(&mut buf).ok()?;
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf).into_owned();
     // Drop partial first line if we seeked into the middle of the file
     if len > max_bytes {
@@ -1192,21 +1203,37 @@ impl CrashReportManager {
         let dumps = find_recent_crash_dumps(logs_dir, min_dump_time);
 
         let duration_secs = ctx.session_start.elapsed().ok().map(|d| d.as_secs());
-        let (active_flags, cd_issues) = load_active_fastflags_for_target(ctx.target, config);
         let rendering_str = format!("{:?}", config.rendering_api);
 
-        let cls = classify_exit_and_log(
+        // Classify exit code / log signature / crash dumps FIRST so normal exits skip
+        // FastFlag disk I/O and CrashDoctor diagnostics completely.
+        let initial_cls = classify_exit_and_log(
             ctx.exit_code,
             log_sig.as_deref(),
             &dumps,
             ctx.was_intentional_cleanup,
             duration_secs,
             &rendering_str,
-            &cd_issues,
+            &[],
         );
-        if !cls.is_crash {
+        if !initial_cls.is_crash {
             return None;
         }
+
+        let (active_flags, cd_issues) = load_active_fastflags_for_target(ctx.target, config);
+        let cls = if cd_issues.is_empty() {
+            initial_cls
+        } else {
+            classify_exit_and_log(
+                ctx.exit_code,
+                log_sig.as_deref(),
+                &dumps,
+                ctx.was_intentional_cleanup,
+                duration_secs,
+                &rendering_str,
+                &cd_issues,
+            )
+        };
 
         let (error_highlights, sanitized_log_tail) = raw_log_tail
             .as_deref()
@@ -1397,21 +1424,28 @@ impl CrashReportManager {
         Self::submit_report_to_endpoint(CRASH_INBOX_BASE_URL, report, true)
     }
 
+    fn create_inbox_agent() -> Result<ureq::Agent, String> {
+        crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
+    }
+
     fn submit_report_to_endpoint(
         base_url: &str,
         report: &mut CrashReport,
         persist_receipt_locally: bool,
     ) -> Result<CrashSubmitReceipt, String> {
         let base = base_url.trim_end_matches('/');
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(12))
-            .user_agent(&format!("OxideStrap/{}", env!("CARGO_PKG_VERSION")))
-            .build();
+        let agent = Self::create_inbox_agent()
+            .map_err(|e| format!("Could not initialize HTTPS client for Crash Inbox: {}", e))?;
+        let ua = format!("OxideStrap/{}", env!("CARGO_PKG_VERSION"));
 
         // 1. Request short-lived IP-bound HMAC-signed PoW challenge
         let chal_url = format!("{}/v1/challenge", base);
-        let chal_resp = match agent.get(&chal_url).call() {
+        let chal_resp = match agent
+            .get(&chal_url)
+            .set("User-Agent", &ua)
+            .timeout(Duration::from_secs(12))
+            .call()
+        {
             Ok(r) => r,
             Err(ureq::Error::Status(429, _)) => {
                 return Err("Too many crash reports sent recently from this network. Please wait a few minutes and try again.".to_string());
@@ -1456,7 +1490,9 @@ impl CrashReportManager {
         let post_url = format!("{}/v1/report", base);
         let post_resp = match agent
             .post(&post_url)
+            .set("User-Agent", &ua)
             .set("Content-Type", "application/json")
+            .timeout(Duration::from_secs(15))
             .send_json(envelope)
         {
             Ok(r) => r,
@@ -1798,5 +1834,99 @@ mod tests {
         let json_str = String::from_utf8(bytes).unwrap();
         assert!(!json_str.contains("SecretUser"));
         assert!(!json_str.contains("LEAKED_COOKIE"));
+    }
+
+    #[test]
+    fn test_redact_sensitive_tokens_linear_pass_parity() {
+        assert_eq!(redact_sensitive_tokens(""), "");
+        assert_eq!(
+            redact_sensitive_tokens("clean log line with no secrets"),
+            "clean log line with no secrets"
+        );
+
+        // Multiple occurrences of the same marker, mixed casing, quoted JSON values, and trailing marker
+        let raw = r#"AuthTicket=AAA111 authticket=BBB222 {"authenticationTicket": "CCC 333", "ok": 1} Authorization: BearerToken999; .ROBLOSECURITY="#;
+        let redacted = redact_sensitive_tokens(raw);
+        assert_eq!(
+            redacted,
+            r#"AuthTicket=[REDACTED] authticket=[REDACTED] {"authenticationTicket":[REDACTED], "ok": 1} Authorization:[REDACTED]; .ROBLOSECURITY=[REDACTED]"#
+        );
+
+        // Multi-byte UTF-8 around markers remains valid UTF-8 and preserves non-secret text
+        let utf8_raw = "prefix-\u{00E9} sentry_key=deadbeef01234567&keep=1 \u{2605} Cookie:   \"quoted secret\" tail";
+        let utf8_out = redact_sensitive_tokens(utf8_raw);
+        assert_eq!(
+            utf8_out,
+            "prefix-\u{00E9} sentry_key=[REDACTED]&keep=1 \u{2605} Cookie:[REDACTED] tail"
+        );
+    }
+
+    #[test]
+    fn test_capture_if_crashed_in_returns_none_fast_on_normal_exit() {
+        let base = std::env::temp_dir().join(format!(
+            "test_crash_normal_exit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let logs_dir = base.join("logs");
+        let reports_dir = base.join("reports");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&reports_dir).unwrap();
+
+        fs::write(
+            logs_dir.join("0.749_20261206_Player_NORMAL_last.log"),
+            "2026-12-06T05:00:00Z,1.0,1a,6,Info [FLog::Output] Normal shutdown complete\n",
+        )
+        .unwrap();
+
+        let cfg = AppConfig::default();
+        let ctx = CrashCaptureContext {
+            target: CrashTarget::RobloxPlayer,
+            pid: 9999,
+            exit_code: Some(0),
+            session_start: SystemTime::now() - Duration::from_secs(60),
+            was_intentional_cleanup: false,
+            safe_mode: false,
+            place_id: None,
+            job_id: None,
+        };
+
+        let result = CrashReportManager::capture_if_crashed_in(
+            &ctx,
+            &cfg,
+            &logs_dir,
+            &reports_dir,
+            false,
+        );
+        assert!(result.is_none());
+        assert!(CrashReportManager::list_reports_in(&reports_dir).is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_inbox_agent_supports_https_native_tls() {
+        let agent = CrashReportManager::create_inbox_agent()
+            .expect("Crash inbox agent must initialize native-tls connector");
+        // Verify HTTPS transport is wired (never fails with 'https is not enabled' / 'Tls' config error)
+        let chal_url = format!("{}/v1/challenge", CRASH_INBOX_BASE_URL);
+        match agent.get(&chal_url).timeout(Duration::from_secs(8)).call() {
+            Ok(resp) => {
+                assert_eq!(resp.status(), 200);
+                let data: InboxChallengeResponse = resp
+                    .into_json()
+                    .expect("Challenge endpoint must return valid JSON");
+                assert!(data.ok);
+                assert!(data.challenge.is_some());
+            }
+            Err(ureq::Error::Transport(t)) => {
+                let msg = t.to_string().to_ascii_lowercase();
+                assert!(
+                    !msg.contains("tls") && !msg.contains("https"),
+                    "HTTPS/native-tls connector must be configured on Crash Inbox agent, got: {}",
+                    t
+                );
+            }
+            Err(_) => {}
+        }
     }
 }

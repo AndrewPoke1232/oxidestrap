@@ -119,6 +119,72 @@ fn ctrl_mods() -> egui::Modifiers {
     }
 }
 
+fn find_text_rect_in_shape(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Rect> {
+    match shape {
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                if let Some(r) = find_text_rect_in_shape(child, needle) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        egui::epaint::Shape::Text(ts) => {
+            if ts.galley.text().contains(needle) {
+                Some(ts.visual_bounding_rect())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn click_text(
+    ctx: &egui::Context,
+    win: &mut MainWindow,
+    prev_out: &egui::FullOutput,
+    needle: &str,
+) -> egui::FullOutput {
+    let rect = prev_out
+        .shapes
+        .iter()
+        .find_map(|c| find_text_rect_in_shape(&c.shape, needle))
+        .unwrap_or_else(|| panic!("Could not find '{}' in rendered frame", needle));
+    let pos = rect.center();
+    let screen = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1000.0, 2600.0),
+    ));
+    let mut down = egui::RawInput::default();
+    down.screen_rect = screen;
+    down.events = vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let _ = ctx.run(down, |ctx| win.update_ui(ctx));
+    let mut up = egui::RawInput::default();
+    up.screen_rect = screen;
+    up.events = vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let _ = ctx.run(up, |ctx| win.update_ui(ctx));
+    let mut next = egui::RawInput::default();
+    next.screen_rect = screen;
+    ctx.run(next, |ctx| win.update_ui(ctx))
+}
+
 fn send_key(ctx: &egui::Context, win: &mut MainWindow, key: egui::Key, modifiers: egui::Modifiers) -> egui::FullOutput {
     let screen = Some(egui::Rect::from_min_size(
         egui::Pos2::ZERO,
@@ -216,13 +282,14 @@ fn test_m4_item15_audio_preview_presets_custom_errors_and_ui() {
     player.stop();
     assert!(!player.is_playing());
 
-    // Headless Mods tab renders Play Test Audio button
+    // Headless Mods tab -> Fonts & Sounds sub-tab renders Play Test Audio button
     let ctx = egui::Context::default();
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
-    let out = send_key(&ctx, &mut win, egui::Key::Num4, ctrl_mods());
+    let out_tab = send_key(&ctx, &mut win, egui::Key::Num4, ctrl_mods());
+    let out = click_text(&ctx, &mut win, &out_tab, "[Fonts & Sounds]");
     let text = extract_texts(&out);
-    assert!(text.contains("Play Test Audio"), "Mods tab missing Play Test Audio:\n{}", text);
+    assert!(text.contains("Play Test Audio"), "Mods Fonts & Sounds sub-tab missing Play Test Audio:\n{}", text);
 }
 
 #[test]
@@ -284,11 +351,12 @@ fn test_m4_item16_mod_pack_priority_order_conflict_winner_and_safe_mode() {
     assert_eq!(fs::read(&sky_dst).unwrap(), b"VANILLA_SKY");
     assert!(!ver_dir.join("content/textures/top_only.png").exists());
 
-    // Headless UI renders Move Up / Move Down & Conflict Winner
+    // Headless UI -> Mod Packs sub-tab renders Move Up / Move Down & Conflict Winner
     let ctx = egui::Context::default();
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
-    let out = send_key(&ctx, &mut win, egui::Key::Num4, ctrl_mods());
+    let out_tab = send_key(&ctx, &mut win, egui::Key::Num4, ctrl_mods());
+    let out = click_text(&ctx, &mut win, &out_tab, "[Mod Packs]");
     let text = extract_texts(&out);
     assert!(text.contains("Move Up"), "Missing Move Up:\n{}", text);
     assert!(text.contains("Move Down"), "Missing Move Down:\n{}", text);
@@ -334,7 +402,8 @@ fn test_m4_item17_zip_importer_security_and_mods_tab_drag_drop() {
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
     let out_tab = send_key(&ctx, &mut win, egui::Key::Num4, ctrl_mods());
-    let tab_text = extract_texts(&out_tab);
+    let out_packs = click_text(&ctx, &mut win, &out_tab, "[Mod Packs]");
+    let tab_text = extract_texts(&out_packs);
     assert!(tab_text.contains("Import .zip Pack..."), "Missing Import .zip Pack:\n{}", tab_text);
 
     let mut drop_raw = egui::RawInput::default();

@@ -1482,13 +1482,27 @@ fn test_desktop_x64_shortcut_url_format() {
 
 #[test]
 fn test_rayon_parallel_fastflag_processing() {
-    use rayon::prelude::*;
-
     let flag_keys: Vec<String> = (0..1000).map(|i| format!("DFIntCustomFlag_{}", i)).collect();
-    let processed: Vec<(String, u32)> = flag_keys
-        .par_iter()
-        .map(|k| (k.clone(), 180))
-        .collect();
+    let chunks = 4usize;
+    let chunk_size = (flag_keys.len() + chunks - 1) / chunks;
+    let processed: Vec<(String, u32)> = std::thread::scope(|s| {
+        let handles: Vec<_> = flag_keys
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|k| (k.clone(), 180u32))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(flag_keys.len());
+        for h in handles {
+            out.extend(h.join().unwrap());
+        }
+        out
+    });
 
     assert_eq!(processed.len(), 1000);
     assert_eq!(processed[0].1, 180);

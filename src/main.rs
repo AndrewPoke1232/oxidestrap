@@ -170,6 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(arg1) = args.get(1).map(|s| s.as_str()) {
         match arg1 {
             "--notify-overlay" => {
+                crate::launcher::process::demote_current_process_for_overlay_hud();
                 let title = args
                     .get(2)
                     .cloned()
@@ -214,6 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--watch" => {
                 if let Some(pid_str) = args.get(2) {
                     if let Ok(pid) = pid_str.parse::<u32>() {
+                        crate::launcher::process::demote_current_process_for_background_watcher();
                         let start_time_secs = args
                             .iter()
                             .skip(3)
@@ -223,11 +225,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .iter()
                             .skip(2)
                             .any(|a| a.eq_ignore_ascii_case("--safe-mode"));
-                        let watch_studio = args
+                        let watch_studio_explicit = args
                             .iter()
                             .skip(2)
-                            .any(|a| a.eq_ignore_ascii_case("--studio"))
-                            || crate::launcher::process::find_roblox_studio_pids().contains(&pid);
+                            .any(|a| a.eq_ignore_ascii_case("--studio"));
+                        let watch_player_explicit = args
+                            .iter()
+                            .skip(2)
+                            .any(|a| a.eq_ignore_ascii_case("--player"));
+                        let watch_studio = watch_studio_explicit
+                            || (!watch_player_explicit
+                                && crate::launcher::process::find_roblox_studio_pids().contains(&pid));
                         let config = AppConfig::load();
                         if watch_studio {
                             crate::rpc::discord::DiscordRpc::run_studio_process_monitor(
@@ -286,6 +294,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--installer" => {
+                crate::launcher::process::restore_current_process_normal_qos();
                 crate::ui::installer_wizard::InstallerWizardApp::run(
                     crate::ui::installer_wizard::InstallerPayloads {
                         x64_bytes: &[],
@@ -297,6 +306,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
+
+    // Clear any inherited EcoQoS / low memory / very-low I/O priority when launched from `--tray`
+    crate::launcher::process::restore_current_process_normal_qos();
 
     if args.get(1).map(|s| s.as_str()) != Some("--sync-settings") {
         let _ = crate::profiles::ProfileManager::reconcile_auto_profile_restore_if_idle();

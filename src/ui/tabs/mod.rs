@@ -25,6 +25,83 @@ pub(in crate::ui) enum FlagSyncFilterMode {
     Excluded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui) enum PerformanceSubTab {
+    #[default]
+    VisualTuning,
+    OsGpuLatency,
+    FastFlagsEditor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui) enum ModsSubTab {
+    #[default]
+    Cursors,
+    FontsSounds,
+    ModPacks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui) enum SocialProfilesSubTab {
+    #[default]
+    DiscordRpc,
+    ServerHud,
+    ProfilesBackups,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui) enum SetupSubTab {
+    #[default]
+    UpdatesInstall,
+    VersionsRollback,
+    ProtocolsShortcuts,
+    CacheStorage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui) enum SettingsSubTab {
+    #[default]
+    AppSettingsTray,
+    UpdatesAbout,
+}
+
+/// Shared theme-consistent segmented pill bar for sub-sections inside top-level tabs.
+pub(in crate::ui) fn render_subtab_bar<T: Copy + PartialEq>(
+    ui: &mut eframe::egui::Ui,
+    current: &mut T,
+    items: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    eframe::egui::Frame::none()
+        .fill(eframe::egui::Color32::from_rgb(18, 22, 34))
+        .stroke(eframe::egui::Stroke::new(
+            1.0_f32,
+            eframe::egui::Color32::from_rgb(44, 56, 82),
+        ))
+        .rounding(6.0)
+        .inner_margin(eframe::egui::Margin::symmetric(8.0, 5.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for &(val, label) in items {
+                    let selected = *current == val;
+                    let text = eframe::egui::RichText::new(label)
+                        .size(12.0)
+                        .strong()
+                        .color(if selected {
+                            eframe::egui::Color32::from_rgb(0, 225, 255)
+                        } else {
+                            eframe::egui::Color32::from_rgb(180, 192, 212)
+                        });
+                    if ui.selectable_label(selected, text).clicked() && !selected {
+                        *current = val;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
 /// Consolidated UI state for Quality-of-Life features and TTL disk caches
 /// so scrolling and tab switching stay non-blocking at 60 FPS.
 pub(in crate::ui) struct QolUiState {
@@ -51,6 +128,7 @@ pub(in crate::ui) struct QolUiState {
     pub inspector_filter: String,
     pub inspector_open: bool,
     pub cached_log_crash: (Option<String>, Instant),
+    pub cached_log_crash_fp: Option<u64>,
     pub cached_diag_hash: u64,
     pub cached_diag_report: DiagnosticReport,
     // Mods Custom Font Live Preview Controls
@@ -98,6 +176,17 @@ pub(in crate::ui) struct QolUiState {
     >,
     // Custom Cursor Hotspot / Size editor pending disk apply (debounced while dragging)
     pub cursor_config_dirty: bool,
+    pub selected_cursor_role: crate::config::CursorRole,
+    // Deterministic Built-In Cursor & Crosshair Maker UI state
+    pub cursor_maker_open: bool,
+    pub cursor_maker_bg: u8,
+    pub cursor_maker_show_hotspot: bool,
+    // Organized tab sub-sections
+    pub perf_sub_tab: PerformanceSubTab,
+    pub mods_sub_tab: ModsSubTab,
+    pub social_sub_tab: SocialProfilesSubTab,
+    pub setup_sub_tab: SetupSubTab,
+    pub settings_sub_tab: SettingsSubTab,
 }
 
 impl Default for QolUiState {
@@ -124,6 +213,7 @@ impl Default for QolUiState {
             inspector_filter: String::new(),
             inspector_open: false,
             cached_log_crash: (None, expired),
+            cached_log_crash_fp: None,
             cached_diag_hash: u64::MAX,
             cached_diag_report: DiagnosticReport::default(),
             custom_font_sample: "The quick brown fox jumps over the lazy dog (1234567890)"
@@ -155,6 +245,15 @@ impl Default for QolUiState {
             crash_submit_target_id: None,
             crash_submit_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             cursor_config_dirty: false,
+            selected_cursor_role: crate::config::CursorRole::Normal,
+            cursor_maker_open: false,
+            cursor_maker_bg: 0,
+            cursor_maker_show_hotspot: true,
+            perf_sub_tab: PerformanceSubTab::VisualTuning,
+            mods_sub_tab: ModsSubTab::Cursors,
+            social_sub_tab: SocialProfilesSubTab::DiscordRpc,
+            setup_sub_tab: SetupSubTab::UpdatesInstall,
+            settings_sub_tab: SettingsSubTab::AppSettingsTray,
         }
     }
 }

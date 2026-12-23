@@ -221,15 +221,27 @@ pub fn classify_log_file(path: &Path) -> LogSourceType {
     LogSourceType::Unknown
 }
 
-/// Locates the most recently modified active Roblox or Roblox Studio log file in a directory,
-/// honoring an explicit `LogTargetFilter` (`Auto`, `PlayerOnly`, or `StudioOnly`).
-pub fn find_latest_roblox_log_with_filter(logs_dir: &Path, filter: LogTargetFilter) -> Option<PathBuf> {
+fn is_target_process_running(filter: LogTargetFilter) -> bool {
+    match filter {
+        LogTargetFilter::Auto => {
+            let (player_pids, studio_pids) =
+                crate::launcher::process::find_player_and_studio_pids_single_snapshot();
+            !player_pids.is_empty() || !studio_pids.is_empty()
+        }
+        LogTargetFilter::PlayerOnly => crate::launcher::process::is_roblox_running(),
+        LogTargetFilter::StudioOnly => crate::launcher::process::is_roblox_studio_running(),
+    }
+}
+
+fn find_latest_roblox_log_with_proc_state(
+    logs_dir: &Path,
+    filter: LogTargetFilter,
+    player_running: bool,
+    studio_running: bool,
+) -> Option<PathBuf> {
     if !logs_dir.is_dir() {
         return None;
     }
-
-    let studio_running = crate::launcher::process::is_roblox_studio_running();
-    let player_running = crate::launcher::process::is_roblox_running();
 
     let mut latest_any: Option<(PathBuf, std::time::SystemTime)> = None;
     let mut latest_player: Option<(PathBuf, std::time::SystemTime)> = None;
@@ -290,6 +302,26 @@ pub fn find_latest_roblox_log_with_filter(logs_dir: &Path, filter: LogTargetFilt
     }
 }
 
+/// Locates the most recently modified active Roblox or Roblox Studio log file in a directory,
+/// honoring an explicit `LogTargetFilter` (`Auto`, `PlayerOnly`, or `StudioOnly`).
+pub fn find_latest_roblox_log_with_filter(logs_dir: &Path, filter: LogTargetFilter) -> Option<PathBuf> {
+    if !logs_dir.is_dir() {
+        return None;
+    }
+
+    // Skip unused ToolHelp32 process snapshots when filter pins PlayerOnly or StudioOnly
+    let (player_running, studio_running) = match filter {
+        LogTargetFilter::Auto => {
+            let (player_pids, studio_pids) =
+                crate::launcher::process::find_player_and_studio_pids_single_snapshot();
+            (!player_pids.is_empty(), !studio_pids.is_empty())
+        }
+        LogTargetFilter::PlayerOnly | LogTargetFilter::StudioOnly => (false, false),
+    };
+
+    find_latest_roblox_log_with_proc_state(logs_dir, filter, player_running, studio_running)
+}
+
 /// Locates the most recently modified active Roblox or Roblox Studio log file in a directory.
 /// When Roblox Studio is actively running and Roblox Player is not, prioritizes Studio logs so
 /// live place editing and Play Solo output sync immediately to the Developer Console.
@@ -326,9 +358,14 @@ impl Default for LogMirrorSummaryCache {
     }
 }
 
+const MAX_INITIAL_TAIL_BYTES: u64 = 512 * 1024;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+const READ_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+const READ_BUF_SHRINK_TARGET: usize = 16 * 1024;
+
 /// Non-blocking live Developer Console log mirror and ring buffer
 pub struct LogMirror {
-    entries: Arc<RwLock<VecDeque<LogEntry>>>,
+    entries: Arc<RwLock<VecDeque<Arc<LogEntry>>>>,
     summary_cache: Arc<RwLock<LogMirrorSummaryCache>>,
     active_log_path: Arc<RwLock<Option<PathBuf>>>,
     target_filter: Arc<RwLock<LogTargetFilter>>,
@@ -336,7 +373,9 @@ pub struct LogMirror {
     is_running: Arc<AtomicBool>,
     is_paused: Arc<AtomicBool>,
     ui_active: Arc<AtomicBool>,
+    deferred_idle: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    wake_epoch: Arc<AtomicU64>,
     capacity: usize,
     stop_wake: Arc<(Mutex<bool>, Condvar)>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
@@ -348,16 +387,145 @@ impl Default for LogMirror {
     }
 }
 
-fn wait_for_poll_or_stop(stop_wake: &(Mutex<bool>, Condvar), running_flag: &AtomicBool, dur: Duration) {
+fn log_watcher_cadence(ui_active: bool) -> (Duration, Duration) {
+    if ui_active {
+        (Duration::from_millis(500), Duration::from_millis(140))
+    } else {
+        (Duration::from_millis(10_000), Duration::from_millis(2500))
+    }
+}
+
+fn wait_for_poll_or_stop(
+    stop_wake: &(Mutex<bool>, Condvar),
+    running_flag: &AtomicBool,
+    ui_active_flag: &AtomicBool,
+    wake_epoch: &AtomicU64,
+    was_active: bool,
+    dur: Duration,
+) {
     if !running_flag.load(Ordering::SeqCst) {
         return;
     }
     if let Ok(guard) = stop_wake.0.lock() {
+        let start_epoch = wake_epoch.load(Ordering::Acquire);
         let _ = stop_wake.1.wait_timeout_while(guard, dur, |stopped| {
-            !*stopped && running_flag.load(Ordering::SeqCst)
+            !*stopped
+                && running_flag.load(Ordering::SeqCst)
+                && wake_epoch.load(Ordering::Acquire) == start_epoch
+                && (was_active || !ui_active_flag.load(Ordering::Relaxed))
         });
     } else {
         std::thread::sleep(dur);
+    }
+}
+
+fn tail_log_file_chunked(
+    path: &Path,
+    file_offset: &mut u64,
+    in_game_session: &mut bool,
+    read_buffer: &mut Vec<u8>,
+    entries_ref: &RwLock<VecDeque<Arc<LogEntry>>>,
+    generation_ref: &AtomicU64,
+    running_flag: &AtomicBool,
+    max_capacity: usize,
+) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let file_len = meta.len();
+    if file_len < *file_offset {
+        // File truncated or rotated
+        *file_offset = 0;
+        *in_game_session = false;
+        return;
+    }
+    if file_len == *file_offset {
+        return;
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+
+    // Tail at most 512 KB (~2,500 lines) on initial attach so we fill the 2,000-entry ring
+    // without parsing and discarding megabytes of stale history.
+    let mut skipped_prefix = false;
+    if *file_offset == 0 && file_len > MAX_INITIAL_TAIL_BYTES {
+        *file_offset = file_len - MAX_INITIAL_TAIL_BYTES;
+        skipped_prefix = true;
+    }
+    if file.seek(SeekFrom::Start(*file_offset)).is_err() {
+        return;
+    }
+
+    let mut remaining_budget = (file_len - *file_offset).min(MAX_INITIAL_TAIL_BYTES);
+    let mut parsed_batch: Vec<Arc<LogEntry>> = Vec::new();
+    read_buffer.clear();
+
+    while remaining_budget > 0 && running_flag.load(Ordering::Relaxed) {
+        let chunk_limit = remaining_budget.min(READ_CHUNK_BYTES as u64);
+        let before_len = read_buffer.len();
+        let bytes_read = match file.by_ref().take(chunk_limit).read_to_end(read_buffer) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if bytes_read == 0 {
+            break;
+        }
+        remaining_budget = remaining_budget.saturating_sub(bytes_read as u64);
+
+        // Advance strictly up to the last newline to guarantee zero split lines
+        let Some(last_nl) = read_buffer.iter().rposition(|&b| b == b'\n') else {
+            if read_buffer.len() == before_len {
+                break;
+            }
+            continue;
+        };
+        let valid_len = last_nl + 1;
+
+        let start_trim = if skipped_prefix {
+            skipped_prefix = false;
+            read_buffer[..valid_len]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| p + 1)
+                .unwrap_or(valid_len)
+        } else {
+            0
+        };
+
+        *file_offset += valid_len as u64;
+
+        if valid_len > start_trim && max_capacity > 0 {
+            let text = String::from_utf8_lossy(&read_buffer[start_trim..valid_len]);
+            parsed_batch.clear();
+            for line in text.lines() {
+                if !running_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(entry) = process_log_stream_line(line, in_game_session) {
+                    parsed_batch.push(Arc::new(entry));
+                }
+            }
+            if !parsed_batch.is_empty() {
+                if let Ok(mut lock) = entries_ref.write() {
+                    for entry in parsed_batch.drain(..) {
+                        if lock.len() >= max_capacity {
+                            lock.pop_front();
+                        }
+                        lock.push_back(entry);
+                    }
+                    generation_ref.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+
+        read_buffer.drain(..valid_len);
+    }
+
+    read_buffer.clear();
+    if read_buffer.capacity() > READ_BUF_SHRINK_THRESHOLD {
+        read_buffer.shrink_to(READ_BUF_SHRINK_TARGET);
     }
 }
 
@@ -370,7 +538,7 @@ impl LogMirror {
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            entries: Arc::new(RwLock::new(VecDeque::with_capacity(capacity))),
+            entries: Arc::new(RwLock::new(VecDeque::new())),
             summary_cache: Arc::new(RwLock::new(LogMirrorSummaryCache::default())),
             active_log_path: Arc::new(RwLock::new(None)),
             target_filter: Arc::new(RwLock::new(LogTargetFilter::Auto)),
@@ -378,15 +546,61 @@ impl LogMirror {
             is_running: Arc::new(AtomicBool::new(false)),
             is_paused: Arc::new(AtomicBool::new(false)),
             ui_active: Arc::new(AtomicBool::new(false)),
+            deferred_idle: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
+            wake_epoch: Arc::new(AtomicU64::new(0)),
             capacity,
             stop_wake: Arc::new((Mutex::new(false), Condvar::new())),
             worker_handle: None,
         }
     }
 
+    /// Creates a `LogMirror` configured with `target_filter` and starts it in deferred/idle mode:
+    /// when neither Roblox Player nor Studio is running on GUI boot, it avoids eagerly opening and
+    /// parsing yesterday's closed log file until `set_ui_demand(true)` / `set_ui_active(true)` or
+    /// a matching Roblox/Studio process starts.
+    pub fn start_deferred(target_filter: LogTargetFilter) -> Self {
+        let mut mirror = Self::new();
+        if let Ok(mut guard) = mirror.target_filter.write() {
+            *guard = target_filter;
+        }
+        mirror.start_deferred_in_place();
+        mirror
+    }
+
+    /// Starts an existing `LogMirror` in deferred/idle mode.
+    pub fn start_deferred_in_place(&mut self) {
+        self.start_internal(true);
+    }
+
+    pub fn is_deferred_idle(&self) -> bool {
+        self.deferred_idle.load(Ordering::Acquire)
+    }
+
+    fn notify_worker(&self) {
+        if let Ok(_guard) = self.stop_wake.0.lock() {
+            self.wake_epoch.fetch_add(1, Ordering::Release);
+            self.stop_wake.1.notify_all();
+        }
+    }
+
     pub fn set_ui_active(&self, active: bool) {
-        self.ui_active.store(active, Ordering::Relaxed);
+        let prev = self.ui_active.swap(active, Ordering::Relaxed);
+        // Wake immediately from calm background sleep or deferred idle when user enters Dev Console
+        if !prev && active {
+            self.notify_worker();
+        }
+    }
+
+    /// Signals UI demand for live Developer Console logs (wakes deferred idle mode immediately).
+    pub fn set_ui_demand(&self, active: bool) {
+        self.set_ui_active(active);
+    }
+
+    /// Wakes the background log watcher immediately and triggers a fresh directory check.
+    pub fn wake_now(&self) {
+        self.force_rescan.store(true, Ordering::SeqCst);
+        self.notify_worker();
     }
 
     pub fn generation(&self) -> u64 {
@@ -394,11 +608,19 @@ impl LogMirror {
     }
 
     pub fn set_target_filter(&self, filter: LogTargetFilter) {
-        if let Ok(mut guard) = self.target_filter.write() {
+        let changed = if let Ok(mut guard) = self.target_filter.write() {
             if *guard != filter {
                 *guard = filter;
                 self.force_rescan.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if changed {
+            self.notify_worker();
         }
     }
 
@@ -411,9 +633,14 @@ impl LogMirror {
 
     /// Starts non-blocking background tailing of `Paths::roblox_logs_dir()`
     pub fn start(&mut self) {
+        self.start_internal(false);
+    }
+
+    fn start_internal(&mut self, deferred: bool) {
         if self.is_running.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.deferred_idle.store(deferred, Ordering::Release);
         if let Ok(mut stopped) = self.stop_wake.0.lock() {
             *stopped = false;
         }
@@ -425,7 +652,9 @@ impl LogMirror {
         let running_flag = Arc::clone(&self.is_running);
         let paused_flag = Arc::clone(&self.is_paused);
         let ui_active_flag = Arc::clone(&self.ui_active);
+        let deferred_idle_flag = Arc::clone(&self.deferred_idle);
         let generation_ref = Arc::clone(&self.generation);
+        let wake_epoch_ref = Arc::clone(&self.wake_epoch);
         let stop_wake_ref = Arc::clone(&self.stop_wake);
         let max_capacity = self.capacity;
 
@@ -435,24 +664,56 @@ impl LogMirror {
                 let mut current_path: Option<PathBuf> = None;
                 let mut file_offset: u64 = 0;
                 let mut in_game_session = false;
-                let mut read_buffer: Vec<u8> = Vec::with_capacity(8192);
-                let mut last_scan = Instant::now() - Duration::from_secs(5);
+                let mut read_buffer: Vec<u8> = Vec::new();
+                let mut last_scan = Instant::now() - Duration::from_secs(15);
+                let mut last_dir_cache: Option<(
+                    PathBuf,
+                    Option<std::time::SystemTime>,
+                    LogTargetFilter,
+                    (bool, bool),
+                )> = None;
 
                 while running_flag.load(Ordering::SeqCst) {
                     if paused_flag.load(Ordering::SeqCst) {
-                        wait_for_poll_or_stop(&stop_wake_ref, &running_flag, Duration::from_millis(250));
+                        wait_for_poll_or_stop(
+                            &stop_wake_ref,
+                            &running_flag,
+                            &ui_active_flag,
+                            &wake_epoch_ref,
+                            true,
+                            Duration::from_millis(250),
+                        );
                         continue;
                     }
 
                     let active_mode = ui_active_flag.load(Ordering::Relaxed);
-                    let scan_interval = if active_mode {
-                        Duration::from_millis(500)
-                    } else {
-                        Duration::from_millis(2500)
-                    };
+                    let forced = rescan_flag.swap(false, Ordering::SeqCst);
+
+                    if deferred_idle_flag.load(Ordering::Acquire) {
+                        let active_filter = filter_ref
+                            .read()
+                            .map(|g| *g)
+                            .unwrap_or(LogTargetFilter::Auto);
+                        let should_attach =
+                            active_mode || forced || is_target_process_running(active_filter);
+                        if !should_attach {
+                            wait_for_poll_or_stop(
+                                &stop_wake_ref,
+                                &running_flag,
+                                &ui_active_flag,
+                                &wake_epoch_ref,
+                                false,
+                                Duration::from_secs(10),
+                            );
+                            continue;
+                        }
+                        deferred_idle_flag.store(false, Ordering::Release);
+                        last_scan = Instant::now() - Duration::from_secs(15);
+                    }
+
+                    let (scan_interval, _) = log_watcher_cadence(active_mode);
 
                     // Periodically re-check for newly created log files or explicit filter switch
-                    let forced = rescan_flag.swap(false, Ordering::SeqCst);
                     if forced || last_scan.elapsed() >= scan_interval {
                         last_scan = Instant::now();
                         let logs_dir = crate::config::Paths::roblox_logs_dir();
@@ -460,104 +721,93 @@ impl LogMirror {
                             .read()
                             .map(|g| *g)
                             .unwrap_or(LogTargetFilter::Auto);
-                        let newest_opt = find_latest_roblox_log_with_filter(&logs_dir, active_filter);
-                        if let Some(newest) = newest_opt {
-                            if current_path.as_ref() != Some(&newest) || forced {
-                                current_path = Some(newest.clone());
-                                file_offset = 0; // Read from beginning for full session history
+                        let dir_mtime = std::fs::metadata(&logs_dir)
+                            .and_then(|m| m.modified())
+                            .ok();
+                        let proc_state = match active_filter {
+                            LogTargetFilter::Auto => {
+                                let (player_pids, studio_pids) =
+                                    crate::launcher::process::find_player_and_studio_pids_single_snapshot();
+                                (!player_pids.is_empty(), !studio_pids.is_empty())
+                            }
+                            LogTargetFilter::PlayerOnly | LogTargetFilter::StudioOnly => {
+                                (false, false)
+                            }
+                        };
+
+                        let can_skip_dir_enum = !forced
+                            && current_path.is_some()
+                            && dir_mtime.is_some()
+                            && last_dir_cache.as_ref().map_or(
+                                false,
+                                |(cached_dir, cached_mtime, cached_filter, cached_proc)| {
+                                    cached_dir == &logs_dir
+                                        && *cached_mtime == dir_mtime
+                                        && *cached_filter == active_filter
+                                        && *cached_proc == proc_state
+                                },
+                            );
+
+                        if !can_skip_dir_enum {
+                            last_dir_cache =
+                                Some((logs_dir.clone(), dir_mtime, active_filter, proc_state));
+                            let newest_opt = find_latest_roblox_log_with_proc_state(
+                                &logs_dir,
+                                active_filter,
+                                proc_state.0,
+                                proc_state.1,
+                            );
+                            if let Some(newest) = newest_opt {
+                                if current_path.as_ref() != Some(&newest) || forced {
+                                    current_path = Some(newest.clone());
+                                    file_offset = 0; // Read from beginning (bounded to last 512 KB)
+                                    in_game_session = false;
+                                    if let Ok(mut lock) = entries_ref.write() {
+                                        lock.clear();
+                                        generation_ref.fetch_add(1, Ordering::Release);
+                                    }
+                                    if let Ok(mut lock) = active_path_ref.write() {
+                                        *lock = Some(newest);
+                                    }
+                                }
+                            } else if forced {
+                                current_path = None;
+                                file_offset = 0;
                                 in_game_session = false;
                                 if let Ok(mut lock) = entries_ref.write() {
                                     lock.clear();
                                     generation_ref.fetch_add(1, Ordering::Release);
                                 }
                                 if let Ok(mut lock) = active_path_ref.write() {
-                                    *lock = Some(newest);
+                                    *lock = None;
                                 }
-                            }
-                        } else if forced {
-                            current_path = None;
-                            file_offset = 0;
-                            in_game_session = false;
-                            if let Ok(mut lock) = entries_ref.write() {
-                                lock.clear();
-                                generation_ref.fetch_add(1, Ordering::Release);
-                            }
-                            if let Ok(mut lock) = active_path_ref.write() {
-                                *lock = None;
                             }
                         }
                     }
 
                     if let Some(ref path) = current_path {
-                        if let Ok(meta) = std::fs::metadata(path) {
-                            let file_len = meta.len();
-                            if file_len > file_offset {
-                                if let Ok(mut file) = File::open(path) {
-                                    // Avoid parsing tens of megabytes of stale Studio history on initial attach
-                                    const MAX_INITIAL_TAIL_BYTES: u64 = 4 * 1024 * 1024;
-                                    let mut skipped_prefix = false;
-                                    if file_offset == 0 && file_len > MAX_INITIAL_TAIL_BYTES {
-                                        file_offset = file_len - MAX_INITIAL_TAIL_BYTES;
-                                        skipped_prefix = true;
-                                    }
-                                    if file.seek(SeekFrom::Start(file_offset)).is_ok() {
-                                        read_buffer.clear();
-                                        if let Ok(bytes_read) = file.read_to_end(&mut read_buffer) {
-                                            if bytes_read > 0 {
-                                                let start_trim = if skipped_prefix {
-                                                    read_buffer.iter().position(|&b| b == b'\n').map(|p| p + 1).unwrap_or(0)
-                                                } else {
-                                                    0
-                                                };
-                                                // Advance up to the last newline to guarantee zero split lines
-                                                let valid_len = if let Some(pos) = read_buffer.iter().rposition(|&b| b == b'\n') {
-                                                    pos + 1
-                                                } else {
-                                                    0
-                                                };
-
-                                                if valid_len > start_trim {
-                                                    file_offset += valid_len as u64;
-                                                    let text = String::from_utf8_lossy(&read_buffer[start_trim..valid_len]);
-                                                    let mut pushed_any = false;
-                                                    if let Ok(mut lock) = entries_ref.write() {
-                                                        for line in text.lines() {
-                                                            if !running_flag.load(Ordering::Relaxed) {
-                                                                break;
-                                                            }
-                                                            if let Some(entry) = process_log_stream_line(line, &mut in_game_session) {
-                                                                if max_capacity > 0 {
-                                                                    if lock.len() >= max_capacity {
-                                                                        lock.pop_front();
-                                                                    }
-                                                                    lock.push_back(entry);
-                                                                    pushed_any = true;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    if pushed_any {
-                                                        generation_ref.fetch_add(1, Ordering::Release);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if file_len < file_offset {
-                                // File truncated or rotated
-                                file_offset = 0;
-                                in_game_session = false;
-                            }
-                        }
+                        tail_log_file_chunked(
+                            path,
+                            &mut file_offset,
+                            &mut in_game_session,
+                            &mut read_buffer,
+                            &entries_ref,
+                            &generation_ref,
+                            &running_flag,
+                            max_capacity,
+                        );
                     }
 
-                    let sleep_ms = if ui_active_flag.load(Ordering::Relaxed) {
-                        140
-                    } else {
-                        900
-                    };
-                    wait_for_poll_or_stop(&stop_wake_ref, &running_flag, Duration::from_millis(sleep_ms));
+                    let sleep_active = ui_active_flag.load(Ordering::Relaxed);
+                    let (_, sleep_dur) = log_watcher_cadence(sleep_active);
+                    wait_for_poll_or_stop(
+                        &stop_wake_ref,
+                        &running_flag,
+                        &ui_active_flag,
+                        &wake_epoch_ref,
+                        sleep_active,
+                        sleep_dur,
+                    );
                 }
             })
             .ok();
@@ -616,8 +866,21 @@ impl LogMirror {
     pub fn get_entries(&self) -> Vec<LogEntry> {
         self.entries
             .read()
-            .map(|l| l.iter().cloned().collect())
+            .map(|l| l.iter().map(|e| (**e).clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// Zero-String-allocation snapshot of the ring buffer: clones only `Arc` refcounts
+    /// alongside the matching ring generation counter.
+    pub fn snapshot_arc(&self) -> (u64, Vec<Arc<LogEntry>>) {
+        match self.entries.read() {
+            Ok(lock) => {
+                let current_gen = self.generation.load(Ordering::Acquire);
+                let items = lock.iter().cloned().collect();
+                (current_gen, items)
+            }
+            Err(_) => (self.generation.load(Ordering::Acquire), Vec::new()),
+        }
     }
 
     pub fn active_file(&self) -> Option<PathBuf> {
@@ -632,6 +895,10 @@ impl LogMirror {
     }
 
     pub fn push_entry(&self, entry: LogEntry) {
+        self.push_entry_arc(Arc::new(entry));
+    }
+
+    pub fn push_entry_arc(&self, entry: Arc<LogEntry>) {
         if self.capacity == 0 {
             return;
         }
@@ -644,12 +911,14 @@ impl LogMirror {
         }
     }
 
-    fn ensure_summary_cache(&self) -> Option<LogMirrorSummaryCache> {
-        let entries_guard = self.entries.read().ok()?;
+    fn refresh_summary_cache_if_stale(&self) {
+        let Ok(entries_guard) = self.entries.read() else {
+            return;
+        };
         let current_gen = self.generation.load(Ordering::Acquire);
         if let Ok(cache) = self.summary_cache.read() {
             if cache.generation == current_gen {
-                return Some(cache.clone());
+                return;
             }
         }
 
@@ -670,27 +939,33 @@ impl LogMirror {
         let mut channels: Vec<(String, usize)> = channel_counts.into_iter().collect();
         channels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let updated = LogMirrorSummaryCache {
-            generation: current_gen,
-            error_count,
-            warning_count,
-            channels,
-        };
         if let Ok(mut cache_write) = self.summary_cache.write() {
-            *cache_write = updated.clone();
+            cache_write.generation = current_gen;
+            cache_write.error_count = error_count;
+            cache_write.warning_count = warning_count;
+            cache_write.channels = channels;
         }
-        Some(updated)
     }
 
     pub fn error_and_warning_counts(&self) -> (usize, usize) {
-        self.ensure_summary_cache()
+        let current_gen = self.generation.load(Ordering::Acquire);
+        if let Ok(cache) = self.summary_cache.read() {
+            if cache.generation == current_gen {
+                return (cache.error_count, cache.warning_count);
+            }
+        }
+        self.refresh_summary_cache_if_stale();
+        self.summary_cache
+            .read()
             .map(|c| (c.error_count, c.warning_count))
             .unwrap_or((0, 0))
     }
 
     pub fn active_channels(&self) -> Vec<(String, usize)> {
-        self.ensure_summary_cache()
-            .map(|c| c.channels)
+        self.refresh_summary_cache_if_stale();
+        self.summary_cache
+            .read()
+            .map(|c| c.channels.clone())
             .unwrap_or_default()
     }
 
@@ -733,6 +1008,45 @@ impl LogMirror {
             .unwrap_or_default()
     }
 
+    /// Advanced filter supporting `-exclude` tokens, case-sensitive search, and regex search,
+    /// returning `Arc<LogEntry>` references with zero `String` allocations.
+    pub fn filter_entries_advanced_arc(
+        &self,
+        search: &str,
+        opts: &LogSearchOptions,
+    ) -> Result<Vec<Arc<LogEntry>>, String> {
+        let search_trimmed = search.trim();
+        let compiled_regex = if opts.use_regex && !search_trimmed.is_empty() {
+            Some(SimpleRegex::compile(search_trimmed, opts.case_sensitive)?)
+        } else {
+            None
+        };
+        let parsed_tokens = if !opts.use_regex && !search_trimmed.is_empty() {
+            Some(parse_search_tokens(search_trimmed))
+        } else {
+            None
+        };
+
+        let Ok(lock) = self.entries.read() else {
+            return Ok(Vec::new());
+        };
+
+        let out = lock
+            .iter()
+            .filter(|entry| {
+                entry_matches_advanced_filter(
+                    entry,
+                    opts,
+                    compiled_regex.as_ref(),
+                    parsed_tokens.as_ref(),
+                )
+            })
+            .cloned()
+            .collect();
+
+        Ok(out)
+    }
+
     /// Advanced filter supporting `-exclude` tokens, case-sensitive search, and regex search.
     /// Returns `Err` if `opts.use_regex` is `true` and `search` is not a valid regex pattern.
     pub fn filter_entries_advanced(
@@ -759,55 +1073,69 @@ impl LogMirror {
         let out = lock
             .iter()
             .filter(|entry| {
-                if opts.exclude_luau_output && entry.is_luau_output() {
-                    return false;
-                }
-                if let Some(expected_level) = opts.level_filter {
-                    if entry.level != expected_level {
-                        return false;
-                    }
-                }
-
-                if let Some(ref expected_chan) = opts.channel_filter {
-                    if expected_chan.eq_ignore_ascii_case("[Output]") {
-                        if !entry.is_luau_output() {
-                            return false;
-                        }
-                        if opts.luau_in_game_only && !entry.in_game {
-                            return false;
-                        }
-                    } else if !entry.channel.eq_ignore_ascii_case(expected_chan) {
-                        return false;
-                    }
-                }
-
-                if let Some(ref re) = compiled_regex {
-                    if !re.is_match(&entry.message)
-                        && !re.is_match(&entry.channel)
-                        && !re.is_match(&entry.raw)
-                    {
-                        return false;
-                    }
-                } else if let Some(ref tokens) = parsed_tokens {
-                    for pos in &tokens.positive {
-                        if !entry_contains_term(entry, pos, opts.case_sensitive) {
-                            return false;
-                        }
-                    }
-                    for neg in &tokens.exclude {
-                        if entry_contains_term(entry, neg, opts.case_sensitive) {
-                            return false;
-                        }
-                    }
-                }
-
-                true
+                entry_matches_advanced_filter(
+                    entry,
+                    opts,
+                    compiled_regex.as_ref(),
+                    parsed_tokens.as_ref(),
+                )
             })
-            .cloned()
+            .map(|e| (**e).clone())
             .collect();
 
         Ok(out)
     }
+}
+
+fn entry_matches_advanced_filter(
+    entry: &LogEntry,
+    opts: &LogSearchOptions,
+    compiled_regex: Option<&SimpleRegex>,
+    parsed_tokens: Option<&ParsedSearchTokens>,
+) -> bool {
+    if opts.exclude_luau_output && entry.is_luau_output() {
+        return false;
+    }
+    if let Some(expected_level) = opts.level_filter {
+        if entry.level != expected_level {
+            return false;
+        }
+    }
+
+    if let Some(ref expected_chan) = opts.channel_filter {
+        if expected_chan.eq_ignore_ascii_case("[Output]") {
+            if !entry.is_luau_output() {
+                return false;
+            }
+            if opts.luau_in_game_only && !entry.in_game {
+                return false;
+            }
+        } else if !entry.channel.eq_ignore_ascii_case(expected_chan) {
+            return false;
+        }
+    }
+
+    if let Some(re) = compiled_regex {
+        if !re.is_match(&entry.message)
+            && !re.is_match(&entry.channel)
+            && !re.is_match(&entry.raw)
+        {
+            return false;
+        }
+    } else if let Some(tokens) = parsed_tokens {
+        for pos in &tokens.positive {
+            if !entry_contains_term(entry, pos, opts.case_sensitive) {
+                return false;
+            }
+        }
+        for neg in &tokens.exclude {
+            if entry_contains_term(entry, neg, opts.case_sensitive) {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1948,5 +2276,135 @@ mod tests {
         assert_eq!(picked.as_deref(), Some(player_log.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_log_watcher_calm_cadence_and_zero_clone_counts_cache() {
+        assert_eq!(
+            log_watcher_cadence(true),
+            (Duration::from_millis(500), Duration::from_millis(140))
+        );
+        assert_eq!(
+            log_watcher_cadence(false),
+            (Duration::from_millis(10_000), Duration::from_millis(2500))
+        );
+
+        let mirror = LogMirror::with_capacity(8);
+        assert_eq!(mirror.error_and_warning_counts(), (0, 0));
+        // Second call serves directly from generation-matched cache without cloning
+        assert_eq!(mirror.error_and_warning_counts(), (0, 0));
+
+        mirror.push_entry(LogEntry {
+            timestamp: "t1".into(),
+            uptime_sec: None,
+            thread_id: None,
+            level: LogLevel::Error,
+            channel: "[FLog::Graphics]".into(),
+            message: "err".into(),
+            raw: "err".into(),
+            in_game: true,
+        });
+        assert_eq!(mirror.error_and_warning_counts(), (1, 0));
+        assert_eq!(mirror.error_and_warning_counts(), (1, 0));
+        assert_eq!(
+            mirror.active_channels(),
+            vec![("[FLog::Graphics]".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn test_chunked_tail_512kb_cap_buffer_shrink_and_arc_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_log_chunked_tail_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("0.751.0_Player_big.log");
+
+        // Write ~700 KB of structured engine log lines (> 512 KB MAX_INITIAL_TAIL_BYTES)
+        {
+            let mut f = File::create(&log_path).unwrap();
+            for i in 0..8000u32 {
+                writeln!(
+                    f,
+                    "2026-12-23T01:00:00.000Z,{}.000,1a2b,1 [FLog::Graphics] Frame pipeline tick {:05} payload_padding_abcdef0123456789",
+                    i, i
+                )
+                .unwrap();
+            }
+        }
+        let file_len = std::fs::metadata(&log_path).unwrap().len();
+        assert!(file_len > MAX_INITIAL_TAIL_BYTES);
+
+        let entries = RwLock::new(VecDeque::new());
+        let generation = AtomicU64::new(0);
+        let running = AtomicBool::new(true);
+        let mut offset = 0u64;
+        let mut in_game = false;
+        let mut read_buf = Vec::new();
+
+        tail_log_file_chunked(
+            &log_path,
+            &mut offset,
+            &mut in_game,
+            &mut read_buf,
+            &entries,
+            &generation,
+            &running,
+            LogMirror::DEFAULT_CAPACITY,
+        );
+
+        assert_eq!(offset, file_len);
+        assert!(
+            read_buf.capacity() <= READ_BUF_SHRINK_THRESHOLD,
+            "read_buffer should shrink after chunked burst, cap={}",
+            read_buf.capacity()
+        );
+        let guard = entries.read().unwrap();
+        assert_eq!(guard.len(), LogMirror::DEFAULT_CAPACITY);
+        // Last line must be intact with zero split lines
+        assert!(guard.back().unwrap().message.contains("tick 07999"));
+        // Verify no split/corrupt lines
+        for e in guard.iter() {
+            assert_eq!(e.channel, "[FLog::Graphics]");
+            assert!(e.message.starts_with("Frame pipeline tick "));
+        }
+        drop(guard);
+
+        // Verify Arc snapshot shares exact pointers (zero String clone)
+        let mirror = LogMirror::with_capacity(8);
+        mirror.push_entry(parse_log_line(
+            "2026-12-23T01:00:00.000Z,1.000,1a2b,2 [FLog::Network] Snapshot arc test",
+        ));
+        let (g1, snap1) = mirror.snapshot_arc();
+        let (g2, snap2) = mirror.snapshot_arc();
+        assert_eq!(g1, g2);
+        assert_eq!(snap1.len(), 1);
+        assert!(Arc::ptr_eq(&snap1[0], &snap2[0]));
+
+        let filtered = mirror
+            .filter_entries_advanced_arc("Snapshot", &LogSearchOptions::default())
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert!(Arc::ptr_eq(&snap1[0], &filtered[0]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_start_deferred_stays_idle_and_wakes_fast_on_ui_demand_or_stop() {
+        let mut mirror = LogMirror::start_deferred(LogTargetFilter::StudioOnly);
+        assert!(mirror.is_running());
+        std::thread::sleep(Duration::from_millis(30));
+        // Unless Studio happens to be actively running on the host, mirror stays deferred idle
+        if !crate::launcher::process::is_roblox_studio_running() {
+            assert!(mirror.is_deferred_idle());
+            assert!(mirror.is_empty());
+        }
+        mirror.set_ui_demand(true);
+        let start = Instant::now();
+        mirror.stop();
+        assert!(start.elapsed() < Duration::from_millis(550));
     }
 }

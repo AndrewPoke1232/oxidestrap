@@ -2,8 +2,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::json;
@@ -86,11 +86,30 @@ impl SwapchainRecoveryTracker {
         false
     }
 
-    fn tick_for_pid(&mut self, pid: u32, configured_vulkan: bool) {
-        let win_min = crate::launcher::process::is_window_minimized_for_pid(pid);
-        if self.evaluate_tick(win_min, configured_vulkan, Instant::now()) {
+    fn tick_with_window_state(
+        &mut self,
+        pid: u32,
+        configured_vulkan: bool,
+        window_minimized: Option<bool>,
+    ) {
+        if !configured_vulkan && !self.vulkan_active {
+            return;
+        }
+        if self.evaluate_tick(window_minimized, configured_vulkan, Instant::now()) {
             let _ = crate::launcher::process::recover_window_swapchain_resize_nudge(pid);
         }
+    }
+
+    fn has_pending_recovery(&self) -> bool {
+        self.pending_immediate || self.restore_settle_at.is_some()
+    }
+
+    fn tick_for_pid(&mut self, pid: u32, configured_vulkan: bool) {
+        if !configured_vulkan && !self.vulkan_active {
+            return;
+        }
+        let win_min = crate::launcher::process::is_window_minimized_for_pid(pid);
+        self.tick_with_window_state(pid, configured_vulkan, win_min);
     }
 }
 
@@ -181,27 +200,181 @@ impl ClientExitTracker {
     }
 }
 
+const PING_UNSET: u32 = u32::MAX;
+
+struct PingRequest {
+    pid: Option<u32>,
+    server_ip: String,
+    session_gen: u64,
+}
+
+/// Single persistent parked ICMP ping worker thread for a `--watch` monitor loop,
+/// replacing per-3.5s `thread::spawn` churn (~1,028 threads/hr) and maximizing
+/// thread-local `IcmpCreateFile` handle reuse while skipping unchanged `active_server.json` I/O.
+struct PersistentPingWorker {
+    tx: Option<mpsc::SyncSender<PingRequest>>,
+    handle: Option<thread::JoinHandle<()>>,
+    session_gen: Arc<AtomicU64>,
+    last_published_ping: Arc<AtomicU32>,
+}
+
+impl PersistentPingWorker {
+    fn new() -> Self {
+        Self {
+            tx: None,
+            handle: None,
+            session_gen: Arc::new(AtomicU64::new(0)),
+            last_published_ping: Arc::new(AtomicU32::new(PING_UNSET)),
+        }
+    }
+
+    fn reset_session(&self) {
+        self.session_gen.fetch_add(1, Ordering::AcqRel);
+        self.last_published_ping.store(PING_UNSET, Ordering::Release);
+    }
+
+    fn publish_ping_if_changed(&self, pid: Option<u32>, ping_ms: u32) -> bool {
+        let mut prev_opt = match self.last_published_ping.load(Ordering::Acquire) {
+            PING_UNSET => None,
+            v => Some(v),
+        };
+        let published = crate::launcher::server_tracker::ActiveServerState::update_ping_if_changed(
+            pid,
+            ping_ms,
+            &mut prev_opt,
+        );
+        if published {
+            self.last_published_ping.store(ping_ms, Ordering::Release);
+        }
+        published
+    }
+
+    fn request_ping(&mut self, pid: Option<u32>, server_ip: &str) {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<PingRequest>(1);
+            let session_gen = Arc::clone(&self.session_gen);
+            let last_published = Arc::clone(&self.last_published_ping);
+            if let Ok(handle) = thread::Builder::new()
+                .name("oxidestrap-ping-worker".to_string())
+                .spawn(move || {
+                    crate::launcher::process::set_current_thread_eco_qos(true);
+                    while let Ok(req) = rx.recv() {
+                        if session_gen.load(Ordering::Acquire) != req.session_gen {
+                            continue;
+                        }
+                        if let Some(rtt) =
+                            crate::launcher::server_tracker::ServerTracker::measure_ping(
+                                &req.server_ip,
+                            )
+                        {
+                            if session_gen.load(Ordering::Acquire) == req.session_gen {
+                                let mut prev_opt = match last_published.load(Ordering::Acquire) {
+                                    PING_UNSET => None,
+                                    v => Some(v),
+                                };
+                                if crate::launcher::server_tracker::ActiveServerState::update_ping_if_changed(
+                                    req.pid,
+                                    rtt,
+                                    &mut prev_opt,
+                                ) {
+                                    last_published.store(rtt, Ordering::Release);
+                                }
+                            }
+                        }
+                    }
+                })
+            {
+                self.tx = Some(tx);
+                self.handle = Some(handle);
+            }
+        }
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(PingRequest {
+                pid,
+                server_ip: server_ip.to_string(),
+                session_gen: self.session_gen.load(Ordering::Acquire),
+            });
+        }
+    }
+}
+
+impl Drop for PersistentPingWorker {
+    fn drop(&mut self) {
+        self.session_gen.fetch_add(1, Ordering::AcqRel);
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Computes the `WaitForSingleObject` timeout for the Player `--watch` loop:
+/// stays at 150 ms during boot, menu/connecting, window-close tracking, or pending Vulkan recovery,
+/// and relaxes to 350 ms once joined in-game and stable (process exit always wakes at 0 ms).
+fn compute_player_wait_ms(
+    monitor_elapsed: Duration,
+    in_game_joined: bool,
+    has_visible_window: bool,
+    exiting_or_shutdown: bool,
+    pending_swapchain_recovery: bool,
+) -> u32 {
+    if monitor_elapsed >= Duration::from_secs(15)
+        && in_game_joined
+        && has_visible_window
+        && !exiting_or_shutdown
+        && !pending_swapchain_recovery
+    {
+        350
+    } else {
+        150
+    }
+}
+
 pub struct DiscordRpc;
 
 impl DiscordRpc {
     pub const DEFAULT_CLIENT_ID: &'static str = "1005469189907173486";
 
+    fn read_config_file_meta() -> Option<(SystemTime, u64)> {
+        let meta = fs::metadata(Paths::config_file()).ok()?;
+        let modified = meta.modified().ok()?;
+        Some((modified, meta.len()))
+    }
+
+    fn should_run_startup_version_check(last_version_check_secs: u64, now_secs: u64) -> bool {
+        now_secs.saturating_sub(last_version_check_secs) >= 600
+    }
+
     fn guard_fps_and_power_qos(
-        fps_cfg_cache: &mut Option<(SystemTime, u64, AppConfig)>,
+        live_cfg: &AppConfig,
+        last_config_mtime: Option<(SystemTime, u64)>,
+        last_synced_fps: &mut Option<u32>,
+        last_synced_config_mtime: &mut Option<(SystemTime, u64)>,
         primary_pid: Option<u32>,
+        is_studio: bool,
         configured_vulkan: &mut bool,
         allow_full_discovery: bool,
-    ) -> AppConfig {
-        let live_cfg = AppConfig::load_if_changed(fps_cfg_cache);
+    ) {
         *configured_vulkan = live_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
-        let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(live_cfg.target_fps);
+        let needs_fps_or_gpu_sync = *last_synced_fps != Some(live_cfg.target_fps)
+            || *last_synced_config_mtime != last_config_mtime;
+        if needs_fps_or_gpu_sync {
+            let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings_xml_only(
+                live_cfg.target_fps,
+            );
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps_with_config(
+                live_cfg.target_fps,
+                live_cfg,
+            );
+            *last_synced_fps = Some(live_cfg.target_fps);
+            *last_synced_config_mtime = last_config_mtime;
+        }
         crate::launcher::process::maintain_lossless_qos_fast(
             primary_pid,
-            false,
+            is_studio,
             allow_full_discovery,
-            &live_cfg,
+            live_cfg,
         );
-        live_cfg
     }
 
     /// Spawns a background worker process to monitor Roblox,
@@ -223,7 +396,8 @@ impl DiscordRpc {
         let mut cmd = std::process::Command::new(current_exe);
         cmd.arg("--watch")
             .arg(child_pid.to_string())
-            .arg(start_time.to_string());
+            .arg(start_time.to_string())
+            .arg("--player");
         if safe_mode {
             cmd.arg("--safe-mode");
         }
@@ -360,6 +534,7 @@ impl DiscordRpc {
         place_id: Option<u64>,
         hide_experience_name: bool,
         async_slot: &Arc<Mutex<Option<(u64, String)>>>,
+        async_ready: &Arc<AtomicBool>,
         async_requested_for: &mut Option<u64>,
     ) -> Option<String> {
         if hide_experience_name {
@@ -379,11 +554,13 @@ impl DiscordRpc {
         if *async_requested_for != Some(pid) && !crate::launcher::gpu_driver::is_test_harness_active() {
             *async_requested_for = Some(pid);
             let slot = Arc::clone(async_slot);
+            let ready = Arc::clone(async_ready);
             thread::spawn(move || {
                 if let Some(name) = crate::launcher::server_tracker::ServerTracker::resolve_game_name(pid) {
                     if let Ok(mut guard) = slot.lock() {
                         *guard = Some((pid, name));
                     }
+                    ready.store(true, Ordering::Release);
                 }
             });
         }
@@ -554,6 +731,7 @@ impl DiscordRpc {
     #[allow(dead_code)]
     pub fn start_monitor(running: Arc<AtomicBool>, child_pid: Option<u32>, config: AppConfig) {
         thread::spawn(move || {
+            crate::launcher::process::set_current_thread_eco_qos(true);
             let start_time = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -565,12 +743,6 @@ impl DiscordRpc {
             } else {
                 crate::launcher::server_tracker::ActiveServerState::clear();
             }
-            let mut state = crate::config::AppState::load_raw();
-            state.last_server_ip = None;
-            state.last_server_location = None;
-            state.last_server_ping = None;
-            state.server_status = crate::config::ServerStatus::NotRunning;
-            let _ = state.save();
 
             let session_start = if let Some(pid) = child_pid {
                 Self::get_process_creation_time(pid).unwrap_or_else(SystemTime::now)
@@ -597,10 +769,16 @@ impl DiscordRpc {
             }
 
             let mut rpc_cfg = config.clone();
-            let mut rpc_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
+            let mut last_config_mtime = Self::read_config_file_meta();
+            let mut last_synced_fps: Option<u32> = Some(rpc_cfg.target_fps);
+            let mut last_synced_config_mtime = last_config_mtime;
             let mut last_rpc_cfg_poll = Instant::now();
             let resolved_game_name: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
+            let resolved_game_name_ready = Arc::new(AtomicBool::new(false));
             let mut game_name_requested_for: Option<u64> = None;
+            let mut cached_exp_key: (Option<u64>, bool) =
+                (None, rpc_cfg.discord_hide_experience_name);
+            let mut cached_exp_name: Option<String> = None;
 
             let mut pipe = if rpc_cfg.enable_discord_rpc {
                 Self::connect_and_handshake(client_id)
@@ -623,10 +801,10 @@ impl DiscordRpc {
             let mut last_join_job_id: Option<String> = None;
             let mut last_notified_server_ip: Option<String> = None;
             let mut last_ping_poll = Instant::now();
+            let mut ping_worker = PersistentPingWorker::new();
             let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, child_pid);
             let mut last_fps_guard = Instant::now();
             let mut last_full_qos_discovery = Instant::now();
-            let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
             let mut configured_vulkan = config.rendering_api == crate::config::RenderingApi::Vulkan;
             let mut swapchain_tracker = SwapchainRecoveryTracker::default();
             let mut last_user_id: Option<u64> = None;
@@ -660,60 +838,64 @@ impl DiscordRpc {
                     if allow_full {
                         last_full_qos_discovery = Instant::now();
                     }
-                    let _ = Self::guard_fps_and_power_qos(
-                        &mut fps_cfg_cache,
+                    Self::guard_fps_and_power_qos(
+                        &rpc_cfg,
+                        last_config_mtime,
+                        &mut last_synced_fps,
+                        &mut last_synced_config_mtime,
                         child_pid,
+                        false,
                         &mut configured_vulkan,
                         allow_full,
                     );
                 }
 
                 // Check logs for place ID, server IP, ping, and menu transitions
-                if let Some(lines) = log_reader.read_new_lines() {
-                    let mut latest_ping_in_batch = None;
-                    let mut current_batch_ip = None;
-                    let mut has_join_in_batch = false;
-                    let mut has_leave_in_batch = false;
-                    let mut has_failed_join_in_batch = false;
-
-                    for line in &lines {
-                        Self::observe_account_log_line(line, child_pid, &mut last_user_id, &mut last_username);
-                        if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
-                            current_batch_ip = None;
-                            last_join_job_id = None;
-                            has_leave_in_batch = false;
-                            has_join_in_batch = true;
-                        }
-                        if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
-                            last_join_job_id = Some(jid.clone());
-                            if let Some(pid) = child_pid {
-                                crate::launcher::server_tracker::ActiveServerState::update_session_game_info(pid, Some(&jid), None);
-                            }
-                        }
-                        if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line) {
-                            last_detected_place_id = Some(plid);
-                            if let Some(pid) = child_pid {
-                                crate::launcher::server_tracker::ActiveServerState::update_session_game_info(pid, None, Some(plid));
-                            }
-                        }
-                        if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
-                            latest_ping_in_batch = Some(ping);
-                        }
-                        if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
-                            current_batch_ip = Some(server_ip);
-                            has_leave_in_batch = false;
-                        }
-                        if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
-                            current_batch_ip = None;
-                            has_join_in_batch = false;
-                            has_leave_in_batch = true;
-                        }
-                        swapchain_tracker.observe_log_line(line);
-                        if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
-                            has_failed_join_in_batch = true;
+                let mut latest_ping_in_batch = None;
+                let mut current_batch_ip = None;
+                let mut has_join_in_batch = false;
+                let mut has_leave_in_batch = false;
+                let mut has_failed_join_in_batch = false;
+                let saw_log_lines = log_reader.for_each_new_line(|line, _verified| {
+                    Self::observe_account_log_line(line, child_pid, &mut last_user_id, &mut last_username);
+                    if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                        current_batch_ip = None;
+                        last_join_job_id = None;
+                        has_leave_in_batch = false;
+                        has_join_in_batch = true;
+                    }
+                    if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
+                        last_join_job_id = Some(jid.clone());
+                        if let Some(pid) = child_pid {
+                            crate::launcher::server_tracker::ActiveServerState::update_session_game_info(pid, Some(&jid), None);
                         }
                     }
+                    if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line)
+                        .or_else(|| Self::extract_place_id(line))
+                    {
+                        last_detected_place_id = Some(plid);
+                        if let Some(pid) = child_pid {
+                            crate::launcher::server_tracker::ActiveServerState::update_session_game_info(pid, None, Some(plid));
+                        }
+                    }
+                    if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
+                        latest_ping_in_batch = Some(ping);
+                    }
+                    if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
+                        current_batch_ip = None;
+                        has_join_in_batch = false;
+                        has_leave_in_batch = true;
+                    } else if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
+                        current_batch_ip = Some(server_ip);
+                        has_leave_in_batch = false;
+                    }
+                    swapchain_tracker.observe_log_line(line);
+                    if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
+                        has_failed_join_in_batch = true;
+                    }
+                });
 
+                if saw_log_lines {
                     if has_failed_join_in_batch && current_batch_ip.is_none() && last_notified_server_ip.is_none() {
                         let _ = crate::launcher::server_tracker::ServerTracker::prune_ended_server_on_join_failure(
                             last_detected_place_id,
@@ -737,44 +919,51 @@ impl DiscordRpc {
                                 if Some(&server_ip) != last_notified_server_ip.as_ref() {
                                     last_notified_server_ip = Some(server_ip.clone());
                                     last_ping_poll = Instant::now();
-                                    let live_cfg = crate::config::AppConfig::load();
-                                    let enable_notif = live_cfg.enable_server_notification
-                                        && (live_cfg.server_notify_windows_toast
-                                            || live_cfg.server_notify_top_right_overlay);
+                                    ping_worker.reset_session();
+                                    let current_meta = Self::read_config_file_meta();
+                                    if current_meta.is_some() && current_meta != last_config_mtime {
+                                        last_config_mtime = current_meta;
+                                        rpc_cfg = AppConfig::load();
+                                        configured_vulkan =
+                                            rpc_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
+                                    }
+                                    let enable_notif = rpc_cfg.enable_server_notification
+                                        && (rpc_cfg.server_notify_windows_toast
+                                            || rpc_cfg.server_notify_top_right_overlay);
+                                    let notif_cfg = rpc_cfg.clone();
                                     let ping = latest_ping_in_batch;
                                     let pid = child_pid;
                                     thread::spawn(move || {
-                                        crate::launcher::server_tracker::ServerTracker::on_server_detected(&server_ip, enable_notif, ping, pid);
+                                        crate::launcher::server_tracker::ServerTracker::on_server_detected_with_config(
+                                            &server_ip,
+                                            enable_notif,
+                                            ping,
+                                            pid,
+                                            Some(&notif_cfg),
+                                        );
                                     });
                                 } else if let Some(ping) = latest_ping_in_batch {
                                     last_ping_poll = Instant::now();
-                                    crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(child_pid, ping);
+                                    ping_worker.publish_ping_if_changed(child_pid, ping);
                                 }
                             }
                         }
                         Some(crate::config::ServerStatus::Connecting) => {
                             last_notified_server_ip = None;
+                            ping_worker.reset_session();
                             crate::launcher::server_tracker::ActiveServerState::set_connecting(child_pid);
                         }
                         Some(crate::config::ServerStatus::InMenu) => {
                             last_notified_server_ip = None;
                             last_detected_place_id = None;
                             last_join_job_id = None;
+                            ping_worker.reset_session();
                             crate::launcher::server_tracker::ActiveServerState::set_in_menu(child_pid);
                         }
                         _ => {
                             if let Some(ping) = latest_ping_in_batch {
                                 last_ping_poll = Instant::now();
-                                crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(child_pid, ping);
-                            }
-                        }
-                    }
-
-                    for line in lines {
-                        // 2. Detect place ID
-                        if let Some(place_id) = Self::extract_place_id(&line) {
-                            if Some(place_id) != last_detected_place_id {
-                                last_detected_place_id = Some(place_id);
+                                ping_worker.publish_ping_if_changed(child_pid, ping);
                             }
                         }
                     }
@@ -782,21 +971,20 @@ impl DiscordRpc {
 
                 if last_rpc_cfg_poll.elapsed() >= Duration::from_secs(2) {
                     last_rpc_cfg_poll = Instant::now();
-                    if Paths::config_file().exists() {
-                        rpc_cfg = AppConfig::load_if_changed(&mut rpc_cfg_cache);
+                    let current_meta = Self::read_config_file_meta();
+                    if current_meta.is_some() && current_meta != last_config_mtime {
+                        last_config_mtime = current_meta;
+                        rpc_cfg = AppConfig::load();
+                        configured_vulkan =
+                            rpc_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
                     }
                 }
 
-                // Periodic live ping probe: Re-probe latency every 3.5s while connected in-game
+                // Periodic live ping probe: Re-probe latency every 3.5s on persistent parked worker
                 if let Some(ref server_ip) = last_notified_server_ip {
                     if last_ping_poll.elapsed() >= Duration::from_millis(3500) {
                         last_ping_poll = Instant::now();
-                        let target_ip = server_ip.clone();
-                        thread::spawn(move || {
-                            if let Some(rtt) = crate::launcher::server_tracker::ServerTracker::measure_ping(&target_ip) {
-                                crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(child_pid, rtt);
-                            }
-                        });
+                        ping_worker.request_ping(child_pid, server_ip);
                     }
                 }
 
@@ -806,18 +994,24 @@ impl DiscordRpc {
                     }
                     pipe = None;
                 } else {
-                    let exp_name = Self::resolve_experience_name_cached_or_async(
-                        last_detected_place_id,
-                        rpc_cfg.discord_hide_experience_name,
-                        &resolved_game_name,
-                        &mut game_name_requested_for,
-                    );
-                    let desired_state = (
-                        last_detected_place_id,
-                        exp_name.clone(),
-                        rpc_cfg.discord_hide_experience_name,
-                        rpc_cfg.discord_hide_join_button,
-                    );
+                    let exp_key = (last_detected_place_id, rpc_cfg.discord_hide_experience_name);
+                    if exp_key != cached_exp_key
+                        || (cached_exp_name.is_none()
+                            && resolved_game_name_ready.swap(false, Ordering::AcqRel))
+                    {
+                        cached_exp_key = exp_key;
+                        cached_exp_name = Self::resolve_experience_name_cached_or_async(
+                            last_detected_place_id,
+                            rpc_cfg.discord_hide_experience_name,
+                            &resolved_game_name,
+                            &resolved_game_name_ready,
+                            &mut game_name_requested_for,
+                        );
+                    }
+                    let rpc_state_changed = last_sent_rpc_state.0 != last_detected_place_id
+                        || last_sent_rpc_state.1 != cached_exp_name
+                        || last_sent_rpc_state.2 != rpc_cfg.discord_hide_experience_name
+                        || last_sent_rpc_state.3 != rpc_cfg.discord_hide_join_button;
                     if pipe.is_none() {
                         let active_client_id = if rpc_cfg.discord_client_id.trim().is_empty() {
                             Self::DEFAULT_CLIENT_ID
@@ -830,7 +1024,7 @@ impl DiscordRpc {
                                 p,
                                 child_pid.unwrap_or(0),
                                 last_detected_place_id,
-                                exp_name.as_deref(),
+                                cached_exp_name.as_deref(),
                                 start_time,
                                 &rpc_cfg,
                             )
@@ -838,16 +1032,21 @@ impl DiscordRpc {
                             {
                                 pipe = None;
                             } else {
-                                last_sent_rpc_state = desired_state;
+                                last_sent_rpc_state = (
+                                    last_detected_place_id,
+                                    cached_exp_name.clone(),
+                                    rpc_cfg.discord_hide_experience_name,
+                                    rpc_cfg.discord_hide_join_button,
+                                );
                             }
                         }
-                    } else if desired_state != last_sent_rpc_state {
+                    } else if rpc_state_changed {
                         if let Some(ref mut p) = pipe {
                             if Self::send_player_activity(
                                 p,
                                 child_pid.unwrap_or(0),
                                 last_detected_place_id,
-                                exp_name.as_deref(),
+                                cached_exp_name.as_deref(),
                                 start_time,
                                 &rpc_cfg,
                             )
@@ -855,7 +1054,12 @@ impl DiscordRpc {
                             {
                                 pipe = None;
                             } else {
-                                last_sent_rpc_state = desired_state;
+                                last_sent_rpc_state = (
+                                    last_detected_place_id,
+                                    cached_exp_name.clone(),
+                                    rpc_cfg.discord_hide_experience_name,
+                                    rpc_cfg.discord_hide_join_button,
+                                );
                             }
                         }
                     }
@@ -877,6 +1081,8 @@ impl DiscordRpc {
                 }
             }
 
+            drop(ping_worker);
+
             // Real-time Lifecycle Updates: Remove this session from ActiveServerState
             if let Some(pid) = child_pid {
                 crate::launcher::server_tracker::ActiveServerState::remove_session(pid);
@@ -886,24 +1092,10 @@ impl DiscordRpc {
             if config.high_res_timer_enabled {
                 crate::launcher::process::disable_high_resolution_timer();
             }
-            let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
-            let mut state = crate::config::AppState::load_raw();
-            if let Some(next_active) = active_sessions.first() {
-                state.last_server_ip = next_active.server_ip.clone();
-                state.last_server_location = next_active.server_location.clone();
-                state.last_server_ping = next_active.ping_ms;
-                state.server_status = next_active.status;
-            } else {
-                state.last_server_ip = None;
-                state.last_server_location = None;
-                state.last_server_ping = None;
-                state.server_status = crate::config::ServerStatus::NotRunning;
-            }
-            let _ = state.save();
             crate::launcher::process::invalidate_process_cache();
 
             let current_fps = crate::config::AppConfig::load().target_fps;
-            let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+            let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings_xml_only(current_fps);
             if !crate::launcher::process::is_roblox_running() {
                 crate::launcher::process::set_multi_instance_enabled(false);
                 let cfg = crate::config::AppConfig::load();
@@ -933,6 +1125,9 @@ impl DiscordRpc {
         if lock_handle.is_none() {
             return;
         }
+        // Apply EcoQoS strictly to this --watch monitoring thread (never process-wide so the
+        // cursor overlay thread stays unthrottled on P-cores).
+        crate::launcher::process::set_current_thread_eco_qos(true);
 
         if !crate::launcher::process::process_has_visible_window(child_pid)
             && crate::launcher::process::is_tray_launch_process(child_pid)
@@ -990,6 +1185,7 @@ impl DiscordRpc {
         } else {
             None
         };
+        let mut mouse_guard_attempted = !safe_mode && config.disable_mouse_accel_while_playing;
         let mut mouse_guard = if !safe_mode {
             Some(crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(
                 config.disable_mouse_accel_while_playing,
@@ -997,6 +1193,7 @@ impl DiscordRpc {
         } else {
             None
         };
+        let mut gamemode_guard_attempted = !safe_mode && config.auto_windows_game_mode;
         let mut game_mode_guard = if !safe_mode {
             Some(crate::launcher::perf_runtime::SessionGameModeGuard::enter(
                 config.auto_windows_game_mode,
@@ -1026,6 +1223,7 @@ impl DiscordRpc {
         let mut last_join_job_id: Option<String> = None;
         let mut last_notified_server_ip: Option<String> = None;
         let mut last_ping_poll = Instant::now();
+        let mut ping_worker = PersistentPingWorker::new();
         let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, Some(child_pid));
         let mut swapchain_tracker = SwapchainRecoveryTracker::default();
         let mut exit_tracker = ClientExitTracker::default();
@@ -1039,57 +1237,54 @@ impl DiscordRpc {
 
         // Initial scan: Check IMMEDIATELY before Discord IPC pipe handshake so fast ~1s joins
         // never get missed or lose their server join notification.
-        if let Some(lines) = log_reader.read_new_lines() {
-            let mut latest_ip = None;
-            let mut latest_ping = None;
-            let mut has_join_attempt = false;
-            let mut has_leave_event = false;
-            let mut has_failed_join = false;
-
-            for line in &lines {
-                if line.contains("CrashReportLog") && line.contains("added file") {
-                    crash_handler_handshake_seen = true;
-                }
-                swapchain_tracker.observe_log_line(line);
-                if log_reader.is_verified_for_pid() || exit_tracker.had_visible_window {
-                    exit_tracker.observe_log_line(line);
-                }
-                Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
-                if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
-                    latest_ip = None;
-                    last_join_job_id = None;
-                    has_leave_event = false;
-                    has_join_attempt = true;
-                }
-                if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
-                    last_join_job_id = Some(jid.clone());
-                    crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, Some(&jid), None);
-                }
-                if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line) {
-                    last_detected_place_id = Some(plid);
-                    crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, None, Some(plid));
-                }
-                if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
-                    latest_ping = Some(ping);
-                }
-                if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
-                    latest_ip = Some(server_ip);
-                    has_leave_event = false;
-                }
-                if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
-                    latest_ip = None;
-                    last_join_job_id = None;
-                    has_join_attempt = false;
-                    has_leave_event = true;
-                }
-                if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
-                    has_failed_join = true;
-                }
-                if let Some(place_id) = Self::extract_place_id(line) {
-                    last_detected_place_id = Some(place_id);
-                }
+        let mut latest_ip = None;
+        let mut latest_ping = None;
+        let mut has_join_attempt = false;
+        let mut has_leave_event = false;
+        let mut has_failed_join = false;
+        let saw_initial_lines = log_reader.for_each_new_line(|line, verified_for_pid| {
+            if line.contains("CrashReportLog") && line.contains("added file") {
+                crash_handler_handshake_seen = true;
             }
+            swapchain_tracker.observe_log_line(line);
+            if verified_for_pid || exit_tracker.had_visible_window {
+                exit_tracker.observe_log_line(line);
+            }
+            Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
+            if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                latest_ip = None;
+                last_join_job_id = None;
+                has_leave_event = false;
+                has_join_attempt = true;
+            }
+            if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
+                last_join_job_id = Some(jid.clone());
+                crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, Some(&jid), None);
+            }
+            if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line)
+                .or_else(|| Self::extract_place_id(line))
+            {
+                last_detected_place_id = Some(plid);
+                crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, None, Some(plid));
+            }
+            if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
+                latest_ping = Some(ping);
+            }
+            if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
+                latest_ip = None;
+                last_join_job_id = None;
+                has_join_attempt = false;
+                has_leave_event = true;
+            } else if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
+                latest_ip = Some(server_ip);
+                has_leave_event = false;
+            }
+            if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
+                has_failed_join = true;
+            }
+        });
 
+        if saw_initial_lines {
             if has_failed_join && latest_ip.is_none() {
                 let _ = crate::launcher::server_tracker::ServerTracker::prune_ended_server_on_join_failure(
                     last_detected_place_id,
@@ -1115,21 +1310,23 @@ impl DiscordRpc {
                             .map(|d| d < Duration::from_secs(120))
                             .unwrap_or(false);
                         let already_recorded = existing_pid_server_ip.as_deref() == Some(server_ip.as_str());
-                        let live_cfg = crate::config::AppConfig::load();
                         let enable_notif = is_fresh_session
                             && !already_recorded
-                            && live_cfg.enable_server_notification
-                            && (live_cfg.server_notify_windows_toast
-                                || live_cfg.server_notify_top_right_overlay);
+                            && config.enable_server_notification
+                            && (config.server_notify_windows_toast
+                                || config.server_notify_top_right_overlay);
+                        let notif_cfg = config.clone();
 
                         last_notified_server_ip = Some(server_ip.clone());
                         last_ping_poll = Instant::now();
+                        ping_worker.reset_session();
                         thread::spawn(move || {
-                            crate::launcher::server_tracker::ServerTracker::on_server_detected(
+                            crate::launcher::server_tracker::ServerTracker::on_server_detected_with_config(
                                 &server_ip,
                                 enable_notif,
                                 latest_ping,
                                 Some(child_pid),
+                                Some(&notif_cfg),
                             );
                         });
                     }
@@ -1148,17 +1345,26 @@ impl DiscordRpc {
         }
 
         let mut rpc_cfg = config.clone();
-        let mut rpc_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
+        let mut last_config_mtime = Self::read_config_file_meta();
+        let mut last_synced_fps: Option<u32> = Some(rpc_cfg.target_fps);
+        let mut last_synced_config_mtime = last_config_mtime;
         let mut last_rpc_cfg_poll = Instant::now();
         let resolved_game_name: Arc<Mutex<Option<(u64, String)>>> = Arc::new(Mutex::new(None));
+        let resolved_game_name_ready = Arc::new(AtomicBool::new(false));
         let mut game_name_requested_for: Option<u64> = None;
 
         let initial_exp_name = Self::resolve_experience_name_cached_or_async(
             last_detected_place_id,
             rpc_cfg.discord_hide_experience_name,
             &resolved_game_name,
+            &resolved_game_name_ready,
             &mut game_name_requested_for,
         );
+        let mut cached_exp_key: (Option<u64>, bool) = (
+            last_detected_place_id,
+            rpc_cfg.discord_hide_experience_name,
+        );
+        let mut cached_exp_name: Option<String> = initial_exp_name.clone();
         let mut last_sent_rpc_state: (Option<u64>, Option<String>, bool, bool) = (
             last_detected_place_id,
             initial_exp_name.clone(),
@@ -1202,16 +1408,22 @@ impl DiscordRpc {
 
         let mut last_fps_guard = Instant::now();
         let mut last_full_qos_discovery = Instant::now();
-        let mut fps_cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
         let mut configured_vulkan = config.rendering_api == crate::config::RenderingApi::Vulkan;
         let mut last_roblox_version_check = Instant::now();
         if config.auto_alert_roblox_update {
-            let cfg_clone = config.clone();
-            thread::spawn(move || {
-                if let Some((current_ver, _)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
-                    crate::launcher::fast_launch::FastLaunchEngine::background_version_verifier(current_ver, &cfg_clone);
-                }
-            });
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let last_check = crate::config::AppState::load_raw().last_version_check;
+            if Self::should_run_startup_version_check(last_check, now_secs) {
+                let cfg_clone = config.clone();
+                thread::spawn(move || {
+                    if let Some((current_ver, _)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
+                        crate::launcher::fast_launch::FastLaunchEngine::background_version_verifier(current_ver, &cfg_clone);
+                    }
+                });
+            }
         }
 
         #[cfg(windows)]
@@ -1231,10 +1443,15 @@ impl DiscordRpc {
             }
         };
 
-        let _ = exit_tracker.tick(
-            crate::launcher::process::process_has_visible_window(child_pid),
-            Instant::now(),
-        );
+        let mut cached_client_hwnd: Option<isize> =
+            crate::launcher::process::find_primary_client_hwnd_for_pid(child_pid);
+        let mut last_hwnd_enum = Instant::now();
+        let initial_visible = cached_client_hwnd
+            .and_then(crate::launcher::process::check_cached_hwnd_state)
+            .map(|(vis, _)| vis)
+            .unwrap_or_else(|| crate::launcher::process::process_has_visible_window(child_pid));
+        let mut cached_has_visible_fallback = initial_visible;
+        let _ = exit_tracker.tick(initial_visible, Instant::now());
 
         let handoff_pid: Option<u32>;
         let find_handoff_pid = |dead_pid: u32,
@@ -1291,12 +1508,15 @@ impl DiscordRpc {
                 break;
             }
 
-            // Periodically check for Roblox updates (every 30 minutes) while the watcher is running
-            if config.auto_alert_roblox_update && last_roblox_version_check.elapsed() >= Duration::from_secs(1800) {
+            // Periodically check for Roblox updates (every 30 minutes) off-thread so the monitor loop never blocks
+            if rpc_cfg.auto_alert_roblox_update && last_roblox_version_check.elapsed() >= Duration::from_secs(1800) {
                 last_roblox_version_check = Instant::now();
-                if let Some((current_ver, _)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
-                    crate::launcher::fast_launch::FastLaunchEngine::background_version_verifier(current_ver, config);
-                }
+                let cfg_clone = rpc_cfg.clone();
+                thread::spawn(move || {
+                    if let Some((current_ver, _)) = crate::launcher::updater::RobloxUpdater::get_installed_version_fast() {
+                        crate::launcher::fast_launch::FastLaunchEngine::background_version_verifier(current_ver, &cfg_clone);
+                    }
+                });
             }
 
             // Guard target FPS and keep HighQoS active so unfocused windows stay responsive
@@ -1309,36 +1529,48 @@ impl DiscordRpc {
                 if allow_full {
                     last_full_qos_discovery = Instant::now();
                 }
-                let live_cfg = Self::guard_fps_and_power_qos(
-                    &mut fps_cfg_cache,
+                Self::guard_fps_and_power_qos(
+                    &rpc_cfg,
+                    last_config_mtime,
+                    &mut last_synced_fps,
+                    &mut last_synced_config_mtime,
                     Some(child_pid),
+                    false,
                     &mut configured_vulkan,
                     allow_full,
                 );
-                if live_cfg.disable_mouse_accel_while_playing {
-                    if mouse_guard.as_ref().map_or(true, |g| !g.is_active()) {
+                if rpc_cfg.disable_mouse_accel_while_playing {
+                    if !mouse_guard_attempted {
+                        mouse_guard_attempted = true;
                         mouse_guard = Some(
                             crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(true),
                         );
                     }
-                } else if let Some(ref mut g) = mouse_guard {
-                    g.release_now();
+                } else {
+                    mouse_guard_attempted = false;
+                    if let Some(ref mut g) = mouse_guard {
+                        g.release_now();
+                    }
                 }
-                if live_cfg.auto_windows_game_mode {
-                    if game_mode_guard.as_ref().map_or(true, |g| !g.is_active()) {
+                if rpc_cfg.auto_windows_game_mode {
+                    if !gamemode_guard_attempted {
+                        gamemode_guard_attempted = true;
                         game_mode_guard = Some(
                             crate::launcher::perf_runtime::SessionGameModeGuard::enter(true),
                         );
                     }
-                } else if let Some(ref mut g) = game_mode_guard {
-                    g.release_now();
+                } else {
+                    gamemode_guard_attempted = false;
+                    if let Some(ref mut g) = game_mode_guard {
+                        g.release_now();
+                    }
                 }
-                if live_cfg.disable_crash_handler && !live_disable_crash_handler {
+                if rpc_cfg.disable_crash_handler && !live_disable_crash_handler {
                     live_disable_crash_handler = true;
                     crash_handler_neutralized = false;
                     crash_handler_attempts = 0;
                     last_crash_handler_attempt = None;
-                } else if !live_cfg.disable_crash_handler {
+                } else if !rpc_cfg.disable_crash_handler {
                     live_disable_crash_handler = false;
                 }
             }
@@ -1364,54 +1596,54 @@ impl DiscordRpc {
             }
 
             // Check logs for place ID, server IP changes, and leave-to-menu events
-            if let Some(lines) = log_reader.read_new_lines() {
-                let mut latest_ping_in_batch = None;
-                let mut current_batch_ip = None;
-                let mut has_join_in_batch = false;
-                let mut has_leave_in_batch = false;
-                let mut has_failed_join_in_batch = false;
-
-                for line in &lines {
-                    Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
-                    if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
-                        current_batch_ip = None;
-                        last_join_job_id = None;
-                        has_leave_in_batch = false;
-                        has_join_in_batch = true;
-                    }
-                    if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
-                        last_join_job_id = Some(jid.clone());
-                        crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, Some(&jid), None);
-                    }
-                    if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line) {
-                        last_detected_place_id = Some(plid);
-                        crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, None, Some(plid));
-                    }
-                    if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
-                        latest_ping_in_batch = Some(ping);
-                    }
-                    if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
-                        current_batch_ip = Some(server_ip);
-                        has_leave_in_batch = false;
-                    }
-                    if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
-                        current_batch_ip = None;
-                        last_join_job_id = None;
-                        has_join_in_batch = false;
-                        has_leave_in_batch = true;
-                    }
-                    if line.contains("CrashReportLog") && line.contains("added file") {
-                        crash_handler_handshake_seen = true;
-                    }
-                    swapchain_tracker.observe_log_line(line);
-                    if log_reader.is_verified_for_pid() || exit_tracker.had_visible_window {
-                        exit_tracker.observe_log_line(line);
-                    }
-                    if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
-                        has_failed_join_in_batch = true;
-                    }
+            let mut latest_ping_in_batch = None;
+            let mut current_batch_ip = None;
+            let mut has_join_in_batch = false;
+            let mut has_leave_in_batch = false;
+            let mut has_failed_join_in_batch = false;
+            let saw_batch_lines = log_reader.for_each_new_line(|line, verified_for_pid| {
+                Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
+                if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
+                    current_batch_ip = None;
+                    last_join_job_id = None;
+                    has_leave_in_batch = false;
+                    has_join_in_batch = true;
                 }
+                if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
+                    last_join_job_id = Some(jid.clone());
+                    crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, Some(&jid), None);
+                }
+                if let Some(plid) = crate::launcher::server_tracker::ServerTracker::extract_place_id(line)
+                    .or_else(|| Self::extract_place_id(line))
+                {
+                    last_detected_place_id = Some(plid);
+                    crate::launcher::server_tracker::ActiveServerState::update_session_game_info(child_pid, None, Some(plid));
+                }
+                if let Some(ping) = crate::launcher::server_tracker::ServerTracker::extract_ping(line) {
+                    latest_ping_in_batch = Some(ping);
+                }
+                if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
+                    current_batch_ip = None;
+                    last_join_job_id = None;
+                    has_join_in_batch = false;
+                    has_leave_in_batch = true;
+                } else if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
+                    current_batch_ip = Some(server_ip);
+                    has_leave_in_batch = false;
+                }
+                if line.contains("CrashReportLog") && line.contains("added file") {
+                    crash_handler_handshake_seen = true;
+                }
+                swapchain_tracker.observe_log_line(line);
+                if verified_for_pid || exit_tracker.had_visible_window {
+                    exit_tracker.observe_log_line(line);
+                }
+                if crate::launcher::server_tracker::ServerTracker::is_failed_join_or_ended_server_line(line) {
+                    has_failed_join_in_batch = true;
+                }
+            });
 
+            if saw_batch_lines {
                 if has_failed_join_in_batch && current_batch_ip.is_none() && last_notified_server_ip.is_none() {
                     let _ = crate::launcher::server_tracker::ServerTracker::prune_ended_server_on_join_failure(
                         last_detected_place_id,
@@ -1435,22 +1667,37 @@ impl DiscordRpc {
                             if Some(&server_ip) != last_notified_server_ip.as_ref() {
                                 last_notified_server_ip = Some(server_ip.clone());
                                 last_ping_poll = Instant::now();
-                                let live_cfg = crate::config::AppConfig::load();
-                                let enable_notif = live_cfg.enable_server_notification
-                                    && (live_cfg.server_notify_windows_toast
-                                        || live_cfg.server_notify_top_right_overlay);
+                                ping_worker.reset_session();
+                                let current_meta = Self::read_config_file_meta();
+                                if current_meta.is_some() && current_meta != last_config_mtime {
+                                    last_config_mtime = current_meta;
+                                    rpc_cfg = AppConfig::load();
+                                    configured_vulkan =
+                                        rpc_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
+                                }
+                                let enable_notif = rpc_cfg.enable_server_notification
+                                    && (rpc_cfg.server_notify_windows_toast
+                                        || rpc_cfg.server_notify_top_right_overlay);
+                                let notif_cfg = rpc_cfg.clone();
                                 let ping = latest_ping_in_batch;
                                 thread::spawn(move || {
-                                    crate::launcher::server_tracker::ServerTracker::on_server_detected(&server_ip, enable_notif, ping, Some(child_pid));
+                                    crate::launcher::server_tracker::ServerTracker::on_server_detected_with_config(
+                                        &server_ip,
+                                        enable_notif,
+                                        ping,
+                                        Some(child_pid),
+                                        Some(&notif_cfg),
+                                    );
                                 });
                             } else if let Some(ping) = latest_ping_in_batch {
                                 last_ping_poll = Instant::now();
-                                crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(Some(child_pid), ping);
+                                ping_worker.publish_ping_if_changed(Some(child_pid), ping);
                             }
                         }
                     }
                     Some(crate::config::ServerStatus::Connecting) => {
                         last_notified_server_ip = None;
+                        ping_worker.reset_session();
                         crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(child_pid));
                     }
                     Some(crate::config::ServerStatus::InMenu) => {
@@ -1458,21 +1705,13 @@ impl DiscordRpc {
                         last_notified_server_ip = None;
                         last_detected_place_id = None;
                         last_join_job_id = None;
+                        ping_worker.reset_session();
                         crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(child_pid));
                     }
                     _ => {
                         if let Some(ping) = latest_ping_in_batch {
                             last_ping_poll = Instant::now();
-                            crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(Some(child_pid), ping);
-                        }
-                    }
-                }
-
-                for line in lines {
-                    // Detect place ID
-                    if let Some(place_id) = Self::extract_place_id(&line) {
-                        if Some(place_id) != last_detected_place_id {
-                            last_detected_place_id = Some(place_id);
+                            ping_worker.publish_ping_if_changed(Some(child_pid), ping);
                         }
                     }
                 }
@@ -1480,39 +1719,38 @@ impl DiscordRpc {
 
             if last_rpc_cfg_poll.elapsed() >= Duration::from_secs(2) {
                 last_rpc_cfg_poll = Instant::now();
-                if Paths::config_file().exists() {
-                    rpc_cfg = AppConfig::load_if_changed(&mut rpc_cfg_cache);
-                }
-                if !safe_mode {
-                    let next_sig =
-                        crate::ui::cursor_overlay::cursor_overlay_config_signature(&rpc_cfg);
-                    if next_sig != player_cursor_overlay_sig {
-                        player_cursor_overlay_sig = next_sig;
-                        player_cursor_overlay = None;
-                        if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
-                            &rpc_cfg, false,
-                        ) {
-                            player_cursor_overlay =
-                                crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
-                                    child_pid,
-                                    crate::ui::cursor_overlay::CursorOverlayTarget::Player,
-                                    &rpc_cfg,
-                                );
+                let current_meta = Self::read_config_file_meta();
+                if current_meta.is_some() && current_meta != last_config_mtime {
+                    last_config_mtime = current_meta;
+                    rpc_cfg = AppConfig::load();
+                    configured_vulkan =
+                        rpc_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
+                    if !safe_mode {
+                        let next_sig =
+                            crate::ui::cursor_overlay::cursor_overlay_config_signature(&rpc_cfg);
+                        if next_sig != player_cursor_overlay_sig {
+                            player_cursor_overlay_sig = next_sig;
+                            player_cursor_overlay = None;
+                            if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
+                                &rpc_cfg, false,
+                            ) {
+                                player_cursor_overlay =
+                                    crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
+                                        child_pid,
+                                        crate::ui::cursor_overlay::CursorOverlayTarget::Player,
+                                        &rpc_cfg,
+                                    );
+                            }
                         }
                     }
                 }
             }
 
-            // Periodic live ping probe: Re-probe latency every 3.5s while connected in-game
+            // Periodic live ping probe: Re-probe latency every 3.5s on persistent parked worker
             if let Some(ref server_ip) = last_notified_server_ip {
                 if last_ping_poll.elapsed() >= Duration::from_millis(3500) {
                     last_ping_poll = Instant::now();
-                    let target_ip = server_ip.clone();
-                    thread::spawn(move || {
-                        if let Some(rtt) = crate::launcher::server_tracker::ServerTracker::measure_ping(&target_ip) {
-                            crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(Some(child_pid), rtt);
-                        }
-                    });
+                    ping_worker.request_ping(Some(child_pid), server_ip);
                 }
             }
 
@@ -1522,18 +1760,24 @@ impl DiscordRpc {
                 }
                 pipe = None;
             } else {
-                let exp_name = Self::resolve_experience_name_cached_or_async(
-                    last_detected_place_id,
-                    rpc_cfg.discord_hide_experience_name,
-                    &resolved_game_name,
-                    &mut game_name_requested_for,
-                );
-                let desired_state = (
-                    last_detected_place_id,
-                    exp_name.clone(),
-                    rpc_cfg.discord_hide_experience_name,
-                    rpc_cfg.discord_hide_join_button,
-                );
+                let exp_key = (last_detected_place_id, rpc_cfg.discord_hide_experience_name);
+                if exp_key != cached_exp_key
+                    || (cached_exp_name.is_none()
+                        && resolved_game_name_ready.swap(false, Ordering::AcqRel))
+                {
+                    cached_exp_key = exp_key;
+                    cached_exp_name = Self::resolve_experience_name_cached_or_async(
+                        last_detected_place_id,
+                        rpc_cfg.discord_hide_experience_name,
+                        &resolved_game_name,
+                        &resolved_game_name_ready,
+                        &mut game_name_requested_for,
+                    );
+                }
+                let rpc_state_changed = last_sent_rpc_state.0 != last_detected_place_id
+                    || last_sent_rpc_state.1 != cached_exp_name
+                    || last_sent_rpc_state.2 != rpc_cfg.discord_hide_experience_name
+                    || last_sent_rpc_state.3 != rpc_cfg.discord_hide_join_button;
                 if pipe.is_none() && last_discord_reconnect.elapsed() >= Duration::from_secs(10) {
                     last_discord_reconnect = Instant::now();
                     let active_client_id = if rpc_cfg.discord_client_id.trim().is_empty() {
@@ -1547,7 +1791,7 @@ impl DiscordRpc {
                             p,
                             child_pid,
                             last_detected_place_id,
-                            exp_name.as_deref(),
+                            cached_exp_name.as_deref(),
                             start_time,
                             &rpc_cfg,
                         )
@@ -1555,16 +1799,21 @@ impl DiscordRpc {
                         {
                             pipe = None;
                         } else {
-                            last_sent_rpc_state = desired_state;
+                            last_sent_rpc_state = (
+                                last_detected_place_id,
+                                cached_exp_name.clone(),
+                                rpc_cfg.discord_hide_experience_name,
+                                rpc_cfg.discord_hide_join_button,
+                            );
                         }
                     }
-                } else if desired_state != last_sent_rpc_state {
+                } else if rpc_state_changed {
                     if let Some(ref mut p) = pipe {
                         if Self::send_player_activity(
                             p,
                             child_pid,
                             last_detected_place_id,
-                            exp_name.as_deref(),
+                            cached_exp_name.as_deref(),
                             start_time,
                             &rpc_cfg,
                         )
@@ -1572,15 +1821,50 @@ impl DiscordRpc {
                         {
                             pipe = None;
                         } else {
-                            last_sent_rpc_state = desired_state;
+                            last_sent_rpc_state = (
+                                last_detected_place_id,
+                                cached_exp_name.clone(),
+                                rpc_cfg.discord_hide_experience_name,
+                                rpc_cfg.discord_hide_join_button,
+                            );
                         }
                     }
                 }
             }
 
-            swapchain_tracker.tick_for_pid(child_pid, configured_vulkan);
+            let mut hwnd_state = cached_client_hwnd
+                .and_then(crate::launcher::process::check_cached_hwnd_state);
+            if matches!(hwnd_state, Some((true, _))) {
+                cached_has_visible_fallback = true;
+            } else {
+                if hwnd_state.is_none() {
+                    cached_client_hwnd = None;
+                }
+                if last_hwnd_enum.elapsed() >= Duration::from_millis(500) {
+                    last_hwnd_enum = Instant::now();
+                    if let Some(new_hwnd) =
+                        crate::launcher::process::find_primary_client_hwnd_for_pid(child_pid)
+                    {
+                        cached_client_hwnd = Some(new_hwnd);
+                        hwnd_state = crate::launcher::process::check_cached_hwnd_state(new_hwnd);
+                    }
+                    cached_has_visible_fallback = matches!(hwnd_state, Some((true, _)))
+                        || crate::launcher::process::process_has_visible_window(child_pid);
+                }
+            }
 
-            let has_visible = crate::launcher::process::process_has_visible_window(child_pid);
+            let window_minimized = match hwnd_state {
+                Some((true, is_iconic)) => Some(is_iconic),
+                _ => None,
+            };
+            swapchain_tracker.tick_with_window_state(
+                child_pid,
+                configured_vulkan,
+                window_minimized,
+            );
+
+            let has_visible =
+                matches!(hwnd_state, Some((true, _))) || cached_has_visible_fallback;
             match exit_tracker.tick(has_visible, Instant::now()) {
                 ClientExitAction::None => {}
                 ClientExitAction::CleanSystraySiblingsOnly => {
@@ -1599,11 +1883,19 @@ impl DiscordRpc {
                 }
             }
 
+            let wait_ms = compute_player_wait_ms(
+                monitor_start.elapsed(),
+                last_notified_server_ip.is_some(),
+                has_visible,
+                exit_tracker.should_suppress_handoff(),
+                swapchain_tracker.has_pending_recovery(),
+            );
+
             #[cfg(windows)]
             {
                 if !proc_wait_handle.is_null() {
                     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-                    if unsafe { WaitForSingleObject(proc_wait_handle, 150) == 0 } {
+                    if unsafe { WaitForSingleObject(proc_wait_handle, wait_ms) == 0 } {
                         handoff_pid = find_handoff_pid(
                             child_pid,
                             monitor_start.elapsed(),
@@ -1628,7 +1920,7 @@ impl DiscordRpc {
                         }
                         break;
                     }
-                    thread::sleep(Duration::from_millis(150));
+                    thread::sleep(Duration::from_millis(wait_ms as u64));
                 }
             }
             #[cfg(not(windows))]
@@ -1645,10 +1937,11 @@ impl DiscordRpc {
                     }
                     break;
                 }
-                thread::sleep(Duration::from_millis(150));
+                thread::sleep(Duration::from_millis(wait_ms as u64));
             }
         }
 
+        drop(ping_worker);
         drop(player_cursor_overlay);
         #[cfg(windows)]
         let exited_code = crate::launcher::crash_reports::CrashReportManager::query_exit_code_from_handle(
@@ -1729,20 +2022,6 @@ impl DiscordRpc {
                 }
             }
         }
-        let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
-        let mut state = crate::config::AppState::load_raw();
-        if let Some(next_active) = active_sessions.first() {
-            state.last_server_ip = next_active.server_ip.clone();
-            state.last_server_location = next_active.server_location.clone();
-            state.last_server_ping = next_active.ping_ms;
-            state.server_status = next_active.status;
-        } else {
-            state.last_server_ip = None;
-            state.last_server_location = None;
-            state.last_server_ping = None;
-            state.server_status = crate::config::ServerStatus::NotRunning;
-        }
-        let _ = state.save();
         crate::launcher::process::invalidate_process_cache();
 
         if !safe_mode {
@@ -1768,7 +2047,7 @@ impl DiscordRpc {
             }
 
             let current_fps = crate::config::AppConfig::load().target_fps;
-            let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(current_fps);
+            let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings_xml_only(current_fps);
         }
         if !crate::launcher::process::is_roblox_running() {
             crate::launcher::process::set_multi_instance_enabled(false);
@@ -1852,6 +2131,9 @@ impl DiscordRpc {
         if lock_handle.is_none() {
             return;
         }
+        // Apply EcoQoS strictly to this --watch monitoring thread (never process-wide so the
+        // Studio Monitor-Hz cursor overlay thread stays unthrottled on P-cores).
+        crate::launcher::process::set_current_thread_eco_qos(true);
 
         let start_time = start_time_secs.unwrap_or_else(|| {
             SystemTime::now()
@@ -1861,9 +2143,13 @@ impl DiscordRpc {
         });
         let studio_session_start =
             Self::get_process_creation_time(studio_pid).unwrap_or_else(SystemTime::now);
+        let studio_monitor_start = Instant::now();
 
         let mut live_cfg = config.clone();
-        let mut cfg_cache: Option<(SystemTime, u64, AppConfig)> = None;
+        let mut last_config_mtime = Self::read_config_file_meta();
+        let mut last_synced_fps: Option<u32> = Some(live_cfg.target_fps);
+        let mut last_synced_config_mtime = last_config_mtime;
+        let mut configured_vulkan = live_cfg.rendering_api == crate::config::RenderingApi::Vulkan;
         let mut last_cfg_poll = Instant::now();
         let mut last_qos_guard = Instant::now();
         let mut last_full_qos_discovery = Instant::now();
@@ -1878,9 +2164,11 @@ impl DiscordRpc {
             &live_cfg,
             crate::launcher::display::DisplayManager::get_max_refresh_rate(),
         );
+        let mut mouse_guard_attempted = live_cfg.disable_mouse_accel_while_playing;
         let mut mouse_guard = crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(
             live_cfg.disable_mouse_accel_while_playing,
         );
+        let mut gamemode_guard_attempted = live_cfg.auto_windows_game_mode;
         let mut game_mode_guard = crate::launcher::perf_runtime::SessionGameModeGuard::enter(
             live_cfg.auto_windows_game_mode,
         );
@@ -1937,12 +2225,13 @@ impl DiscordRpc {
                 {
                     if !proc_wait_handle.is_null() {
                         use windows_sys::Win32::System::Threading::WaitForSingleObject;
-                        unsafe { WaitForSingleObject(proc_wait_handle, 250) == 0 }
+                        // Kernel wait wakes at 0 ms on Studio exit; 2000 ms timeout matches config poll cadence.
+                        unsafe { WaitForSingleObject(proc_wait_handle, 2000) == 0 }
                     } else {
                         if !Self::is_process_running(studio_pid) {
                             true
                         } else {
-                            thread::sleep(Duration::from_millis(250));
+                            thread::sleep(Duration::from_millis(1000));
                             false
                         }
                     }
@@ -1952,7 +2241,7 @@ impl DiscordRpc {
                     if !Self::is_process_running(studio_pid) {
                         true
                     } else {
-                        thread::sleep(Duration::from_millis(250));
+                        thread::sleep(Duration::from_millis(1000));
                         false
                     }
                 }
@@ -1961,32 +2250,42 @@ impl DiscordRpc {
                 break;
             }
 
+            let mut config_changed = false;
             if last_cfg_poll.elapsed() >= Duration::from_secs(2) {
                 last_cfg_poll = Instant::now();
-                if Paths::config_file().exists() {
-                    live_cfg = AppConfig::load_if_changed(&mut cfg_cache);
-                }
-                let next_sig =
-                    crate::ui::cursor_overlay::cursor_overlay_config_signature(&live_cfg);
-                if next_sig != cursor_overlay_sig {
-                    cursor_overlay_sig = next_sig;
-                    cursor_overlay = None;
-                    if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
-                        &live_cfg, true,
-                    ) {
-                        cursor_overlay =
-                            crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
-                                studio_pid,
-                                crate::ui::cursor_overlay::CursorOverlayTarget::Studio,
-                                &live_cfg,
-                            );
+                let current_meta = Self::read_config_file_meta();
+                if current_meta.is_some() && current_meta != last_config_mtime {
+                    last_config_mtime = current_meta;
+                    live_cfg = AppConfig::load();
+                    config_changed = true;
+                    let next_sig =
+                        crate::ui::cursor_overlay::cursor_overlay_config_signature(&live_cfg);
+                    if next_sig != cursor_overlay_sig {
+                        cursor_overlay_sig = next_sig;
+                        cursor_overlay = None;
+                        if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
+                            &live_cfg, true,
+                        ) {
+                            cursor_overlay =
+                                crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
+                                    studio_pid,
+                                    crate::ui::cursor_overlay::CursorOverlayTarget::Studio,
+                                    &live_cfg,
+                                );
+                        }
                     }
                 }
             }
 
             // Re-assert Studio & Play-Solo HighQoS, memory priority, P-core pinning, and timer pacing
-            // regardless of whether Discord Studio RPC is enabled (O(1) fast-path every 4s; full discovery every 30s).
-            if last_qos_guard.elapsed() >= Duration::from_secs(4) {
+            // regardless of whether Discord Studio RPC is enabled (4s during first 12s launch ramp,
+            // then 15s steady-state; applies immediately on config change).
+            let studio_qos_interval = if studio_monitor_start.elapsed() < Duration::from_secs(12) {
+                Duration::from_secs(4)
+            } else {
+                Duration::from_secs(15)
+            };
+            if config_changed || last_qos_guard.elapsed() >= studio_qos_interval {
                 last_qos_guard = Instant::now();
                 let allow_full = crate::launcher::process::should_run_full_qos_discovery(
                     Some(studio_pid),
@@ -1995,26 +2294,34 @@ impl DiscordRpc {
                 if allow_full {
                     last_full_qos_discovery = Instant::now();
                 }
-                crate::launcher::process::maintain_lossless_qos_fast(
+                Self::guard_fps_and_power_qos(
+                    &live_cfg,
+                    last_config_mtime,
+                    &mut last_synced_fps,
+                    &mut last_synced_config_mtime,
                     Some(studio_pid),
                     true,
+                    &mut configured_vulkan,
                     allow_full,
-                    &live_cfg,
                 );
                 if live_cfg.disable_mouse_accel_while_playing {
-                    if !mouse_guard.is_active() {
+                    if !mouse_guard_attempted {
+                        mouse_guard_attempted = true;
                         mouse_guard =
                             crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(true);
                     }
                 } else {
+                    mouse_guard_attempted = false;
                     mouse_guard.release_now();
                 }
                 if live_cfg.auto_windows_game_mode {
-                    if !game_mode_guard.is_active() {
+                    if !gamemode_guard_attempted {
+                        gamemode_guard_attempted = true;
                         game_mode_guard =
                             crate::launcher::perf_runtime::SessionGameModeGuard::enter(true);
                     }
                 } else {
+                    gamemode_guard_attempted = false;
                     game_mode_guard.release_now();
                 }
                 if live_cfg.high_res_timer_enabled {
@@ -2167,39 +2474,45 @@ impl DiscordRpc {
     }
 
     /// Synchronous probe for Discord IPC pipe availability.
-    /// Safe against custom firewall rules, locked-down named pipes (`\\.\pipe\discord-ipc-*`),
-    /// and restricted OS security tokens.
+    /// Probes `\\.\pipe\discord-ipc-0`..`9` via O(1) `WaitNamedPipeW` FIRST to avoid global
+    /// `TH32CS_SNAPPROCESS` snapshots when Discord is running normally, falling back to
+    /// process enumeration for custom firewall rules or restricted tokens.
     pub fn probe_discord_pipe_sync() -> bool {
         #[cfg(windows)]
         {
-            if Self::is_discord_process_running() {
-                return true;
-            }
-
-            use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Foundation::GetLastError;
             use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
-            for i in 0..10 {
-                let pipe_name = format!(r"\\.\pipe\discord-ipc-{}", i);
-                let wide: Vec<u16> = std::ffi::OsStr::new(&pipe_name)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
+            let pipe_exists_or_busy = |wide: *const u16| -> bool {
                 unsafe {
-                    if WaitNamedPipeW(wide.as_ptr(), 0) != 0 {
+                    if WaitNamedPipeW(wide, 0) != 0 {
                         return true;
                     }
                     let err = GetLastError();
                     // 231 = ERROR_PIPE_BUSY
                     // 121 = ERROR_SEM_TIMEOUT
-                    // 5   = ERROR_ACCESS_DENIED (indicates locked-down named pipe / custom firewall / restricted token)
+                    // 5   = ERROR_ACCESS_DENIED (locked-down named pipe / custom firewall / restricted token)
                     // 32  = ERROR_SHARING_VIOLATION
                     // 0   = ERROR_SUCCESS
-                    if err == 231 || err == 121 || err == 5 || err == 32 || err == 0 {
-                        return true;
-                    }
+                    err == 231 || err == 121 || err == 5 || err == 32 || err == 0
                 }
+            };
+
+            let mut pipe_wide: [u16; 23] = [
+                b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16, b'p' as u16, b'i' as u16,
+                b'p' as u16, b'e' as u16, b'\\' as u16, b'd' as u16, b'i' as u16, b's' as u16,
+                b'c' as u16, b'o' as u16, b'r' as u16, b'd' as u16, b'-' as u16, b'i' as u16,
+                b'p' as u16, b'c' as u16, b'-' as u16, b'0' as u16, 0,
+            ];
+            for i in 0u8..10 {
+                pipe_wide[21] = (b'0' + i) as u16;
+                if pipe_exists_or_busy(pipe_wide.as_ptr()) {
+                    return true;
+                }
+            }
+
+            if Self::is_discord_process_running() {
+                return true;
             }
         }
         false
@@ -2397,6 +2710,13 @@ impl DiscordRpc {
     }
 
     fn extract_place_id(line: &str) -> Option<u64> {
+        if !line
+            .as_bytes()
+            .windows(5)
+            .any(|w| w.eq_ignore_ascii_case(b"place"))
+        {
+            return None;
+        }
         let lower = line.to_lowercase();
         let patterns = ["placeid:", "placeid=", "placeid\":", "\"place_id\":", "place id:", "place id "];
         for pat in patterns {
@@ -2420,6 +2740,7 @@ impl DiscordRpc {
 
 struct LogTailer {
     current_file_path: Option<PathBuf>,
+    open_file: Option<(PathBuf, File)>,
     file_offset: u64,
     min_log_time: SystemTime,
     target_pid: Option<u32>,
@@ -2433,6 +2754,7 @@ impl LogTailer {
     fn new(min_log_time: SystemTime) -> Self {
         Self {
             current_file_path: None,
+            open_file: None,
             file_offset: 0,
             min_log_time,
             target_pid: None,
@@ -2445,6 +2767,7 @@ impl LogTailer {
     fn new_for_session(min_log_time: SystemTime, session_start: SystemTime, target_pid: Option<u32>) -> Self {
         Self {
             current_file_path: None,
+            open_file: None,
             file_offset: 0,
             min_log_time,
             target_pid,
@@ -2526,6 +2849,16 @@ impl LogTailer {
     }
 
     fn find_latest_log(&mut self) -> Option<PathBuf> {
+        // Fast path BEFORE taking a global TH32CS_SNAPTHREAD snapshot: once the PID's own log
+        // is verified and still present on disk, return immediately with zero thread enumeration.
+        if self.is_verified_for_pid() {
+            if let Some(ref path) = self.current_file_path {
+                if path.exists() {
+                    return Some(path.clone());
+                }
+            }
+        }
+
         let logs_dir = Paths::roblox_logs_dir();
         let target_threads = if let Some(target_pid) = self.target_pid {
             DiscordRpc::get_process_threads(target_pid)
@@ -2650,6 +2983,7 @@ impl LogTailer {
             if self.current_file_path.as_ref() != Some(&exact_path) {
                 self.current_file_path = Some(exact_path.clone());
                 self.file_offset = 0;
+                self.open_file = None;
             }
             if check_claims {
                 if let Some(target_pid) = self.target_pid {
@@ -2673,6 +3007,7 @@ impl LogTailer {
             if self.current_file_path.as_ref() != Some(sel_path) {
                 self.current_file_path = Some(sel_path.clone());
                 self.file_offset = 0;
+                self.open_file = None;
             }
             Some(sel_path.clone())
         } else if self.is_verified_for_pid() {
@@ -2690,40 +3025,142 @@ impl LogTailer {
         }
     }
 
-    fn read_new_lines(&mut self) -> Option<Vec<String>> {
-        let latest = self.find_latest_log()?;
+    /// Streams newly appended complete log lines in bounded `<= 128 KB` chunks without
+    /// allocating an intermediate `Vec<String>`, and shrinks `read_buffer` back to `16 KB`
+    /// after bursts so long-running watchers never retain multi-megabyte log buffers.
+    fn for_each_new_line(&mut self, mut on_line: impl FnMut(&str, bool)) -> bool {
+        const LOG_READ_CHUNK_MAX_BYTES: usize = 128 * 1024;
+        const LOG_READ_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+        const LOG_READ_BUF_SHRINK_TARGET: usize = 16 * 1024;
+
+        let Some(latest) = self.find_latest_log() else {
+            return false;
+        };
+        let verified_for_pid = self.is_verified_for_pid();
 
         if self.current_file_path.as_ref() != Some(&latest) {
             self.current_file_path = Some(latest.clone());
             self.file_offset = 0;
+            self.open_file = None;
         }
 
-        let mut file = File::open(&latest).ok()?;
-        if let Ok(meta) = file.metadata() {
-            if meta.len() <= self.file_offset {
-                return None;
+        let need_reopen = match self.open_file {
+            Some((ref open_path, _)) => open_path != &latest,
+            None => true,
+        };
+        if need_reopen {
+            let Ok(opened) = File::open(&latest) else {
+                return false;
+            };
+            self.open_file = Some((latest.clone(), opened));
+        }
+
+        let file_len = match self.open_file.as_ref().and_then(|(_, f)| f.metadata().ok()) {
+            Some(meta) => meta.len(),
+            None => {
+                let Ok(opened) = File::open(&latest) else {
+                    return false;
+                };
+                let Ok(meta) = opened.metadata() else {
+                    return false;
+                };
+                let len = meta.len();
+                self.open_file = Some((latest.clone(), opened));
+                len
             }
-        }
-        file.seek(SeekFrom::Start(self.file_offset)).ok()?;
-
-        self.read_buffer.clear();
-        file.read_to_end(&mut self.read_buffer).ok()?;
-
-        if self.read_buffer.is_empty() {
-            return None;
-        }
-
-        // Only advance file_offset up to the last newline to prevent splitting incomplete lines
-        let valid_len = if let Some(last_nl) = self.read_buffer.iter().rposition(|&b| b == b'\n') {
-            last_nl + 1
-        } else {
-            return None;
         };
 
-        self.file_offset += valid_len as u64;
+        if file_len < self.file_offset {
+            self.file_offset = 0;
+            match File::open(&latest) {
+                Ok(opened) => self.open_file = Some((latest.clone(), opened)),
+                Err(_) => {
+                    self.open_file = None;
+                    return false;
+                }
+            }
+            if file_len == 0 {
+                return false;
+            }
+        } else if file_len == self.file_offset {
+            return false;
+        }
 
-        let content = String::from_utf8_lossy(&self.read_buffer[..valid_len]);
-        let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+        if let Some((_, file)) = self.open_file.as_mut() {
+            if file.seek(SeekFrom::Start(self.file_offset)).is_err() {
+                let Ok(mut reopened) = File::open(&latest) else {
+                    return false;
+                };
+                if reopened.seek(SeekFrom::Start(self.file_offset)).is_err() {
+                    return false;
+                }
+                self.open_file = Some((latest.clone(), reopened));
+            }
+        }
+
+        let mut saw_any = false;
+        loop {
+            let Some((_, file)) = self.open_file.as_mut() else {
+                break;
+            };
+            self.read_buffer.clear();
+            let read_res = std::io::Read::by_ref(file)
+                .take(LOG_READ_CHUNK_MAX_BYTES as u64)
+                .read_to_end(&mut self.read_buffer);
+            if read_res.is_err() {
+                self.open_file = None;
+                break;
+            }
+            if self.read_buffer.is_empty() {
+                break;
+            }
+
+            let (valid_len, reached_incomplete_tail) =
+                if let Some(last_nl) = self.read_buffer.iter().rposition(|&b| b == b'\n') {
+                    (last_nl + 1, false)
+                } else if self.read_buffer.len() >= LOG_READ_CHUNK_MAX_BYTES {
+                    // Single line exceeded chunk cap: emit chunk so offset never stalls.
+                    (self.read_buffer.len(), false)
+                } else {
+                    (0, true)
+                };
+
+            if reached_incomplete_tail || valid_len == 0 {
+                break;
+            }
+
+            let consumed_full_chunk = valid_len == self.read_buffer.len();
+            self.file_offset += valid_len as u64;
+
+            let content = String::from_utf8_lossy(&self.read_buffer[..valid_len]);
+            for line in content.lines() {
+                saw_any = true;
+                on_line(line, verified_for_pid);
+            }
+
+            if !consumed_full_chunk {
+                if let Some((_, file)) = self.open_file.as_mut() {
+                    let _ = file.seek(SeekFrom::Start(self.file_offset));
+                }
+            }
+
+            if self.read_buffer.len() < LOG_READ_CHUNK_MAX_BYTES || self.file_offset >= file_len {
+                break;
+            }
+        }
+
+        self.read_buffer.clear();
+        if self.read_buffer.capacity() > LOG_READ_BUF_SHRINK_THRESHOLD {
+            self.read_buffer.shrink_to(LOG_READ_BUF_SHRINK_TARGET);
+        }
+
+        saw_any
+    }
+
+    #[cfg(test)]
+    fn read_new_lines(&mut self) -> Option<Vec<String>> {
+        let mut lines = Vec::new();
+        self.for_each_new_line(|line, _| lines.push(line.to_string()));
         if lines.is_empty() {
             None
         } else {
@@ -2962,5 +3399,180 @@ mod tests {
 
         // 6. Read-only Studio monitor exits cleanly on invalid/non-running PID 0
         DiscordRpc::run_studio_process_monitor(0, None, &cfg);
+    }
+
+    #[test]
+    fn test_log_tailer_verified_pid_fast_path_and_persistent_handle() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_log_tailer_fast_path_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let log_path = temp_dir.join("0.745.0.7450000_20261115T183430Z_Player_FAST01_last.log");
+        fs::write(&log_path, "line one\n").unwrap();
+
+        let now = SystemTime::now();
+        let mut tailer = LogTailer::new_for_session(now, now, Some(999_999));
+        tailer.current_file_path = Some(log_path.clone());
+        tailer.verified_for_pid = true;
+
+        // Verified PID fast path returns immediately before touching global thread snapshots or logs_dir
+        assert_eq!(tailer.find_latest_log().as_ref(), Some(&log_path));
+
+        // First read opens persistent handle and reads initial line
+        assert_eq!(tailer.read_new_lines(), Some(vec!["line one".to_string()]));
+        assert!(tailer.open_file.is_some());
+
+        // Steady-state poll with unchanged size returns None while keeping persistent handle open
+        assert_eq!(tailer.read_new_lines(), None);
+        assert!(tailer.open_file.is_some());
+
+        // Appending new lines is detected cleanly through the persistent handle
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            writeln!(f, "line two").unwrap();
+        }
+        assert_eq!(tailer.read_new_lines(), Some(vec!["line two".to_string()]));
+
+        // Truncating the file resets file_offset cleanly and re-reads from byte 0
+        fs::write(&log_path, "fresh\n").unwrap();
+        assert_eq!(tailer.read_new_lines(), Some(vec!["fresh".to_string()]));
+
+        drop(tailer);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_swapchain_recovery_tracker_short_circuits_when_vulkan_inactive() {
+        let mut tracker = SwapchainRecoveryTracker::default();
+
+        // Non-Vulkan (configured_vulkan=false, vulkan_active=false) short-circuits immediately
+        tracker.tick_with_window_state(0, false, Some(true));
+        assert!(
+            !tracker.was_minimized,
+            "Vulkan-inactive short-circuit must return before mutating minimize state"
+        );
+        assert_eq!(tracker.restore_settle_at, None);
+
+        // Once configured_vulkan is enabled (or Vulkan log line seen), minimize/restore tracks normally
+        tracker.tick_with_window_state(0, true, Some(true));
+        assert!(tracker.was_minimized);
+        tracker.tick_with_window_state(0, true, Some(false));
+        assert!(!tracker.was_minimized);
+        assert!(tracker.restore_settle_at.is_some());
+
+        // Startup version check 600s gating helper
+        assert!(!DiscordRpc::should_run_startup_version_check(1000, 1599));
+        assert!(DiscordRpc::should_run_startup_version_check(1000, 1600));
+        assert!(DiscordRpc::should_run_startup_version_check(0, 1600));
+    }
+
+    #[test]
+    fn test_log_tailer_chunked_read_and_buffer_shrinks_after_large_burst() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_log_tailer_chunked_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let log_path = temp_dir.join("0.745.0.7450000_20261115T183430Z_Player_BURST01_last.log");
+        // Write > 300 KB across multiple 128 KB chunks plus a partial trailing line without '\n'
+        let mut payload = String::with_capacity(320 * 1024);
+        for i in 0..4000usize {
+            payload.push_str(&format!("line {:04} padding_abcdefghijklmnopqrstuvwxyz_0123456789_xyz\n", i));
+        }
+        payload.push_str("partial_trailing_line_without_newline");
+        fs::write(&log_path, &payload).unwrap();
+
+        let now = SystemTime::now();
+        let mut tailer = LogTailer::new_for_session(now, now, Some(999_999));
+        tailer.current_file_path = Some(log_path.clone());
+        tailer.verified_for_pid = true;
+
+        let mut count = 0usize;
+        let mut first = String::new();
+        let mut last = String::new();
+        let saw = tailer.for_each_new_line(|line, verified| {
+            assert!(verified);
+            if count == 0 {
+                first = line.to_string();
+            }
+            last = line.to_string();
+            count += 1;
+        });
+        assert!(saw);
+        assert_eq!(count, 4000);
+        assert!(first.starts_with("line 0000"));
+        assert!(last.starts_with("line 3999"));
+        assert!(
+            tailer.read_buffer.capacity() <= 64 * 1024,
+            "read_buffer must shrink after draining large burst, got cap={}",
+            tailer.read_buffer.capacity()
+        );
+
+        // Finishing the partial trailing line delivers it cleanly with zero duplication
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            writeln!(f, "_completed").unwrap();
+        }
+        let next = tailer.read_new_lines();
+        assert_eq!(
+            next,
+            Some(vec!["partial_trailing_line_without_newline_completed".to_string()])
+        );
+
+        drop(tailer);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compute_player_wait_ms_relaxes_only_when_joined_and_stable() {
+        // Boot phase (< 15s) stays at 150 ms
+        assert_eq!(
+            compute_player_wait_ms(Duration::from_secs(5), true, true, false, false),
+            150
+        );
+        // In menu / connecting stays at 150 ms for instant server join detection
+        assert_eq!(
+            compute_player_wait_ms(Duration::from_secs(60), false, true, false, false),
+            150
+        );
+        // Window closed or shutdown observed stays at 150 ms for crisp cleanup
+        assert_eq!(
+            compute_player_wait_ms(Duration::from_secs(60), true, false, false, false),
+            150
+        );
+        assert_eq!(
+            compute_player_wait_ms(Duration::from_secs(60), true, true, true, false),
+            150
+        );
+        // Pending Vulkan swapchain recovery stays at 150 ms
+        assert_eq!(
+            compute_player_wait_ms(Duration::from_secs(60), true, true, false, true),
+            150
+        );
+        // Joined, visible, past boot ramp, no exit or Vulkan recovery -> relaxes to 350 ms
+        assert_eq!(
+            compute_player_wait_ms(Duration::from_secs(60), true, true, false, false),
+            350
+        );
+    }
+
+    #[test]
+    fn test_persistent_ping_worker_clean_lifecycle_and_drop() {
+        let mut worker = PersistentPingWorker::new();
+        assert!(worker.handle.is_none(), "Worker thread must spawn lazily");
+        worker.reset_session();
+        // Spawn worker lazily with empty IP (no network or disk I/O), reuse single thread, and drop cleanly
+        worker.request_ping(None, "");
+        assert!(worker.handle.is_some());
+        let tid_first = worker.handle.as_ref().map(|h| h.thread().id());
+        worker.request_ping(None, "");
+        let tid_second = worker.handle.as_ref().map(|h| h.thread().id());
+        assert_eq!(tid_first, tid_second, "Must reuse single persistent ping worker thread");
+        drop(worker);
     }
 }

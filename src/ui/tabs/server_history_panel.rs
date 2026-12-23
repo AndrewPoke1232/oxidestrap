@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,29 +27,30 @@ pub fn sort_and_filter_server_history<'a>(
     sort_and_filter_server_history_with_filters(entries, state, query, sort, hide_ip, false, None)
 }
 
-pub fn sort_and_filter_server_history_with_filters<'a>(
-    entries: &'a [ServerHistoryEntry],
+fn sort_and_filter_server_history_indices(
+    entries: &[ServerHistoryEntry],
     state: &AppState,
     query: &str,
     sort: ServerHistorySort,
     hide_ip: bool,
     favorites_only: bool,
     max_ping_ms: Option<u32>,
-) -> Vec<&'a ServerHistoryEntry> {
+) -> Vec<usize> {
     let q = query.trim().to_ascii_lowercase();
-    let mut filtered: Vec<&'a ServerHistoryEntry> = entries
+    let mut filtered: Vec<usize> = entries
         .iter()
-        .filter(|entry| {
+        .enumerate()
+        .filter_map(|(idx, entry)| {
             if favorites_only && !state.is_server_favorite(entry) {
-                return false;
+                return None;
             }
             if let Some(max_p) = max_ping_ms {
                 if !entry.ping_ms.map_or(false, |p| p <= max_p) {
-                    return false;
+                    return None;
                 }
             }
             if q.is_empty() {
-                return true;
+                return Some(idx);
             }
             let game = entry.display_game_name().to_ascii_lowercase();
             let loc = entry.location.to_ascii_lowercase();
@@ -63,28 +65,37 @@ pub fn sort_and_filter_server_history_with_filters<'a>(
                 .to_ascii_lowercase();
             let place = entry.place_id.map(|p| p.to_string()).unwrap_or_default();
             let ip_ok = !hide_ip && entry.server_ip.to_ascii_lowercase().contains(&q);
-            game.contains(&q)
+            if game.contains(&q)
                 || loc.contains(&q)
                 || user.contains(&q)
                 || note.contains(&q)
                 || place.contains(&q)
                 || ip_ok
+            {
+                Some(idx)
+            } else {
+                None
+            }
         })
         .collect();
 
     match sort {
         ServerHistorySort::FavoritesFirst => {
-            filtered.sort_by(|a, b| {
+            filtered.sort_by(|&ai, &bi| {
+                let a = &entries[ai];
+                let b = &entries[bi];
                 let fa = state.is_server_favorite(a);
                 let fb = state.is_server_favorite(b);
                 fb.cmp(&fa).then_with(|| b.timestamp.cmp(&a.timestamp))
             });
         }
         ServerHistorySort::Newest => {
-            filtered.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            filtered.sort_by(|&ai, &bi| entries[bi].timestamp.cmp(&entries[ai].timestamp));
         }
         ServerHistorySort::LowestPing => {
-            filtered.sort_by(|a, b| {
+            filtered.sort_by(|&ai, &bi| {
+                let a = &entries[ai];
+                let b = &entries[bi];
                 let pa = a.ping_ms.unwrap_or(u32::MAX);
                 let pb = b.ping_ms.unwrap_or(u32::MAX);
                 pa.cmp(&pb).then_with(|| b.timestamp.cmp(&a.timestamp))
@@ -93,6 +104,29 @@ pub fn sort_and_filter_server_history_with_filters<'a>(
     }
 
     filtered
+}
+
+pub fn sort_and_filter_server_history_with_filters<'a>(
+    entries: &'a [ServerHistoryEntry],
+    state: &AppState,
+    query: &str,
+    sort: ServerHistorySort,
+    hide_ip: bool,
+    favorites_only: bool,
+    max_ping_ms: Option<u32>,
+) -> Vec<&'a ServerHistoryEntry> {
+    sort_and_filter_server_history_indices(
+        entries,
+        state,
+        query,
+        sort,
+        hide_ip,
+        favorites_only,
+        max_ping_ms,
+    )
+    .into_iter()
+    .map(|idx| &entries[idx])
+    .collect()
 }
 
 pub fn format_roblox_web_url(place_id: u64) -> String {
@@ -288,14 +322,16 @@ impl MainWindow {
     pub(in crate::ui) fn render_recent_servers_panel(&mut self, ui: &mut egui::Ui) {
         ui.group(|ui| {
             let history_len = self.state.server_history.len();
-            let all_keys: Vec<String> = self
-                .state
-                .server_history
-                .iter()
-                .map(|e| e.entry_key())
-                .collect();
-            self.selected_server_history
-                .retain(|k| all_keys.contains(k));
+            if !self.selected_server_history.is_empty() {
+                let valid_keys: HashSet<String> = self
+                    .state
+                    .server_history
+                    .iter()
+                    .map(|e| e.entry_key())
+                    .collect();
+                self.selected_server_history
+                    .retain(|k| valid_keys.contains(k));
+            }
             let selected_count = self.selected_server_history.len();
 
             ui.horizontal_wrapped(|ui| {
@@ -375,8 +411,8 @@ impl MainWindow {
                         }
 
                         if selected_count < history_len && ui.small_button("Select All").clicked() {
-                            for k in &all_keys {
-                                self.selected_server_history.insert(k.clone());
+                            for e in &self.state.server_history {
+                                self.selected_server_history.insert(e.entry_key());
                             }
                         }
 
@@ -593,21 +629,17 @@ impl MainWindow {
                     .parse::<u32>()
                     .ok()
                     .filter(|&p| p > 0);
-                let filtered_entries: Vec<ServerHistoryEntry> =
-                    sort_and_filter_server_history_with_filters(
-                        &self.state.server_history,
-                        &self.state,
-                        &self.qol.history_search,
-                        self.qol.history_sort,
-                        self.config.hide_server_ip,
-                        self.qol.history_favorites_only,
-                        max_ping_filter,
-                    )
-                    .into_iter()
-                    .cloned()
-                    .collect();
+                let filtered_indices = sort_and_filter_server_history_indices(
+                    &self.state.server_history,
+                    &self.state,
+                    &self.qol.history_search,
+                    self.qol.history_sort,
+                    self.config.hide_server_ip,
+                    self.qol.history_favorites_only,
+                    max_ping_filter,
+                );
 
-                let total_filtered = filtered_entries.len();
+                let total_filtered = filtered_indices.len();
                 let total_pages = if total_filtered == 0 {
                     1
                 } else {
@@ -653,14 +685,15 @@ impl MainWindow {
                     ui.add_space(4.0);
                 }
 
-                let visible_entries: Vec<ServerHistoryEntry> = if self.qol.history_show_all {
-                    filtered_entries
+                let visible_indices: &[usize] = if self.qol.history_show_all {
+                    &filtered_indices
                 } else {
                     let start = self.qol.history_page * SERVER_HISTORY_PAGE_SIZE;
                     let end = (start + SERVER_HISTORY_PAGE_SIZE).min(total_filtered);
-                    filtered_entries[start..end].to_vec()
+                    &filtered_indices[start..end]
                 };
 
+                let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
                 let mut join_action: Option<(Option<u64>, Option<String>, String, String, u64)> =
                     None;
                 let mut copy_link_action: Option<(String, String)> = None;
@@ -676,19 +709,20 @@ impl MainWindow {
                     .auto_shrink([false, false])
                     .drag_to_scroll(false)
                     .show(ui, |ui| {
-                        if visible_entries.is_empty() {
+                        if visible_indices.is_empty() {
                             ui.weak("No servers match your current search filter.");
                             return;
                         }
-                        for (idx, entry) in visible_entries.iter().enumerate() {
+                        for (idx, &entry_idx) in visible_indices.iter().enumerate() {
                             if idx > 0 {
                                 ui.add_space(4.0);
                             }
+                            let entry = &self.state.server_history[entry_idx];
                             let key = entry.entry_key();
                             let stable = entry.stable_id();
                             let mut is_checked = self.selected_server_history.contains(&key);
                             let is_fav = self.state.is_server_favorite(entry);
-                            let note_text = self.state.get_server_note(entry).map(str::to_string);
+                            let note_text = self.state.get_server_note(entry);
                             let game_title = entry.display_game_name();
 
                             let age_secs = now_secs.saturating_sub(entry.timestamp);
@@ -702,7 +736,6 @@ impl MainWindow {
                                 format!("{}d ago", age_secs / 86400)
                             };
 
-                            let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
                             let card_bg = if is_checked {
                                 palette.button_hover_fill
                             } else if is_fav {
@@ -827,7 +860,7 @@ impl MainWindow {
                                                     .strong(),
                                             );
                                         }
-                                        if let Some(ref n) = note_text {
+                                        if let Some(n) = note_text {
                                             ui.label("|");
                                             ui.colored_label(
                                                 egui::Color32::from_rgb(255, 210, 105),
@@ -1021,7 +1054,7 @@ impl MainWindow {
                                         {
                                             self.qol.editing_note_key = Some(stable.clone());
                                             self.qol.editing_note_buf =
-                                                note_text.clone().unwrap_or_default();
+                                                note_text.unwrap_or_default().to_string();
                                         }
 
                                         let remove_btn = egui::Button::new(
@@ -1156,11 +1189,14 @@ impl MainWindow {
                         };
                         let current_exe = std::env::current_exe()
                             .unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
-                        if std::process::Command::new(current_exe)
-                            .arg(&direct_link)
-                            .spawn()
-                            .is_err()
+                        let mut cmd = std::process::Command::new(current_exe);
+                        cmd.arg(&direct_link);
+                        #[cfg(windows)]
                         {
+                            use std::os::windows::process::CommandExt;
+                            cmd.creation_flags(0x0000_0020); // NORMAL_PRIORITY_CLASS
+                        }
+                        if cmd.spawn().is_err() {
                             let _ = open::that(&direct_link);
                         }
                         self.cached_roblox_running = true;

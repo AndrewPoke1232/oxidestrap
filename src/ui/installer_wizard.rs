@@ -83,7 +83,7 @@ impl InstallerWizardApp {
             "OxideStrap Windows Installer",
             options,
             Box::new(move |cc| {
-                style::StyleManager::setup_fonts(&cc.egui_ctx);
+                style::StyleManager::setup_minimal_ascii_fonts(&cc.egui_ctx);
                 style::StyleManager::apply_theme_for_config(&cc.egui_ctx, &cfg);
                 Ok(Box::new(Self {
                     report,
@@ -107,13 +107,16 @@ impl InstallerWizardApp {
         )
     }
 
-    fn resolve_payload_for(&self, bin: RecommendedBinary) -> Option<Vec<u8>> {
+    fn resolve_payload_for(
+        &self,
+        bin: RecommendedBinary,
+    ) -> Option<std::borrow::Cow<'static, [u8]>> {
         let embedded = match bin {
             RecommendedBinary::X64 => self.payloads.x64_bytes,
             RecommendedBinary::X32 => self.payloads.x32_bytes,
         };
         if !embedded.is_empty() {
-            return Some(embedded.to_vec());
+            return Some(std::borrow::Cow::Borrowed(embedded));
         }
 
         // Fallback if launched via `OxideStrap.exe --installer` from a workspace/dist directory
@@ -133,7 +136,7 @@ impl InstallerWizardApp {
                     if c.is_file() {
                         if let Ok(bytes) = std::fs::read(c) {
                             if !bytes.is_empty() {
-                                return Some(bytes);
+                                return Some(std::borrow::Cow::Owned(bytes));
                             }
                         }
                     }
@@ -146,7 +149,7 @@ impl InstallerWizardApp {
             {
                 if let Ok(bytes) = std::fs::read(&cur_exe) {
                     if !bytes.is_empty() {
-                        return Some(bytes);
+                        return Some(std::borrow::Cow::Owned(bytes));
                     }
                 }
             }
@@ -252,7 +255,7 @@ impl InstallerWizardApp {
             .unwrap_or_else(|| Paths::oxidestrap_dir());
 
         let out_file = out_dir.join(bin.standalone_filename());
-        match std::fs::write(&out_file, &payload) {
+        match std::fs::write(&out_file, payload.as_ref()) {
             Ok(_) => {
                 self.extracted_path = Some(out_file.clone());
                 self.status_message = Some((

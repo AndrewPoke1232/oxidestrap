@@ -4,7 +4,7 @@ use eframe::egui;
 
 use crate::config::AppConfig;
 use crate::launcher::fast_launch::{
-    FastLaunchEngine, LaunchUpdateCheckOutcome, StageState,
+    FastLaunchEngine, LaunchUpdateCheckOutcome, PreflightPrepOutcome, StageState,
 };
 use crate::launcher::protocol::LaunchParams;
 
@@ -81,6 +81,35 @@ pub struct SplashApp {
     egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
 }
 
+/// Lightweight ASCII font setup for the short-lived Splash HUD.
+/// Delegates to `StyleManager::setup_splash_fonts` so preview fonts and Windows emoji/symbol
+/// system fonts (`seguiemj.ttf` + `seguisym.ttf`) are skipped during boot.
+pub(crate) fn setup_splash_ascii_fonts(ctx: &egui::Context) {
+    crate::ui::style::StyleManager::setup_splash_fonts(ctx);
+}
+
+/// Fast lock-free pre-check for whether `state.json` may contain a non-null `auto_profile_restore`
+/// snapshot so launches with empty `place_profile_rules` skip `ConfigFileLock` + full JSON parse
+/// while preserving 100% restore semantics when a snapshot exists.
+pub(crate) fn state_file_may_have_auto_profile_restore() -> bool {
+    let state_path = crate::config::Paths::state_file();
+    match std::fs::read_to_string(&state_path) {
+        Ok(raw) => {
+            let Some(idx) = raw.find("\"auto_profile_restore\"") else {
+                return false;
+            };
+            let after_key = &raw[idx + "\"auto_profile_restore\"".len()..];
+            let Some(colon) = after_key.find(':') else {
+                return true;
+            };
+            let after_colon = after_key[colon + 1..].trim_start();
+            !after_colon.starts_with("null")
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn resolve_splash_crash_guard_flags(
     config: &AppConfig,
     is_studio: bool,
@@ -89,7 +118,8 @@ pub(crate) fn resolve_splash_crash_guard_flags(
     if is_studio {
         crate::fastflags::manager::FastFlagManager::get_live_studio_flags_json(config, None).0
     } else if auto_profile_applied
-        || crate::config::AppState::load_raw().auto_profile_restore.is_some()
+        || (state_file_may_have_auto_profile_restore()
+            && crate::config::AppState::load_raw().auto_profile_restore.is_some())
     {
         crate::fastflags::manager::FastFlagManager::generate_flags_pretty_json(config)
     } else {
@@ -174,6 +204,7 @@ impl SplashApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_launch_on_current_thread(
         state: &Arc<Mutex<SplashState>>,
         egui_ctx_slot: &Arc<Mutex<Option<egui::Context>>>,
@@ -183,6 +214,7 @@ impl SplashApp {
         auto_profile_applied: bool,
         explicit_player_ver: Option<(String, std::path::PathBuf)>,
         explicit_studio_ver: Option<crate::launcher::updater::RobloxStudioInfo>,
+        preflight_prep: Option<PreflightPrepOutcome>,
         suppress_update_toast: bool,
     ) {
         let is_studio = params.is_studio;
@@ -200,10 +232,11 @@ impl SplashApp {
         Self::wake_ui(egui_ctx_slot);
 
         let res = if is_studio {
-            FastLaunchEngine::launch_studio_with_telemetry_for_version(
+            FastLaunchEngine::launch_studio_with_telemetry_prepared(
                 params,
                 config,
                 explicit_studio_ver,
+                preflight_prep,
                 suppress_update_toast,
                 |pct, msg, stage_states| {
                     if let Ok(mut s) = state.lock() {
@@ -216,10 +249,11 @@ impl SplashApp {
                 },
             )
         } else {
-            FastLaunchEngine::launch_with_telemetry_for_version(
+            FastLaunchEngine::launch_with_telemetry_prepared(
                 params,
                 config,
                 explicit_player_ver,
+                preflight_prep,
                 suppress_update_toast,
                 |pct, msg, stage_states| {
                     if let Ok(mut s) = state.lock() {
@@ -267,25 +301,6 @@ impl SplashApp {
                     s.child_pid = result.child_pid;
                 }
                 Self::wake_ui(egui_ctx_slot);
-
-                if !is_studio {
-                    if let Some(pid) = result.child_pid {
-                        if !crate::launcher::process::is_watcher_running(pid) {
-                            let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(
-                                pid,
-                                params.safe_mode,
-                            );
-                        }
-                    }
-                } else if !crate::launcher::gpu_driver::is_test_harness_active()
-                    && !params.safe_mode
-                {
-                    if let Some(pid) = result.child_pid {
-                        if !crate::launcher::process::is_watcher_running(pid) {
-                            let _ = crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher(pid);
-                        }
-                    }
-                }
             }
             Err(err) => {
                 if !is_studio && auto_profile_applied {
@@ -398,6 +413,7 @@ impl SplashApp {
                         auto_profile_applied,
                         None,
                         Some(info),
+                        None,
                         true,
                     );
                 }
@@ -452,6 +468,7 @@ impl SplashApp {
                         auto_profile_applied,
                         Some((ver, dir)),
                         None,
+                        None,
                         true,
                     );
                 }
@@ -482,28 +499,102 @@ impl SplashApp {
     ) {
         thread::spawn(move || {
             let is_studio = params.is_studio;
-            if let Ok(mut s) = state.lock() {
-                s.phase = SplashPhase::CheckingUpdate;
-                s.progress = 0.08;
-                s.status = if is_studio {
-                    "Checking Roblox Studio CDN for updates...".to_string()
-                } else {
-                    "Checking Roblox CDN for updates...".to_string()
-                };
-                s.stages = [
-                    StageState::Active,
-                    StageState::Pending,
-                    StageState::Pending,
-                    StageState::Pending,
-                ];
-            }
-            Self::wake_ui(&egui_ctx_slot);
+            // Resolve local installation once and reuse across CDN check, parallel prep, and launch
+            let resolved_studio = if is_studio {
+                crate::launcher::updater::RobloxUpdater::find_local_studio()
+            } else {
+                None
+            };
+            let resolved_player = if is_studio {
+                None
+            } else {
+                crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(&config)
+            };
+            let local_version_str = if is_studio {
+                resolved_studio.as_ref().map(|s| s.version_name.as_str())
+            } else {
+                resolved_player.as_ref().map(|(name, _)| name.as_str())
+            };
 
-            let outcome = FastLaunchEngine::check_launch_update_status(
-                &params,
-                &config,
-                std::time::Duration::from_millis(2500),
-            );
+            let (outcome, preflight_prep) = if let Some(local_outcome) =
+                FastLaunchEngine::try_resolve_launch_update_locally(
+                    &params,
+                    &config,
+                    local_version_str,
+                )
+            {
+                (local_outcome, None)
+            } else {
+                if let Ok(mut s) = state.lock() {
+                    s.phase = SplashPhase::CheckingUpdate;
+                    s.progress = 0.08;
+                    s.status = if is_studio {
+                        "Checking Roblox Studio CDN for updates...".to_string()
+                    } else {
+                        "Checking Roblox CDN for updates...".to_string()
+                    };
+                    s.stages = [
+                        StageState::Active,
+                        StageState::Pending,
+                        StageState::Pending,
+                        StageState::Pending,
+                    ];
+                }
+                Self::wake_ui(&egui_ctx_slot);
+
+                let can_parallel_prep = !params.safe_mode
+                    && !params.install_and_play_update
+                    && if is_studio {
+                        resolved_studio
+                            .as_ref()
+                            .map_or(false, |s| s.exe_path.is_file())
+                    } else {
+                        resolved_player
+                            .as_ref()
+                            .map_or(false, |(_, dir)| dir.join("RobloxPlayerBeta.exe").is_file())
+                    };
+
+                if can_parallel_prep {
+                    std::thread::scope(|s| {
+                        let h_prep = s.spawn(|| {
+                            if let Some(ref studio_info) = resolved_studio {
+                                Some(FastLaunchEngine::prepare_studio_launch_stages(
+                                    studio_info,
+                                    &params,
+                                    &config,
+                                ))
+                            } else if let Some((_, ref ver_dir)) = resolved_player {
+                                let player_exe = ver_dir.join("RobloxPlayerBeta.exe");
+                                Some(FastLaunchEngine::prepare_player_launch_stages(
+                                    ver_dir,
+                                    &player_exe,
+                                    &params,
+                                    &config,
+                                ))
+                            } else {
+                                None
+                            }
+                        });
+                        let check_outcome =
+                            FastLaunchEngine::check_launch_update_status_with_local(
+                                &params,
+                                &config,
+                                std::time::Duration::from_millis(2500),
+                                local_version_str,
+                            );
+                        let prep = h_prep.join().ok().flatten();
+                        (check_outcome, prep)
+                    })
+                } else {
+                    let check_outcome = FastLaunchEngine::check_launch_update_status_with_local(
+                        &params,
+                        &config,
+                        std::time::Duration::from_millis(2500),
+                        local_version_str,
+                    );
+                    (check_outcome, None)
+                }
+            };
 
             match outcome {
                 LaunchUpdateCheckOutcome::UpdateAvailable {
@@ -555,6 +646,8 @@ impl SplashApp {
                     );
                 }
                 LaunchUpdateCheckOutcome::UpToDate | LaunchUpdateCheckOutcome::Skipped => {
+                    let suppress_update_toast =
+                        matches!(outcome, LaunchUpdateCheckOutcome::UpToDate);
                     Self::run_launch_on_current_thread(
                         &state,
                         &egui_ctx_slot,
@@ -562,9 +655,10 @@ impl SplashApp {
                         &config,
                         start_time,
                         auto_profile_applied,
-                        None,
-                        None,
-                        false,
+                        resolved_player,
+                        resolved_studio,
+                        preflight_prep,
+                        suppress_update_toast,
                     );
                 }
             }
@@ -588,6 +682,7 @@ impl SplashApp {
                 &config,
                 start_time,
                 auto_profile_applied,
+                None,
                 None,
                 None,
                 suppress_update_toast,
@@ -632,7 +727,12 @@ impl SplashApp {
             }
         }
 
-        let auto_profile_applied = if !preview_mode && !is_studio && !safe_mode {
+        let auto_profile_applied = if !preview_mode
+            && !is_studio
+            && !safe_mode
+            && (!config.place_profile_rules.is_empty()
+                || state_file_may_have_auto_profile_restore())
+        {
             crate::profiles::ProfileManager::apply_place_profile_for_launch(
                 &mut config,
                 params.place_id,
@@ -694,9 +794,6 @@ impl SplashApp {
 
         let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
         let start_time = std::time::Instant::now();
-
-        // Warm emoji/symbol system font buffers concurrently with GL/Win32 window creation
-        thread::spawn(crate::ui::style::StyleManager::prewarm_system_fonts);
 
         if !preview_mode && pending_crash_guard.is_none() {
             Self::spawn_preflight_worker(
@@ -768,7 +865,7 @@ impl SplashApp {
             title,
             options,
             Box::new(move |cc| {
-                crate::ui::style::StyleManager::setup_splash_fonts(&cc.egui_ctx);
+                setup_splash_ascii_fonts(&cc.egui_ctx);
                 crate::ui::style::StyleManager::apply_theme_for_config(&cc.egui_ctx, &config);
                 if let Ok(mut guard) = ctx_slot_for_app.lock() {
                     *guard = Some(cc.egui_ctx.clone());
@@ -1730,7 +1827,7 @@ mod tests {
                 egui_ctx_slot: Arc::new(Mutex::new(None)),
             };
             let ctx = egui::Context::default();
-            crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+            setup_splash_ascii_fonts(&ctx);
 
             // Frames 1 and 2 must paint shapes instead of closing immediately even when worker already finished
             let out1 = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1841,7 +1938,7 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
-        crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+        setup_splash_ascii_fonts(&ctx);
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             splash.update_ui(ctx);
         });
@@ -2002,12 +2099,49 @@ mod tests {
                 egui_ctx_slot: Arc::new(Mutex::new(None)),
             };
             let ctx = egui::Context::default();
-            crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+            setup_splash_ascii_fonts(&ctx);
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 splash.update_ui(ctx);
             });
             assert!(!out.shapes.is_empty());
             assert!(!splash.is_closing, "Interactive/installing splash phases must never auto-close");
         }
+    }
+
+    #[test]
+    fn test_state_file_auto_profile_restore_fast_check_preserves_restore_semantics() {
+        struct GuardDir(std::path::PathBuf);
+        impl Drop for GuardDir {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_splash_restore_fast_check_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let _g = GuardDir(temp_dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir));
+
+        // 1. Missing state.json -> false
+        assert!(!state_file_may_have_auto_profile_restore());
+
+        // 2. Default state.json with auto_profile_restore: null -> false
+        let mut st = crate::config::AppState::default();
+        st.save().unwrap();
+        assert!(!state_file_may_have_auto_profile_restore());
+
+        // 3. Active auto_profile_restore snapshot -> true (so restore still runs even if rules are empty)
+        st.auto_profile_restore = Some(crate::config::AutoProfileRestoreState {
+            original_config: AppConfig::default(),
+            active_pids: vec![],
+            pending_launcher_pids: vec![],
+            last_applied_profile: Some("PvP".to_string()),
+        });
+        st.save().unwrap();
+        assert!(state_file_may_have_auto_profile_restore());
     }
 }

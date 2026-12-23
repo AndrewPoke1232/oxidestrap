@@ -486,6 +486,49 @@ fn query_windows_l3_cache_sizes(entries: &[CpuSetEntry]) -> Vec<((u16, u8), u32)
     out
 }
 
+#[cfg(windows)]
+pub(crate) type SetProcessInformationFn = unsafe extern "system" fn(
+    h_process: windows_sys::Win32::Foundation::HANDLE,
+    process_information_class: i32,
+    process_information: *const core::ffi::c_void,
+    process_information_size: u32,
+) -> i32;
+
+#[cfg(windows)]
+pub(crate) fn cached_set_process_information() -> Option<SetProcessInformationFn> {
+    static FN: OnceLock<Option<SetProcessInformationFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if k32.is_null() {
+            return None;
+        }
+        GetProcAddress(k32, b"SetProcessInformation\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, SetProcessInformationFn>(p))
+    })
+}
+
+#[cfg(windows)]
+type SetProcessDefaultCpuSetsFn = unsafe extern "system" fn(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    cpu_set_ids: *const u32,
+    cpu_set_id_count: u32,
+) -> i32;
+
+#[cfg(windows)]
+fn cached_set_process_default_cpu_sets() -> Option<SetProcessDefaultCpuSetsFn> {
+    static FN: OnceLock<Option<SetProcessDefaultCpuSetsFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if k32.is_null() {
+            return None;
+        }
+        GetProcAddress(k32, b"SetProcessDefaultCpuSets\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, SetProcessDefaultCpuSetsFn>(p))
+    })
+}
+
 /// Applies Windows 10/11 soft CPU Set pinning (P-cores on hybrid CPUs or V-Cache CCD on asymmetric X3D)
 /// to a target PID using `OpenProcess(PROCESS_SET_LIMITED_INFORMATION)` + `SetProcessDefaultCpuSets`.
 /// Safely no-ops on homogeneous CPUs, disabled configs, or test harnesses.
@@ -506,26 +549,14 @@ pub fn apply_cpu_set_pinning_to_pid(pid: u32, enabled: bool) -> bool {
 
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_SET_LIMITED_INFORMATION,
         };
 
-        type SetProcessDefaultCpuSetsFn = unsafe extern "system" fn(
-            process: HANDLE,
-            cpu_set_ids: *const u32,
-            cpu_set_id_count: u32,
-        ) -> i32;
-
-        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-        if k32.is_null() {
-            return false;
-        }
-        let Some(proc_addr) = GetProcAddress(k32, b"SetProcessDefaultCpuSets\0".as_ptr()) else {
+        let Some(set_cpu_sets) = cached_set_process_default_cpu_sets() else {
             return false;
         };
-        let set_cpu_sets: SetProcessDefaultCpuSetsFn = std::mem::transmute(proc_addr);
 
         let handle = OpenProcess(PROCESS_SET_LIMITED_INFORMATION, 0, pid);
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
@@ -539,43 +570,44 @@ pub fn apply_cpu_set_pinning_to_pid(pid: u32, enabled: bool) -> bool {
     false
 }
 
+/// Applies a Windows Memory Manager working-set priority level (`ProcessMemoryPriority = 0`)
+/// to a process handle (e.g., `1` = VERY_LOW, `2` = LOW, `5` = NORMAL).
+#[cfg(windows)]
+pub(crate) unsafe fn apply_memory_priority_on_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    memory_priority: u32,
+) -> bool {
+    #[repr(C)]
+    struct MemoryPriorityInfo {
+        memory_priority: u32,
+    }
+
+    if let Some(set_proc_info) = cached_set_process_information() {
+        // ProcessMemoryPriority = 0
+        let mem_info = MemoryPriorityInfo { memory_priority };
+        return set_proc_info(
+            handle,
+            0,
+            &mem_info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<MemoryPriorityInfo>() as u32,
+        ) != 0;
+    }
+    false
+}
+
 /// Protects a process handle from background Windows Memory Manager working-set trimming
 /// (`ProcessMemoryPriority = 0`, `MEMORY_PRIORITY_NORMAL = 5`).
 #[cfg(windows)]
 pub(crate) unsafe fn apply_memory_priority_normal_on_handle(
     handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> bool {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-
-    #[repr(C)]
-    struct MemoryPriorityInfo {
-        memory_priority: u32,
-    }
-
-    type SetProcessInformationFn = unsafe extern "system" fn(
-        h_process: HANDLE,
-        process_information_class: i32,
-        process_information: *const core::ffi::c_void,
-        process_information_size: u32,
-    ) -> i32;
-
-    let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-    if !k32.is_null() {
-        if let Some(proc_addr) = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr()) {
-            let set_proc_info: SetProcessInformationFn = std::mem::transmute(proc_addr);
-            // ProcessMemoryPriority = 0, MEMORY_PRIORITY_NORMAL = 5
-            let mem_info = MemoryPriorityInfo { memory_priority: 5 };
-            return set_proc_info(
-                handle,
-                0,
-                &mem_info as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<MemoryPriorityInfo>() as u32,
-            ) != 0;
-        }
-    }
-    false
+    apply_memory_priority_on_handle(handle, 5)
 }
+
+/// `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` (`0x4`) only - ensures Windows 11 honors
+/// OxideStrap's 0.5ms kernel timer request without asserting `EXECUTION_SPEED` (`0x1`) HighQoS
+/// P-core scheduling on the background `--watch` process.
+pub(crate) const WATCHER_TIMER_THROTTLING_CONTROL_MASK: u32 = 0x4;
 
 /// Opts the CURRENT OxideStrap process (e.g., windowless `--watch` / `--watch --studio`) out of
 /// Windows 11 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` so our timer resolution requests
@@ -586,8 +618,6 @@ pub fn opt_out_current_process_timer_throttling() -> bool {
     }
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::Foundation::HANDLE;
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         #[repr(C)]
@@ -597,29 +627,18 @@ pub fn opt_out_current_process_timer_throttling() -> bool {
             state_mask: u32,
         }
 
-        type SetProcessInformationFn = unsafe extern "system" fn(
-            h_process: HANDLE,
-            process_information_class: i32,
-            process_information: *const core::ffi::c_void,
-            process_information_size: u32,
-        ) -> i32;
-
-        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-        if !k32.is_null() {
-            if let Some(proc_addr) = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr()) {
-                let set_proc_info: SetProcessInformationFn = std::mem::transmute(proc_addr);
-                let high_qos = ProcessPowerThrottlingState {
-                    version: 1,
-                    control_mask: 0x1 | 0x4,
-                    state_mask: 0,
-                };
-                return set_proc_info(
-                    GetCurrentProcess(),
-                    4,
-                    &high_qos as *const _ as *const core::ffi::c_void,
-                    std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
-                ) != 0;
-            }
+        if let Some(set_proc_info) = cached_set_process_information() {
+            let timer_opt_out = ProcessPowerThrottlingState {
+                version: 1,
+                control_mask: WATCHER_TIMER_THROTTLING_CONTROL_MASK,
+                state_mask: 0,
+            };
+            return set_proc_info(
+                GetCurrentProcess(),
+                4,
+                &timer_opt_out as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            ) != 0;
         }
     }
     false
@@ -1032,9 +1051,9 @@ pub fn recover_stale_power_mode_if_idle() {
         return;
     }
     crate::launcher::process::invalidate_process_cache();
-    if !crate::launcher::process::find_roblox_pids().is_empty()
-        || !crate::launcher::process::find_roblox_studio_pids().is_empty()
-    {
+    let (player_pids, studio_pids) =
+        crate::launcher::process::find_player_and_studio_pids_single_snapshot();
+    if !player_pids.is_empty() || !studio_pids.is_empty() {
         return;
     }
 
@@ -1218,6 +1237,7 @@ impl SessionMouseAccelGuard {
         Self { active: false }
     }
 
+    #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -1424,6 +1444,7 @@ impl SessionGameModeGuard {
         Self { active: false }
     }
 
+    #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -1509,8 +1530,25 @@ pub struct InputLatencyAuditReport {
     pub hags_enabled: Option<bool>,
     /// `Some(true)` if Memory Integrity / HVCI (`HypervisorEnforcedCodeIntegrity\Enabled == 1`) is active.
     pub vbs_hvci_enabled: Option<bool>,
+    /// `Some(true)` if Windows GameDVR background capture is enabled in HKCU
+    /// (`AppCaptureEnabled == 1` or `GameDVR_Enabled == 1`), `Some(false)` if explicitly `0`, else `None`.
+    pub game_dvr_capture_enabled: Option<bool>,
     /// Any `HKCU\...\AppCompatFlags\Layers` `RobloxPlayerBeta.exe` entries carrying `DISABLEDXMAXIMIZEDWINDOWEDMODE`.
     pub conflicting_fso_layers: Vec<String>,
+}
+
+/// Pure classifier for read-only HKCU GameDVR DWORDs (`AppCaptureEnabled`, `GameDVR_Enabled`).
+pub(crate) fn classify_game_dvr_capture_dwords(
+    app_capture_enabled: Option<u32>,
+    game_dvr_enabled: Option<u32>,
+) -> Option<bool> {
+    if app_capture_enabled == Some(1) || game_dvr_enabled == Some(1) {
+        Some(true)
+    } else if app_capture_enabled == Some(0) || game_dvr_enabled == Some(0) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Probes read-only Windows OS/registry input & presentation settings (safe, zero mutations).
@@ -1522,8 +1560,8 @@ pub fn probe_input_latency_audit() -> InputLatencyAuditReport {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::System::Registry::{
-            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-            REG_DWORD,
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+            HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
         };
 
         report.pointer_precision_enabled = mouse_api::get_mouse_params().map(|p| p[2] != 0);
@@ -1531,7 +1569,7 @@ pub fn probe_input_latency_audit() -> InputLatencyAuditReport {
         report.conflicting_fso_layers =
             crate::launcher::gpu_driver::detect_conflicting_fso_compat_layers();
 
-        let read_hklm_dword = |subkey: &str, name: &str| -> Option<u32> {
+        let read_reg_dword = |root: HKEY, subkey: &str, name: &str| -> Option<u32> {
             let sub_w: Vec<u16> = OsStr::new(subkey)
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -1541,7 +1579,7 @@ pub fn probe_input_latency_audit() -> InputLatencyAuditReport {
                 .chain(std::iter::once(0))
                 .collect();
             let mut hkey: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            if RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
                 return None;
             }
             let mut val: u32 = 0;
@@ -1564,17 +1602,33 @@ pub fn probe_input_latency_audit() -> InputLatencyAuditReport {
         };
 
         report.mpo_disabled_in_registry =
-            read_hklm_dword(r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode") == Some(5);
-        report.hags_enabled = read_hklm_dword(
+            read_reg_dword(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode")
+                == Some(5);
+        report.hags_enabled = read_reg_dword(
+            HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
             "HwSchMode",
         )
         .map(|v| v == 2);
-        report.vbs_hvci_enabled = read_hklm_dword(
+        report.vbs_hvci_enabled = read_reg_dword(
+            HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
             "Enabled",
         )
         .map(|v| v == 1);
+
+        let app_capture = read_reg_dword(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+            "AppCaptureEnabled",
+        );
+        let game_dvr = read_reg_dword(
+            HKEY_CURRENT_USER,
+            r"System\GameConfigStore",
+            "GameDVR_Enabled",
+        );
+        report.game_dvr_capture_enabled =
+            classify_game_dvr_capture_dwords(app_capture, game_dvr);
     }
 
     report
@@ -1629,6 +1683,12 @@ pub fn summarize_latency_bottlenecks(
                 .to_string(),
         );
     }
+    if audit.game_dvr_capture_enabled == Some(true) {
+        issues.push(
+            "Windows GameDVR background capture is ON -> turn off in Settings > Gaming > Captures to avoid DWM capture overhead."
+                .to_string(),
+        );
+    }
     issues
 }
 
@@ -1651,7 +1711,7 @@ pub struct TimerJitterResult {
 }
 
 /// On-demand Dashboard micro-benchmark measuring actual `sleep(1ms)` OS wakeup duration (`p50`/`p99`/`max`).
-/// Runs ONLY when the user clicks the verifier button — 0% CPU during normal usage or gameplay.
+/// Runs ONLY when the user clicks the verifier button - 0% CPU during normal usage or gameplay.
 pub fn measure_timer_wakeup_jitter_ms(samples: usize) -> TimerJitterResult {
     let n = samples.clamp(1, 200);
     let mut durations = Vec::with_capacity(n);
@@ -2107,6 +2167,7 @@ mod tests {
             mpo_disabled_in_registry: true,
             hags_enabled: Some(true),
             vbs_hvci_enabled: Some(true),
+            game_dvr_capture_enabled: None,
             conflicting_fso_layers: vec![r"C:\Roblox\RobloxPlayerBeta.exe".to_string()],
         };
         let timer = TimerDiagnostics {
@@ -2136,6 +2197,7 @@ mod tests {
             mpo_disabled_in_registry: false,
             hags_enabled: Some(true),
             vbs_hvci_enabled: Some(false),
+            game_dvr_capture_enabled: Some(false),
             conflicting_fso_layers: Vec::new(),
         };
         let fast_timer = TimerDiagnostics {
@@ -2161,5 +2223,43 @@ mod tests {
         let jitter = measure_timer_wakeup_jitter_ms(3);
         assert_eq!(jitter.samples, 3);
         assert!(jitter.p50_ms > 0.0 && jitter.max_ms >= jitter.p50_ms);
+    }
+
+    #[test]
+    fn test_watcher_timer_throttling_mask_and_game_dvr_audit_defaults() {
+        // Watcher opt-out MUST set ONLY IGNORE_TIMER_RESOLUTION (0x4) and never EXECUTION_SPEED (0x1)
+        assert_eq!(WATCHER_TIMER_THROTTLING_CONTROL_MASK, 0x4);
+        assert_eq!(WATCHER_TIMER_THROTTLING_CONTROL_MASK & 0x1, 0);
+
+        // InputLatencyAuditReport defaults game_dvr_capture_enabled to None
+        let def = InputLatencyAuditReport::default();
+        assert_eq!(def.game_dvr_capture_enabled, None);
+
+        // Read-only GameDVR DWORD classification matrix
+        assert_eq!(classify_game_dvr_capture_dwords(Some(1), Some(0)), Some(true));
+        assert_eq!(classify_game_dvr_capture_dwords(Some(0), Some(1)), Some(true));
+        assert_eq!(classify_game_dvr_capture_dwords(Some(1), None), Some(true));
+        assert_eq!(classify_game_dvr_capture_dwords(None, Some(1)), Some(true));
+        assert_eq!(classify_game_dvr_capture_dwords(Some(0), Some(0)), Some(false));
+        assert_eq!(classify_game_dvr_capture_dwords(Some(0), None), Some(false));
+        assert_eq!(classify_game_dvr_capture_dwords(None, Some(0)), Some(false));
+        assert_eq!(classify_game_dvr_capture_dwords(None, None), None);
+
+        // GameDVR advisory fires when Some(true)
+        let mut audit = InputLatencyAuditReport::default();
+        audit.game_dvr_capture_enabled = Some(true);
+        let fast_timer = TimerDiagnostics {
+            supported: true,
+            current_ms: 0.5,
+            min_ms: 0.5,
+            max_ms: 15.625,
+            global_timer_requests_enabled: Some(true),
+            windows_game_mode_enabled: Some(true),
+        };
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.set_gpu_low_latency_mode(crate::config::GpuLowLatencyMode::Ultra);
+        let issues = summarize_latency_bottlenecks(&audit, &fast_timer, &cfg);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("GameDVR"));
     }
 }

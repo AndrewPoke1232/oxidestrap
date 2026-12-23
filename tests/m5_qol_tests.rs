@@ -120,6 +120,72 @@ fn ctrl_mods() -> egui::Modifiers {
     }
 }
 
+fn find_text_rect_in_shape(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Rect> {
+    match shape {
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                if let Some(r) = find_text_rect_in_shape(child, needle) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        egui::epaint::Shape::Text(ts) => {
+            if ts.galley.text().contains(needle) {
+                Some(ts.visual_bounding_rect())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn click_text(
+    ctx: &egui::Context,
+    win: &mut MainWindow,
+    prev_out: &egui::FullOutput,
+    needle: &str,
+) -> egui::FullOutput {
+    let rect = prev_out
+        .shapes
+        .iter()
+        .find_map(|c| find_text_rect_in_shape(&c.shape, needle))
+        .unwrap_or_else(|| panic!("Could not find '{}' in rendered frame", needle));
+    let pos = rect.center();
+    let screen = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1024.0, 2200.0),
+    ));
+    let mut down = egui::RawInput::default();
+    down.screen_rect = screen;
+    down.events = vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let _ = ctx.run(down, |ctx| win.update_ui(ctx));
+    let mut up = egui::RawInput::default();
+    up.screen_rect = screen;
+    up.events = vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let _ = ctx.run(up, |ctx| win.update_ui(ctx));
+    let mut next = egui::RawInput::default();
+    next.screen_rect = screen;
+    ctx.run(next, |ctx| win.update_ui(ctx))
+}
+
 fn send_key(
     ctx: &egui::Context,
     win: &mut MainWindow,
@@ -234,11 +300,12 @@ fn m5_item18_selective_and_auto_cleaner_with_tray_and_ui() {
     assert_eq!(auto_res.files_deleted, 1);
     assert!(!log_file.exists());
 
-    // 5. Headless UI renders selective cleaner controls in Installation tab (Ctrl+7)
+    // 5. Headless UI renders selective cleaner controls in Setup & Maintenance -> Cache & Storage (Ctrl+7)
     let ctx = egui::Context::default();
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
-    let out = send_key(&ctx, &mut win, egui::Key::Num7, ctrl_mods());
+    let out_tab7 = send_key(&ctx, &mut win, egui::Key::Num7, ctrl_mods());
+    let out = click_text(&ctx, &mut win, &out_tab7, "[Cache & Storage]");
     let txt = extract_texts(&out);
     assert!(txt.contains("HTTP / Texture Cache"));
     assert!(txt.contains("Crash Dumps"));
@@ -512,11 +579,12 @@ fn m5_item21_hud_reshow_and_high_ping_alert_threshold() {
         None,
     );
 
-    // 3. Headless MainWindow: Integrations controls (Ctrl+6), Dashboard [HIGH PING] (Ctrl+1), and Ctrl+Shift+H
+    // 3. Headless MainWindow: Social & Profiles -> Server HUD & Alerts (Ctrl+6), Dashboard [HIGH PING] (Ctrl+1), and Ctrl+Shift+H
     let ctx = egui::Context::default();
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
-    let out_int = send_key(&ctx, &mut win, egui::Key::Num6, ctrl_mods());
+    let out_int_tab = send_key(&ctx, &mut win, egui::Key::Num6, ctrl_mods());
+    let out_int = click_text(&ctx, &mut win, &out_int_tab, "[Server HUD & Alerts]");
     let txt_int = extract_texts(&out_int);
     assert!(txt_int.contains("High-Ping Alert Threshold (ms):"));
     assert!(txt_int.contains("Show Active Server HUD"));

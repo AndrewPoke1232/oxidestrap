@@ -1,9 +1,170 @@
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use serde::Deserialize;
 use zip::ZipArchive;
 use crate::config::{AppState, Paths};
+
+const PKG_STREAM_BUF_SIZE: usize = 64 * 1024;
+const PKG_SMALL_INMEM_LIMIT: usize = 2 * 1024 * 1024;
+const MAX_SELF_UPDATE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn copy_stream_with_buf<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        let n = match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        writer.write_all(&buf[..n])?;
+        total = total.saturating_add(n as u64);
+    }
+    Ok(total)
+}
+
+fn extract_zip_archive_streaming<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    extract_root: &std::path::Path,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+        let rel_name = match file.enclosed_name() {
+            Some(path) => path.to_path_buf(),
+            None => continue,
+        };
+
+        let outpath = extract_root.join(rel_name);
+
+        if file.is_dir() {
+            fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(p) = outpath.parent() {
+                if !p.exists() {
+                    let _ = fs::create_dir_all(p);
+                }
+            }
+            let out_file = File::create(&outpath).map_err(|e| e.to_string())?;
+            let mut writer = BufWriter::with_capacity(PKG_STREAM_BUF_SIZE, out_file);
+            copy_stream_with_buf(&mut file, &mut writer, buf).map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Streams a downloaded Roblox/Studio package ZIP to disk (with a fast <= 2 MB in-memory path
+/// for small packages so total RAM across 4 workers stays strictly <= 8 MB), then extracts it
+/// via a reusable 64 KB buffer. Always deletes any temp zip via `TempFileGuard`.
+fn stream_download_and_extract_zip<R: Read>(
+    mut reader: R,
+    content_length: Option<u64>,
+    pkg_name: &str,
+    pkg_idx: usize,
+    target_dir: &std::path::Path,
+    extract_root: &std::path::Path,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    let tmp_path = target_dir.join(format!(".pkg_tmp_{}_{}.zip", std::process::id(), pkg_idx));
+    let mut tmp_guard: Option<TempFileGuard> = None;
+
+    if let Some(cl) = content_length.filter(|&n| n <= PKG_SMALL_INMEM_LIMIT as u64) {
+        let mut mem = Vec::with_capacity(cl as usize);
+        let mut spilled_writer: Option<BufWriter<File>> = None;
+
+        loop {
+            let n = match reader.read(buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Failed to read {}: {}", pkg_name, e)),
+            };
+            if let Some(ref mut w) = spilled_writer {
+                w.write_all(&buf[..n])
+                    .map_err(|e| format!("Failed to stage {}: {}", pkg_name, e))?;
+            } else if mem.len().saturating_add(n) <= PKG_SMALL_INMEM_LIMIT {
+                mem.extend_from_slice(&buf[..n]);
+            } else {
+                // Server exceeded small-package threshold; spill cleanly to Drop-guarded temp zip
+                let guard = TempFileGuard::new(tmp_path.clone());
+                let file = File::create(&guard.path)
+                    .map_err(|e| format!("Failed to create temp zip for {}: {}", pkg_name, e))?;
+                let mut w = BufWriter::with_capacity(PKG_STREAM_BUF_SIZE, file);
+                w.write_all(&mem)
+                    .map_err(|e| format!("Failed to stage {}: {}", pkg_name, e))?;
+                mem = Vec::new();
+                w.write_all(&buf[..n])
+                    .map_err(|e| format!("Failed to stage {}: {}", pkg_name, e))?;
+                tmp_guard = Some(guard);
+                spilled_writer = Some(w);
+            }
+        }
+
+        if let Some(mut w) = spilled_writer {
+            w.flush()
+                .map_err(|e| format!("Failed to flush temp zip for {}: {}", pkg_name, e))?;
+            drop(w);
+        } else {
+            let mut archive = ZipArchive::new(Cursor::new(mem))
+                .map_err(|e| format!("Zip error in {}: {}", pkg_name, e))?;
+            return extract_zip_archive_streaming(&mut archive, extract_root, buf);
+        }
+    } else {
+        let guard = TempFileGuard::new(tmp_path);
+        {
+            let file = File::create(&guard.path)
+                .map_err(|e| format!("Failed to create temp zip for {}: {}", pkg_name, e))?;
+            let mut writer = BufWriter::with_capacity(PKG_STREAM_BUF_SIZE, file);
+            copy_stream_with_buf(&mut reader, &mut writer, buf)
+                .map_err(|e| format!("Failed to read {}: {}", pkg_name, e))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush temp zip for {}: {}", pkg_name, e))?;
+        }
+        tmp_guard = Some(guard);
+    }
+
+    // Scope archive & file handle so Windows file handle closes BEFORE TempFileGuard drops.
+    if let Some(ref guard) = tmp_guard {
+        let file = File::open(&guard.path)
+            .map_err(|e| format!("Failed to open staged zip {}: {}", pkg_name, e))?;
+        let mut archive = ZipArchive::new(BufReader::with_capacity(PKG_STREAM_BUF_SIZE, file))
+            .map_err(|e| format!("Zip error in {}: {}", pkg_name, e))?;
+        extract_zip_archive_streaming(&mut archive, extract_root, buf)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
@@ -867,7 +1028,6 @@ impl RobloxUpdater {
             &format!("Downloading & extracting {} Roblox packages in parallel...", total_pkgs),
         );
 
-        use rayon::prelude::*;
         let (prog_tx, prog_rx) = std::sync::mpsc::channel::<(f32, String)>();
         let target_dir_ref = &target_dir;
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
@@ -875,109 +1035,141 @@ impl RobloxUpdater {
         let agent_ref = &agent;
         let cdn_primary_ref = &cdn_primary;
         let counter_ref = &completed_counter;
+        let package_slice = package_list.as_slice();
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let worker_count = package_slice.len().clamp(1, 4);
+
         let results: Result<(), String> = std::thread::scope(|scope| {
-            let tx_worker = prog_tx;
-            let worker = scope.spawn(move || {
-                let res = package_list.par_iter().try_for_each(|pkg_name| {
-                    let url = format!("{}/{}-{}", cdn_primary_ref, version_hash, pkg_name);
-                    let response = match agent_ref
-                        .get(&url)
-                        .timeout(std::time::Duration::from_secs(60))
-                        .call()
-                    {
-                        Ok(res) => res,
-                        Err(_e) if cdn_primary_ref != Self::CDN_BASE => {
-                            let root_url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
-                            match agent_ref
-                                .get(&root_url)
-                                .timeout(std::time::Duration::from_secs(60))
-                                .call()
-                            {
-                                Ok(res) => res,
-                                Err(_) => return Ok(()),
-                            }
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let tx_worker = prog_tx.clone();
+                let next_ref = &next_idx;
+                let aborted_ref = &aborted;
+                let err_ref = &first_err;
+                handles.push(scope.spawn(move || {
+                    let mut buf = vec![0u8; PKG_STREAM_BUF_SIZE];
+                    loop {
+                        if aborted_ref.load(Ordering::Acquire) {
+                            break;
                         }
-                        Err(_e) => {
-                            let fallback_name = if pkg_name == "RobloxApp.zip" {
-                                Some("RobloxPlayer.zip")
-                            } else if pkg_name == "RobloxPlayer.zip" {
-                                Some("RobloxApp.zip")
-                            } else if pkg_name == "content-textures.zip" {
-                                Some("content-textures2.zip")
-                            } else if pkg_name == "content-textures2.zip" {
-                                Some("content-textures.zip")
-                            } else {
-                                None
-                            };
-
-                            if let Some(alt) = fallback_name {
-                                let alt_url = format!("{}/{}-{}", cdn_primary_ref, version_hash, alt);
-                                match agent_ref.get(&alt_url).timeout(std::time::Duration::from_secs(60)).call() {
+                        let pkg_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pkg_idx >= package_slice.len() {
+                            break;
+                        }
+                        let pkg_name = &package_slice[pkg_idx];
+                        let url = format!("{}/{}-{}", cdn_primary_ref, version_hash, pkg_name);
+                        let response = match agent_ref
+                            .get(&url)
+                            .timeout(std::time::Duration::from_secs(60))
+                            .call()
+                        {
+                            Ok(res) => res,
+                            Err(_e) if cdn_primary_ref != Self::CDN_BASE => {
+                                let root_url =
+                                    format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
+                                match agent_ref
+                                    .get(&root_url)
+                                    .timeout(std::time::Duration::from_secs(60))
+                                    .call()
+                                {
                                     Ok(res) => res,
-                                    Err(_) => return Ok(()),
+                                    Err(_) => continue,
                                 }
-                            } else {
-                                return Ok(());
                             }
-                        }
-                    };
+                            Err(_e) => {
+                                let fallback_name = if pkg_name == "RobloxApp.zip" {
+                                    Some("RobloxPlayer.zip")
+                                } else if pkg_name == "RobloxPlayer.zip" {
+                                    Some("RobloxApp.zip")
+                                } else if pkg_name == "content-textures.zip" {
+                                    Some("content-textures2.zip")
+                                } else if pkg_name == "content-textures2.zip" {
+                                    Some("content-textures.zip")
+                                } else {
+                                    None
+                                };
 
-                    let mut bytes = Vec::new();
-                    if let Err(e) = response.into_reader().read_to_end(&mut bytes) {
-                        return Err(format!("Failed to read {}: {}", pkg_name, e));
-                    }
-
-                    let cursor = Cursor::new(bytes);
-                    let mut archive = ZipArchive::new(cursor)
-                        .map_err(|e| format!("Zip error in {}: {}", pkg_name, e))?;
-
-                    let sub_dir = Self::package_destination(pkg_name);
-                    let extract_root = if sub_dir.is_empty() {
-                        target_dir_ref.clone()
-                    } else {
-                        target_dir_ref.join(sub_dir)
-                    };
-
-                    for i in 0..archive.len() {
-                        let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-                        let rel_name = match file.enclosed_name() {
-                            Some(path) => path.to_path_buf(),
-                            None => continue,
+                                if let Some(alt) = fallback_name {
+                                    let alt_url =
+                                        format!("{}/{}-{}", cdn_primary_ref, version_hash, alt);
+                                    match agent_ref
+                                        .get(&alt_url)
+                                        .timeout(std::time::Duration::from_secs(60))
+                                        .call()
+                                    {
+                                        Ok(res) => res,
+                                        Err(_) => continue,
+                                    }
+                                } else {
+                                    continue;
+                                }
+                            }
                         };
 
-                        let outpath = extract_root.join(rel_name);
-
-                        if file.is_dir() {
-                            fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
+                        let content_length = response
+                            .header("Content-Length")
+                            .and_then(|v| v.trim().parse::<u64>().ok());
+                        let sub_dir = Self::package_destination(pkg_name);
+                        let extract_root = if sub_dir.is_empty() {
+                            target_dir_ref.clone()
                         } else {
-                            if let Some(p) = outpath.parent() {
-                                if !p.exists() {
-                                    let _ = fs::create_dir_all(p);
+                            target_dir_ref.join(sub_dir)
+                        };
+
+                        if let Err(e) = stream_download_and_extract_zip(
+                            response.into_reader(),
+                            content_length,
+                            pkg_name,
+                            pkg_idx,
+                            target_dir_ref,
+                            &extract_root,
+                            &mut buf,
+                        ) {
+                            aborted_ref.store(true, Ordering::Release);
+                            if let Ok(mut g) = err_ref.lock() {
+                                if g.is_none() {
+                                    *g = Some(e);
                                 }
                             }
-                            let mut outfile = File::create(&outpath).map_err(|e| e.to_string())?;
-                            io::copy(&mut file, &mut outfile).map_err(|e| e.to_string())?;
+                            break;
                         }
-                    }
 
-                    let done = counter_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    let pct = (0.15 + 0.82 * (done as f32 / total_pkgs as f32)).clamp(0.15, 0.98);
-                    let _ = tx_worker.send((
-                        pct,
-                        format!("Extracted Roblox package ({}/{}) - {}", done, total_pkgs, pkg_name),
-                    ));
-                    Ok(())
-                });
-                drop(tx_worker);
-                res
-            });
+                        let done = counter_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                        let pct = (0.15 + 0.82 * (done as f32 / total_pkgs as f32)).clamp(0.15, 0.98);
+                        let _ = tx_worker.send((
+                            pct,
+                            format!(
+                                "Extracted Roblox package ({}/{}) - {}",
+                                done, total_pkgs, pkg_name
+                            ),
+                        ));
+                    }
+                    drop(tx_worker);
+                }));
+            }
+            drop(prog_tx);
 
             while let Ok((pct, msg)) = prog_rx.recv() {
                 progress_cb(pct, &msg);
             }
-            worker
-                .join()
-                .unwrap_or_else(|_| Err("Package installer worker panicked".to_string()))
+
+            let mut panicked = false;
+            for h in handles {
+                if h.join().is_err() {
+                    panicked = true;
+                }
+            }
+            if let Ok(mut g) = first_err.lock() {
+                if let Some(e) = g.take() {
+                    return Err(e);
+                }
+            }
+            if panicked {
+                return Err("Package installer worker panicked".to_string());
+            }
+            Ok(())
         });
 
         results?;
@@ -1602,79 +1794,121 @@ impl RobloxStudioUpdater {
             ),
         );
 
-        let cb_mutex = std::sync::Mutex::new(&mut progress_cb);
-
-        use rayon::prelude::*;
+        let (prog_tx, prog_rx) = std::sync::mpsc::channel::<(f32, String)>();
         let target_dir_ref = &target_dir;
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
         let agent_ref = &agent;
-        let cb_ref = &cb_mutex;
         let counter_ref = &completed_counter;
+        let package_slice = package_list.as_slice();
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let worker_count = package_slice.len().clamp(1, 4);
 
-        let results: Result<(), String> = package_list.par_iter().try_for_each(|pkg_name| {
-            let url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
-            let response = match agent_ref
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(90))
-                .call()
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    if pkg_name == "RobloxStudio.zip" {
-                        return Err(format!("Failed to download core {}: {}", pkg_name, e));
-                    }
-                    return Ok(());
-                }
-            };
-
-            let mut bytes = Vec::new();
-            if let Err(e) = response.into_reader().read_to_end(&mut bytes) {
-                return Err(format!("Failed to read Studio package {}: {}", pkg_name, e));
-            }
-
-            let cursor = Cursor::new(bytes);
-            let mut archive = ZipArchive::new(cursor)
-                .map_err(|e| format!("Zip error in Studio package {}: {}", pkg_name, e))?;
-
-            let sub_dir = Self::package_destination(pkg_name);
-            let extract_root = if sub_dir.is_empty() {
-                target_dir_ref.clone()
-            } else {
-                target_dir_ref.join(sub_dir)
-            };
-
-            for i in 0..archive.len() {
-                let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-                let rel_name = match file.enclosed_name() {
-                    Some(path) => path.to_path_buf(),
-                    None => continue,
-                };
-
-                let outpath = extract_root.join(rel_name);
-
-                if file.is_dir() {
-                    fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
-                } else {
-                    if let Some(p) = outpath.parent() {
-                        if !p.exists() {
-                            let _ = fs::create_dir_all(p);
+        let results: Result<(), String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let tx_worker = prog_tx.clone();
+                let next_ref = &next_idx;
+                let aborted_ref = &aborted;
+                let err_ref = &first_err;
+                handles.push(scope.spawn(move || {
+                    let mut buf = vec![0u8; PKG_STREAM_BUF_SIZE];
+                    loop {
+                        if aborted_ref.load(Ordering::Acquire) {
+                            break;
                         }
+                        let pkg_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pkg_idx >= package_slice.len() {
+                            break;
+                        }
+                        let pkg_name = &package_slice[pkg_idx];
+                        let url = format!("{}/{}-{}", Self::CDN_BASE, version_hash, pkg_name);
+                        let response = match agent_ref
+                            .get(&url)
+                            .timeout(std::time::Duration::from_secs(90))
+                            .call()
+                        {
+                            Ok(res) => res,
+                            Err(e) => {
+                                if pkg_name == "RobloxStudio.zip" {
+                                    aborted_ref.store(true, Ordering::Release);
+                                    if let Ok(mut g) = err_ref.lock() {
+                                        if g.is_none() {
+                                            *g = Some(format!(
+                                                "Failed to download core {}: {}",
+                                                pkg_name, e
+                                            ));
+                                        }
+                                    }
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+
+                        let content_length = response
+                            .header("Content-Length")
+                            .and_then(|v| v.trim().parse::<u64>().ok());
+                        let sub_dir = Self::package_destination(pkg_name);
+                        let extract_root = if sub_dir.is_empty() {
+                            target_dir_ref.clone()
+                        } else {
+                            target_dir_ref.join(sub_dir)
+                        };
+
+                        if let Err(e) = stream_download_and_extract_zip(
+                            response.into_reader(),
+                            content_length,
+                            pkg_name,
+                            pkg_idx,
+                            target_dir_ref,
+                            &extract_root,
+                            &mut buf,
+                        ) {
+                            aborted_ref.store(true, Ordering::Release);
+                            if let Ok(mut g) = err_ref.lock() {
+                                if g.is_none() {
+                                    *g = Some(format!("Studio package {}: {}", pkg_name, e));
+                                }
+                            }
+                            break;
+                        }
+
+                        let done = counter_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                        let pct = (0.12 + 0.85 * (done as f32 / total_pkgs as f32)).clamp(0.12, 0.98);
+                        let _ = tx_worker.send((
+                            pct,
+                            format!(
+                                "Extracted Studio package ({}/{}) - {}",
+                                done, total_pkgs, pkg_name
+                            ),
+                        ));
                     }
-                    let mut outfile = File::create(&outpath).map_err(|e| e.to_string())?;
-                    io::copy(&mut file, &mut outfile).map_err(|e| e.to_string())?;
+                    drop(tx_worker);
+                }));
+            }
+            drop(prog_tx);
+
+            while let Ok((pct, msg)) = prog_rx.recv() {
+                progress_cb(pct, &msg);
+            }
+
+            let mut panicked = false;
+            for h in handles {
+                if h.join().is_err() {
+                    panicked = true;
                 }
             }
-
-            let done = counter_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            if let Ok(mut cb_guard) = cb_ref.try_lock() {
-                let pct = 0.12 + 0.85 * (done as f32 / total_pkgs as f32);
-                (**cb_guard)(
-                    pct.clamp(0.12, 0.98),
-                    &format!("Extracted Studio package ({}/{}) - {}", done, total_pkgs, pkg_name),
-                );
+            if let Ok(mut g) = first_err.lock() {
+                if let Some(e) = g.take() {
+                    return Err(e);
+                }
             }
-
+            if panicked {
+                return Err("Studio package installer worker panicked".to_string());
+            }
             Ok(())
         });
 
@@ -1913,6 +2147,7 @@ impl OxideStrapUpdater {
     }
 
     /// Lowercase hex SHA-256 of `bytes` (used to verify downloaded updates against GitHub's published asset digest).
+    #[allow(dead_code)]
     pub fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -2109,9 +2344,101 @@ impl OxideStrapUpdater {
         Self::download_and_apply_self_update(&url, fresh.asset_size, fresh.asset_sha256.as_deref())
     }
 
-    /// Downloads a new OxideStrap release `.exe` from GitHub Releases, verifies its exact byte size and SHA-256
-    /// digest against the published asset metadata (when available), validates its Windows PE `MZ` header, and only
-    /// then atomically replaces the running executable in-place using NTFS rename (`OxideStrap.exe` -> `.old`).
+    /// Streams a self-update HTTP reader directly into `staging_path` using a 64 KB buffer while
+    /// incrementally hashing SHA-256, enforcing `max_bytes`, and validating `MZ` PE header + >= 128 KB size.
+    /// Automatically deletes `staging_path` on any error before touching `target_exe`.
+    fn stream_and_verify_self_update_to_file<R: Read>(
+        mut reader: R,
+        staging_path: &std::path::Path,
+        expected_size: Option<u64>,
+        expected_sha256: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<u64, String> {
+        use sha2::{Digest, Sha256};
+
+        let mut staging_guard = TempFileGuard::new(staging_path.to_path_buf());
+        let mut hasher = Sha256::new();
+        let mut total_bytes: u64 = 0;
+        let mut mz_magic = [0u8; 2];
+        let mut mz_len = 0usize;
+
+        {
+            let file = File::create(staging_path)
+                .map_err(|e| format!("Failed to stage downloaded executable: {}", e))?;
+            let mut writer = BufWriter::with_capacity(PKG_STREAM_BUF_SIZE, file);
+            let mut buf = vec![0u8; PKG_STREAM_BUF_SIZE];
+
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("Interrupted while downloading update: {}", e)),
+                };
+                if mz_len < 2 {
+                    let take = (2 - mz_len).min(n);
+                    mz_magic[mz_len..mz_len + take].copy_from_slice(&buf[..take]);
+                    mz_len += take;
+                }
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > max_bytes {
+                    return Err(format!(
+                        "Update download exceeded maximum size limit ({} bytes). Nothing was installed.",
+                        max_bytes
+                    ));
+                }
+                hasher.update(&buf[..n]);
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("Failed to stage downloaded executable: {}", e))?;
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to stage downloaded executable: {}", e))?;
+        }
+
+        if let Some(expected) = expected_size {
+            if total_bytes != expected {
+                return Err(format!(
+                    "Update download is incomplete or the release is still being published ({} of {} bytes). Nothing was installed - please try again in a minute.",
+                    total_bytes, expected
+                ));
+            }
+        }
+        if let Some(expected_hash) = expected_sha256 {
+            let actual: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect();
+            if !actual.eq_ignore_ascii_case(expected_hash.trim()) {
+                return Err(
+                    "Update integrity check failed (SHA-256 mismatch): the release file changed while downloading. Nothing was installed - please check for updates again."
+                        .to_string(),
+                );
+            }
+        }
+
+        if total_bytes < 128 * 1024 {
+            return Err(format!(
+                "Downloaded file is too small ({} bytes) to be a valid OxideStrap executable.",
+                total_bytes
+            ));
+        }
+        if mz_len < 2 || &mz_magic != b"MZ" {
+            return Err(
+                "Downloaded file does not have a valid Windows PE (MZ) executable header."
+                    .to_string(),
+            );
+        }
+
+        staging_guard.disarm();
+        Ok(total_bytes)
+    }
+
+    /// Downloads a new OxideStrap release `.exe` from GitHub Releases directly to a staged file via 64 KB
+    /// streaming, verifies its exact byte size, SHA-256 digest, and Windows PE `MZ` header, and only then
+    /// atomically replaces the running executable in-place using NTFS rename (`OxideStrap.exe` -> `.old`).
     /// Nothing is touched on disk unless every integrity check passes.
     pub fn download_and_apply_self_update(
         download_url: &str,
@@ -2124,6 +2451,9 @@ impl OxideStrapUpdater {
         {
             return Err("Rejected self-update URL: must originate from official GitHub Releases HTTPS domain.".to_string());
         }
+
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to locate running OxideStrap executable: {}", e))?;
 
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .unwrap_or_else(|_| ureq::agent());
@@ -2142,52 +2472,43 @@ impl OxideStrapUpdater {
             .call()
             .map_err(|e| format!("Failed to download release binary: {}", e))?;
 
-        let mut bytes = Vec::with_capacity(4 * 1024 * 1024);
-        resp.into_reader()
-            .take(64 * 1024 * 1024)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Interrupted while downloading update: {}", e))?;
+        let staging_path = current_exe.with_extension(format!("exe.update_tmp_{}", std::process::id()));
+        Self::stream_and_verify_self_update_to_file(
+            resp.into_reader(),
+            &staging_path,
+            expected_size,
+            expected_sha256,
+            MAX_SELF_UPDATE_BYTES,
+        )?;
+        Self::rotate_and_replace_executable_from_staged(&current_exe, &staging_path)?;
 
-        if let Some(expected) = expected_size {
-            if bytes.len() as u64 != expected {
-                return Err(format!(
-                    "Update download is incomplete or the release is still being published ({} of {} bytes). Nothing was installed - please try again in a minute.",
-                    bytes.len(),
-                    expected
-                ));
-            }
-        }
-        if let Some(expected_hash) = expected_sha256 {
-            let actual = Self::sha256_hex(&bytes);
-            if !actual.eq_ignore_ascii_case(expected_hash.trim()) {
-                return Err(
-                    "Update integrity check failed (SHA-256 mismatch): the release file changed while downloading. Nothing was installed - please check for updates again."
-                        .to_string(),
-                );
-            }
-        }
-
-        Self::validate_pe_executable_bytes(&bytes)?;
-
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("Failed to locate running OxideStrap executable: {}", e))?;
-        Self::rotate_and_replace_executable(&current_exe, &bytes)?;
-
-        // Also keep %LocalAppData%\OxideStrap\OxideStrap.exe synchronized if running from another folder
+        // Also keep %LocalAppData%\OxideStrap\OxideStrap.exe synchronized via file-to-file copy (zero RAM spike)
         let installed_exe = Paths::oxidestrap_dir().join("OxideStrap.exe");
         if installed_exe != current_exe {
             if let Some(parent) = installed_exe.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = Self::rotate_and_replace_executable(&installed_exe, &bytes);
+            let installed_staging =
+                installed_exe.with_extension(format!("exe.update_tmp_{}", std::process::id()));
+            if fs::copy(&current_exe, &installed_staging).is_ok() {
+                let _ = Self::rotate_and_replace_executable_from_staged(
+                    &installed_exe,
+                    &installed_staging,
+                );
+                let _ = fs::remove_file(&installed_staging);
+            }
         }
 
         Ok(current_exe)
     }
 
     /// Atomically rotates an executable on Windows (`target_exe` -> `target_exe.old` or a free `.old.<n>` slot
-    /// if `.old` is locked by a running `--watch` background process) and places `new_bytes` at `target_exe`.
-    pub fn rotate_and_replace_executable(target_exe: &std::path::Path, new_bytes: &[u8]) -> Result<(), String> {
+    /// if `.old` is locked by a running `--watch` background process) and moves an already-verified
+    /// `staging_path` into `target_exe`.
+    fn rotate_and_replace_executable_from_staged(
+        target_exe: &std::path::Path,
+        staging_path: &std::path::Path,
+    ) -> Result<(), String> {
         let parent_dir = target_exe
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
@@ -2195,16 +2516,16 @@ impl OxideStrapUpdater {
         // Opportunistically clean up any old unlocked `.exe.old*` files from earlier updates
         if let Ok(entries) = fs::read_dir(parent_dir) {
             for entry in entries.flatten() {
+                let path = entry.path();
+                if path == staging_path {
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.contains(".exe.old") || name.ends_with(".exe.update_tmp") {
-                    let _ = fs::remove_file(entry.path());
+                    let _ = fs::remove_file(path);
                 }
             }
         }
-
-        let staging_path = target_exe.with_extension(format!("exe.update_tmp_{}", std::process::id()));
-        fs::write(&staging_path, new_bytes)
-            .map_err(|e| format!("Failed to stage downloaded executable: {}", e))?;
 
         let mut chosen_backup = target_exe.with_extension("exe.old");
         if chosen_backup.exists() && fs::remove_file(&chosen_backup).is_err() {
@@ -2235,14 +2556,14 @@ impl OxideStrapUpdater {
 
         if target_exe.exists() {
             fs::rename(target_exe, &chosen_backup).map_err(|e| {
-                let _ = fs::remove_file(&staging_path);
+                let _ = fs::remove_file(staging_path);
                 format!("Failed to rotate running executable for self-update: {}", e)
             })?;
         }
 
-        if let Err(e) = fs::rename(&staging_path, target_exe) {
+        if let Err(e) = fs::rename(staging_path, target_exe) {
             let _ = fs::rename(&chosen_backup, target_exe);
-            let _ = fs::remove_file(&staging_path);
+            let _ = fs::remove_file(staging_path);
             return Err(format!("Failed to finalize updated executable: {}", e));
         }
 
@@ -2250,7 +2571,18 @@ impl OxideStrapUpdater {
         Ok(())
     }
 
+    /// Atomically rotates an executable on Windows (`target_exe` -> `target_exe.old` or a free `.old.<n>` slot
+    /// if `.old` is locked by a running `--watch` background process) and places `new_bytes` at `target_exe`.
+    #[allow(dead_code)]
+    pub fn rotate_and_replace_executable(target_exe: &std::path::Path, new_bytes: &[u8]) -> Result<(), String> {
+        let staging_path = target_exe.with_extension(format!("exe.update_tmp_{}", std::process::id()));
+        fs::write(&staging_path, new_bytes)
+            .map_err(|e| format!("Failed to stage downloaded executable: {}", e))?;
+        Self::rotate_and_replace_executable_from_staged(target_exe, &staging_path)
+    }
+
     /// Verifies that downloaded bytes represent a genuine Windows PE executable (`MZ` header and realistic size)
+    #[allow(dead_code)]
     pub fn validate_pe_executable_bytes(bytes: &[u8]) -> Result<(), String> {
         if bytes.len() < 128 * 1024 {
             return Err(format!(
@@ -2946,5 +3278,165 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&temp_versions);
+    }
+
+    #[test]
+    fn test_streaming_zip_extract_and_temp_cleanup_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_updater_stream_zip_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let extract_dir = dir.join("extracted");
+        fs::create_dir_all(&extract_dir).unwrap();
+
+        let mut zip_bytes = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(Cursor::new(&mut zip_bytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("sub/hello.txt", opts).unwrap();
+            w.write_all(b"streaming_zip_ok").unwrap();
+            w.finish().unwrap();
+        }
+        let mut buf = vec![0u8; PKG_STREAM_BUF_SIZE];
+
+        // 1. Small known Content-Length path extracts without leaving temp files
+        stream_download_and_extract_zip(
+            Cursor::new(&zip_bytes),
+            Some(zip_bytes.len() as u64),
+            "small.zip",
+            0,
+            &dir,
+            &extract_dir,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(extract_dir.join("sub/hello.txt")).unwrap(),
+            "streaming_zip_ok"
+        );
+        assert!(!dir.join(format!(".pkg_tmp_{}_0.zip", std::process::id())).exists());
+
+        // 2. Unknown Content-Length streams through temp zip and cleans it up after extraction
+        let extract_dir2 = dir.join("extracted2");
+        fs::create_dir_all(&extract_dir2).unwrap();
+        stream_download_and_extract_zip(
+            Cursor::new(&zip_bytes),
+            None,
+            "streamed.zip",
+            1,
+            &dir,
+            &extract_dir2,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(extract_dir2.join("sub/hello.txt")).unwrap(),
+            "streaming_zip_ok"
+        );
+        assert!(!dir.join(format!(".pkg_tmp_{}_1.zip", std::process::id())).exists());
+
+        // 3. Corrupt zip returns Err AND deletes its temp zip via Drop guard
+        let err = stream_download_and_extract_zip(
+            Cursor::new(b"not a valid zip file"),
+            None,
+            "corrupt.zip",
+            2,
+            &dir,
+            &extract_dir2,
+            &mut buf,
+        )
+        .unwrap_err();
+        assert!(err.contains("Zip error"));
+        assert!(!dir.join(format!(".pkg_tmp_{}_2.zip", std::process::id())).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_streaming_self_update_verification_and_staging_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_updater_self_stream_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target_exe = dir.join("OxideStrap.exe");
+        let staging_path = dir.join("OxideStrap.exe.update_tmp_test");
+        fs::write(&target_exe, b"MZ_OLD_EXE").unwrap();
+
+        // Build valid 140 KB PE payload
+        let mut pe = vec![0x33u8; 140 * 1024];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        let pe_hash = OxideStrapUpdater::sha256_hex(&pe);
+
+        // 1. Bad magic deletes staging file
+        let mut bad_magic = vec![0x41u8; 140 * 1024];
+        bad_magic[0] = b'<';
+        assert!(OxideStrapUpdater::stream_and_verify_self_update_to_file(
+            Cursor::new(&bad_magic),
+            &staging_path,
+            None,
+            None,
+            MAX_SELF_UPDATE_BYTES,
+        )
+        .is_err());
+        assert!(!staging_path.exists());
+
+        // 2. Wrong expected_size deletes staging file
+        assert!(OxideStrapUpdater::stream_and_verify_self_update_to_file(
+            Cursor::new(&pe),
+            &staging_path,
+            Some(999_999),
+            Some(&pe_hash),
+            MAX_SELF_UPDATE_BYTES,
+        )
+        .is_err());
+        assert!(!staging_path.exists());
+
+        // 3. Wrong SHA-256 deletes staging file
+        assert!(OxideStrapUpdater::stream_and_verify_self_update_to_file(
+            Cursor::new(&pe),
+            &staging_path,
+            Some(pe.len() as u64),
+            Some(&"00".repeat(32)),
+            MAX_SELF_UPDATE_BYTES,
+        )
+        .is_err());
+        assert!(!staging_path.exists());
+
+        // 4. Exceeding max_bytes deletes staging file
+        assert!(OxideStrapUpdater::stream_and_verify_self_update_to_file(
+            Cursor::new(&pe),
+            &staging_path,
+            None,
+            None,
+            100 * 1024,
+        )
+        .is_err());
+        assert!(!staging_path.exists());
+
+        // Target executable still untouched after all validation failures
+        assert_eq!(fs::read(&target_exe).unwrap(), b"MZ_OLD_EXE");
+
+        // 5. Valid stream verifies and rotates cleanly into target_exe
+        let sz = OxideStrapUpdater::stream_and_verify_self_update_to_file(
+            Cursor::new(&pe),
+            &staging_path,
+            Some(pe.len() as u64),
+            Some(&pe_hash),
+            MAX_SELF_UPDATE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(sz, pe.len() as u64);
+        assert!(staging_path.is_file());
+        OxideStrapUpdater::rotate_and_replace_executable_from_staged(&target_exe, &staging_path)
+            .unwrap();
+        assert_eq!(fs::read(&target_exe).unwrap(), pe);
+        assert!(!staging_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

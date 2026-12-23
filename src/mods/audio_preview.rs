@@ -115,8 +115,18 @@ pub fn resolve_sound_preview_source(config: &AppConfig) -> Result<AudioPreviewSo
     }
 }
 
+#[derive(Clone)]
+struct SharedAudioVec(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedAudioVec {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 /// Loads bytes from `source`, decodes them with pure-Rust `rodio::Decoder` (Vorbis/WAV/MP3),
-/// and verifies that valid audio channels, sample rate, and at least one PCM sample exist.
+/// and verifies that valid audio channels, sample rate, and at least one PCM sample exist
+/// without cloning the audio buffer.
 pub fn load_and_validate_audio_bytes(
     source: &AudioPreviewSource,
 ) -> Result<(Vec<u8>, AudioSampleInfo), String> {
@@ -146,35 +156,38 @@ pub fn load_and_validate_audio_bytes(
         return Err(format!("Audio source '{}' is empty.", label));
     }
 
-    let mut decoder = Decoder::new(Cursor::new(bytes.clone()))
-        .map_err(|e| format!("Failed to decode '{}': {}", label, e))?;
+    let shared = SharedAudioVec(Arc::new(bytes));
+    let info = {
+        let mut decoder = Decoder::new(Cursor::new(shared.clone()))
+            .map_err(|e| format!("Failed to decode '{}': {}", label, e))?;
 
-    let channels = decoder.channels();
-    let sample_rate = decoder.sample_rate();
-    if channels == 0 || sample_rate == 0 {
-        return Err(format!(
-            "Audio stream '{}' has invalid format ({} ch, {} Hz).",
-            label, channels, sample_rate
-        ));
-    }
+        let channels = decoder.channels();
+        let sample_rate = decoder.sample_rate();
+        if channels == 0 || sample_rate == 0 {
+            return Err(format!(
+                "Audio stream '{}' has invalid format ({} ch, {} Hz).",
+                label, channels, sample_rate
+            ));
+        }
 
-    let duration_ms = decoder.total_duration().map(|d| d.as_millis() as u64);
-    if decoder.next().is_none() {
-        return Err(format!(
-            "Audio stream '{}' decoded zero PCM samples.",
-            label
-        ));
-    }
+        let duration_ms = decoder.total_duration().map(|d| d.as_millis() as u64);
+        if decoder.next().is_none() {
+            return Err(format!(
+                "Audio stream '{}' decoded zero PCM samples.",
+                label
+            ));
+        }
 
-    Ok((
-        bytes,
         AudioSampleInfo {
             label,
             channels,
             sample_rate,
             duration_ms,
-        },
-    ))
+        }
+    };
+
+    let bytes = Arc::try_unwrap(shared.0).unwrap_or_else(|a| (*a).clone());
+    Ok((bytes, info))
 }
 
 /// Non-blocking, generation-guarded audio preview player.

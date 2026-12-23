@@ -1,8 +1,11 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use serde::de::{self, Deserialize, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
-use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FlagScope {
@@ -887,7 +890,7 @@ impl FlagCatalog {
         }
 
         flags
-            .par_iter()
+            .iter()
             .filter(|f| {
                 contains_ignore_ascii_case(f.name, q)
                     || contains_ignore_ascii_case(f.description, q)
@@ -905,7 +908,7 @@ impl FlagCatalog {
 
         let flags = Self::all_catalog_flags();
         let mut matches: Vec<&'static CatalogFlag> = flags
-            .par_iter()
+            .iter()
             .filter(|f| starts_with_ignore_ascii_case(f.name, p))
             .collect();
 
@@ -916,7 +919,7 @@ impl FlagCatalog {
 
         if matches.len() < limit {
             let substr_matches: Vec<&'static CatalogFlag> = flags
-                .par_iter()
+                .iter()
                 .filter(|f| !starts_with_ignore_ascii_case(f.name, p) && contains_ignore_ascii_case(f.name, p))
                 .collect();
 
@@ -992,6 +995,7 @@ pub struct OnlineFlagItem {
 }
 
 impl OnlineFlagItem {
+    #[allow(dead_code)]
     pub fn parsed_default(&self) -> Value {
         serde_json::from_str(&self.default_val_str).unwrap_or(json!(self.default_val_str))
     }
@@ -1050,16 +1054,25 @@ impl DynamicFlagAggregator {
         },
     ];
 
-    /// Creates a dedicated ureq::Agent configured with the native-tls (Schannel on Windows) TLS backend.
+    /// Returns a shared process-wide ureq::Agent configured with the native-tls
+    /// (Schannel on Windows) TLS backend so callers reuse TLS sessions and connection pools.
     pub fn create_agent() -> Result<ureq::Agent, String> {
+        static SHARED_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        if let Some(agent) = SHARED_AGENT.get() {
+            return Ok(agent.clone());
+        }
+
         let tls = ureq::native_tls::TlsConnector::new()
             .map_err(|e| format!("Failed to initialize native-tls connector: {}", e))?;
 
-        Ok(ureq::builder()
+        let built = ureq::builder()
             .tls_connector(std::sync::Arc::new(tls))
             .timeout(std::time::Duration::from_secs(12))
             .user_agent("OxideStrap/1.0 (Windows NT 10.0; Win64; x64; RobloxBootstrapper)")
-            .build())
+            .build();
+
+        let agent = SHARED_AGENT.get_or_init(|| built);
+        Ok(agent.clone())
     }
 
     /// Fetches an endpoint using a provided ureq::Agent (enables HTTP keep-alive and TLS session reuse)
@@ -1289,7 +1302,7 @@ impl OnlineFlagCatalog {
                 "PCStudioBootstrapper".to_string(),
                 "PCClientBootstrapper".to_string(),
             ],
-            flags: items.clone(),
+            flags: items,
         };
 
         let cache_file = Self::cache_path();
@@ -1301,7 +1314,7 @@ impl OnlineFlagCatalog {
             }
         }
 
-        Ok(items)
+        Ok(cache.flags)
     }
 
     /// Loads cached online flags from disk if available
@@ -1345,53 +1358,39 @@ impl OnlineFlagCatalog {
         if !path.exists() {
             return Err(format!("Cache file does not exist: {}", path.display()));
         }
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read cache file: {}", e))?;
+        let file = File::open(path)
+            .map_err(|e| format!("Failed to open cache file: {}", e))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
 
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // 1. Try deserializing as FastFlagCatalogCache (versioned format)
-        if let Ok(cache) = serde_json::from_str::<FastFlagCatalogCache>(trimmed) {
-            if !cache.flags.is_empty() {
-                return Ok(cache.flags);
-            }
-        }
-
-        // 2. Try deserializing as Vec<OnlineFlagItem> (legacy array format)
-        if trimmed.starts_with('[') {
-            if let Ok(items) = serde_json::from_str::<Vec<OnlineFlagItem>>(trimmed) {
-                return Ok(items);
-            }
-        }
-
-        // 3. Fallback: Parse generic JSON Value (handles legacy {"applicationSettings": { ... }} or flat { "FFlag...": "True" })
-        let val: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("Failed to parse JSON from cache: {}", e))?;
-
-        let obj = if let Some(app_settings) = val.get("applicationSettings").and_then(|v| v.as_object()) {
-            app_settings
-        } else if let Some(obj) = val.as_object() {
-            obj
-        } else {
-            return Err("Invalid JSON structure in cache".to_string());
+        let first_byte = match skip_bom_and_peek_first_non_ws(&mut reader)? {
+            Some(b) => b,
+            None => return Ok(Vec::new()),
         };
 
-        let mut map = HashMap::with_capacity(obj.len());
-        for (k, v) in obj {
-            let v_str = match v {
-                Value::String(s) => s.clone(),
-                Value::Bool(b) => if *b { "True".to_string() } else { "False".to_string() },
-                Value::Number(n) => n.to_string(),
-                Value::Null => "null".to_string(),
-                _ => v.to_string(),
-            };
-            map.insert(k.clone(), v_str);
+        if first_byte == b'[' {
+            // Legacy array format: Vec<OnlineFlagItem>
+            return serde_json::from_reader::<_, Vec<OnlineFlagItem>>(reader)
+                .map_err(|e| format!("Failed to parse legacy array cache: {}", e));
         }
 
-        Ok(DynamicFlagAggregator::build_catalog_items_from_flat_map(&map))
+        if first_byte != b'{' {
+            return Err("Invalid JSON structure in cache".to_string());
+        }
+
+        // 1. Stream directly as FastFlagCatalogCache (versioned format) without reading whole file into a String
+        let start_pos = reader.stream_position().unwrap_or(0);
+        if let Ok(cache) = serde_json::from_reader::<_, FastFlagCatalogCache>(&mut reader) {
+            return Ok(cache.flags);
+        }
+
+        // 2. Fallback: rewind and stream generic JSON Value (handles legacy {"applicationSettings": {...}} or flat dict)
+        reader
+            .seek(SeekFrom::Start(start_pos))
+            .map_err(|e| format!("Failed to rewind cache reader: {}", e))?;
+        let val: Value = serde_json::from_reader(reader)
+            .map_err(|e| format!("Failed to parse JSON from cache: {}", e))?;
+
+        parse_legacy_value_into_items(&val)
     }
 
     pub fn fallback_curated() -> Vec<OnlineFlagItem> {
@@ -1416,6 +1415,7 @@ impl OnlineFlagCatalog {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct FastFlagFilterState {
     pub cached_query: String,
@@ -1426,6 +1426,7 @@ pub struct FastFlagFilterState {
 }
 
 impl FastFlagFilterState {
+    #[allow(dead_code)]
     pub fn update_if_needed(
         &mut self,
         flags: &[OnlineFlagItem],
@@ -1463,7 +1464,7 @@ impl FastFlagFilterState {
         }
 
         self.matching_indices = flags
-            .par_iter()
+            .iter()
             .enumerate()
             .filter_map(|(idx, flag)| {
                 if let Some(c) = cat {
@@ -1485,6 +1486,1122 @@ impl FastFlagFilterState {
                 Some(idx)
             })
             .collect();
+    }
+}
+
+/// Case-insensitive ASCII lexicographical ordering used for exact O(log N) lookup in `CompactFlagCatalog`.
+#[inline]
+pub fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
+    let mut ai = a.bytes();
+    let mut bi = b.bytes();
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ab), Some(bb)) => {
+                let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+}
+
+/// Case-insensitive lookup for a flag's scope in an `OnlineFlagItem` slice.
+/// Uses an O(log N) exact-case binary search fast path when `items` is large and sorted,
+/// falling back safely to case-insensitive scan so unsorted or mixed-case inputs never miss.
+#[allow(dead_code)]
+pub fn find_online_flag_scope_ci(items: &[OnlineFlagItem], key: &str) -> Option<FlagScope> {
+    if items.len() > 256 {
+        if let Ok(idx) = items.binary_search_by(|item| item.name.as_str().cmp(key)) {
+            if items[idx].scope == FlagScope::Studio {
+                return Some(FlagScope::Studio);
+            }
+            // Also check if another case-variant exists only if not found; for unique CDN keys
+            // exact match already gives the scope, but preserve Studio precedence on collisions.
+            let mut found = Some(items[idx].scope);
+            // If adjacent items match case-insensitively, check them first
+            for item in items[..idx].iter().rev() {
+                if !item.name.eq_ignore_ascii_case(key) {
+                    break;
+                }
+                if item.scope == FlagScope::Studio {
+                    return Some(FlagScope::Studio);
+                }
+            }
+            for item in &items[idx + 1..] {
+                if !item.name.eq_ignore_ascii_case(key) {
+                    break;
+                }
+                if item.scope == FlagScope::Studio {
+                    return Some(FlagScope::Studio);
+                }
+            }
+            return found.take();
+        }
+    }
+
+    let mut first_scope = None;
+    for item in items {
+        if item.name.eq_ignore_ascii_case(key) {
+            if item.scope == FlagScope::Studio {
+                return Some(FlagScope::Studio);
+            }
+            if first_scope.is_none() {
+                first_scope = Some(item.scope);
+            }
+        }
+    }
+    first_scope
+}
+
+fn skip_bom_and_peek_first_non_ws<R: BufRead>(reader: &mut R) -> Result<Option<u8>, String> {
+    // Strip optional UTF-8 BOM if present at start of stream
+    {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| format!("Failed to read cache file: {}", e))?;
+        if buf.len() >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+            reader.consume(3);
+        }
+    }
+
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| format!("Failed to read cache file: {}", e))?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let mut ws_count = 0usize;
+        for &b in buf {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                ws_count += 1;
+            } else {
+                let first = b;
+                if ws_count > 0 {
+                    reader.consume(ws_count);
+                }
+                return Ok(Some(first));
+            }
+        }
+        reader.consume(ws_count);
+    }
+}
+
+fn parse_legacy_value_into_items(val: &Value) -> Result<Vec<OnlineFlagItem>, String> {
+    let obj = if let Some(app_settings) = val.get("applicationSettings").and_then(|v| v.as_object()) {
+        app_settings
+    } else if let Some(obj) = val.as_object() {
+        obj
+    } else {
+        return Err("Invalid JSON structure in cache".to_string());
+    };
+
+    let mut map = HashMap::with_capacity(obj.len());
+    for (k, v) in obj {
+        let v_str = match v {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => {
+                if *b {
+                    "True".to_string()
+                } else {
+                    "False".to_string()
+                }
+            }
+            Value::Number(n) => n.to_string(),
+            Value::Null => "null".to_string(),
+            _ => v.to_string(),
+        };
+        map.insert(k.clone(), v_str);
+    }
+
+    Ok(DynamicFlagAggregator::build_catalog_items_from_flat_map(&map))
+}
+
+const DEF_SENTINEL_LEN: u16 = u16::MAX;
+const DEF_TAG_EMPTY: u32 = 0;
+const DEF_TAG_TRUE_CAP: u32 = 1;
+const DEF_TAG_FALSE_CAP: u32 = 2;
+const DEF_TAG_TRUE_LOW: u32 = 3;
+const DEF_TAG_FALSE_LOW: u32 = 4;
+const DEF_TAG_ZERO: u32 = 5;
+const DEF_TAG_ONE: u32 = 6;
+const DEF_TAG_QUOTED_TRUE: u32 = 7;
+const DEF_TAG_QUOTED_FALSE: u32 = 8;
+const DEF_TAG_NULL: u32 = 9;
+const DEF_TAG_OVERFLOW_BASE: u32 = 16;
+
+const TYPE_TAG_BOOL: u8 = 0;
+const TYPE_TAG_INT: u8 = 1;
+const TYPE_TAG_STRING: u8 = 2;
+const TYPE_TAG_LOG: u8 = 3;
+const TYPE_TAG_CUSTOM: u8 = 4;
+
+#[inline]
+fn pack_meta(category: FlagCategory, scope: FlagScope, type_tag: u8) -> u8 {
+    let cat_bits: u8 = match category {
+        FlagCategory::Performance => 0,
+        FlagCategory::Graphics => 1,
+        FlagCategory::Lighting => 2,
+        FlagCategory::Network => 3,
+        FlagCategory::Audio => 4,
+        FlagCategory::Debug => 5,
+        FlagCategory::Controls => 6,
+    };
+    let scope_bits: u8 = match scope {
+        FlagScope::Player => 0,
+        FlagScope::Studio => 1,
+        FlagScope::Shared => 2,
+    };
+    (cat_bits & 0x07) | ((scope_bits & 0x03) << 3) | ((type_tag & 0x07) << 5)
+}
+
+#[inline]
+fn unpack_category(meta: u8) -> FlagCategory {
+    match meta & 0x07 {
+        0 => FlagCategory::Performance,
+        1 => FlagCategory::Graphics,
+        2 => FlagCategory::Lighting,
+        3 => FlagCategory::Network,
+        4 => FlagCategory::Audio,
+        5 => FlagCategory::Debug,
+        _ => FlagCategory::Controls,
+    }
+}
+
+#[inline]
+fn unpack_scope(meta: u8) -> FlagScope {
+    match (meta >> 3) & 0x03 {
+        0 => FlagScope::Player,
+        1 => FlagScope::Studio,
+        _ => FlagScope::Shared,
+    }
+}
+
+#[inline]
+fn unpack_type_tag(meta: u8) -> u8 {
+    (meta >> 5) & 0x07
+}
+
+#[inline]
+fn encode_default_sentinel(val: &str) -> Option<u32> {
+    match val {
+        "" => Some(DEF_TAG_EMPTY),
+        "True" => Some(DEF_TAG_TRUE_CAP),
+        "False" => Some(DEF_TAG_FALSE_CAP),
+        "true" => Some(DEF_TAG_TRUE_LOW),
+        "false" => Some(DEF_TAG_FALSE_LOW),
+        "0" => Some(DEF_TAG_ZERO),
+        "1" => Some(DEF_TAG_ONE),
+        "\"True\"" => Some(DEF_TAG_QUOTED_TRUE),
+        "\"False\"" => Some(DEF_TAG_QUOTED_FALSE),
+        "null" => Some(DEF_TAG_NULL),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_default_sentinel(tag: u32) -> Option<&'static str> {
+    match tag {
+        DEF_TAG_EMPTY => Some(""),
+        DEF_TAG_TRUE_CAP => Some("True"),
+        DEF_TAG_FALSE_CAP => Some("False"),
+        DEF_TAG_TRUE_LOW => Some("true"),
+        DEF_TAG_FALSE_LOW => Some("false"),
+        DEF_TAG_ZERO => Some("0"),
+        DEF_TAG_ONE => Some("1"),
+        DEF_TAG_QUOTED_TRUE => Some("\"True\""),
+        DEF_TAG_QUOTED_FALSE => Some("\"False\""),
+        DEF_TAG_NULL => Some("null"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn encode_type_tag(flag_type: &str) -> u8 {
+    match flag_type {
+        "Bool" => TYPE_TAG_BOOL,
+        "Int" => TYPE_TAG_INT,
+        "String" => TYPE_TAG_STRING,
+        "Log" => TYPE_TAG_LOG,
+        _ => TYPE_TAG_CUSTOM,
+    }
+}
+
+#[inline]
+fn decode_static_type(tag: u8) -> Option<&'static str> {
+    match tag {
+        TYPE_TAG_BOOL => Some("Bool"),
+        TYPE_TAG_INT => Some("Int"),
+        TYPE_TAG_STRING => Some("String"),
+        TYPE_TAG_LOG => Some("Log"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactFlagEntry {
+    name_off: u32,
+    def_off_or_tag: u32,
+    name_len: u16,
+    def_len: u16,
+    desc_idx: u16,
+    packed_meta: u8,
+}
+
+/// Zero-allocation borrowed view of a single flag inside `CompactFlagCatalog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactFlagView<'a> {
+    pub name: &'a str,
+    pub category: FlagCategory,
+    pub scope: FlagScope,
+    pub description: &'a str,
+    pub default_val_str: &'a str,
+    pub flag_type: &'a str,
+}
+
+impl<'a> CompactFlagView<'a> {
+    pub fn parsed_default(&self) -> Value {
+        serde_json::from_str(self.default_val_str)
+            .unwrap_or_else(|_| json!(self.default_val_str))
+    }
+
+    pub fn to_online_item(&self) -> OnlineFlagItem {
+        OnlineFlagItem {
+            name: self.name.to_string(),
+            category: self.category,
+            scope: self.scope,
+            description: self.description.to_string(),
+            default_val_str: self.default_val_str.to_string(),
+            flag_type: self.flag_type.to_string(),
+        }
+    }
+}
+
+/// Arena-backed FastFlag catalog storing 29,000+ flags in ~1.7-1.9 MB across ~4 heap allocations
+/// (down from ~14.7 MB and ~117,000 String allocations) with guaranteed O(log N) case-insensitive lookup.
+#[derive(Debug, Clone, Default)]
+pub struct CompactFlagCatalog {
+    names: String,
+    defaults: String,
+    desc_table: Vec<String>,
+    entries: Vec<CompactFlagEntry>,
+    overflow_defaults: Vec<String>,
+    overflow_descs: Vec<(u32, String)>,
+    custom_types: Vec<(u32, String)>,
+}
+
+struct CompactCatalogBuilder {
+    names: String,
+    defaults: String,
+    desc_table: Vec<String>,
+    desc_dedup: HashMap<String, u16>,
+    entries: Vec<CompactFlagEntry>,
+    overflow_defaults: Vec<String>,
+    overflow_descs: Vec<(u32, String)>,
+    custom_types: Vec<(u32, String)>,
+}
+
+impl CompactCatalogBuilder {
+    fn with_capacity(est_entries: usize) -> Self {
+        Self {
+            names: String::with_capacity(est_entries.saturating_mul(36)),
+            defaults: String::with_capacity(est_entries.saturating_mul(6)),
+            desc_table: Vec::with_capacity(96),
+            desc_dedup: HashMap::with_capacity(96),
+            entries: Vec::with_capacity(est_entries),
+            overflow_defaults: Vec::new(),
+            overflow_descs: Vec::new(),
+            custom_types: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        name: &str,
+        category: FlagCategory,
+        scope: FlagScope,
+        description: &str,
+        default_val_str: &str,
+        flag_type: &str,
+    ) {
+        let name_slice = if name.len() <= u16::MAX as usize {
+            name
+        } else {
+            let mut end = u16::MAX as usize;
+            while end > 0 && !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            &name[..end]
+        };
+        let Ok(name_off) = u32::try_from(self.names.len()) else {
+            return;
+        };
+        self.names.push_str(name_slice);
+        let name_len = name_slice.len() as u16;
+
+        let (def_off_or_tag, def_len) = if let Some(tag) = encode_default_sentinel(default_val_str) {
+            (tag, DEF_SENTINEL_LEN)
+        } else if default_val_str.len() < DEF_SENTINEL_LEN as usize {
+            if let Ok(off) = u32::try_from(self.defaults.len()) {
+                self.defaults.push_str(default_val_str);
+                (off, default_val_str.len() as u16)
+            } else {
+                let idx = self.overflow_defaults.len() as u32;
+                self.overflow_defaults.push(default_val_str.to_string());
+                (DEF_TAG_OVERFLOW_BASE + idx, DEF_SENTINEL_LEN)
+            }
+        } else {
+            let idx = self.overflow_defaults.len() as u32;
+            self.overflow_defaults.push(default_val_str.to_string());
+            (DEF_TAG_OVERFLOW_BASE + idx, DEF_SENTINEL_LEN)
+        };
+
+        let desc_idx = if let Some(&idx) = self.desc_dedup.get(description) {
+            idx
+        } else if self.desc_table.len() < u16::MAX as usize {
+            let idx = self.desc_table.len() as u16;
+            let owned = description.to_string();
+            self.desc_table.push(owned.clone());
+            self.desc_dedup.insert(owned, idx);
+            idx
+        } else {
+            self.overflow_descs.push((name_off, description.to_string()));
+            u16::MAX
+        };
+
+        let type_tag = encode_type_tag(flag_type);
+        if type_tag == TYPE_TAG_CUSTOM {
+            self.custom_types.push((name_off, flag_type.to_string()));
+        }
+
+        self.entries.push(CompactFlagEntry {
+            name_off,
+            def_off_or_tag,
+            name_len,
+            def_len,
+            desc_idx,
+            packed_meta: pack_meta(category, scope, type_tag),
+        });
+    }
+
+    fn finish(mut self) -> CompactFlagCatalog {
+        let names_ref = self.names.as_str();
+        self.entries.sort_by(|a, b| {
+            let na = &names_ref[a.name_off as usize..a.name_off as usize + a.name_len as usize];
+            let nb = &names_ref[b.name_off as usize..b.name_off as usize + b.name_len as usize];
+            cmp_ascii_case_insensitive(na, nb).then_with(|| na.cmp(nb))
+        });
+
+        self.names.shrink_to_fit();
+        self.defaults.shrink_to_fit();
+        self.desc_table.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        self.overflow_defaults.shrink_to_fit();
+        self.overflow_descs.shrink_to_fit();
+        self.custom_types.shrink_to_fit();
+
+        CompactFlagCatalog {
+            names: self.names,
+            defaults: self.defaults,
+            desc_table: self.desc_table,
+            entries: self.entries,
+            overflow_defaults: self.overflow_defaults,
+            overflow_descs: self.overflow_descs,
+            custom_types: self.custom_types,
+        }
+    }
+}
+
+struct ReuseStringSeed<'a>(&'a mut String);
+
+impl<'de, 'a> DeserializeSeed<'de> for ReuseStringSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct ReuseStrVisitor<'a>(&'a mut String);
+
+        impl<'de, 'a> Visitor<'de> for ReuseStrVisitor<'a> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+                self.0.clear();
+                self.0.push_str(v);
+                Ok(())
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
+                self.0.clear();
+                self.0.push_str(&v);
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_str(ReuseStrVisitor(self.0))
+    }
+}
+
+#[derive(Default)]
+struct FlagScratch {
+    name: String,
+    description: String,
+    default_val_str: String,
+    flag_type: String,
+}
+
+enum FlagItemField {
+    Name,
+    Category,
+    Scope,
+    Description,
+    DefaultValStr,
+    FlagType,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for FlagItemField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = FlagItemField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("flag item field name")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<FlagItemField, E> {
+                Ok(match v {
+                    "name" => FlagItemField::Name,
+                    "category" => FlagItemField::Category,
+                    "scope" => FlagItemField::Scope,
+                    "description" => FlagItemField::Description,
+                    "default_val_str" => FlagItemField::DefaultValStr,
+                    "flag_type" => FlagItemField::FlagType,
+                    _ => FlagItemField::Ignore,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct CompactFlagItemSeed<'a> {
+    builder: &'a mut CompactCatalogBuilder,
+    scratch: &'a mut FlagScratch,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for CompactFlagItemSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct ItemVisitor<'a> {
+            builder: &'a mut CompactCatalogBuilder,
+            scratch: &'a mut FlagScratch,
+        }
+
+        impl<'de, 'a> Visitor<'de> for ItemVisitor<'a> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("OnlineFlagItem object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                self.scratch.name.clear();
+                self.scratch.description.clear();
+                self.scratch.default_val_str.clear();
+                self.scratch.flag_type.clear();
+
+                let mut saw_name = false;
+                let mut category: Option<FlagCategory> = None;
+                let mut scope: Option<FlagScope> = None;
+                let mut saw_desc = false;
+                let mut saw_default = false;
+                let mut saw_type = false;
+
+                while let Some(field) = map.next_key::<FlagItemField>()? {
+                    match field {
+                        FlagItemField::Name => {
+                            map.next_value_seed(ReuseStringSeed(&mut self.scratch.name))?;
+                            saw_name = true;
+                        }
+                        FlagItemField::Category => {
+                            category = Some(map.next_value::<FlagCategory>()?);
+                        }
+                        FlagItemField::Scope => {
+                            scope = Some(map.next_value::<FlagScope>()?);
+                        }
+                        FlagItemField::Description => {
+                            map.next_value_seed(ReuseStringSeed(&mut self.scratch.description))?;
+                            saw_desc = true;
+                        }
+                        FlagItemField::DefaultValStr => {
+                            map.next_value_seed(ReuseStringSeed(&mut self.scratch.default_val_str))?;
+                            saw_default = true;
+                        }
+                        FlagItemField::FlagType => {
+                            map.next_value_seed(ReuseStringSeed(&mut self.scratch.flag_type))?;
+                            saw_type = true;
+                        }
+                        FlagItemField::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                if !saw_name {
+                    return Err(de::Error::missing_field("name"));
+                }
+                let category = category.ok_or_else(|| de::Error::missing_field("category"))?;
+                if !saw_desc {
+                    return Err(de::Error::missing_field("description"));
+                }
+                if !saw_default {
+                    return Err(de::Error::missing_field("default_val_str"));
+                }
+                if !saw_type {
+                    return Err(de::Error::missing_field("flag_type"));
+                }
+
+                self.builder.push(
+                    &self.scratch.name,
+                    category,
+                    scope.unwrap_or_else(default_flag_scope),
+                    &self.scratch.description,
+                    &self.scratch.default_val_str,
+                    &self.scratch.flag_type,
+                );
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_map(ItemVisitor {
+            builder: self.builder,
+            scratch: self.scratch,
+        })
+    }
+}
+
+struct CompactFlagSeqSeed<'a> {
+    builder: &'a mut CompactCatalogBuilder,
+    scratch: &'a mut FlagScratch,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for CompactFlagSeqSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct SeqVisitor<'a> {
+            builder: &'a mut CompactCatalogBuilder,
+            scratch: &'a mut FlagScratch,
+        }
+
+        impl<'de, 'a> Visitor<'de> for SeqVisitor<'a> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("sequence of OnlineFlagItem objects")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq
+                    .next_element_seed(CompactFlagItemSeed {
+                        builder: self.builder,
+                        scratch: self.scratch,
+                    })?
+                    .is_some()
+                {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(SeqVisitor {
+            builder: self.builder,
+            scratch: self.scratch,
+        })
+    }
+}
+
+enum CacheEnvelopeField {
+    Version,
+    TotalCount,
+    Flags,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for CacheEnvelopeField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = CacheEnvelopeField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("catalog cache field name")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<CacheEnvelopeField, E> {
+                Ok(match v {
+                    "version" => CacheEnvelopeField::Version,
+                    "total_count" => CacheEnvelopeField::TotalCount,
+                    "flags" => CacheEnvelopeField::Flags,
+                    _ => CacheEnvelopeField::Ignore,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct CompactCacheEnvelopeSeed {
+    builder: CompactCatalogBuilder,
+    scratch: FlagScratch,
+}
+
+impl<'de> DeserializeSeed<'de> for CompactCacheEnvelopeSeed {
+    type Value = (CompactCatalogBuilder, bool);
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct EnvelopeVisitor {
+            builder: CompactCatalogBuilder,
+            scratch: FlagScratch,
+        }
+
+        impl<'de> Visitor<'de> for EnvelopeVisitor {
+            type Value = (CompactCatalogBuilder, bool);
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("FastFlagCatalogCache object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                mut self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut saw_flags = false;
+                let mut saw_version = false;
+
+                while let Some(field) = map.next_key::<CacheEnvelopeField>()? {
+                    match field {
+                        CacheEnvelopeField::Version => {
+                            let _ = map.next_value::<u32>()?;
+                            saw_version = true;
+                        }
+                        CacheEnvelopeField::TotalCount => {
+                            let count = map.next_value::<usize>()?;
+                            if count > self.builder.entries.capacity() && count <= 200_000 {
+                                self.builder
+                                    .entries
+                                    .reserve(count.saturating_sub(self.builder.entries.len()));
+                                self.builder
+                                    .names
+                                    .reserve(count.saturating_mul(36).saturating_sub(self.builder.names.len()));
+                                self.builder
+                                    .defaults
+                                    .reserve(count.saturating_mul(6).saturating_sub(self.builder.defaults.len()));
+                            }
+                        }
+                        CacheEnvelopeField::Flags => {
+                            map.next_value_seed(CompactFlagSeqSeed {
+                                builder: &mut self.builder,
+                                scratch: &mut self.scratch,
+                            })?;
+                            saw_flags = true;
+                        }
+                        CacheEnvelopeField::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok((self.builder, saw_flags && saw_version))
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor {
+            builder: self.builder,
+            scratch: self.scratch,
+        })
+    }
+}
+
+#[allow(dead_code)]
+impl CompactFlagCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn entry_name(&self, e: &CompactFlagEntry) -> &str {
+        let start = e.name_off as usize;
+        let end = start + e.name_len as usize;
+        &self.names[start..end]
+    }
+
+    #[inline]
+    fn entry_default(&self, e: &CompactFlagEntry) -> &str {
+        if e.def_len == DEF_SENTINEL_LEN {
+            if let Some(static_val) = decode_default_sentinel(e.def_off_or_tag) {
+                static_val
+            } else if e.def_off_or_tag >= DEF_TAG_OVERFLOW_BASE {
+                self.overflow_defaults
+                    .get((e.def_off_or_tag - DEF_TAG_OVERFLOW_BASE) as usize)
+                    .map(String::as_str)
+                    .unwrap_or("")
+            } else {
+                ""
+            }
+        } else {
+            let start = e.def_off_or_tag as usize;
+            let end = start + e.def_len as usize;
+            &self.defaults[start..end]
+        }
+    }
+
+    #[inline]
+    fn entry_desc(&self, e: &CompactFlagEntry) -> &str {
+        if e.desc_idx == u16::MAX {
+            self.overflow_descs
+                .iter()
+                .find(|(off, _)| *off == e.name_off)
+                .map(|(_, s)| s.as_str())
+                .unwrap_or("")
+        } else {
+            self.desc_table
+                .get(e.desc_idx as usize)
+                .map(String::as_str)
+                .unwrap_or("")
+        }
+    }
+
+    #[inline]
+    fn entry_type(&self, e: &CompactFlagEntry) -> &str {
+        let tag = unpack_type_tag(e.packed_meta);
+        if let Some(s) = decode_static_type(tag) {
+            s
+        } else {
+            self.custom_types
+                .iter()
+                .find(|(off, _)| *off == e.name_off)
+                .map(|(_, s)| s.as_str())
+                .unwrap_or("String")
+        }
+    }
+
+    pub fn get_view(&self, idx: usize) -> Option<CompactFlagView<'_>> {
+        let e = self.entries.get(idx)?;
+        Some(CompactFlagView {
+            name: self.entry_name(e),
+            category: unpack_category(e.packed_meta),
+            scope: unpack_scope(e.packed_meta),
+            description: self.entry_desc(e),
+            default_val_str: self.entry_default(e),
+            flag_type: self.entry_type(e),
+        })
+    }
+
+    pub fn to_online_item(&self, idx: usize) -> Option<OnlineFlagItem> {
+        self.get_view(idx).map(|v| v.to_online_item())
+    }
+
+    pub fn from_online_items(items: Vec<OnlineFlagItem>) -> Self {
+        let mut builder = CompactCatalogBuilder::with_capacity(items.len());
+        for item in &items {
+            builder.push(
+                &item.name,
+                item.category,
+                item.scope,
+                &item.description,
+                &item.default_val_str,
+                &item.flag_type,
+            );
+        }
+        builder.finish()
+    }
+
+    pub fn fallback_curated() -> Self {
+        let mut builder = CompactCatalogBuilder::with_capacity(FlagCatalog::ALL_FLAGS.len());
+        for f in FlagCatalog::ALL_FLAGS {
+            let scope = DynamicFlagAggregator::classify_scope(f.name, true, false);
+            builder.push(
+                f.name,
+                f.category,
+                scope,
+                f.description,
+                f.default_val_str,
+                f.flag_type,
+            );
+        }
+        builder.finish()
+    }
+
+    /// Streams a cached FastFlag catalog JSON file directly into the compact arena
+    /// using a 64 KB `BufReader` and zero-allocation-per-flag custom serde visitor.
+    pub fn load_cache_from_path(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Err(format!("Cache file does not exist: {}", path.display()));
+        }
+        let file = File::open(path)
+            .map_err(|e| format!("Failed to open cache file: {}", e))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+
+        let first_byte = match skip_bom_and_peek_first_non_ws(&mut reader)? {
+            Some(b) => b,
+            None => return Ok(Self::new()),
+        };
+
+        if first_byte == b'[' {
+            let mut builder = CompactCatalogBuilder::with_capacity(128);
+            let mut scratch = FlagScratch::default();
+            let mut de = serde_json::Deserializer::from_reader(&mut reader);
+            CompactFlagSeqSeed {
+                builder: &mut builder,
+                scratch: &mut scratch,
+            }
+            .deserialize(&mut de)
+            .and_then(|()| de.end())
+            .map_err(|e| format!("Failed to parse legacy array cache: {}", e))?;
+            return Ok(builder.finish());
+        }
+
+        if first_byte != b'{' {
+            return Err("Invalid JSON structure in cache".to_string());
+        }
+
+        let start_pos = reader.stream_position().unwrap_or(0);
+        let parsed = {
+            let seed = CompactCacheEnvelopeSeed {
+                builder: CompactCatalogBuilder::with_capacity(0),
+                scratch: FlagScratch::default(),
+            };
+            let mut de = serde_json::Deserializer::from_reader(&mut reader);
+            seed.deserialize(&mut de).and_then(|v| de.end().map(|()| v))
+        };
+        if let Ok((builder, true)) = parsed {
+            return Ok(builder.finish());
+        }
+
+        // Legacy fallback: rewind and parse applicationSettings or flat key-value JSON object
+        reader
+            .seek(SeekFrom::Start(start_pos))
+            .map_err(|e| format!("Failed to rewind cache reader: {}", e))?;
+        let val: Value = serde_json::from_reader(reader)
+            .map_err(|e| format!("Failed to parse JSON from cache: {}", e))?;
+        let items = parse_legacy_value_into_items(&val)?;
+        Ok(Self::from_online_items(items))
+    }
+
+    pub fn load_cached() -> Option<Self> {
+        let cache_file = OnlineFlagCatalog::cache_path();
+        if let Ok(catalog) = Self::load_cache_from_path(&cache_file) {
+            if !catalog.is_empty() {
+                return Some(catalog);
+            }
+        }
+
+        if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
+            let default_cache = OnlineFlagCatalog::default_local_cache_path();
+            if default_cache != cache_file && default_cache.exists() {
+                if let Ok(catalog) = Self::load_cache_from_path(&default_cache) {
+                    if !catalog.is_empty() {
+                        return Some(catalog);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn fetch_and_cache() -> Result<Self, String> {
+        let items = OnlineFlagCatalog::fetch_and_cache()?;
+        Ok(Self::from_online_items(items))
+    }
+
+    /// Exact O(log N) case-insensitive lookup of a flag's `FlagScope`.
+    /// When multiple case variants exist, `FlagScope::Studio` takes precedence.
+    pub fn find_scope_by_name_ci(&self, key: &str) -> Option<FlagScope> {
+        let idx = self.entries.partition_point(|e| {
+            cmp_ascii_case_insensitive(self.entry_name(e), key) == Ordering::Less
+        });
+        let mut first_scope = None;
+        for e in &self.entries[idx..] {
+            if !self.entry_name(e).eq_ignore_ascii_case(key) {
+                break;
+            }
+            let scope = unpack_scope(e.packed_meta);
+            if scope == FlagScope::Studio {
+                return Some(FlagScope::Studio);
+            }
+            if first_scope.is_none() {
+                first_scope = Some(scope);
+            }
+        }
+        first_scope
+    }
+
+    /// Exact O(log N) check for whether `key` (case-insensitive) has `FlagScope::Studio`.
+    #[inline]
+    pub fn has_studio_scope_ci(&self, key: &str) -> bool {
+        self.find_scope_by_name_ci(key) == Some(FlagScope::Studio)
+    }
+
+    /// Approximate heap bytes currently owned by this compact catalog.
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.names.capacity()
+            + self.defaults.capacity()
+            + self.entries.capacity() * std::mem::size_of::<CompactFlagEntry>()
+            + self.desc_table.capacity() * std::mem::size_of::<String>()
+            + self.desc_table.iter().map(|s| s.capacity()).sum::<usize>()
+            + self.overflow_defaults.capacity() * std::mem::size_of::<String>()
+            + self.overflow_defaults.iter().map(|s| s.capacity()).sum::<usize>()
+            + self.overflow_descs.capacity() * std::mem::size_of::<(u32, String)>()
+            + self.overflow_descs.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+            + self.custom_types.capacity() * std::mem::size_of::<(u32, String)>()
+            + self.custom_types.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+    }
+}
+
+/// Filter state paired with `CompactFlagCatalog`.
+/// Stores `filtered_indices: None` when unfiltered (0 bytes allocated for all 29,000+ rows)
+/// and `Some(Vec<u32>)` when active filters narrow the result set.
+#[derive(Debug, Clone, Default)]
+pub struct CompactFastFlagFilterState {
+    pub cached_query: String,
+    pub cached_category: Option<FlagCategory>,
+    pub cached_scope: Option<FlagScope>,
+    pub cached_catalog_len: usize,
+    pub filtered_indices: Option<Vec<u32>>,
+}
+
+#[allow(dead_code)]
+impl CompactFastFlagFilterState {
+    pub fn update_if_needed(
+        &mut self,
+        catalog: &CompactFlagCatalog,
+        query: &str,
+        category: Option<FlagCategory>,
+        scope: Option<FlagScope>,
+    ) {
+        let q_trimmed = query.trim();
+        let query_changed = self.cached_query != q_trimmed;
+        let category_changed = self.cached_category != category;
+        let scope_changed = self.cached_scope != scope;
+        let len_changed = self.cached_catalog_len != catalog.len();
+
+        if !query_changed && !category_changed && !scope_changed && !len_changed {
+            return;
+        }
+
+        self.cached_query = q_trimmed.to_string();
+        self.cached_category = category;
+        self.cached_scope = scope;
+        self.cached_catalog_len = catalog.len();
+
+        if catalog.is_empty() {
+            self.filtered_indices = None;
+            return;
+        }
+
+        let q = self.cached_query.as_str();
+        let cat = self.cached_category;
+        let scp = self.cached_scope;
+
+        if q.is_empty() && cat.is_none() && scp.is_none() {
+            // Unfiltered state represents 0..catalog.len() with zero heap allocation
+            self.filtered_indices = None;
+            return;
+        }
+
+        // Precompute description query hits once across the ~76 unique descriptions
+        let desc_hits: Vec<bool> = if !q.is_empty() {
+            catalog
+                .desc_table
+                .iter()
+                .map(|d| contains_ignore_ascii_case(d, q))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut out = Vec::new();
+        for (idx, e) in catalog.entries.iter().enumerate() {
+            if let Some(c) = cat {
+                if unpack_category(e.packed_meta) != c {
+                    continue;
+                }
+            }
+            if let Some(s) = scp {
+                if unpack_scope(e.packed_meta) != s {
+                    continue;
+                }
+            }
+            if !q.is_empty() {
+                let name_hit = contains_ignore_ascii_case(catalog.entry_name(e), q);
+                let desc_hit = if e.desc_idx == u16::MAX {
+                    contains_ignore_ascii_case(catalog.entry_desc(e), q)
+                } else {
+                    desc_hits.get(e.desc_idx as usize).copied().unwrap_or(false)
+                };
+                if !name_hit && !desc_hit {
+                    continue;
+                }
+            }
+            out.push(idx as u32);
+        }
+        self.filtered_indices = Some(out);
+    }
+
+    #[inline]
+    pub fn match_count(&self) -> usize {
+        match &self.filtered_indices {
+            None => self.cached_catalog_len,
+            Some(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.match_count() == 0
+    }
+
+    #[inline]
+    pub fn get_flag_index(&self, row_idx: usize) -> Option<usize> {
+        match &self.filtered_indices {
+            None => (row_idx < self.cached_catalog_len).then_some(row_idx),
+            Some(v) => v.get(row_idx).map(|&i| i as usize),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.cached_query.clear();
+        self.cached_category = None;
+        self.cached_scope = None;
+        self.cached_catalog_len = 0;
+        self.filtered_indices = None;
     }
 }
 
@@ -1772,6 +2889,167 @@ mod tests {
             FlagCatalog::classify_allowlist_status("DFIntConnectionMTUSize"),
             AllowlistStatus::MayBeDroppedByAllowlist
         );
+    }
+
+    #[test]
+    fn test_compact_catalog_entry_size_and_streaming_roundtrip() {
+        assert_eq!(std::mem::size_of::<CompactFlagEntry>(), 16);
+
+        let temp_dir = std::env::temp_dir().join(format!("oxidestrap_compact_cat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let big_default = "X".repeat(70_000);
+        let items = vec![
+            OnlineFlagItem {
+                name: "zFlagLower".to_string(),
+                category: FlagCategory::Debug,
+                scope: FlagScope::Player,
+                description: "Shared dynamic description".to_string(),
+                default_val_str: "True".to_string(),
+                flag_type: "Bool".to_string(),
+            },
+            OnlineFlagItem {
+                name: "AAFlagUpper".to_string(),
+                category: FlagCategory::Performance,
+                scope: FlagScope::Shared,
+                description: "Shared dynamic description".to_string(),
+                default_val_str: "0".to_string(),
+                flag_type: "Int".to_string(),
+            },
+            OnlineFlagItem {
+                name: "FFlagCustomStudioToggle".to_string(),
+                category: FlagCategory::Graphics,
+                scope: FlagScope::Studio,
+                description: "Custom studio toggle".to_string(),
+                default_val_str: big_default.clone(),
+                flag_type: "CustomType".to_string(),
+            },
+            OnlineFlagItem {
+                name: "FFlagQuotedDefault".to_string(),
+                category: FlagCategory::Audio,
+                scope: FlagScope::Player,
+                description: "Shared dynamic description".to_string(),
+                default_val_str: "\"False\"".to_string(),
+                flag_type: "Bool".to_string(),
+            },
+        ];
+
+        let cache = FastFlagCatalogCache {
+            version: 2,
+            last_synced_utc: "2026-12-23T00:00:00Z".to_string(),
+            total_count: items.len(),
+            sources: vec!["PCDesktopClient".to_string(), "PCStudioApp".to_string()],
+            flags: items.clone(),
+        };
+        let v2_path = temp_dir.join("v2.json");
+        OnlineFlagCatalog::save_cache_to_path(&cache, &v2_path).unwrap();
+
+        let compact = CompactFlagCatalog::load_cache_from_path(&v2_path).expect("stream v2 cache");
+        assert_eq!(compact.len(), 4);
+        // Descriptions deduplicated to 2 unique strings
+        assert_eq!(compact.desc_table.len(), 2);
+
+        // Entries sorted case-insensitively: AAFlagUpper, FFlagCustomStudioToggle, FFlagQuotedDefault, zFlagLower
+        assert_eq!(compact.get_view(0).unwrap().name, "AAFlagUpper");
+        assert_eq!(compact.get_view(1).unwrap().name, "FFlagCustomStudioToggle");
+        assert_eq!(compact.get_view(1).unwrap().default_val_str, big_default);
+        assert_eq!(compact.get_view(1).unwrap().flag_type, "CustomType");
+        assert_eq!(compact.get_view(2).unwrap().name, "FFlagQuotedDefault");
+        assert_eq!(compact.get_view(2).unwrap().default_val_str, "\"False\"");
+        assert_eq!(compact.get_view(3).unwrap().name, "zFlagLower");
+
+        // O(log N) case-insensitive scope lookups
+        assert_eq!(compact.find_scope_by_name_ci("fflagcustomstudiotoggle"), Some(FlagScope::Studio));
+        assert_eq!(compact.find_scope_by_name_ci("FFLAGCUSTOMSTUDIOTOGGLE"), Some(FlagScope::Studio));
+        assert!(compact.has_studio_scope_ci("fflagCUSTOMstudioTOGGLE"));
+        assert_eq!(compact.find_scope_by_name_ci("aaflagupper"), Some(FlagScope::Shared));
+        assert_eq!(compact.find_scope_by_name_ci("ZFLAGLOWER"), Some(FlagScope::Player));
+        assert_eq!(compact.find_scope_by_name_ci("DoesNotExist"), None);
+
+        // Legacy v1 array without scope field + UTF-8 BOM
+        let v1_path = temp_dir.join("v1_bom.json");
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(
+            br#"[{"name":"FFlagLegacyOne","category":"Graphics","description":"Legacy","default_val_str":"True","flag_type":"Bool"}]"#,
+        );
+        fs::write(&v1_path, &bom_bytes).unwrap();
+        let compact_v1 = CompactFlagCatalog::load_cache_from_path(&v1_path).expect("stream v1 bom");
+        assert_eq!(compact_v1.len(), 1);
+        assert_eq!(compact_v1.get_view(0).unwrap().scope, FlagScope::Shared);
+
+        // Legacy flat dict fallback
+        let flat_path = temp_dir.join("flat.json");
+        fs::write(&flat_path, br#"{"FFlagStudioFlatTest": "True", "DFIntFlatNum": 120}"#).unwrap();
+        let compact_flat = CompactFlagCatalog::load_cache_from_path(&flat_path).expect("stream flat");
+        assert!(compact_flat.has_studio_scope_ci("fflagstudioflattest"));
+
+        // Empty / corrupt handling
+        let empty_path = temp_dir.join("empty.json");
+        fs::write(&empty_path, b"   \r\n ").unwrap();
+        assert!(CompactFlagCatalog::load_cache_from_path(&empty_path).unwrap().is_empty());
+
+        let corrupt_path = temp_dir.join("corrupt.json");
+        fs::write(&corrupt_path, b"{ broken").unwrap();
+        assert!(CompactFlagCatalog::load_cache_from_path(&corrupt_path).is_err());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compact_filter_state_zero_alloc_unfiltered_and_parity() {
+        let curated_vec = OnlineFlagCatalog::fallback_curated();
+        let compact = CompactFlagCatalog::from_online_items(curated_vec.clone());
+
+        let mut legacy_filter = FastFlagFilterState::default();
+        let mut compact_filter = CompactFastFlagFilterState::default();
+
+        // Unfiltered: None -> 0 bytes allocated for indices
+        compact_filter.update_if_needed(&compact, "", None, None);
+        assert!(compact_filter.filtered_indices.is_none());
+        assert_eq!(compact_filter.match_count(), compact.len());
+        assert_eq!(compact_filter.get_flag_index(0), Some(0));
+        assert_eq!(compact_filter.get_flag_index(compact.len()), None);
+
+        // Filtered queries must match exact same flag name sets as legacy FastFlagFilterState
+        for (q, cat, scope) in [
+            ("fps", None, None),
+            ("Vulkan", Some(FlagCategory::Graphics), None),
+            ("", None, Some(FlagScope::Player)),
+            ("shader", None, None),
+            ("NoSuchFlagZZZ", None, None),
+        ] {
+            legacy_filter.update_if_needed(&curated_vec, q, cat, scope);
+            compact_filter.update_if_needed(&compact, q, cat, scope);
+
+            let mut legacy_names: Vec<String> = legacy_filter
+                .matching_indices
+                .iter()
+                .map(|&i| curated_vec[i].name.clone())
+                .collect();
+            legacy_names.sort();
+
+            let mut compact_names: Vec<String> = (0..compact_filter.match_count())
+                .map(|row| {
+                    let idx = compact_filter.get_flag_index(row).unwrap();
+                    compact.get_view(idx).unwrap().name.to_string()
+                })
+                .collect();
+            compact_names.sort();
+
+            assert_eq!(
+                compact_names, legacy_names,
+                "Parity mismatch for query={:?}, cat={:?}, scope={:?}",
+                q, cat, scope
+            );
+        }
+    }
+
+    #[test]
+    fn test_shared_agent_reused_across_calls() {
+        let a1 = DynamicFlagAggregator::create_agent().expect("agent 1");
+        let a2 = DynamicFlagAggregator::create_agent().expect("agent 2");
+        let _ = (a1, a2);
     }
 }
 

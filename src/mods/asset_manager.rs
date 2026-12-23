@@ -1,14 +1,139 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use crate::config::{AppConfig, CursorTheme, FontTheme, Paths};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use crate::config::{AppConfig, CursorRole, CursorSlotConfig, CursorTheme, FontTheme, Paths};
 
 const MAX_PACK_ENTRIES: usize = 10_000;
 const MAX_PACK_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PACK_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const STREAM_IO_BUF_SIZE: usize = 64 * 1024;
 static PACK_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn read_chunk_full_or_eof(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Compares two files on disk using lockstep 64 KB streaming buffers after a fast length check,
+/// avoiding multi-megabyte full-file allocations in RAM.
+pub fn files_equal_streaming(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+    let meta_a = fs::metadata(a)?;
+    let meta_b = fs::metadata(b)?;
+    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return Ok(false);
+    }
+    if meta_a.len() == 0 {
+        return Ok(true);
+    }
+
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    let mut buf_a = vec![0u8; STREAM_IO_BUF_SIZE];
+    let mut buf_b = vec![0u8; STREAM_IO_BUF_SIZE];
+
+    loop {
+        let na = read_chunk_full_or_eof(&mut fa, &mut buf_a)?;
+        let nb = read_chunk_full_or_eof(&mut fb, &mut buf_b)?;
+        if na != nb {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+        if buf_a[..na] != buf_b[..nb] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Compares a file on disk against an in-memory byte slice using a 64 KB streaming buffer
+/// after a fast length check.
+pub fn file_equals_slice_streaming(path: &std::path::Path, expected: &[u8]) -> std::io::Result<bool> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    if expected.is_empty() {
+        return Ok(true);
+    }
+
+    let mut f = fs::File::open(path)?;
+    let mut buf = vec![0u8; STREAM_IO_BUF_SIZE];
+    let mut offset = 0usize;
+
+    loop {
+        let n = read_chunk_full_or_eof(&mut f, &mut buf)?;
+        if n == 0 {
+            return Ok(offset == expected.len());
+        }
+        let end = offset.saturating_add(n);
+        if end > expected.len() || buf[..n] != expected[offset..end] {
+            return Ok(false);
+        }
+        offset = end;
+    }
+}
+
+fn extract_zip_entry_streaming_bounded<R: Read>(
+    entry: &mut R,
+    out_path: &Path,
+    norm_rel: &Path,
+    copy_buf: &mut [u8],
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    extracted_total: &mut u64,
+) -> Result<(), String> {
+    let out_file = fs::File::create(out_path)
+        .map_err(|e| format!("Failed to create staged pack file {:?}: {}", norm_rel, e))?;
+    let mut writer = BufWriter::with_capacity(STREAM_IO_BUF_SIZE, out_file);
+    let mut entry_written: u64 = 0;
+
+    loop {
+        let n = match entry.read(copy_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to extract archive entry {:?}: {}",
+                    norm_rel, e
+                ));
+            }
+        };
+        entry_written = entry_written.saturating_add(n as u64);
+        if entry_written > max_entry_bytes {
+            return Err(format!(
+                "Archive entry {:?} exceeded size limit during decompression.",
+                norm_rel
+            ));
+        }
+        *extracted_total = extracted_total.saturating_add(n as u64);
+        if *extracted_total > max_total_bytes {
+            return Err(
+                "Mod pack archive exceeded total uncompressed size limit during extraction."
+                    .to_string(),
+            );
+        }
+        writer
+            .write_all(&copy_buf[..n])
+            .map_err(|e| format!("Failed to write staged pack file {:?}: {}", norm_rel, e))?;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush staged pack file {:?}: {}", norm_rel, e))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModPackInfo {
@@ -63,6 +188,19 @@ impl Drop for PackStagingGuard {
 struct ModDeployManifest {
     overwritten: Vec<String>,
     added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mod_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deployed_sizes: BTreeMap<String, u64>,
+}
+
+struct CollectedDeployFile {
+    src: PathBuf,
+    dst: PathBuf,
+    rel_str: String,
+    size: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
 }
 
 pub struct AssetModManager;
@@ -166,12 +304,10 @@ impl AssetModManager {
             // Restore vanilla fonts if backup exists
             if backup_dir.exists() {
                 let copy_if_changed = |src: &Path, dst: &Path| {
-                    if let Ok(src_bytes) = fs::read(src) {
-                        let same = fs::metadata(dst).ok().map(|m| m.len()) == Some(src_bytes.len() as u64)
-                            && fs::read(dst).ok().as_deref() == Some(src_bytes.as_slice());
-                        if !same {
+                    if !files_equal_streaming(src, dst).unwrap_or(false) {
+                        let _ = Self::clear_readonly_if_set(dst);
+                        if fs::copy(src, dst).is_ok() {
                             let _ = Self::clear_readonly_if_set(dst);
-                            let _ = fs::write(dst, &src_bytes);
                         }
                     }
                 };
@@ -232,20 +368,9 @@ impl AssetModManager {
             }
 
             // 2. Overwrite target font files only when length/bytes differ (eliminates 9x Defender-scanned writes on hot launches)
-            if let Ok(font_bytes) = fs::read(&font_source) {
-                let expected_len = font_bytes.len() as u64;
-                for file_name in Self::TARGET_FONT_FILES {
-                    let dst_path = fonts_dir.join(file_name);
-                    let already_matches = fs::metadata(&dst_path).ok().map(|m| m.len()) == Some(expected_len)
-                        && fs::read(&dst_path).ok().as_deref() == Some(font_bytes.as_slice());
-                    if !already_matches {
-                        let _ = Self::clear_readonly_if_set(&dst_path);
-                        let _ = fs::write(&dst_path, &font_bytes);
-                    }
-                }
-            } else {
-                for file_name in Self::TARGET_FONT_FILES {
-                    let dst_path = fonts_dir.join(file_name);
+            for file_name in Self::TARGET_FONT_FILES {
+                let dst_path = fonts_dir.join(file_name);
+                if !files_equal_streaming(&font_source, &dst_path).unwrap_or(false) {
                     let _ = Self::clear_readonly_if_set(&dst_path);
                     if fs::copy(&font_source, &dst_path).is_ok() {
                         let _ = Self::clear_readonly_if_set(&dst_path);
@@ -384,12 +509,10 @@ impl AssetModManager {
 
         // Helper to safely write bytes only when target length or content differs (eliminates redundant disk writes/AV scans)
         let safe_write = |path: &Path, data: &[u8]| -> std::io::Result<()> {
+            if file_equals_slice_streaming(path, data).unwrap_or(false) {
+                return Ok(());
+            }
             if let Ok(meta) = fs::metadata(path) {
-                if meta.len() == data.len() as u64
-                    && fs::read(path).ok().as_deref() == Some(data)
-                {
-                    return Ok(());
-                }
                 if meta.permissions().readonly() {
                     let mut perms = meta.permissions();
                     perms.set_readonly(false);
@@ -413,20 +536,10 @@ impl AssetModManager {
 
         // Helper to safely copy a file only when target length or content differs
         let safe_copy = |src: &Path, dst: &Path| -> std::io::Result<()> {
-            if let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(src), fs::metadata(dst)) {
-                if src_meta.len() == dst_meta.len() {
-                    if let (Ok(sb), Ok(db)) = (fs::read(src), fs::read(dst)) {
-                        if sb == db {
-                            return Ok(());
-                        }
-                    }
-                }
-                if dst_meta.permissions().readonly() {
-                    let mut perms = dst_meta.permissions();
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(dst, perms);
-                }
-            } else if let Ok(dst_meta) = fs::metadata(dst) {
+            if files_equal_streaming(src, dst).unwrap_or(false) {
+                return Ok(());
+            }
+            if let Ok(dst_meta) = fs::metadata(dst) {
                 if dst_meta.permissions().readonly() {
                     let mut perms = dst_meta.permissions();
                     perms.set_readonly(false);
@@ -482,8 +595,9 @@ impl AssetModManager {
         if !backup_ouch.exists() || Self::is_corrupt_placeholder(&backup_ouch) {
             if ouch_target.is_file()
                 && !Self::is_corrupt_placeholder(&ouch_target)
-                && fs::read(&ouch_target)
-                    .map(|b| b != Self::SOUND_MINECRAFT_HURT && b != Self::SOUND_CLASSIC_OOF)
+                && !file_equals_slice_streaming(&ouch_target, Self::SOUND_MINECRAFT_HURT)
+                    .unwrap_or(false)
+                && !file_equals_slice_streaming(&ouch_target, Self::SOUND_CLASSIC_OOF)
                     .unwrap_or(false)
             {
                 let _ = safe_copy(&ouch_target, &backup_ouch);
@@ -495,8 +609,7 @@ impl AssetModManager {
         if !backup_oof.exists() || Self::is_corrupt_placeholder(&backup_oof) {
             if oof_target.is_file()
                 && !Self::is_corrupt_placeholder(&oof_target)
-                && fs::read(&oof_target)
-                    .map(|b| b != Self::SOUND_MINECRAFT_HURT)
+                && !file_equals_slice_streaming(&oof_target, Self::SOUND_MINECRAFT_HURT)
                     .unwrap_or(false)
             {
                 let _ = safe_copy(&oof_target, &backup_oof);
@@ -579,6 +692,7 @@ impl AssetModManager {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub const TARGET_CURSOR_FILES: &'static [&'static str] = &[
         "ArrowCursor.png",
         "ArrowFarCursor.png",
@@ -673,6 +787,12 @@ impl AssetModManager {
             CursorTheme::Classic2006 => {
                 Self::decode_png_rgba(crate::assets::CURSOR_2006_ARROW_PNG).ok()
             }
+            CursorTheme::Classic2013 => {
+                Self::decode_png_rgba(crate::assets::CURSOR_2013_ARROW_PNG).ok()
+            }
+            CursorTheme::Classic2013HighContrast => {
+                Self::decode_png_rgba(crate::assets::CURSOR_2013_HC_ARROW_PNG).ok()
+            }
             CursorTheme::Crosshair => {
                 let mut buf = vec![0u8; SIZE * SIZE * 4];
                 // Crisp 64x64 reticle centered identically at (32, 32)
@@ -701,8 +821,13 @@ impl AssetModManager {
 
     /// Generates RGBA PNG bytes for built-in cursor presets.
     pub fn generate_builtin_cursor_png(theme: &CursorTheme) -> Option<Vec<u8>> {
-        if *theme == CursorTheme::Classic2006 {
-            return Some(crate::assets::CURSOR_2006_ARROW_PNG.to_vec());
+        match theme {
+            CursorTheme::Classic2006 => return Some(crate::assets::CURSOR_2006_ARROW_PNG.to_vec()),
+            CursorTheme::Classic2013 => return Some(crate::assets::CURSOR_2013_ARROW_PNG.to_vec()),
+            CursorTheme::Classic2013HighContrast => {
+                return Some(crate::assets::CURSOR_2013_HC_ARROW_PNG.to_vec());
+            }
+            _ => {}
         }
         let (w, h, rgba) = Self::generate_builtin_cursor_rgba(theme)?;
         Some(Self::encode_rgba_png(w, h, &rgba))
@@ -756,14 +881,42 @@ impl AssetModManager {
         }
     }
 
-    /// Loads full decoded cursor frames (static or animated `.cur`/`.ani`/`.gif`/`.ico`/`.png`/`.webp`/`.jpg`)
-    /// along with a human-readable source label for Mods Hub live previews and the Studio Monitor-Hz overlay.
-    pub fn load_cursor_asset_for_preview(
-        config: &AppConfig,
+    /// Loads full decoded cursor frames for a single `CursorSlotConfig` (static or animated
+    /// `.cur`/`.ani`/`.gif`/`.ico`/`.png`/`.webp`/`.jpg`) along with a human-readable source label.
+    pub fn load_cursor_asset_for_slot(
+        slot: &CursorSlotConfig,
     ) -> Result<(crate::mods::cursor_decoder::DecodedCursorAsset, String), String> {
-        use crate::mods::cursor_decoder::{
-            decode_cursor_asset_bytes, DecodedCursorAsset, DecodedCursorFrame,
+        let path = slot.resolve_path().ok_or_else(|| {
+            "No custom cursor file (.cur, .ani, .gif, .png, .ico) selected for this slot yet."
+                .to_string()
+        })?;
+        let bytes =
+            fs::read(&path).map_err(|e| format!("Could not read cursor file: {}", e))?;
+        let asset = crate::mods::cursor_decoder::decode_cursor_asset_bytes(&bytes)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("CustomCursor");
+        let label = if asset.is_animated {
+            format!(
+                "Custom {} ({} frames): {}",
+                asset.format_label,
+                asset.frames.len(),
+                name
+            )
+        } else {
+            format!("Custom File: {}", name)
         };
+        Ok((asset, label))
+    }
+
+    /// Loads full decoded cursor frames for a specific `CursorRole` (supporting both saved
+    /// multi-state custom cursor themes and legacy single-file / built-in cursor presets).
+    pub fn load_cursor_asset_for_preview_role(
+        config: &AppConfig,
+        role: CursorRole,
+    ) -> Result<(crate::mods::cursor_decoder::DecodedCursorAsset, String), String> {
+        use crate::mods::cursor_decoder::{DecodedCursorAsset, DecodedCursorFrame};
 
         match config.cursor_theme {
             CursorTheme::Classic2006 => {
@@ -782,6 +935,45 @@ impl AssetModManager {
                         is_animated: false,
                     },
                     "Classic 2006 Authentic Roblox Cursor".to_string(),
+                ))
+            }
+            CursorTheme::Classic2013 => {
+                let (w, h, rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Classic2013)
+                    .ok_or_else(|| "Failed to decode authentic Classic 2013-2021 cursor".to_string())?;
+                Ok((
+                    DecodedCursorAsset {
+                        format_label: "PNG",
+                        frames: vec![DecodedCursorFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            delay_ms: 0,
+                            native_hotspot: None,
+                        }],
+                        is_animated: false,
+                    },
+                    "Classic 2013-2021 Angular Roblox Cursor".to_string(),
+                ))
+            }
+            CursorTheme::Classic2013HighContrast => {
+                let (w, h, rgba) =
+                    Self::generate_builtin_cursor_rgba(&CursorTheme::Classic2013HighContrast)
+                        .ok_or_else(|| {
+                            "Failed to decode authentic Legacy High-Contrast cursor".to_string()
+                        })?;
+                Ok((
+                    DecodedCursorAsset {
+                        format_label: "PNG",
+                        frames: vec![DecodedCursorFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            delay_ms: 0,
+                            native_hotspot: None,
+                        }],
+                        is_animated: false,
+                    },
+                    "Legacy High-Contrast Angular Roblox Cursor".to_string(),
                 ))
             }
             CursorTheme::Crosshair => {
@@ -803,33 +995,13 @@ impl AssetModManager {
                 ))
             }
             CursorTheme::Custom => {
-                let path_str = config
-                    .custom_cursor_path
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| {
-                        "No custom cursor file (.cur, .ani, .gif, .png, .ico) selected yet."
-                            .to_string()
-                    })?;
-                let path = Path::new(path_str);
-                let bytes = fs::read(path)
-                    .map_err(|e| format!("Could not read cursor file: {}", e))?;
-                let asset = decode_cursor_asset_bytes(&bytes)?;
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("CustomCursor");
-                let label = if asset.is_animated {
+                let slot = config.effective_cursor_slot(role).ok_or_else(|| {
                     format!(
-                        "Custom {} ({} frames): {}",
-                        asset.format_label,
-                        asset.frames.len(),
-                        name
+                        "No custom cursor file assigned to the {} slot yet.",
+                        role.label()
                     )
-                } else {
-                    format!("Custom File: {}", name)
-                };
-                Ok((asset, label))
+                })?;
+                Self::load_cursor_asset_for_slot(&slot)
             }
             CursorTheme::Default => {
                 if !crate::launcher::gpu_driver::is_test_harness_active() {
@@ -903,14 +1075,26 @@ impl AssetModManager {
         }
     }
 
+    /// Loads full decoded cursor frames (static or animated `.cur`/`.ani`/`.gif`/`.ico`/`.png`/`.webp`/`.jpg`)
+    /// for the primary (`Normal`) role along with a human-readable source label.
+    pub fn load_cursor_asset_for_preview(
+        config: &AppConfig,
+    ) -> Result<(crate::mods::cursor_decoder::DecodedCursorAsset, String), String> {
+        Self::load_cursor_asset_for_preview_role(config, CursorRole::Normal)
+    }
+
     /// Loads RGBA preview pixels `(width, height, rgba, source_label)` for the active cursor theme.
     #[allow(dead_code)]
     pub fn load_cursor_preview_rgba(
         config: &AppConfig,
     ) -> Result<(u32, u32, Vec<u8>, String), String> {
         let (asset, label) = Self::load_cursor_asset_for_preview(config)?;
+        let frame_idx = config
+            .effective_cursor_slot(CursorRole::Normal)
+            .map(|s| s.frame_index)
+            .unwrap_or(config.custom_cursor_frame_index);
         let frame = asset
-            .frame_at(config.custom_cursor_frame_index)
+            .frame_at(frame_idx)
             .ok_or_else(|| "Decoded cursor contained zero frames.".to_string())?;
         Ok((frame.width, frame.height, frame.rgba.clone(), label))
     }
@@ -929,35 +1113,88 @@ impl AssetModManager {
             .clone()
     }
 
-    /// Returns true when the active configuration points to a valid multi-frame animated
-    /// custom cursor (`.ani` or `.gif` with > 1 frame) that requires the Win32 animated overlay.
+    /// Generates a visually invisible (`A = 2` -> 0.78% alpha) 4x4 uniform RGBA role-tag PNG for
+    /// zero-injection Win32 `HCURSOR` state detection (`Hover`, `Grab`, `IBeam`, `ShiftLock`).
+    /// `Normal` keeps the standard 1x1 `[0, 0, 0, 0]` transparent PNG.
+    /// `A = 2` with `{0, 255}` channel bits survives every Win32 premultiplication formula and DPI scale.
+    pub fn role_tag_cursor_png(role: CursorRole) -> Vec<u8> {
+        if role == CursorRole::Normal {
+            return Self::transparent_1x1_cursor_png();
+        }
+        static CACHE: std::sync::OnceLock<[Vec<u8>; 4]> = std::sync::OnceLock::new();
+        let table = CACHE.get_or_init(|| {
+            let make = |rgba: [u8; 4]| -> Vec<u8> {
+                let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+                let mut out = std::io::Cursor::new(Vec::new());
+                let _ = img.write_to(&mut out, image::ImageFormat::Png);
+                out.into_inner()
+            };
+            [
+                make([0, 255, 0, 2]),   // Hover (bitmask 0b010)
+                make([0, 0, 255, 2]),   // Grab (bitmask 0b001)
+                make([255, 255, 0, 2]), // IBeam (bitmask 0b110)
+                make([0, 255, 255, 2]), // ShiftLock (bitmask 0b011)
+            ]
+        });
+        match role {
+            CursorRole::Normal => Self::transparent_1x1_cursor_png(),
+            CursorRole::Hover => table[0].clone(),
+            CursorRole::Grab => table[1].clone(),
+            CursorRole::IBeam => table[2].clone(),
+            CursorRole::ShiftLock => table[3].clone(),
+        }
+    }
+
+    /// Returns true when a single cursor slot resolves to a multi-frame `.ani` or `.gif` file.
+    /// Uses header-only scanning without decoding frame bitmaps (`.png`/`.cur`/`.ico` return `false` immediately).
+    pub fn is_slot_animated(slot: &CursorSlotConfig) -> bool {
+        let Some(path) = slot.resolve_path() else {
+            return false;
+        };
+        let Ok(mut file) = fs::File::open(&path) else {
+            return false;
+        };
+        let mut header = [0u8; 12];
+        let mut got = 0usize;
+        while got < header.len() {
+            match file.read(&mut header[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+
+        if got >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"ACON" {
+            return crate::mods::cursor_decoder::ani_has_multiple_frames_reader(&mut file);
+        }
+        if got >= 6 && (&header[0..6] == b"GIF89a" || &header[0..6] == b"GIF87a") {
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return false;
+            }
+            let reader = BufReader::with_capacity(8 * 1024, file);
+            return crate::mods::cursor_decoder::count_gif_frames_capped(reader, 2)
+                .map_or(false, |n| n > 1);
+        }
+        false
+    }
+
+    /// Returns true when ANY configured custom cursor slot (across single-file or saved multi-state
+    /// cursor theme roles) decodes as a multi-frame animated `.ani` or `.gif`.
     pub fn is_animated_custom_cursor(config: &AppConfig) -> bool {
         if config.cursor_theme != CursorTheme::Custom {
             return false;
         }
-        let Some(path_str) = config.custom_cursor_path.as_deref() else {
-            return false;
-        };
-        let path = Path::new(path_str);
-        if !path.is_file() {
-            return false;
-        }
-        let Ok(bytes) = fs::read(path) else {
-            return false;
-        };
-        let could_be_animated =
-            (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"ACON")
-                || (bytes.len() >= 6 && (&bytes[0..6] == b"GIF89a" || &bytes[0..6] == b"GIF87a"));
-        if !could_be_animated {
-            return false;
-        }
-        crate::mods::cursor_decoder::decode_cursor_asset_bytes(&bytes)
-            .map(|asset| asset.is_animated)
-            .unwrap_or(false)
+        CursorRole::ALL.iter().any(|&role| {
+            config
+                .effective_cursor_slot(role)
+                .as_ref()
+                .map_or(false, Self::is_slot_animated)
+        })
     }
 
     /// Returns true when OxideStrap's external Win32 cursor overlay should render the cursor
-    /// (and blank Roblox's static `ArrowCursor.png` so it never ghosts behind the live overlay).
+    /// (and blank/tag Roblox's on-disk cursor PNGs so they never ghost behind the live overlay).
     pub fn should_use_cursor_overlay(config: &AppConfig, is_studio: bool) -> bool {
         if is_studio && config.monitor_hz_cursor_overlay {
             return true;
@@ -965,190 +1202,371 @@ impl AssetModManager {
         Self::is_animated_custom_cursor(config)
     }
 
-    const OVERLAY_EXTRA_HOVER_CURSORS: [(&'static str, &'static str, bool); 4] = [
-        ("DragCursor.png", "extra_DragCursor.png", true),
+    /// All Roblox texture targets grouped by `CursorRole`: `(role, rel_path_from_textures, backup_name, create_if_missing)`.
+    const ROLE_CURSOR_TARGETS: [(CursorRole, &'static str, &'static str, bool); 10] = [
         (
+            CursorRole::Normal,
+            "Cursors/KeyboardMouse/ArrowCursor.png",
+            "ArrowCursor.png",
+            false,
+        ),
+        (
+            CursorRole::Normal,
+            "Cursors/KeyboardMouse/ArrowFarCursor.png",
+            "ArrowFarCursor.png",
+            false,
+        ),
+        (
+            CursorRole::Hover,
+            "DragCursor.png",
+            "extra_DragCursor.png",
+            true,
+        ),
+        (
+            CursorRole::Hover,
             "Cursors/DragDetector/HoverCursor.png",
             "extra_DragDetector_HoverCursor.png",
             false,
         ),
         (
+            CursorRole::Hover,
+            "advCursor-openedHand.png",
+            "extra_advCursor-openedHand.png",
+            false,
+        ),
+        (
+            CursorRole::Grab,
             "Cursors/DragDetector/ActivatedCursor.png",
             "extra_DragDetector_ActivatedCursor.png",
             false,
         ),
-        ("advCursor-openedHand.png", "extra_advCursor-openedHand.png", false),
+        (
+            CursorRole::Grab,
+            "advClosed-hand.png",
+            "extra_advClosed-hand.png",
+            false,
+        ),
+        (
+            CursorRole::IBeam,
+            "Cursors/KeyboardMouse/IBeamCursor.png",
+            "extra_KeyboardMouse_IBeamCursor.png",
+            false,
+        ),
+        (
+            CursorRole::IBeam,
+            "IBeamCursor.png",
+            "extra_IBeamCursor.png",
+            false,
+        ),
+        (
+            CursorRole::ShiftLock,
+            "MouseLockedCursor.png",
+            "extra_MouseLockedCursor.png",
+            false,
+        ),
     ];
 
-    /// Blanks or cleanly restores Roblox's ClickDetector/DragDetector software hover cursors
-    /// so they never conflict on top of OxideStrap's live animated / Monitor-Hz cursor overlay.
-    fn sync_overlay_hover_cursors(
-        version_dir: &Path,
+    /// Backs up a single Roblox cursor file once (or records a `.created_` marker) and writes `payload`.
+    fn write_role_cursor_target(
+        textures_dir: &Path,
         backup_dir: &Path,
-        blank_png: Option<&[u8]>,
+        rel_path: &str,
+        bak_name: &str,
+        create_if_missing: bool,
+        payload: &[u8],
     ) {
-        let textures_dir = version_dir.join("content").join("textures");
-        if !textures_dir.is_dir() {
-            return;
-        }
-        if let Some(blank) = blank_png {
+        let target = textures_dir.join(rel_path);
+        let bak = backup_dir.join(bak_name);
+        let created_marker = backup_dir.join(format!(".created_{}", bak_name));
+        if target.is_file() {
             let _ = fs::create_dir_all(backup_dir);
-            for (rel_path, bak_name, create_if_missing) in Self::OVERLAY_EXTRA_HOVER_CURSORS {
-                let target = textures_dir.join(rel_path);
-                let bak = backup_dir.join(bak_name);
-                let created_marker = backup_dir.join(format!(".created_{}", bak_name));
-                if target.is_file() {
-                    if !bak.exists() && !created_marker.exists() {
-                        if fs::copy(&target, &bak).is_ok() {
-                            let _ = Self::clear_readonly_if_set(&bak);
-                        }
-                    }
-                    if fs::read(&target).ok().as_deref() != Some(blank) {
-                        let _ = Self::clear_readonly_if_set(&target);
-                        let _ = fs::write(&target, blank);
-                    }
-                } else if create_if_missing {
-                    if !bak.exists() && !created_marker.exists() {
-                        let _ = fs::write(&created_marker, b"1");
-                    }
-                    if fs::read(&target).ok().as_deref() != Some(blank) {
-                        let _ = Self::clear_readonly_if_set(&target);
-                        let _ = fs::write(&target, blank);
-                    }
+            if !bak.exists() && !created_marker.exists() {
+                if fs::copy(&target, &bak).is_ok() {
+                    let _ = Self::clear_readonly_if_set(&bak);
                 }
             }
-        } else if backup_dir.exists() {
-            for (rel_path, bak_name, _) in Self::OVERLAY_EXTRA_HOVER_CURSORS {
-                let target = textures_dir.join(rel_path);
-                let bak = backup_dir.join(bak_name);
-                let created_marker = backup_dir.join(format!(".created_{}", bak_name));
-                if bak.is_file() {
-                    let _ = Self::clear_readonly_if_set(&target);
-                    if fs::copy(&bak, &target).is_ok() {
-                        let _ = Self::clear_readonly_if_set(&target);
-                    }
-                } else if created_marker.is_file() {
-                    if target.is_file() {
-                        let _ = Self::clear_readonly_if_set(&target);
-                        let _ = fs::remove_file(&target);
-                    }
-                    let _ = fs::remove_file(&created_marker);
-                }
+            if !file_equals_slice_streaming(&target, payload).unwrap_or(false) {
+                let _ = Self::clear_readonly_if_set(&target);
+                let _ = fs::write(&target, payload);
+            }
+        } else if create_if_missing {
+            let _ = fs::create_dir_all(backup_dir);
+            if !bak.exists() && !created_marker.exists() {
+                let _ = fs::write(&created_marker, b"1");
+            }
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if !file_equals_slice_streaming(&target, payload).unwrap_or(false) {
+                let _ = Self::clear_readonly_if_set(&target);
+                let _ = fs::write(&target, payload);
             }
         }
     }
 
+    /// Restores a single Roblox cursor file from `.backup_cursors/` or removes it if we created it.
+    fn restore_role_cursor_target(
+        textures_dir: &Path,
+        backup_dir: &Path,
+        rel_path: &str,
+        bak_name: &str,
+    ) {
+        if !backup_dir.exists() {
+            return;
+        }
+        let target = textures_dir.join(rel_path);
+        let bak = backup_dir.join(bak_name);
+        let created_marker = backup_dir.join(format!(".created_{}", bak_name));
+        if bak.is_file() {
+            let _ = Self::clear_readonly_if_set(&target);
+            if fs::copy(&bak, &target).is_ok() {
+                let _ = Self::clear_readonly_if_set(&target);
+            }
+        } else if created_marker.is_file() {
+            if target.is_file() {
+                let _ = Self::clear_readonly_if_set(&target);
+                let _ = fs::remove_file(&target);
+            }
+            let _ = fs::remove_file(&created_marker);
+        }
+    }
+
+    fn apply_payload_to_role(
+        textures_dir: &Path,
+        backup_dir: &Path,
+        role: CursorRole,
+        payload: Option<&[u8]>,
+    ) {
+        for (target_role, rel_path, bak_name, create_if_missing) in Self::ROLE_CURSOR_TARGETS {
+            if target_role != role {
+                continue;
+            }
+            if let Some(bytes) = payload {
+                Self::write_role_cursor_target(
+                    textures_dir,
+                    backup_dir,
+                    rel_path,
+                    bak_name,
+                    create_if_missing,
+                    bytes,
+                );
+            } else {
+                Self::restore_role_cursor_target(textures_dir, backup_dir, rel_path, bak_name);
+            }
+        }
+    }
+
+    fn bake_static_slot_png(slot: &CursorSlotConfig) -> Option<Vec<u8>> {
+        let path = slot.resolve_path()?;
+        let bytes = fs::read(&path).ok()?;
+        let asset = crate::mods::cursor_decoder::decode_cursor_asset_bytes(&bytes).ok()?;
+        let frame = asset.frame_at(slot.frame_index)?;
+        let (_, baked_png) = crate::mods::cursor_decoder::bake_roblox_centered_cursor_png(
+            frame,
+            slot.hotspot_mode,
+            slot.hotspot_x,
+            slot.hotspot_y,
+            slot.size_px,
+        )
+        .ok()?;
+        Some(baked_png)
+    }
+
     pub fn apply_cursor_theme(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
-        let cursors_dir = version_dir
-            .join("content")
-            .join("textures")
-            .join("Cursors")
-            .join("KeyboardMouse");
+        let textures_dir = version_dir.join("content").join("textures");
+        let cursors_dir = textures_dir.join("Cursors").join("KeyboardMouse");
         if !cursors_dir.exists() {
             return Ok(());
         }
         let backup_dir = cursors_dir.join(".backup_cursors");
         let is_studio_dir = version_dir.join("RobloxStudioBeta.exe").exists();
 
-        // External Win32 Cursor Overlay (Studio Monitor-Hz mode OR animated .ani/.gif in Player & Studio):
-        // Back up vanilla cursors first, then write transparent 1x1 PNGs so Roblox's static
-        // arrow & ClickDetector/DragDetector software cursors never ghost behind the live overlay.
+        // External Win32 Cursor Overlay (Studio Monitor-Hz mode OR animated .ani/.gif in any role):
+        // Write 1x1 transparent PNG for Normal (and unconfigured Hover/Grab so Roblox's default
+        // hand never conflicts), 4x4 A=2 role-tag PNGs for configured Hover/Grab/IBeam/ShiftLock
+        // slots so the Win32 overlay switches sprites live, and restore vanilla for unconfigured
+        // IBeam/ShiftLock slots so native text & vanilla ShiftLock stay crisp.
         if Self::should_use_cursor_overlay(config, is_studio_dir) {
             let blank = Self::transparent_1x1_cursor_png();
             if !blank.is_empty() {
-                let _ = fs::create_dir_all(&backup_dir);
-                for file_name in Self::TARGET_CURSOR_FILES {
-                    let orig = cursors_dir.join(file_name);
-                    let b = backup_dir.join(file_name);
-                    if orig.is_file() && !b.exists() {
-                        if fs::copy(&orig, &b).is_ok() {
-                            let _ = Self::clear_readonly_if_set(&b);
-                        }
+                let normal_uses_overlay = config.cursor_theme != CursorTheme::Custom
+                    || (is_studio_dir && config.monitor_hz_cursor_overlay)
+                    || config
+                        .effective_cursor_slot(CursorRole::Normal)
+                        .and_then(|s| s.resolve_path())
+                        .is_some();
+                if normal_uses_overlay {
+                    Self::apply_payload_to_role(
+                        &textures_dir,
+                        &backup_dir,
+                        CursorRole::Normal,
+                        Some(&blank),
+                    );
+                } else {
+                    Self::apply_payload_to_role(
+                        &textures_dir,
+                        &backup_dir,
+                        CursorRole::Normal,
+                        None,
+                    );
+                }
+
+                for role in [
+                    CursorRole::Hover,
+                    CursorRole::Grab,
+                    CursorRole::IBeam,
+                    CursorRole::ShiftLock,
+                ] {
+                    let slot_valid = config
+                        .effective_cursor_slot(role)
+                        .and_then(|s| s.resolve_path())
+                        .is_some();
+                    if slot_valid {
+                        let tag_png = Self::role_tag_cursor_png(role);
+                        Self::apply_payload_to_role(
+                            &textures_dir,
+                            &backup_dir,
+                            role,
+                            Some(&tag_png),
+                        );
+                    } else if normal_uses_overlay
+                        && matches!(role, CursorRole::Hover | CursorRole::Grab)
+                    {
+                        // Blank unconfigured ClickDetector/DragDetector hover cursors when Normal
+                        // is rendered by the overlay so Roblox's vanilla hand never ghosts on top.
+                        Self::apply_payload_to_role(
+                            &textures_dir,
+                            &backup_dir,
+                            role,
+                            Some(&blank),
+                        );
+                    } else {
+                        Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
                     }
                 }
-                for file_name in Self::TARGET_CURSOR_FILES {
-                    let dst = cursors_dir.join(file_name);
-                    if fs::read(&dst).ok().as_deref() != Some(blank.as_slice()) {
-                        let _ = Self::clear_readonly_if_set(&dst);
-                        let _ = fs::write(&dst, &blank);
-                    }
-                }
-                Self::sync_overlay_hover_cursors(version_dir, &backup_dir, Some(&blank));
                 return Ok(());
             }
         }
 
-        // Overlay is off: restore any ClickDetector/DragDetector hover cursors blanked earlier.
-        Self::sync_overlay_hover_cursors(version_dir, &backup_dir, None);
-
+        // Static / Vanilla mode:
         if config.cursor_theme == CursorTheme::Default {
-            if backup_dir.exists() {
-                for file_name in Self::TARGET_CURSOR_FILES {
-                    let b = backup_dir.join(file_name);
-                    let dst = cursors_dir.join(file_name);
-                    if b.is_file() {
-                        let _ = Self::clear_readonly_if_set(&dst);
-                        if fs::copy(&b, &dst).is_ok() {
-                            let _ = Self::clear_readonly_if_set(&dst);
-                        }
-                    }
-                }
+            for role in CursorRole::ALL {
+                Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
             }
             return Ok(());
         }
 
-        let per_file_payloads: Option<[(&str, Vec<u8>); 2]> = match config.cursor_theme {
-            CursorTheme::Classic2006 => Some([
-                ("ArrowCursor.png", crate::assets::CURSOR_2006_ARROW_PNG.to_vec()),
-                ("ArrowFarCursor.png", crate::assets::CURSOR_2006_ARROW_FAR_PNG.to_vec()),
-            ]),
-            CursorTheme::Crosshair => Self::generate_builtin_cursor_png(&CursorTheme::Crosshair)
-                .map(|bytes| [("ArrowCursor.png", bytes.clone()), ("ArrowFarCursor.png", bytes)]),
-            CursorTheme::Custom => config
-                .custom_cursor_path
-                .as_deref()
-                .map(PathBuf::from)
-                .filter(|p| p.is_file())
-                .and_then(|p| fs::read(&p).ok())
-                .and_then(|bytes| {
-                    let asset =
-                        crate::mods::cursor_decoder::decode_cursor_asset_bytes(&bytes).ok()?;
-                    let frame = asset.frame_at(config.custom_cursor_frame_index)?;
-                    let (_, baked_png) =
-                        crate::mods::cursor_decoder::bake_roblox_centered_cursor_png(
-                            frame,
-                            config.custom_cursor_hotspot_mode,
-                            config.custom_cursor_hotspot_x,
-                            config.custom_cursor_hotspot_y,
-                            config.custom_cursor_size_px,
-                        )
-                        .ok()?;
-                    Some(baked_png)
-                })
-                .map(|bytes| [("ArrowCursor.png", bytes.clone()), ("ArrowFarCursor.png", bytes)]),
-            CursorTheme::Default => None,
-        };
-
-        if let Some(entries) = per_file_payloads {
-            if !backup_dir.exists() {
-                let _ = fs::create_dir_all(&backup_dir);
-                for file_name in Self::TARGET_CURSOR_FILES {
-                    let orig = cursors_dir.join(file_name);
-                    let b = backup_dir.join(file_name);
-                    if orig.is_file() && !b.exists() {
-                        if fs::copy(&orig, &b).is_ok() {
-                            let _ = Self::clear_readonly_if_set(&b);
-                        }
-                    }
+        match config.cursor_theme {
+            CursorTheme::Classic2006 => {
+                Self::write_role_cursor_target(
+                    &textures_dir,
+                    &backup_dir,
+                    "Cursors/KeyboardMouse/ArrowCursor.png",
+                    "ArrowCursor.png",
+                    false,
+                    crate::assets::CURSOR_2006_ARROW_PNG,
+                );
+                Self::write_role_cursor_target(
+                    &textures_dir,
+                    &backup_dir,
+                    "Cursors/KeyboardMouse/ArrowFarCursor.png",
+                    "ArrowFarCursor.png",
+                    false,
+                    crate::assets::CURSOR_2006_ARROW_FAR_PNG,
+                );
+                for role in [
+                    CursorRole::Hover,
+                    CursorRole::Grab,
+                    CursorRole::IBeam,
+                    CursorRole::ShiftLock,
+                ] {
+                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
                 }
             }
-            for (file_name, png_bytes) in entries {
-                let dst = cursors_dir.join(file_name);
-                if fs::read(&dst).ok().as_deref() != Some(png_bytes.as_slice()) {
-                    let _ = Self::clear_readonly_if_set(&dst);
-                    let _ = fs::write(&dst, &png_bytes);
+            CursorTheme::Classic2013 => {
+                Self::write_role_cursor_target(
+                    &textures_dir,
+                    &backup_dir,
+                    "Cursors/KeyboardMouse/ArrowCursor.png",
+                    "ArrowCursor.png",
+                    false,
+                    crate::assets::CURSOR_2013_ARROW_PNG,
+                );
+                Self::write_role_cursor_target(
+                    &textures_dir,
+                    &backup_dir,
+                    "Cursors/KeyboardMouse/ArrowFarCursor.png",
+                    "ArrowFarCursor.png",
+                    false,
+                    crate::assets::CURSOR_2013_ARROW_FAR_PNG,
+                );
+                for role in [
+                    CursorRole::Hover,
+                    CursorRole::Grab,
+                    CursorRole::IBeam,
+                    CursorRole::ShiftLock,
+                ] {
+                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
                 }
             }
+            CursorTheme::Classic2013HighContrast => {
+                Self::write_role_cursor_target(
+                    &textures_dir,
+                    &backup_dir,
+                    "Cursors/KeyboardMouse/ArrowCursor.png",
+                    "ArrowCursor.png",
+                    false,
+                    crate::assets::CURSOR_2013_HC_ARROW_PNG,
+                );
+                Self::write_role_cursor_target(
+                    &textures_dir,
+                    &backup_dir,
+                    "Cursors/KeyboardMouse/ArrowFarCursor.png",
+                    "ArrowFarCursor.png",
+                    false,
+                    crate::assets::CURSOR_2013_HC_ARROW_FAR_PNG,
+                );
+                for role in [
+                    CursorRole::Hover,
+                    CursorRole::Grab,
+                    CursorRole::IBeam,
+                    CursorRole::ShiftLock,
+                ] {
+                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
+                }
+            }
+            CursorTheme::Crosshair => {
+                let payload = Self::generate_builtin_cursor_png(&CursorTheme::Crosshair);
+                Self::apply_payload_to_role(
+                    &textures_dir,
+                    &backup_dir,
+                    CursorRole::Normal,
+                    payload.as_deref(),
+                );
+                for role in [
+                    CursorRole::Hover,
+                    CursorRole::Grab,
+                    CursorRole::IBeam,
+                    CursorRole::ShiftLock,
+                ] {
+                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
+                }
+            }
+            CursorTheme::Custom => {
+                for role in CursorRole::ALL {
+                    let baked = config
+                        .effective_cursor_slot(role)
+                        .as_ref()
+                        .and_then(Self::bake_static_slot_png);
+                    Self::apply_payload_to_role(
+                        &textures_dir,
+                        &backup_dir,
+                        role,
+                        baked.as_deref(),
+                    );
+                }
+            }
+            CursorTheme::Default => {}
         }
         Ok(())
     }
@@ -1614,7 +2032,7 @@ impl AssetModManager {
 
         let file = fs::File::open(zip_path)
             .map_err(|e| format!("Failed to open zip archive '{}': {}", zip_path.display(), e))?;
-        let mut archive = zip::ZipArchive::new(file)
+        let mut archive = zip::ZipArchive::new(BufReader::with_capacity(STREAM_IO_BUF_SIZE, file))
             .map_err(|e| format!("Invalid zip archive '{}': {}", zip_path.display(), e))?;
 
         if archive.len() > MAX_PACK_ENTRIES {
@@ -1680,10 +2098,11 @@ impl AssetModManager {
         .map_err(|e| format!("Failed to create mod pack staging directory: {}", e))?;
         let staging_dir = staging_guard.path.clone();
 
-        // Phase 2: Bounded extraction into staging_dir
+        // Phase 2: Bounded streaming extraction into staging_dir (constant 64 KB buffer)
         let mut extracted_total: u64 = 0;
+        let mut copy_buf = vec![0u8; STREAM_IO_BUF_SIZE];
         for (idx, norm_rel) in normalized_entries {
-            let entry = archive
+            let mut entry = archive
                 .by_index(idx)
                 .map_err(|e| format!("Failed to read zip entry {}: {}", idx, e))?;
             let out_path = staging_dir.join(&norm_rel);
@@ -1694,26 +2113,15 @@ impl AssetModManager {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create pack directory {:?}: {}", parent, e))?;
             }
-            let mut limited = entry.take(MAX_PACK_ENTRY_BYTES + 1);
-            let mut buf = Vec::new();
-            limited
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to extract archive entry {:?}: {}", norm_rel, e))?;
-            if buf.len() as u64 > MAX_PACK_ENTRY_BYTES {
-                return Err(format!(
-                    "Archive entry {:?} exceeded size limit during decompression.",
-                    norm_rel
-                ));
-            }
-            extracted_total = extracted_total.saturating_add(buf.len() as u64);
-            if extracted_total > MAX_PACK_TOTAL_BYTES {
-                return Err(
-                    "Mod pack archive exceeded total uncompressed size limit during extraction."
-                        .to_string(),
-                );
-            }
-            fs::write(&out_path, &buf)
-                .map_err(|e| format!("Failed to write staged pack file {:?}: {}", norm_rel, e))?;
+            extract_zip_entry_streaming_bounded(
+                &mut entry,
+                &out_path,
+                &norm_rel,
+                &mut copy_buf,
+                MAX_PACK_ENTRY_BYTES,
+                MAX_PACK_TOTAL_BYTES,
+                &mut extracted_total,
+            )?;
         }
 
         let _ = fs::create_dir_all(staging_dir.join("content"));
@@ -2022,111 +2430,470 @@ impl AssetModManager {
         false
     }
 
+    fn collect_enabled_mod_pack_dirs(
+        packs_dir: &Path,
+        config: &AppConfig,
+    ) -> Vec<(String, PathBuf)> {
+        let disabled: HashSet<String> = config
+            .disabled_mod_packs
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        let mut discovered: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(packs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || disabled.contains(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                discovered.push((name, path));
+            }
+        }
+        let names: Vec<String> = discovered.iter().map(|(n, _)| n.clone()).collect();
+        let ordered = Self::reconcile_mod_pack_order(&names, &config.mod_pack_order);
+        let rank_by_lower: HashMap<String, usize> = ordered
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_ascii_lowercase(), i))
+            .collect();
+        discovered.sort_by_key(|(name, _)| {
+            rank_by_lower
+                .get(&name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        discovered
+    }
+
+    fn collect_deploy_entries_recursive(
+        src: &Path,
+        dst: &Path,
+        target_content: &Path,
+        config: &AppConfig,
+        out: &mut Vec<CollectedDeployFile>,
+    ) -> std::io::Result<()> {
+        if !src.is_dir() {
+            if src.is_file()
+                && !Self::is_corrupt_placeholder(src)
+                && !Self::is_protected_binary_path(dst)
+            {
+                if config.sound_theme != crate::config::SoundTheme::Default {
+                    let file_name = src.file_name().and_then(|f| f.to_str()).unwrap_or("");
+                    if file_name.eq_ignore_ascii_case("ouch.ogg")
+                        || file_name.eq_ignore_ascii_case("oof.ogg")
+                        || file_name.eq_ignore_ascii_case("ouch.mp3")
+                        || file_name.eq_ignore_ascii_case("death.ogg")
+                    {
+                        return Ok(());
+                    }
+                }
+                if let Ok(rel) = dst.strip_prefix(target_content) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let (size, mtime_secs, mtime_nanos) = match fs::metadata(src) {
+                        Ok(meta) => {
+                            let (secs, nanos) = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                                .unwrap_or((0, 0));
+                            (meta.len(), secs, nanos)
+                        }
+                        Err(_) => (0, 0, 0),
+                    };
+                    out.push(CollectedDeployFile {
+                        src: src.to_path_buf(),
+                        dst: dst.to_path_buf(),
+                        rel_str,
+                        size,
+                        mtime_secs,
+                        mtime_nanos,
+                    });
+                }
+            }
+            return Ok(());
+        }
+
+        let mut dir_entries: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            dir_entries.push((entry.file_name(), entry.path()));
+        }
+        dir_entries.sort_by(|a, b| a.0.to_string_lossy().cmp(&b.0.to_string_lossy()));
+
+        for (name_os, path) in dir_entries {
+            let dest_path = dst.join(&name_os);
+            if path.is_dir() {
+                Self::collect_deploy_entries_recursive(
+                    &path,
+                    &dest_path,
+                    target_content,
+                    config,
+                    out,
+                )?;
+            } else if !Self::is_corrupt_placeholder(&path)
+                && !Self::is_protected_binary_path(&dest_path)
+            {
+                if config.sound_theme != crate::config::SoundTheme::Default {
+                    let file_name = name_os.to_str().unwrap_or("");
+                    if file_name.eq_ignore_ascii_case("ouch.ogg")
+                        || file_name.eq_ignore_ascii_case("oof.ogg")
+                        || file_name.eq_ignore_ascii_case("ouch.mp3")
+                        || file_name.eq_ignore_ascii_case("death.ogg")
+                    {
+                        continue;
+                    }
+                }
+                if let Ok(rel) = dest_path.strip_prefix(target_content) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let (size, mtime_secs, mtime_nanos) = match fs::metadata(&path) {
+                        Ok(meta) => {
+                            let (secs, nanos) = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                                .unwrap_or((0, 0));
+                            (meta.len(), secs, nanos)
+                        }
+                        Err(_) => (0, 0, 0),
+                    };
+                    out.push(CollectedDeployFile {
+                        src: path,
+                        dst: dest_path,
+                        rel_str,
+                        size,
+                        mtime_secs,
+                        mtime_nanos,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_pack_deploy_entries(
+        pack_path: &Path,
+        target_content: &Path,
+        config: &AppConfig,
+    ) -> std::io::Result<Vec<CollectedDeployFile>> {
+        let mut files = Vec::new();
+        let pack_content = pack_path.join("content");
+        if pack_content.is_dir() {
+            if let Ok(entries) = fs::read_dir(pack_path) {
+                let mut siblings: Vec<(std::ffi::OsString, String, PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let fname_os = e.file_name();
+                        let fname = fname_os.to_string_lossy().to_string();
+                        if fname.starts_with('.')
+                            || fname.eq_ignore_ascii_case("content")
+                            || fname.eq_ignore_ascii_case("__MACOSX")
+                        {
+                            None
+                        } else {
+                            Some((fname_os, fname, e.path()))
+                        }
+                    })
+                    .collect();
+                siblings.sort_by(|a, b| a.1.cmp(&b.1));
+                for (fname_os, _, sib_path) in siblings {
+                    let dst_sub = target_content.join(&fname_os);
+                    Self::collect_deploy_entries_recursive(
+                        &sib_path,
+                        &dst_sub,
+                        target_content,
+                        config,
+                        &mut files,
+                    )?;
+                }
+            }
+            Self::collect_deploy_entries_recursive(
+                &pack_content,
+                target_content,
+                target_content,
+                config,
+                &mut files,
+            )?;
+        } else {
+            Self::collect_deploy_entries_recursive(
+                pack_path,
+                target_content,
+                target_content,
+                config,
+                &mut files,
+            )?;
+        }
+
+        // Deduplicate by target relative path (keeping last writer, i.e. content/ over siblings)
+        // so parallel copy never races two writes onto the same destination path.
+        let mut last_idx_by_lower: HashMap<String, usize> = HashMap::with_capacity(files.len());
+        for (idx, f) in files.iter().enumerate() {
+            last_idx_by_lower.insert(f.rel_str.to_ascii_lowercase(), idx);
+        }
+        if last_idx_by_lower.len() < files.len() {
+            let mut keep = vec![false; files.len()];
+            for idx in last_idx_by_lower.into_values() {
+                keep[idx] = true;
+            }
+            let mut i = 0usize;
+            files.retain(|_| {
+                let k = keep[i];
+                i += 1;
+                k
+            });
+        }
+        Ok(files)
+    }
+
+    fn compute_active_mods_fingerprint(
+        active_packs: &[(String, Vec<CollectedDeployFile>)],
+        loose_files: &[CollectedDeployFile],
+        config: &AppConfig,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"oxidestrap-mods-v1\0");
+        let sound_filter: u8 = if config.sound_theme != crate::config::SoundTheme::Default {
+            1
+        } else {
+            0
+        };
+        hasher.update([sound_filter]);
+
+        for (pack_name, files) in active_packs {
+            hasher.update(b"P\0");
+            hasher.update(pack_name.as_bytes());
+            hasher.update(b"\0");
+            let mut sorted_refs: Vec<&CollectedDeployFile> = files.iter().collect();
+            sorted_refs.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
+            for f in sorted_refs {
+                hasher.update(f.rel_str.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(f.size.to_le_bytes());
+                hasher.update(f.mtime_secs.to_le_bytes());
+                hasher.update(f.mtime_nanos.to_le_bytes());
+            }
+        }
+
+        hasher.update(b"L\0");
+        let mut sorted_loose: Vec<&CollectedDeployFile> = loose_files.iter().collect();
+        sorted_loose.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
+        for f in sorted_loose {
+            hasher.update(f.rel_str.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(f.size.to_le_bytes());
+            hasher.update(f.mtime_secs.to_le_bytes());
+            hasher.update(f.mtime_nanos.to_le_bytes());
+        }
+
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        hex
+    }
+
+    fn is_theme_managed_content_rel(rel_lower: &str, config: &AppConfig) -> bool {
+        if config.font_theme != FontTheme::Default {
+            if let Some(fname) = rel_lower.strip_prefix("fonts/") {
+                if Self::TARGET_FONT_FILES
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(fname))
+                {
+                    return true;
+                }
+            }
+        }
+        if config.cursor_theme != CursorTheme::Default || config.monitor_hz_cursor_overlay {
+            if rel_lower.starts_with("textures/cursors/")
+                || rel_lower == "textures/dragcursor.png"
+                || rel_lower == "textures/mouselockedcursor.png"
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn verify_deployed_manifest_intact(
+        existing: &ModDeployManifest,
+        expected_fingerprint: &str,
+        expected_sizes_lower: &BTreeMap<String, u64>,
+        target_content: &Path,
+        vanilla_backup_dir: &Path,
+        config: &AppConfig,
+    ) -> bool {
+        if existing.mod_fingerprint.as_deref() != Some(expected_fingerprint) {
+            return false;
+        }
+        if expected_sizes_lower.is_empty() {
+            return existing.overwritten.is_empty() && existing.added.is_empty();
+        }
+
+        let mut tracked_lower: HashSet<String> =
+            HashSet::with_capacity(existing.overwritten.len() + existing.added.len());
+
+        for (rel, is_overwritten) in existing
+            .overwritten
+            .iter()
+            .map(|r| (r, true))
+            .chain(existing.added.iter().map(|r| (r, false)))
+        {
+            let Some(rel_path) = Self::sanitize_rel_content_path(rel) else {
+                return false;
+            };
+            let rel_lower = rel.to_ascii_lowercase();
+            let Some(&expected_size) = expected_sizes_lower.get(&rel_lower) else {
+                return false;
+            };
+            if existing.deployed_sizes.get(&rel_lower).copied() != Some(expected_size) {
+                return false;
+            }
+            if is_overwritten && !vanilla_backup_dir.join(&rel_path).is_file() {
+                return false;
+            }
+            let dest_file = target_content.join(&rel_path);
+            let Ok(meta) = fs::metadata(&dest_file) else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            if !Self::is_theme_managed_content_rel(&rel_lower, config)
+                && meta.len() != expected_size
+            {
+                return false;
+            }
+            tracked_lower.insert(rel_lower);
+        }
+
+        tracked_lower.len() == expected_sizes_lower.len()
+    }
+
     pub fn apply_mods(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
         // 1. Purge any corrupt placeholders from mods directory
         Self::clean_corrupt_placeholders();
 
-        // Restore/clean any previously deployed mod files before applying active packs
-        // so disabling or deleting a pack cleanly reverts vanilla assets and removes added files.
-        Self::restore_tracked_manifest_files(version_dir)?;
-
         let target_content = version_dir.join("content");
         let manifest_path = version_dir.join(".oxidestrap_mod_manifest.json");
         let vanilla_backup_dir = version_dir.join(".oxidestrap_vanilla_backup");
-        let mut manifest = ModDeployManifest::default();
 
-        let mut deploy_res: std::io::Result<()> = Ok(());
-
-        // 2. Apply enabled Mod Packs in reverse priority order so index 0 (highest priority) writes last and wins
-        let (packs, _) = Self::scan_mod_packs(config);
-        for pack in packs.into_iter().rev() {
-            if !pack.enabled || pack.file_count == 0 {
-                continue;
+        // Single-pass scan of enabled mod packs (in priority order) and loose mods/content files
+        let enabled_pack_dirs = Self::collect_enabled_mod_pack_dirs(&Paths::mod_packs_dir(), config);
+        let mut active_packs: Vec<(String, Vec<CollectedDeployFile>)> = Vec::new();
+        for (pack_name, pack_path) in enabled_pack_dirs {
+            let files = Self::collect_pack_deploy_entries(&pack_path, &target_content, config)?;
+            if !files.is_empty() {
+                active_packs.push((pack_name, files));
             }
-            let pack_content = pack.path.join("content");
-            if pack_content.is_dir() {
-                if let Ok(entries) = fs::read_dir(&pack.path) {
-                    let mut siblings: Vec<(String, PathBuf)> = entries
-                        .flatten()
-                        .filter_map(|e| {
-                            let fname = e.file_name().to_string_lossy().to_string();
-                            if fname.starts_with('.')
-                                || fname.eq_ignore_ascii_case("content")
-                                || fname.eq_ignore_ascii_case("__MACOSX")
-                            {
-                                None
-                            } else {
-                                Some((fname, e.path()))
-                            }
-                        })
-                        .collect();
-                    siblings.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (fname, sib_path) in siblings {
-                        let dst_sub = target_content.join(&fname);
-                        if let Err(e) = Self::copy_recursive_parallel_tracked(
-                            &sib_path,
-                            &dst_sub,
-                            &target_content,
-                            config,
-                            &vanilla_backup_dir,
-                            &mut manifest,
-                        ) {
-                            deploy_res = Err(e);
-                            break;
-                        }
-                    }
-                }
-                if deploy_res.is_err() {
-                    break;
-                }
-                if let Err(e) = Self::copy_recursive_parallel_tracked(
-                    &pack_content,
-                    &target_content,
-                    &target_content,
-                    config,
-                    &vanilla_backup_dir,
-                    &mut manifest,
-                ) {
-                    deploy_res = Err(e);
-                    break;
-                }
-            } else if let Err(e) = Self::copy_recursive_parallel_tracked(
-                &pack.path,
+        }
+
+        let mut loose_files: Vec<CollectedDeployFile> = Vec::new();
+        let source_content = Paths::mods_dir().join("content");
+        if source_content.is_dir() {
+            Self::collect_deploy_entries_recursive(
+                &source_content,
                 &target_content,
                 &target_content,
                 config,
-                &vanilla_backup_dir,
-                &mut manifest,
-            ) {
-                deploy_res = Err(e);
-                break;
-            }
+                &mut loose_files,
+            )?;
         }
 
-        // 3. Mirror loose user asset files from OxideStrap mods/content directory
-        if deploy_res.is_ok() {
-            let source_content = Paths::mods_dir().join("content");
-            if source_content.exists() && Self::has_custom_mod_files() {
-                if let Err(e) = Self::copy_recursive_parallel_tracked(
-                    &source_content,
+        let has_any_mod_files = !active_packs.is_empty() || !loose_files.is_empty();
+        let manifest_exists = manifest_path.is_file();
+
+        // Fast-path: no active pack/loose mods and nothing previously deployed -> jump straight to theme sync
+        let mut skipped_incremental = !has_any_mod_files && !manifest_exists;
+
+        let mut current_fingerprint: Option<String> = None;
+        let mut expected_sizes_lower: BTreeMap<String, u64> = BTreeMap::new();
+
+        if !skipped_incremental {
+            // Compute winning expected sizes in deployment order (lowest priority -> highest priority -> loose mods)
+            for (_, files) in active_packs.iter().rev() {
+                for f in files {
+                    expected_sizes_lower.insert(f.rel_str.to_ascii_lowercase(), f.size);
+                }
+            }
+            for f in &loose_files {
+                expected_sizes_lower.insert(f.rel_str.to_ascii_lowercase(), f.size);
+            }
+
+            let fp = Self::compute_active_mods_fingerprint(&active_packs, &loose_files, config);
+            if manifest_exists && has_any_mod_files {
+                if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                    if let Ok(existing) = serde_json::from_str::<ModDeployManifest>(&raw) {
+                        if Self::verify_deployed_manifest_intact(
+                            &existing,
+                            &fp,
+                            &expected_sizes_lower,
+                            &target_content,
+                            &vanilla_backup_dir,
+                            config,
+                        ) {
+                            skipped_incremental = true;
+                        }
+                    }
+                }
+            }
+            current_fingerprint = Some(fp);
+        }
+
+        if !skipped_incremental {
+            // Restore/clean any previously deployed mod files before applying active packs
+            // so disabling or deleting a pack cleanly reverts vanilla assets and removes added files.
+            Self::restore_tracked_manifest_files(version_dir)?;
+
+            let mut manifest = ModDeployManifest::default();
+            let mut deploy_res: std::io::Result<()> = Ok(());
+
+            // 2. Apply enabled Mod Packs in reverse priority order so index 0 (highest priority) writes last and wins
+            for (_, files) in active_packs.iter().rev() {
+                if let Err(e) = Self::copy_collected_files_parallel_tracked(
+                    files,
                     &target_content,
+                    &vanilla_backup_dir,
+                    &mut manifest,
+                ) {
+                    deploy_res = Err(e);
+                    break;
+                }
+            }
+
+            // 3. Mirror loose user asset files from OxideStrap mods/content directory
+            if deploy_res.is_ok() && !loose_files.is_empty() {
+                if let Err(e) = Self::copy_collected_files_parallel_tracked(
+                    &loose_files,
                     &target_content,
-                    config,
                     &vanilla_backup_dir,
                     &mut manifest,
                 ) {
                     deploy_res = Err(e);
                 }
             }
-        }
 
-        if !manifest.overwritten.is_empty() || !manifest.added.is_empty() {
-            if let Ok(json) = serde_json::to_string_pretty(&manifest) {
-                let _ = crate::config::atomic_write_file(&manifest_path, &json);
+            if deploy_res.is_ok() {
+                manifest.mod_fingerprint = current_fingerprint;
+                manifest.deployed_sizes = expected_sizes_lower;
             }
-        }
 
-        deploy_res?;
+            if !manifest.overwritten.is_empty() || !manifest.added.is_empty() {
+                if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+                    let _ = crate::config::atomic_write_file(&manifest_path, &json);
+                }
+            }
+
+            deploy_res?;
+        }
 
         // 4. Apply or restore font theme
         let _ = Self::apply_font_theme(version_dir, config);
@@ -2365,16 +3132,10 @@ impl AssetModManager {
                 }
                 let dest = target_content.join(&rel_path);
                 if dest.is_file() && !Self::is_protected_binary_path(&dest) {
-                    let same_len = fs::metadata(&dest).ok().map(|m| m.len())
-                        == fs::metadata(&src_path).ok().map(|m| m.len());
-                    if same_len {
-                        if let (Ok(db), Ok(sb)) = (fs::read(&dest), fs::read(&src_path)) {
-                            if db == sb {
-                                let _ = Self::clear_readonly_if_set(&dest);
-                                if fs::remove_file(&dest).is_ok() {
-                                    Self::prune_empty_parent_dirs(dest.parent(), &target_content);
-                                }
-                            }
+                    if files_equal_streaming(&dest, &src_path).unwrap_or(false) {
+                        let _ = Self::clear_readonly_if_set(&dest);
+                        if fs::remove_file(&dest).is_ok() {
+                            Self::prune_empty_parent_dirs(dest.parent(), &target_content);
                         }
                     }
                 }
@@ -2447,53 +3208,108 @@ impl AssetModManager {
         Ok(())
     }
 
-    fn copy_recursive_parallel_tracked(
-        src: &Path,
-        dst: &Path,
+    fn run_file_copies_bounded<T: Sync, F>(items: &[T], op: F) -> std::io::Result<()>
+    where
+        F: Fn(&T) -> std::io::Result<()> + Sync,
+    {
+        if items.len() < 8 {
+            for item in items {
+                op(item)?;
+            }
+            return Ok(());
+        }
+
+        let workers = items.len().min(4);
+        let next = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<std::io::Error>> = Mutex::new(None);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_ref = &next;
+                let aborted_ref = &aborted;
+                let err_ref = &first_err;
+                let op_ref = &op;
+                s.spawn(move || loop {
+                    if aborted_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    if let Err(e) = op_ref(&items[idx]) {
+                        aborted_ref.store(true, Ordering::Release);
+                        if let Ok(mut g) = err_ref.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                        break;
+                    }
+                });
+            }
+        });
+
+        if let Ok(mut g) = first_err.lock() {
+            if let Some(e) = g.take() {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_collected_files_parallel_tracked(
+        files: &[CollectedDeployFile],
         manifest_root: &Path,
-        config: &AppConfig,
         vanilla_backup_dir: &Path,
         manifest: &mut ModDeployManifest,
     ) -> std::io::Result<()> {
-        use rayon::prelude::*;
-
-        let mut files = Vec::new();
-        Self::collect_files(src, dst, &mut files, config)?;
-        files.retain(|(_, dest_path)| !Self::is_protected_binary_path(dest_path));
+        if files.is_empty() {
+            return Ok(());
+        }
 
         // Pre-create all unique destination directories sequentially to eliminate directory lock contention
-        let mut dirs: Vec<_> = files.iter().filter_map(|(_, d)| d.parent()).collect();
+        let mut dirs: Vec<&Path> = files.iter().filter_map(|f| f.dst.parent()).collect();
         dirs.sort();
         dirs.dedup();
         for dir in dirs {
             let _ = fs::create_dir_all(dir);
         }
 
-        let mut known_overwritten: HashSet<String> = manifest.overwritten.iter().cloned().collect();
-        let mut known_added: HashSet<String> = manifest.added.iter().cloned().collect();
+        let mut known_overwritten: HashSet<String> = manifest
+            .overwritten
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let mut known_added: HashSet<String> = manifest
+            .added
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
         let mut pending_overwritten: Vec<String> = Vec::new();
         let mut pending_added: Vec<String> = Vec::new();
 
-        for (_, dest_path) in &files {
-            if let Ok(rel) = dest_path.strip_prefix(manifest_root) {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if known_overwritten.contains(&rel_str) || known_added.contains(&rel_str) {
+        for f in files {
+            if let Ok(rel) = f.dst.strip_prefix(manifest_root) {
+                let rel_lower = f.rel_str.to_ascii_lowercase();
+                if known_overwritten.contains(&rel_lower) || known_added.contains(&rel_lower) {
                     continue;
                 }
-                if dest_path.is_file() {
+                if f.dst.is_file() {
                     let backup_target = vanilla_backup_dir.join(rel);
                     if !backup_target.is_file() {
                         if let Some(parent) = backup_target.parent() {
                             fs::create_dir_all(parent)?;
                         }
-                        fs::copy(dest_path, &backup_target)?;
+                        fs::copy(&f.dst, &backup_target)?;
                         Self::clear_readonly_if_set(&backup_target)?;
                     }
-                    pending_overwritten.push(rel_str.clone());
-                    known_overwritten.insert(rel_str);
+                    pending_overwritten.push(f.rel_str.clone());
+                    known_overwritten.insert(rel_lower);
                 } else {
-                    pending_added.push(rel_str.clone());
-                    known_added.insert(rel_str);
+                    pending_added.push(f.rel_str.clone());
+                    known_added.insert(rel_lower);
                 }
             }
         }
@@ -2501,22 +3317,16 @@ impl AssetModManager {
         manifest.overwritten.extend(pending_overwritten);
         manifest.added.extend(pending_added);
 
-        files.par_iter().try_for_each(|(src_path, dest_path)| {
-            Self::copy_file_overwrite_if_changed(src_path, dest_path)
+        Self::run_file_copies_bounded(files, |f| {
+            Self::copy_file_overwrite_if_changed(&f.src, &f.dst)
         })
     }
 
     fn copy_file_overwrite_if_changed(src_path: &Path, dest_path: &Path) -> std::io::Result<()> {
-        if let Ok(dst_meta) = fs::metadata(dest_path) {
-            if let Ok(src_meta) = fs::metadata(src_path) {
-                if src_meta.len() == dst_meta.len() {
-                    if let (Ok(sb), Ok(db)) = (fs::read(src_path), fs::read(dest_path)) {
-                        if sb == db {
-                            Self::clear_readonly_if_set(dest_path)?;
-                            return Ok(());
-                        }
-                    }
-                }
+        if dest_path.is_file() {
+            if files_equal_streaming(src_path, dest_path).unwrap_or(false) {
+                Self::clear_readonly_if_set(dest_path)?;
+                return Ok(());
             }
             Self::clear_readonly_if_set(dest_path)?;
         }
@@ -2527,8 +3337,6 @@ impl AssetModManager {
 
     #[allow(dead_code)]
     fn copy_recursive_parallel(src: &Path, dst: &Path, config: &AppConfig) -> std::io::Result<()> {
-        use rayon::prelude::*;
-
         let mut files = Vec::new();
         Self::collect_files(src, dst, &mut files, config)?;
 
@@ -2540,7 +3348,7 @@ impl AssetModManager {
             let _ = fs::create_dir_all(dir);
         }
 
-        files.par_iter().try_for_each(|(src_path, dest_path)| {
+        Self::run_file_copies_bounded(&files, |(src_path, dest_path)| {
             Self::copy_file_overwrite_if_changed(src_path, dest_path)
         })
     }
@@ -3357,6 +4165,435 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_multi_state_cursor_theme_sync_static_animated_tags_and_full_restore() {
+        let base = std::env::temp_dir().join(format!(
+            "test_multi_state_cursor_theme_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ver = base.join("player_ver");
+        let tex = ver.join("content").join("textures");
+        let km = tex.join("Cursors").join("KeyboardMouse");
+        let dd = tex.join("Cursors").join("DragDetector");
+        fs::create_dir_all(&km).unwrap();
+        fs::create_dir_all(&dd).unwrap();
+
+        let vanilla_arrow = crate::assets::CURSOR_2006_ARROW_PNG.to_vec();
+        let vanilla_hover = b"VANILLA_HOVER".to_vec();
+        let vanilla_grab = b"VANILLA_GRAB".to_vec();
+        let vanilla_ibeam = b"VANILLA_IBEAM".to_vec();
+        let vanilla_shiftlock = b"VANILLA_SHIFTLOCK".to_vec();
+        fs::write(km.join("ArrowCursor.png"), &vanilla_arrow).unwrap();
+        fs::write(km.join("ArrowFarCursor.png"), &vanilla_arrow).unwrap();
+        fs::write(km.join("IBeamCursor.png"), &vanilla_ibeam).unwrap();
+        fs::write(dd.join("HoverCursor.png"), &vanilla_hover).unwrap();
+        fs::write(dd.join("ActivatedCursor.png"), &vanilla_grab).unwrap();
+        fs::write(tex.join("MouseLockedCursor.png"), &vanilla_shiftlock).unwrap();
+
+        // Pre-create .backup_cursors with only ArrowCursor to verify per-file backup bug fix
+        let bak_dir = km.join(".backup_cursors");
+        fs::create_dir_all(&bak_dir).unwrap();
+        fs::write(bak_dir.join("ArrowCursor.png"), &vanilla_arrow).unwrap();
+
+        // Create two distinct static PNGs for Normal & Hover
+        let static_normal_path = base.join("normal.png");
+        let static_hover_path = base.join("hover.png");
+        let normal_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 40, 40, 255]));
+        let hover_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 255, 80, 255]));
+        normal_img.save(&static_normal_path).unwrap();
+        hover_img.save(&static_hover_path).unwrap();
+
+        let mut theme = crate::config::CustomCursorTheme::new_named("MultiState");
+        theme.normal.path = Some(static_normal_path.to_string_lossy().to_string());
+        theme.hover.path = Some(static_hover_path.to_string_lossy().to_string());
+        let theme_id = theme.id.clone();
+
+        let mut cfg = AppConfig::default();
+        cfg.cursor_theme = CursorTheme::Custom;
+        cfg.custom_cursor_themes = vec![theme];
+        cfg.active_custom_cursor_theme_id = Some(theme_id.clone());
+
+        // 1. Static multi-state theme: bakes Normal + Hover directly, leaves Grab/IBeam/ShiftLock vanilla
+        assert!(!AssetModManager::is_animated_custom_cursor(&cfg));
+        assert!(!AssetModManager::should_use_cursor_overlay(&cfg, false));
+        AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+
+        assert_ne!(fs::read(km.join("ArrowCursor.png")).unwrap(), vanilla_arrow);
+        assert_ne!(fs::read(dd.join("HoverCursor.png")).unwrap(), vanilla_hover);
+        assert!(tex.join("DragCursor.png").is_file(), "static Hover must create DragCursor.png");
+        assert!(bak_dir.join("extra_DragDetector_HoverCursor.png").is_file(), "per-file backup must work even when .backup_cursors already existed");
+        assert_eq!(fs::read(dd.join("ActivatedCursor.png")).unwrap(), vanilla_grab);
+        assert_eq!(fs::read(km.join("IBeamCursor.png")).unwrap(), vanilla_ibeam);
+        assert_eq!(fs::read(tex.join("MouseLockedCursor.png")).unwrap(), vanilla_shiftlock);
+
+        // 2. Upgrade Hover to an animated .ani cursor & assign static ShiftLock -> triggers overlay & A=2 role tags
+        let win_ani = std::path::Path::new(r"C:\Windows\Cursors\aero_busy.ani");
+        if win_ani.is_file() {
+            cfg.custom_cursor_themes[0].hover.path = Some(win_ani.to_string_lossy().to_string());
+            cfg.custom_cursor_themes[0].shift_lock.path =
+                Some(static_normal_path.to_string_lossy().to_string());
+
+            assert!(AssetModManager::is_animated_custom_cursor(&cfg));
+            assert!(AssetModManager::should_use_cursor_overlay(&cfg, false));
+            AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+
+            // Normal -> 1x1 [0,0,0,0]
+            let (nw, nh, nrgba) =
+                AssetModManager::decode_png_rgba(&fs::read(km.join("ArrowCursor.png")).unwrap()).unwrap();
+            assert_eq!((nw, nh, nrgba), (1, 1, vec![0, 0, 0, 0]));
+
+            // Hover -> 4x4 A=2 green tag [0, 255, 0, 2]
+            let (hw, hh, hrgba) =
+                AssetModManager::decode_png_rgba(&fs::read(tex.join("DragCursor.png")).unwrap()).unwrap();
+            assert_eq!((hw, hh), (4, 4));
+            assert_eq!(&hrgba[0..4], &[0, 255, 0, 2]);
+
+            // Unconfigured Grab -> 1x1 transparent (prevents hand ghosting while Normal uses overlay)
+            let (gw, gh, grgba) =
+                AssetModManager::decode_png_rgba(&fs::read(dd.join("ActivatedCursor.png")).unwrap()).unwrap();
+            assert_eq!((gw, gh, grgba), (1, 1, vec![0, 0, 0, 0]));
+
+            // Unconfigured IBeam -> stays vanilla
+            assert_eq!(fs::read(km.join("IBeamCursor.png")).unwrap(), vanilla_ibeam);
+
+            // Configured ShiftLock -> 4x4 A=2 cyan tag [0, 255, 255, 2]
+            let (sw, sh, srgba) =
+                AssetModManager::decode_png_rgba(&fs::read(tex.join("MouseLockedCursor.png")).unwrap()).unwrap();
+            assert_eq!((sw, sh), (4, 4));
+            assert_eq!(&srgba[0..4], &[0, 255, 255, 2]);
+        }
+
+        // 3. Reset to Default -> EVERY role restored cleanly & created DragCursor.png removed
+        cfg.cursor_theme = CursorTheme::Default;
+        AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+        assert_eq!(fs::read(km.join("ArrowCursor.png")).unwrap(), vanilla_arrow);
+        assert_eq!(fs::read(dd.join("HoverCursor.png")).unwrap(), vanilla_hover);
+        assert_eq!(fs::read(dd.join("ActivatedCursor.png")).unwrap(), vanilla_grab);
+        assert_eq!(fs::read(km.join("IBeamCursor.png")).unwrap(), vanilla_ibeam);
+        assert_eq!(fs::read(tex.join("MouseLockedCursor.png")).unwrap(), vanilla_shiftlock);
+        assert!(!tex.join("DragCursor.png").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_classic_2013_and_high_contrast_cursor_themes_apply_and_restore() {
+        let base = std::env::temp_dir().join(format!(
+            "oxidestrap_test_classic_2013_cursors_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ver = base.join("version-test");
+        let km = ver
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse");
+        fs::create_dir_all(&km).unwrap();
+
+        let vanilla_arrow = b"VANILLA_ARROW_2026".to_vec();
+        let vanilla_far = b"VANILLA_FAR_2026".to_vec();
+        fs::write(km.join("ArrowCursor.png"), &vanilla_arrow).unwrap();
+        fs::write(km.join("ArrowFarCursor.png"), &vanilla_far).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.cursor_theme = CursorTheme::Classic2013;
+        AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+        assert_eq!(
+            fs::read(km.join("ArrowCursor.png")).unwrap(),
+            crate::assets::CURSOR_2013_ARROW_PNG
+        );
+        assert_eq!(
+            fs::read(km.join("ArrowFarCursor.png")).unwrap(),
+            crate::assets::CURSOR_2013_ARROW_FAR_PNG
+        );
+        let (asset_2013, label_2013) =
+            AssetModManager::load_cursor_asset_for_preview_role(&cfg, CursorRole::Normal).unwrap();
+        assert_eq!((asset_2013.frames[0].width, asset_2013.frames[0].height), (64, 64));
+        assert!(label_2013.contains("2013-2021"));
+
+        cfg.cursor_theme = CursorTheme::Classic2013HighContrast;
+        AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+        assert_eq!(
+            fs::read(km.join("ArrowCursor.png")).unwrap(),
+            crate::assets::CURSOR_2013_HC_ARROW_PNG
+        );
+        assert_eq!(
+            fs::read(km.join("ArrowFarCursor.png")).unwrap(),
+            crate::assets::CURSOR_2013_HC_ARROW_FAR_PNG
+        );
+        let (asset_hc, label_hc) =
+            AssetModManager::load_cursor_asset_for_preview_role(&cfg, CursorRole::Normal).unwrap();
+        assert_eq!((asset_hc.frames[0].width, asset_hc.frames[0].height), (64, 64));
+        assert!(label_hc.contains("High-Contrast"));
+
+        cfg.cursor_theme = CursorTheme::Default;
+        AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+        assert_eq!(fs::read(km.join("ArrowCursor.png")).unwrap(), vanilla_arrow);
+        assert_eq!(fs::read(km.join("ArrowFarCursor.png")).unwrap(), vanilla_far);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_incremental_mod_sync_skips_unchanged_and_resyncs_on_edit_reorder_or_missing_target() {
+        let guard = TestOxideDirGuard::new("incremental_mod_sync");
+        let packs_dir = Paths::mod_packs_dir();
+
+        let alpha_tex = packs_dir.join("Alpha").join("content").join("textures");
+        let beta_tex = packs_dir.join("Beta").join("content").join("textures");
+        let loose_tex = Paths::mods_dir().join("content").join("textures");
+        fs::create_dir_all(&alpha_tex).unwrap();
+        fs::create_dir_all(&beta_tex).unwrap();
+        fs::create_dir_all(&loose_tex).unwrap();
+
+        let alpha_sky = alpha_tex.join("sky.png");
+        let beta_sky = beta_tex.join("sky.png");
+        let alpha_added = alpha_tex.join("alpha_added.png");
+        let loose_hud = loose_tex.join("loose_hud.png");
+        fs::write(&alpha_sky, b"ALPHA_SKY_V1").unwrap();
+        fs::write(&beta_sky, b"BETA_SKY_V1").unwrap();
+        fs::write(&alpha_added, b"ALPHA_ADDED_V1").unwrap();
+        fs::write(&loose_hud, b"LOOSE_HUD_V1").unwrap();
+
+        let version_dir = guard.root.join("version_inc");
+        let ver_tex = version_dir.join("content").join("textures");
+        fs::create_dir_all(&ver_tex).unwrap();
+        let dst_sky = ver_tex.join("sky.png");
+        let dst_added = ver_tex.join("alpha_added.png");
+        let dst_loose = ver_tex.join("loose_hud.png");
+        fs::write(&dst_sky, b"VANILLA_SKY").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.mod_pack_order = vec!["Alpha".to_string(), "Beta".to_string()];
+
+        // 1. Initial deploy writes files, vanilla backup, and fingerprinted manifest
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&dst_sky).unwrap(), b"ALPHA_SKY_V1");
+        assert_eq!(fs::read(&dst_added).unwrap(), b"ALPHA_ADDED_V1");
+        assert_eq!(fs::read(&dst_loose).unwrap(), b"LOOSE_HUD_V1");
+
+        let manifest_path = version_dir.join(".oxidestrap_mod_manifest.json");
+        let backup_sky = version_dir
+            .join(".oxidestrap_vanilla_backup")
+            .join("textures")
+            .join("sky.png");
+        let manifest_1: ModDeployManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert!(
+            manifest_1.mod_fingerprint.is_some(),
+            "manifest must store deterministic mod_fingerprint"
+        );
+        assert_eq!(
+            manifest_1.deployed_sizes.get("textures/sky.png").copied(),
+            Some(b"ALPHA_SKY_V1".len() as u64)
+        );
+
+        let mtime_sky_1 = fs::metadata(&dst_sky).unwrap().modified().unwrap();
+        let mtime_added_1 = fs::metadata(&dst_added).unwrap().modified().unwrap();
+        let mtime_manifest_1 = fs::metadata(&manifest_path).unwrap().modified().unwrap();
+        let mtime_backup_1 = fs::metadata(&backup_sky).unwrap().modified().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // 2. Unchanged second apply must take incremental fast-path (skip restore, re-backup, re-copy, manifest rewrite)
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::metadata(&dst_sky).unwrap().modified().unwrap(), mtime_sky_1);
+        assert_eq!(fs::metadata(&dst_added).unwrap().modified().unwrap(), mtime_added_1);
+        assert_eq!(fs::metadata(&manifest_path).unwrap().modified().unwrap(), mtime_manifest_1);
+        assert_eq!(fs::metadata(&backup_sky).unwrap().modified().unwrap(), mtime_backup_1);
+
+        // 3. Editing a pack file immediately changes fingerprint and re-syncs
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(&alpha_sky, b"ALPHA_SKY_V2_UPDATED").unwrap();
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&dst_sky).unwrap(), b"ALPHA_SKY_V2_UPDATED");
+        let manifest_2: ModDeployManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_ne!(manifest_2.mod_fingerprint, manifest_1.mod_fingerprint);
+
+        // 4. Reordering packs (Beta -> Alpha) immediately changes fingerprint and flips winner
+        cfg.mod_pack_order = vec!["Beta".to_string(), "Alpha".to_string()];
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&dst_sky).unwrap(), b"BETA_SKY_V1");
+        let manifest_3: ModDeployManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_ne!(manifest_3.mod_fingerprint, manifest_2.mod_fingerprint);
+
+        // 5. Deleting a deployed target file invalidates fast-path and restores the mod file
+        fs::remove_file(&dst_added).unwrap();
+        assert!(!dst_added.exists());
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&dst_added).unwrap(), b"ALPHA_ADDED_V1");
+
+        // 6. Legacy manifest without mod_fingerprint falls through and upgrades cleanly
+        let legacy_json = serde_json::json!({
+            "overwritten": manifest_3.overwritten,
+            "added": manifest_3.added,
+        });
+        fs::write(&manifest_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        let upgraded: ModDeployManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(upgraded.mod_fingerprint, manifest_3.mod_fingerprint);
+        assert_eq!(fs::read(&dst_sky).unwrap(), b"BETA_SKY_V1");
+
+        // 7. Disabling all packs & removing loose mods cleanly restores vanilla and removes manifest
+        cfg.disabled_mod_packs = vec!["Alpha".to_string(), "Beta".to_string()];
+        fs::remove_file(&loose_hud).unwrap();
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&dst_sky).unwrap(), b"VANILLA_SKY");
+        assert!(!dst_added.exists());
+        assert!(!dst_loose.exists());
+        assert!(!manifest_path.exists());
+    }
+
+    #[test]
+    fn test_streaming_file_and_slice_equality_multichunk() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_stream_eq_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let empty_a = dir.join("empty_a.bin");
+        let empty_b = dir.join("empty_b.bin");
+        fs::write(&empty_a, b"").unwrap();
+        fs::write(&empty_b, b"").unwrap();
+        assert!(files_equal_streaming(&empty_a, &empty_b).unwrap());
+        assert!(file_equals_slice_streaming(&empty_a, b"").unwrap());
+        assert!(!file_equals_slice_streaming(&empty_a, b"x").unwrap());
+
+        // > 140 KB payload exercises multiple 64 KB chunks
+        let mut payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let file_a = dir.join("a.bin");
+        let file_b = dir.join("b.bin");
+        fs::write(&file_a, &payload).unwrap();
+        fs::write(&file_b, &payload).unwrap();
+        assert!(files_equal_streaming(&file_a, &file_b).unwrap());
+        assert!(file_equals_slice_streaming(&file_a, &payload).unwrap());
+
+        // Single-byte mismatch past the second 64 KB chunk boundary
+        payload[140 * 1024] ^= 0xFF;
+        fs::write(&file_b, &payload).unwrap();
+        assert!(!files_equal_streaming(&file_a, &file_b).unwrap());
+        assert!(!file_equals_slice_streaming(&file_a, &payload).unwrap());
+
+        // Different lengths
+        payload.push(0x42);
+        fs::write(&file_b, &payload).unwrap();
+        assert!(!files_equal_streaming(&file_a, &file_b).unwrap());
+        assert!(!file_equals_slice_streaming(&file_a, &payload).unwrap());
+
+        // Missing file returns Err
+        assert!(files_equal_streaming(&file_a, &dir.join("missing.bin")).is_err());
+        assert!(file_equals_slice_streaming(&dir.join("missing.bin"), b"abc").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_streaming_pack_extraction_limits_staging_cleanup_and_bounded_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_pack_stream_limit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let staging_path = dir.join("staging_limit_test");
+        {
+            let _guard = PackStagingGuard::new(staging_path.clone()).unwrap();
+            let mut copy_buf = vec![0u8; 4096];
+            let data = vec![0xABu8; 10_000];
+            let mut total = 0u64;
+
+            // Single entry exceeds max_entry_bytes (5_000)
+            let err = extract_zip_entry_streaming_bounded(
+                &mut std::io::Cursor::new(&data),
+                &staging_path.join("too_big.bin"),
+                Path::new("too_big.bin"),
+                &mut copy_buf,
+                5_000,
+                50_000,
+                &mut total,
+            )
+            .unwrap_err();
+            assert!(err.contains("exceeded size limit"));
+
+            // Cumulative entries exceed max_total_bytes (12_000)
+            total = 0;
+            extract_zip_entry_streaming_bounded(
+                &mut std::io::Cursor::new(&data[..7_000]),
+                &staging_path.join("part1.bin"),
+                Path::new("part1.bin"),
+                &mut copy_buf,
+                10_000,
+                12_000,
+                &mut total,
+            )
+            .unwrap();
+            let err2 = extract_zip_entry_streaming_bounded(
+                &mut std::io::Cursor::new(&data[..7_000]),
+                &staging_path.join("part2.bin"),
+                Path::new("part2.bin"),
+                &mut copy_buf,
+                10_000,
+                12_000,
+                &mut total,
+            )
+            .unwrap_err();
+            assert!(err2.contains("total uncompressed size limit"));
+        }
+        // PackStagingGuard must have deleted staging_path on error drop
+        assert!(!staging_path.exists());
+
+        // Verify bounded copy pool for >= 8 files (4-worker std::thread::scope)
+        let src_dir = dir.join("src_12");
+        let dst_dir = dir.join("dst_12");
+        fs::create_dir_all(&src_dir).unwrap();
+        for i in 0..12 {
+            fs::write(src_dir.join(format!("asset_{}.txt", i)), format!("payload_{}", i)).unwrap();
+        }
+        AssetModManager::copy_recursive_parallel(&src_dir, &dst_dir, &AppConfig::default()).unwrap();
+        for i in 0..12 {
+            assert_eq!(
+                fs::read_to_string(dst_dir.join(format!("asset_{}.txt", i))).unwrap(),
+                format!("payload_{}", i)
+            );
+        }
+
+        // Verify header-only is_slot_animated on static PNG vs animated 2-frame GIF
+        let png_path = dir.join("static.png");
+        fs::write(&png_path, crate::assets::CURSOR_2006_ARROW_PNG).unwrap();
+        let mut slot = CursorSlotConfig::default();
+        slot.path = Some(png_path.to_string_lossy().to_string());
+        assert!(!AssetModManager::is_slot_animated(&slot));
+
+        let gif_path = dir.join("anim.gif");
+        {
+            use image::codecs::gif::GifEncoder;
+            use image::{Delay, Frame, RgbaImage};
+            let mut gif_bytes = Vec::new();
+            {
+                let mut enc = GifEncoder::new(&mut gif_bytes);
+                let img1 = RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+                let img2 = RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]));
+                enc.encode_frame(Frame::from_parts(img1, 0, 0, Delay::from_numer_denom_ms(50, 1)))
+                    .unwrap();
+                enc.encode_frame(Frame::from_parts(img2, 0, 0, Delay::from_numer_denom_ms(50, 1)))
+                    .unwrap();
+            }
+            fs::write(&gif_path, gif_bytes).unwrap();
+        }
+        slot.path = Some(gif_path.to_string_lossy().to_string());
+        assert!(AssetModManager::is_slot_animated(&slot));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

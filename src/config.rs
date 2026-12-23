@@ -138,6 +138,8 @@ impl Default for SoundTheme {
 pub enum CursorTheme {
     Default,
     Classic2006,
+    Classic2013,
+    Classic2013HighContrast,
     Crosshair,
     Custom,
 }
@@ -168,6 +170,245 @@ impl Default for CursorHotspotMode {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum CursorRole {
+    /// Standard gameplay pointer (`ArrowCursor.png`, `ArrowFarCursor.png`).
+    Normal,
+    /// ClickDetector & DragDetector hover pointer (`DragCursor.png`, `HoverCursor.png`, `advCursor-openedHand.png`).
+    Hover,
+    /// Active drag / grabbed object pointer (`ActivatedCursor.png`, `advClosed-hand.png`).
+    Grab,
+    /// Text input / chat box cursor (`IBeamCursor.png`).
+    IBeam,
+    /// ShiftLock center reticle (`MouseLockedCursor.png`).
+    ShiftLock,
+}
+
+impl Default for CursorRole {
+    fn default() -> Self {
+        CursorRole::Normal
+    }
+}
+
+impl CursorRole {
+    pub const ALL: [CursorRole; 5] = [
+        CursorRole::Normal,
+        CursorRole::Hover,
+        CursorRole::Grab,
+        CursorRole::IBeam,
+        CursorRole::ShiftLock,
+    ];
+
+    pub const fn as_index(self) -> usize {
+        match self {
+            CursorRole::Normal => 0,
+            CursorRole::Hover => 1,
+            CursorRole::Grab => 2,
+            CursorRole::IBeam => 3,
+            CursorRole::ShiftLock => 4,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            CursorRole::Normal => "Normal",
+            CursorRole::Hover => "Hover / Click",
+            CursorRole::Grab => "Grab / Drag",
+            CursorRole::IBeam => "Text I-Beam",
+            CursorRole::ShiftLock => "ShiftLock",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            CursorRole::Normal => "Default in-game pointer (ArrowCursor)",
+            CursorRole::Hover => "ClickDetector & DragDetector hover icon (DragCursor / HoverCursor)",
+            CursorRole::Grab => "Active DragDetector grabbed icon (ActivatedCursor)",
+            CursorRole::IBeam => "Chat & TextBox typing cursor (IBeamCursor)",
+            CursorRole::ShiftLock => "ShiftLock center crosshair (MouseLockedCursor)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CursorSlotConfig {
+    /// Either a filename relative to `Paths::cursors_dir()` or an existing absolute path.
+    pub path: Option<String>,
+    pub hotspot_mode: CursorHotspotMode,
+    pub hotspot_x: f32,
+    pub hotspot_y: f32,
+    /// `0` inherits the theme's `default_size_px` (or Auto if `0`).
+    pub size_px: u32,
+    pub frame_index: usize,
+}
+
+impl Default for CursorSlotConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            hotspot_mode: CursorHotspotMode::Auto,
+            hotspot_x: 0.0,
+            hotspot_y: 0.0,
+            size_px: 0,
+            frame_index: 0,
+        }
+    }
+}
+
+impl CursorSlotConfig {
+    pub fn has_path(&self) -> bool {
+        self.path
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Resolves a stored cursor slot path safely against `Paths::cursors_dir()` (blocking `..`)
+    /// or returns an existing absolute file path.
+    pub fn resolve_path(&self) -> Option<PathBuf> {
+        let raw = self.path.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            return if p.is_file() { Some(p) } else { None };
+        }
+        if raw.contains("..") || raw.starts_with('/') || raw.starts_with('\\') {
+            return None;
+        }
+        let candidate = Paths::cursors_dir().join(&p);
+        if candidate.is_file() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CustomCursorTheme {
+    pub id: String,
+    pub name: String,
+    pub default_size_px: u32,
+    pub normal: CursorSlotConfig,
+    pub hover: CursorSlotConfig,
+    pub grab: CursorSlotConfig,
+    pub ibeam: CursorSlotConfig,
+    pub shift_lock: CursorSlotConfig,
+}
+
+impl Default for CustomCursorTheme {
+    fn default() -> Self {
+        Self {
+            id: "cursor_theme_default".to_string(),
+            name: "My Cursor Theme".to_string(),
+            default_size_px: 0,
+            normal: CursorSlotConfig::default(),
+            hover: CursorSlotConfig::default(),
+            grab: CursorSlotConfig::default(),
+            ibeam: CursorSlotConfig::default(),
+            shift_lock: CursorSlotConfig::default(),
+        }
+    }
+}
+
+impl CustomCursorTheme {
+    pub fn new_named(name: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            id: format!("ctheme_{}_{}", ts, n),
+            name: if name.trim().is_empty() {
+                "Custom Cursor Theme".to_string()
+            } else {
+                name.trim().to_string()
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn slot(&self, role: CursorRole) -> &CursorSlotConfig {
+        match role {
+            CursorRole::Normal => &self.normal,
+            CursorRole::Hover => &self.hover,
+            CursorRole::Grab => &self.grab,
+            CursorRole::IBeam => &self.ibeam,
+            CursorRole::ShiftLock => &self.shift_lock,
+        }
+    }
+
+    pub fn slot_mut(&mut self, role: CursorRole) -> &mut CursorSlotConfig {
+        match role {
+            CursorRole::Normal => &mut self.normal,
+            CursorRole::Hover => &mut self.hover,
+            CursorRole::Grab => &mut self.grab,
+            CursorRole::IBeam => &mut self.ibeam,
+            CursorRole::ShiftLock => &mut self.shift_lock,
+        }
+    }
+}
+
+/// Copies a browsed cursor file into `Paths::cursors_dir()` so saved cursor themes stay
+/// portable and resilient to deleting files from Downloads. Returns the relative filename.
+pub fn import_cursor_file_for_theme(src: &std::path::Path) -> Result<String, String> {
+    if !src.is_file() {
+        return Err("Selected cursor file does not exist.".to_string());
+    }
+    let meta = fs::metadata(src).map_err(|e| format!("Cannot read cursor file: {}", e))?;
+    if meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
+        return Err("Cursor file must be between 1 byte and 16 MB.".to_string());
+    }
+    let dir = Paths::cursors_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create cursors folder: {}", e))?;
+    // If already inside cursors_dir, reuse its existing filename directly.
+    if let (Ok(c_src), Ok(c_dir)) = (src.canonicalize(), dir.canonicalize()) {
+        if let Ok(rel) = c_src.strip_prefix(&c_dir) {
+            if let Some(name) = rel.to_str() {
+                if !name.contains("..") {
+                    return Ok(name.replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cursor")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(40)
+        .collect::<String>();
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let fname = format!(
+        "{}_{}.{}",
+        if stem.is_empty() { "cursor" } else { &stem },
+        ts % 10_000_000,
+        if ext.is_empty() { "png" } else { &ext }
+    );
+    let dst = dir.join(&fname);
+    fs::copy(src, &dst).map_err(|e| format!("Failed to copy cursor file: {}", e))?;
+    Ok(fname)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum UiTheme {
     OxideMidnight,
     JapaneseSakura,
@@ -181,6 +422,14 @@ pub enum UiTheme {
     AmethystVelvet,
     SolarSystem,
     StarGazer,
+    GlacierFrost,
+    VolcanicMagma,
+    EmeraldMatrix,
+    StormfrontLightning,
+    AutumnMaple,
+    SolarEclipse,
+    RetroSynth,
+    MidnightRain,
 }
 
 impl Default for UiTheme {
@@ -190,7 +439,7 @@ impl Default for UiTheme {
 }
 
 impl UiTheme {
-    pub const ALL: [UiTheme; 12] = [
+    pub const ALL: [UiTheme; 20] = [
         UiTheme::OxideMidnight,
         UiTheme::JapaneseSakura,
         UiTheme::KyotoMatcha,
@@ -203,6 +452,14 @@ impl UiTheme {
         UiTheme::AmethystVelvet,
         UiTheme::SolarSystem,
         UiTheme::StarGazer,
+        UiTheme::GlacierFrost,
+        UiTheme::VolcanicMagma,
+        UiTheme::EmeraldMatrix,
+        UiTheme::StormfrontLightning,
+        UiTheme::AutumnMaple,
+        UiTheme::SolarEclipse,
+        UiTheme::RetroSynth,
+        UiTheme::MidnightRain,
     ];
 
     pub fn all() -> &'static [UiTheme] {
@@ -223,6 +480,14 @@ impl UiTheme {
             UiTheme::AmethystVelvet => "Amethyst Velvet",
             UiTheme::SolarSystem => "Solar System",
             UiTheme::StarGazer => "Star Gazer",
+            UiTheme::GlacierFrost => "Glacier Frost",
+            UiTheme::VolcanicMagma => "Volcanic Magma",
+            UiTheme::EmeraldMatrix => "Emerald Matrix",
+            UiTheme::StormfrontLightning => "Stormfront Lightning",
+            UiTheme::AutumnMaple => "Autumn Maple",
+            UiTheme::SolarEclipse => "Solar Eclipse",
+            UiTheme::RetroSynth => "Retro Synth Grid",
+            UiTheme::MidnightRain => "Midnight Rain",
         }
     }
 
@@ -240,6 +505,14 @@ impl UiTheme {
             UiTheme::AmethystVelvet => "CELESTIAL",
             UiTheme::SolarSystem => "COSMOS",
             UiTheme::StarGazer => "OBSERVATORY",
+            UiTheme::GlacierFrost => "ARCTIC",
+            UiTheme::VolcanicMagma => "INFERNO",
+            UiTheme::EmeraldMatrix => "TERMINAL",
+            UiTheme::StormfrontLightning => "TEMPEST",
+            UiTheme::AutumnMaple => "MOMIJI",
+            UiTheme::SolarEclipse => "TOTALITY",
+            UiTheme::RetroSynth => "OUTRUN 84",
+            UiTheme::MidnightRain => "LO-FI",
         }
     }
 
@@ -281,6 +554,30 @@ impl UiTheme {
             UiTheme::StarGazer => {
                 "Midnight observatory indigo with constellations, drifting nebulae & unique shooting stars."
             }
+            UiTheme::GlacierFrost => {
+                "Crisp arctic cobalt-ice glass with crystalline frost prisms & drifting 6-point snowflakes."
+            }
+            UiTheme::VolcanicMagma => {
+                "Basalt obsidian glass veined with glowing molten fissures, heat plumes & rising embers."
+            }
+            UiTheme::EmeraldMatrix => {
+                "Deep CRT phosphor-black glass with cascading digital rain columns & luminous green glow."
+            }
+            UiTheme::StormfrontLightning => {
+                "Thunderhead storm-slate glass lit by rolling clouds, angled rain & live forked lightning."
+            }
+            UiTheme::AutumnMaple => {
+                "Warm roasted-espresso glass with a silhouetted maple bough & tumbling momiji leaves."
+            }
+            UiTheme::SolarEclipse => {
+                "Total eclipse umbra glass ringed by blazing plasma corona streamers & a diamond-ring flare."
+            }
+            UiTheme::RetroSynth => {
+                "80s Outrun indigo glass with a sliced neon sun, wireframe peaks & scrolling laser grid."
+            }
+            UiTheme::MidnightRain => {
+                "Cozy rain-soaked blue-charcoal glass with warm streetlamp bokeh, soft rain & puddle ripples."
+            }
         }
     }
 
@@ -298,6 +595,14 @@ impl UiTheme {
             UiTheme::AmethystVelvet => ThemeEffectStyle::StarGazer,
             UiTheme::SolarSystem => ThemeEffectStyle::SolarSystem,
             UiTheme::StarGazer => ThemeEffectStyle::StarGazer,
+            UiTheme::GlacierFrost => ThemeEffectStyle::ArcticSnowfall,
+            UiTheme::VolcanicMagma => ThemeEffectStyle::MagmaFissures,
+            UiTheme::EmeraldMatrix => ThemeEffectStyle::MatrixRain,
+            UiTheme::StormfrontLightning => ThemeEffectStyle::StormLightning,
+            UiTheme::AutumnMaple => ThemeEffectStyle::AutumnLeaves,
+            UiTheme::SolarEclipse => ThemeEffectStyle::EclipseCorona,
+            UiTheme::RetroSynth => ThemeEffectStyle::OutrunHorizon,
+            UiTheme::MidnightRain => ThemeEffectStyle::MidnightRain,
         }
     }
 
@@ -315,6 +620,14 @@ impl UiTheme {
             UiTheme::AmethystVelvet => ([21, 16, 32], [198, 156, 255], [156, 198, 255], [242, 238, 252]),
             UiTheme::SolarSystem => ([11, 14, 26], [255, 196, 78], [110, 184, 255], [246, 244, 238]),
             UiTheme::StarGazer => ([9, 13, 27], [132, 212, 255], [255, 218, 136], [238, 244, 255]),
+            UiTheme::GlacierFrost => ([14, 22, 34], [132, 218, 255], [222, 240, 255], [238, 247, 255]),
+            UiTheme::VolcanicMagma => ([23, 16, 15], [255, 138, 56], [255, 214, 108], [252, 242, 234]),
+            UiTheme::EmeraldMatrix => ([10, 19, 14], [64, 242, 132], [166, 255, 194], [234, 252, 240]),
+            UiTheme::StormfrontLightning => ([17, 21, 31], [156, 206, 255], [192, 176, 255], [238, 244, 255]),
+            UiTheme::AutumnMaple => ([28, 19, 16], [255, 152, 76], [246, 206, 112], [252, 243, 235]),
+            UiTheme::SolarEclipse => ([13, 13, 20], [255, 224, 136], [212, 232, 255], [246, 246, 252]),
+            UiTheme::RetroSynth => ([20, 14, 34], [255, 108, 184], [255, 192, 86], [250, 240, 255]),
+            UiTheme::MidnightRain => ([16, 22, 33], [255, 194, 114], [136, 194, 236], [240, 244, 250]),
         }
     }
 }
@@ -333,6 +646,14 @@ pub enum ThemeEffectStyle {
     GoldFiligree,
     OceanCurrents,
     OxidePulse,
+    ArcticSnowfall,
+    MagmaFissures,
+    MatrixRain,
+    StormLightning,
+    AutumnLeaves,
+    EclipseCorona,
+    OutrunHorizon,
+    MidnightRain,
 }
 
 impl Default for ThemeEffectStyle {
@@ -342,7 +663,7 @@ impl Default for ThemeEffectStyle {
 }
 
 impl ThemeEffectStyle {
-    pub const ALL: [ThemeEffectStyle; 12] = [
+    pub const ALL: [ThemeEffectStyle; 20] = [
         ThemeEffectStyle::None,
         ThemeEffectStyle::StarGazer,
         ThemeEffectStyle::SolarSystem,
@@ -355,6 +676,14 @@ impl ThemeEffectStyle {
         ThemeEffectStyle::GoldFiligree,
         ThemeEffectStyle::OceanCurrents,
         ThemeEffectStyle::OxidePulse,
+        ThemeEffectStyle::ArcticSnowfall,
+        ThemeEffectStyle::MagmaFissures,
+        ThemeEffectStyle::MatrixRain,
+        ThemeEffectStyle::StormLightning,
+        ThemeEffectStyle::AutumnLeaves,
+        ThemeEffectStyle::EclipseCorona,
+        ThemeEffectStyle::OutrunHorizon,
+        ThemeEffectStyle::MidnightRain,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -371,6 +700,14 @@ impl ThemeEffectStyle {
             ThemeEffectStyle::GoldFiligree => "Gold Art-Deco Sparkles",
             ThemeEffectStyle::OceanCurrents => "Bioluminescent Ocean",
             ThemeEffectStyle::OxidePulse => "Oxide Tech Streaks",
+            ThemeEffectStyle::ArcticSnowfall => "Glacier Crystals & Snowfall",
+            ThemeEffectStyle::MagmaFissures => "Volcanic Magma & Sparks",
+            ThemeEffectStyle::MatrixRain => "Emerald Matrix Rain",
+            ThemeEffectStyle::StormLightning => "Stormfront & Forked Lightning",
+            ThemeEffectStyle::AutumnLeaves => "Autumn Maple Bough & Leaves",
+            ThemeEffectStyle::EclipseCorona => "Total Solar Eclipse Corona",
+            ThemeEffectStyle::OutrunHorizon => "Retro Synth Sun & Laser Grid",
+            ThemeEffectStyle::MidnightRain => "Midnight Rain & Warm Bokeh",
         }
     }
 }
@@ -822,13 +1159,13 @@ impl StartupTab {
         match self {
             StartupTab::RememberLast => "Remember Last Active Tab",
             StartupTab::Dashboard => "Dashboard",
-            StartupTab::FastFlags => "FastFlags & FPS",
-            StartupTab::DeveloperConsole => "Developer Console",
-            StartupTab::Mods => "Mods",
+            StartupTab::FastFlags => "Performance & FastFlags",
+            StartupTab::DeveloperConsole => "Console & Crashes",
+            StartupTab::Mods => "Mods & Assets",
             StartupTab::Themes => "Themes",
-            StartupTab::Integrations => "Integrations",
-            StartupTab::Installation => "Installation",
-            StartupTab::AboutDonate => "About / Donate",
+            StartupTab::Integrations => "Social & Profiles",
+            StartupTab::Installation => "Setup & Maintenance",
+            StartupTab::AboutDonate => "Settings & About",
         }
     }
 
@@ -841,13 +1178,13 @@ impl StartupTab {
         match norm.as_str() {
             "rememberlast" | "last" | "lasttab" | "rememberlasttab" => StartupTab::RememberLast,
             "dashboard" => StartupTab::Dashboard,
-            "fastflags" | "fastflagsfps" => StartupTab::FastFlags,
-            "developerconsole" | "devconsole" | "console" => StartupTab::DeveloperConsole,
-            "mods" => StartupTab::Mods,
+            "fastflags" | "fastflagsfps" | "performance" | "performancefastflags" => StartupTab::FastFlags,
+            "developerconsole" | "devconsole" | "console" | "consolecrashes" | "crashes" => StartupTab::DeveloperConsole,
+            "mods" | "modsassets" => StartupTab::Mods,
             "themes" => StartupTab::Themes,
-            "integrations" => StartupTab::Integrations,
-            "installation" => StartupTab::Installation,
-            "aboutdonate" | "about" | "donate" => StartupTab::AboutDonate,
+            "integrations" | "social" | "profiles" | "socialprofiles" => StartupTab::Integrations,
+            "installation" | "setup" | "maintenance" | "setupmaintenance" => StartupTab::Installation,
+            "aboutdonate" | "about" | "donate" | "settings" | "settingsabout" => StartupTab::AboutDonate,
             _ => StartupTab::RememberLast,
         }
     }
@@ -966,6 +1303,12 @@ pub struct AppConfig {
     pub custom_cursor_size_px: u32,
     #[serde(default)]
     pub custom_cursor_frame_index: usize,
+    #[serde(default)]
+    pub custom_cursor_themes: Vec<CustomCursorTheme>,
+    #[serde(default)]
+    pub active_custom_cursor_theme_id: Option<String>,
+    #[serde(default)]
+    pub cursor_maker_spec: crate::mods::cursor_studio::CursorMakerSpec,
     pub disabled_mod_packs: Vec<String>,
     pub mod_pack_order: Vec<String>,
     pub apply_mods_to_studio: bool,
@@ -1142,6 +1485,9 @@ impl Default for AppConfig {
             custom_cursor_hotspot_y: 0.0,
             custom_cursor_size_px: 0,
             custom_cursor_frame_index: 0,
+            custom_cursor_themes: Vec::new(),
+            active_custom_cursor_theme_id: None,
+            cursor_maker_spec: crate::mods::cursor_studio::CursorMakerSpec::default(),
             disabled_mod_packs: Vec::new(),
             mod_pack_order: Vec::new(),
             apply_mods_to_studio: false,
@@ -1485,8 +1831,11 @@ impl Drop for ConfigFileLock {
     }
 }
 
-/// Atomically writes content to a target file using a unique process-isolated temp file and atomic rename.
-pub fn atomic_write_file(target_path: &std::path::Path, content: &str) -> std::io::Result<()> {
+fn atomic_write_file_inner(
+    target_path: &std::path::Path,
+    content: &str,
+    fsync: bool,
+) -> std::io::Result<()> {
     if let Some(parent) = target_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -1495,12 +1844,14 @@ pub fn atomic_write_file(target_path: &std::path::Path, content: &str) -> std::i
     let count = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = target_path.with_extension(format!("tmp.{}.{}", std::process::id(), count));
 
-    // Write content and flush to physical disk
+    // Write content (and flush to physical disk when fsync is enabled)
     {
         use std::io::Write;
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(content.as_bytes())?;
-        let _ = file.sync_all();
+        if fsync {
+            let _ = file.sync_all();
+        }
     }
 
     // Atomically replace target path with retry loop for Windows file locks
@@ -1518,6 +1869,22 @@ pub fn atomic_write_file(target_path: &std::path::Path, content: &str) -> std::i
         let _ = fs::remove_file(&tmp_path);
     }
     Ok(())
+}
+
+/// Atomically writes content to a target file using a unique process-isolated temp file,
+/// physical disk sync (`sync_all`), and atomic rename.
+pub fn atomic_write_file(target_path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    atomic_write_file_inner(target_path, content, true)
+}
+
+/// Atomically writes content using a temp file and atomic rename without calling `sync_all`.
+/// Suitable for redundant backup files (such as `config.json.bak`) where the primary file is
+/// already crash-safely flushed with `sync_all`.
+pub fn atomic_write_file_nosync(
+    target_path: &std::path::Path,
+    content: &str,
+) -> std::io::Result<()> {
+    atomic_write_file_inner(target_path, content, false)
 }
 
 /// Strictly atomically writes content to a target file, propagating any write/rename failure.
@@ -1686,6 +2053,19 @@ impl Paths {
             return Self::test_harness_sandbox_dir().join("themes");
         }
         Self::oxidestrap_dir().join("themes")
+    }
+
+    pub fn cursors_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("cursors");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Self::test_harness_sandbox_dir().join("cursors");
+        }
+        Self::oxidestrap_dir().join("cursors")
     }
 
     pub fn crash_reports_dir() -> PathBuf {
@@ -1897,9 +2277,23 @@ impl Paths {
     }
 
     pub fn ensure_directories() -> std::io::Result<()> {
-        fs::create_dir_all(Self::oxidestrap_dir())?;
+        static ENSURED_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+        let root_dir = Self::oxidestrap_dir();
+        {
+            let guard = ENSURED_DIR.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref() == Some(&root_dir)
+                && root_dir.is_dir()
+                && root_dir.join("mods").is_dir()
+            {
+                return Ok(());
+            }
+        }
+
+        fs::create_dir_all(&root_dir)?;
         fs::create_dir_all(Self::profiles_dir())?;
         fs::create_dir_all(Self::themes_dir())?;
+        fs::create_dir_all(Self::cursors_dir())?;
         fs::create_dir_all(Self::crash_reports_dir())?;
         fs::create_dir_all(Self::mods_dir())?;
         fs::create_dir_all(Self::mod_packs_dir())?;
@@ -1914,10 +2308,12 @@ impl Paths {
 
         // Clean up any stale temporary update binaries (.old.*, .old_*) and orphaned temp files
         let _ = Self::clean_stale_app_artifacts_in(
-            &Self::oxidestrap_dir(),
+            &root_dir,
             std::time::Duration::from_secs(30),
         );
 
+        let mut guard = ENSURED_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(root_dir);
         Ok(())
     }
 }
@@ -1927,6 +2323,47 @@ impl AppConfig {
     pub fn active_custom_theme(&self) -> Option<&CustomTheme> {
         let id = self.active_custom_theme_id.as_deref()?;
         self.custom_themes.iter().find(|t| t.id == id)
+    }
+
+    /// Returns the currently active saved multi-state cursor theme if selected.
+    pub fn active_custom_cursor_theme(&self) -> Option<&CustomCursorTheme> {
+        let id = self.active_custom_cursor_theme_id.as_deref()?;
+        self.custom_cursor_themes.iter().find(|t| t.id == id)
+    }
+
+    /// Returns the effective custom cursor slot configuration for `role`, seamlessly falling back
+    /// to legacy single-file `custom_cursor_*` fields for `CursorRole::Normal` when no multi-state
+    /// cursor theme is active.
+    pub fn effective_cursor_slot(&self, role: CursorRole) -> Option<CursorSlotConfig> {
+        if self.cursor_theme != CursorTheme::Custom {
+            return None;
+        }
+        if let Some(theme) = self.active_custom_cursor_theme() {
+            let mut slot = theme.slot(role).clone();
+            if !slot.has_path() {
+                return None;
+            }
+            if slot.size_px == 0 && theme.default_size_px > 0 {
+                slot.size_px = theme.default_size_px;
+            }
+            return Some(slot);
+        }
+        if role == CursorRole::Normal {
+            let path = self
+                .custom_cursor_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            return Some(CursorSlotConfig {
+                path: Some(path.to_string()),
+                hotspot_mode: self.custom_cursor_hotspot_mode,
+                hotspot_x: self.custom_cursor_hotspot_x,
+                hotspot_y: self.custom_cursor_hotspot_y,
+                size_px: self.custom_cursor_size_px,
+                frame_index: self.custom_cursor_frame_index,
+            });
+        }
+        None
     }
 
     /// Returns a display-friendly label for the active theme (built-in or custom).
@@ -1979,7 +2416,7 @@ impl AppConfig {
                     config.gpu_low_latency_enabled = false;
                 }
                 if !backup_path.is_file() {
-                    let _ = atomic_write_file(&backup_path, &content);
+                    let _ = atomic_write_file_nosync(&backup_path, &content);
                 }
                 return config;
             } else {
@@ -2007,7 +2444,7 @@ impl AppConfig {
             if let Ok(json) = serde_json::to_string_pretty(&config) {
                 let _ = Paths::ensure_directories();
                 let _ = atomic_write_file(&path, &json);
-                let _ = atomic_write_file(&backup_path, &json);
+                let _ = atomic_write_file_nosync(&backup_path, &json);
             }
             return config;
         }
@@ -2029,6 +2466,7 @@ impl AppConfig {
 
     /// Fast metadata-guarded loader for polling loops: only locks and re-parses `config.json`
     /// when its `(modified_time, byte_len)` actually changes on disk.
+    #[allow(dead_code)]
     pub fn load_if_changed(
         cache: &mut Option<(std::time::SystemTime, u64, AppConfig)>,
     ) -> Self {
@@ -2061,35 +2499,39 @@ impl AppConfig {
         atomic_write_file(&path, &json)?;
 
         let backup_path = Paths::config_backup_file();
-        let _ = atomic_write_file(&backup_path, &json);
+        let _ = atomic_write_file_nosync(&backup_path, &json);
         Ok(())
     }
 }
 
 impl AppState {
-    pub fn load() -> Self {
-        let mut state = Self::load_raw();
-        let is_running = crate::launcher::process::is_roblox_running();
+    fn apply_live_server_state(&mut self, is_running: bool) {
         if is_running {
             if let Some(active) = crate::launcher::server_tracker::ActiveServerState::load() {
-                state.last_server_ip = active.ip;
-                state.last_server_location = active.location;
-                state.last_server_ping = active.ping_ms;
-                state.server_status = active.status;
+                self.last_server_ip = active.ip;
+                self.last_server_location = active.location;
+                self.last_server_ping = active.ping_ms;
+                self.server_status = active.status;
             } else {
-                state.last_server_ip = None;
-                state.last_server_location = None;
-                state.last_server_ping = None;
-                state.server_status = ServerStatus::InMenu;
+                self.last_server_ip = None;
+                self.last_server_location = None;
+                self.last_server_ping = None;
+                self.server_status = ServerStatus::InMenu;
             }
         } else {
             // Cold start or Roblox closed: unconditionally purge transient server data
-            state.last_server_ip = None;
-            state.last_server_location = None;
-            state.last_server_ping = None;
-            state.server_status = ServerStatus::NotRunning;
+            self.last_server_ip = None;
+            self.last_server_location = None;
+            self.last_server_ping = None;
+            self.server_status = ServerStatus::NotRunning;
             crate::launcher::server_tracker::ActiveServerState::clear();
         }
+    }
+
+    pub fn load() -> Self {
+        let mut state = Self::load_raw();
+        let is_running = crate::launcher::process::is_roblox_running();
+        state.apply_live_server_state(is_running);
         state
     }
 
@@ -2147,6 +2589,7 @@ impl AppState {
 
     /// Fast metadata-guarded loader for UI refresh loops: only re-reads `state.json` when
     /// `(modified_time, byte_len)` actually changed on disk, while keeping live Roblox session state fresh.
+    #[allow(dead_code)]
     pub fn load_if_changed(
         cache: &mut Option<(std::time::SystemTime, u64, AppState)>,
     ) -> Self {
@@ -2169,38 +2612,50 @@ impl AppState {
         }
         let mut state = base_state.unwrap_or_else(Self::load_raw);
         let is_running = crate::launcher::process::is_roblox_running();
-        if is_running {
-            if let Some(active) = crate::launcher::server_tracker::ActiveServerState::load() {
-                state.last_server_ip = active.ip;
-                state.last_server_location = active.location;
-                state.last_server_ping = active.ping_ms;
-                state.server_status = active.status;
-            } else {
-                state.last_server_ip = None;
-                state.last_server_location = None;
-                state.last_server_ping = None;
-                state.server_status = ServerStatus::InMenu;
-            }
-        } else {
-            state.last_server_ip = None;
-            state.last_server_location = None;
-            state.last_server_ping = None;
-            state.server_status = ServerStatus::NotRunning;
-            crate::launcher::server_tracker::ActiveServerState::clear();
-        }
+        state.apply_live_server_state(is_running);
         state
+    }
+
+    /// Zero-clone in-place refresh for UI polling loops: checks `state.json` `(modified, len)`
+    /// and only re-reads `state.json` when disk metadata actually changed, updating only the
+    /// 4 transient `ActiveServerState` fields otherwise.
+    pub fn refresh_in_place(
+        &mut self,
+        disk_meta: &mut Option<(std::time::SystemTime, u64)>,
+    ) {
+        let is_running = crate::launcher::process::is_roblox_running();
+        self.refresh_in_place_with_running(disk_meta, is_running);
+    }
+
+    /// Variant of `refresh_in_place` that reuses an already-known `is_roblox_running` flag
+    /// to avoid running a redundant ToolHelp32 process snapshot in callers that already probed PIDs.
+    pub fn refresh_in_place_with_running(
+        &mut self,
+        disk_meta: &mut Option<(std::time::SystemTime, u64)>,
+        is_roblox_running: bool,
+    ) {
+        let path = Paths::state_file();
+        match fs::metadata(&path).and_then(|m| m.modified().map(|t| (t, m.len()))) {
+            Ok((modified, len)) => {
+                if *disk_meta != Some((modified, len)) {
+                    *self = Self::load_raw();
+                    *disk_meta = Some((modified, len));
+                }
+            }
+            Err(_) => {
+                *self = AppState::default();
+                *disk_meta = None;
+            }
+        }
+        self.apply_live_server_state(is_roblox_running);
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let _ = Paths::ensure_directories();
-        // Live server details and ping are strictly transient runtime states.
-        // They must NEVER be persisted to state.json on disk.
-        let mut disk_state = self.clone();
-        disk_state.last_server_ip = None;
-        disk_state.last_server_location = None;
-        disk_state.last_server_ping = None;
-        disk_state.server_status = ServerStatus::NotRunning;
-        let json = serde_json::to_string_pretty(&disk_state)?;
+        // Live server details and ping are marked #[serde(skip)] on AppState,
+        // so serializing `self` directly never persists them and avoids cloning
+        // the full server history on every save.
+        let json = serde_json::to_string_pretty(self)?;
         atomic_write_file(&Paths::state_file(), &json)
     }
 
@@ -3048,10 +3503,14 @@ mod tests {
 
     #[test]
     fn test_ui_theme_serialization_and_legacy_config_defaults() {
-        assert_eq!(UiTheme::all().len(), 12);
+        assert_eq!(UiTheme::all().len(), 20);
         assert!(UiTheme::all().contains(&UiTheme::JapaneseSakura));
         assert!(UiTheme::all().contains(&UiTheme::SolarSystem));
         assert!(UiTheme::all().contains(&UiTheme::StarGazer));
+        assert!(UiTheme::all().contains(&UiTheme::GlacierFrost));
+        assert!(UiTheme::all().contains(&UiTheme::SolarEclipse));
+        assert!(UiTheme::all().contains(&UiTheme::RetroSynth));
+        assert!(UiTheme::all().contains(&UiTheme::MidnightRain));
 
         // Legacy config JSON without ui_theme / custom_themes must cleanly default
         let legacy: AppConfig = serde_json::from_str(r#"{"target_fps": 144}"#).unwrap();
@@ -3276,5 +3735,77 @@ mod tests {
         assert!(roundtrip.discord_hide_join_button);
         assert_eq!(roundtrip.discord_studio_detail, "  Editing \u{1F680} Map  ");
         assert!(!roundtrip.discord_enable_studio_rpc);
+    }
+
+    #[test]
+    fn test_app_state_save_skips_transient_and_refresh_in_place_tracks_disk_meta() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_test_refresh_in_place_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                Paths::set_test_server_state_path(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _g = Guard(temp_dir.clone());
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        Paths::set_test_server_state_path(Some(temp_dir.join("active_server.json")));
+
+        // 1. AppState::save() must serialize directly without persisting #[serde(skip)] fields
+        let mut st = AppState::default();
+        st.last_place_id = Some(424242);
+        st.last_server_ip = Some("128.116.1.2".to_string());
+        st.last_server_location = Some("Frankfurt, DE".to_string());
+        st.last_server_ping = Some(29);
+        st.server_status = ServerStatus::InGame;
+        st.save().unwrap();
+
+        let disk_text = fs::read_to_string(Paths::state_file()).unwrap();
+        assert!(disk_text.contains("424242"));
+        assert!(!disk_text.contains("last_server_ip"));
+        assert!(!disk_text.contains("last_server_location"));
+        assert!(!disk_text.contains("last_server_ping"));
+        assert!(!disk_text.contains("server_status"));
+
+        // 2. refresh_in_place_with_running loads once on cold disk_meta, then skips disk re-read
+        let mut live = AppState::default();
+        let mut disk_meta = None;
+        live.refresh_in_place_with_running(&mut disk_meta, false);
+        assert_eq!(live.last_place_id, Some(424242));
+        assert!(disk_meta.is_some());
+        assert_eq!(live.server_status, ServerStatus::NotRunning);
+
+        // Mutate a persistent field in memory to prove unchanged disk_meta does NOT re-read disk
+        live.last_place_id = Some(999999);
+        live.refresh_in_place_with_running(&mut disk_meta, false);
+        assert_eq!(
+            live.last_place_id,
+            Some(999999),
+            "Unchanged state.json metadata must not reload or overwrite in-place state"
+        );
+
+        // Write updated state.json with a different length -> refresh_in_place must reload
+        st.last_place_id = Some(777777777);
+        st.last_job_id = Some("job-updated-refresh".to_string());
+        st.save().unwrap();
+
+        live.refresh_in_place_with_running(&mut disk_meta, false);
+        assert_eq!(live.last_place_id, Some(777777777));
+        assert_eq!(live.last_job_id.as_deref(), Some("job-updated-refresh"));
+
+        // 3. AppConfig::save() writes both config.json and non-fsync config.json.bak
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 240;
+        cfg.save().unwrap();
+        assert!(Paths::config_file().is_file());
+        assert!(Paths::config_backup_file().is_file());
+        let bak_text = fs::read_to_string(Paths::config_backup_file()).unwrap();
+        assert!(bak_text.contains("\"target_fps\": 240"));
     }
 }

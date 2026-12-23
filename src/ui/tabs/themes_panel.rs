@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
@@ -7,10 +10,166 @@ use crate::config::{
 };
 use crate::ui::app::MainWindow;
 use crate::ui::style::StyleManager;
-use crate::ui::theme_media::{describe_custom_theme_media, import_media_file_for_theme};
-use crate::ui::themes::{
-    paint_custom_theme_backdrop, paint_theme_backdrop, BackdropMode, ThemePalette,
+use crate::ui::theme_media::{
+    describe_custom_theme_media, import_media_file_for_theme, paint_custom_theme_media,
 };
+use crate::ui::themes::{
+    build_custom_effect_backdrop_mesh, build_theme_backdrop_mesh, paint_custom_theme_backdrop,
+    paint_theme_backdrop, BackdropMode, ThemePalette,
+};
+
+#[inline]
+fn rect_to_bits(rect: Rect) -> [u32; 4] {
+    [
+        rect.min.x.to_bits(),
+        rect.min.y.to_bits(),
+        rect.max.x.to_bits(),
+        rect.max.y.to_bits(),
+    ]
+}
+
+#[inline]
+fn quantize_card_5fps(time_secs: f64) -> (i64, f64) {
+    let tick = (time_secs * 5.0).floor() as i64;
+    (tick, (tick as f64) / 5.0)
+}
+
+fn paint_builtin_card_backdrop_cached(
+    painter: &egui::Painter,
+    banner_rect: Rect,
+    banner_rounding: Rounding,
+    theme: UiTheme,
+    hovered: bool,
+    time_secs: f64,
+) {
+    if hovered {
+        paint_theme_backdrop(
+            painter,
+            banner_rect,
+            banner_rounding,
+            theme,
+            BackdropMode::PreviewCard,
+            time_secs,
+        );
+        return;
+    }
+
+    thread_local! {
+        static BUILTIN_CARD_MESH_CACHE: RefCell<HashMap<UiTheme, ([u32; 4], i64, egui::epaint::Mesh)>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let rect_bits = rect_to_bits(banner_rect);
+    let (tick, quantized_time) = quantize_card_5fps(time_secs);
+
+    let mesh_opt = BUILTIN_CARD_MESH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((cached_rect, cached_tick, cached_mesh)) = cache.get(&theme) {
+            if *cached_rect == rect_bits && *cached_tick == tick {
+                return Some(cached_mesh.clone());
+            }
+        }
+        let built = build_theme_backdrop_mesh(
+            banner_rect,
+            banner_rounding,
+            theme,
+            BackdropMode::PreviewCard,
+            quantized_time,
+        );
+        if let Some(ref mesh) = built {
+            cache.insert(theme, (rect_bits, tick, mesh.clone()));
+        }
+        built
+    });
+
+    if let Some(mesh) = mesh_opt {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+fn paint_custom_card_backdrop_cached(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    banner_rect: Rect,
+    banner_rounding: Rounding,
+    custom: &CustomTheme,
+    ambient_effects: bool,
+    hovered: bool,
+    time_secs: f64,
+) {
+    if hovered {
+        let _ = paint_custom_theme_backdrop(
+            ctx,
+            painter,
+            banner_rect,
+            banner_rounding,
+            custom,
+            ambient_effects,
+            BackdropMode::PreviewCard,
+            time_secs,
+        );
+        return;
+    }
+
+    let clean = custom.sanitized();
+    let (tick, quantized_time) = quantize_card_5fps(time_secs);
+    let _ = paint_custom_theme_media(
+        ctx,
+        painter,
+        banner_rect,
+        banner_rounding,
+        &clean,
+        quantized_time,
+    );
+
+    if !ambient_effects
+        || clean.effect_style == ThemeEffectStyle::None
+        || clean.effect_intensity <= 0.01
+    {
+        return;
+    }
+
+    thread_local! {
+        static CUSTOM_CARD_EFFECT_CACHE: RefCell<HashMap<String, (u64, [u32; 4], i64, egui::epaint::Mesh)>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    clean.effect_style.hash(&mut hasher);
+    clean.seed.hash(&mut hasher);
+    clean.effect_intensity.to_bits().hash(&mut hasher);
+    let effect_sig = hasher.finish();
+    let rect_bits = rect_to_bits(banner_rect);
+
+    let mesh_opt = CUSTOM_CARD_EFFECT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((sig, cached_rect, cached_tick, cached_mesh)) = cache.get(&clean.id) {
+            if *sig == effect_sig && *cached_rect == rect_bits && *cached_tick == tick {
+                return Some(cached_mesh.clone());
+            }
+        }
+        let built = build_custom_effect_backdrop_mesh(
+            banner_rect,
+            banner_rounding,
+            clean.effect_style,
+            BackdropMode::PreviewCard,
+            quantized_time,
+            clean.seed,
+            clean.effect_intensity,
+        );
+        if let Some(ref mesh) = built {
+            if cache.len() >= 32 && !cache.contains_key(&clean.id) {
+                cache.clear();
+            }
+            cache.insert(clean.id.clone(), (effect_sig, rect_bits, tick, mesh.clone()));
+        }
+        built
+    });
+
+    if let Some(mesh) = mesh_opt {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
 
 fn paint_swatch_dots(ui: &mut egui::Ui, swatches: [Color32; 4], dot_r: f32) {
     let total_w = (swatches.len() as f32) * (dot_r * 2.0 + 4.0) - 4.0;
@@ -112,6 +271,9 @@ fn render_theme_card(
     let p = ThemePalette::for_theme(theme);
     let card_h = 138.0_f32;
     let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    if !ui.is_rect_visible(card_rect) {
+        return false;
+    }
     let hovered = resp.hovered();
 
     let border_col = if is_active {
@@ -147,12 +309,12 @@ fn render_theme_card(
         painter.rect_filled(banner_rect, banner_rounding, p.window_bg);
 
         if ambient_effects {
-            paint_theme_backdrop(
+            paint_builtin_card_backdrop_cached(
                 painter,
                 banner_rect,
                 banner_rounding,
                 theme,
-                BackdropMode::PreviewCard,
+                hovered,
                 time_secs,
             );
         }
@@ -228,6 +390,9 @@ fn render_custom_theme_card(
     let p = ThemePalette::from_custom(custom);
     let card_h = 154.0_f32;
     let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    if !ui.is_rect_visible(card_rect) {
+        return CustomCardAction::None;
+    }
     let hovered = resp.hovered();
 
     let border_col = if is_active {
@@ -275,14 +440,14 @@ fn render_custom_theme_card(
         painter.rect_filled(card_rect, Rounding::same(8.0), p.card_bg);
         painter.rect_filled(banner_rect, banner_rounding, p.window_bg);
 
-        let _ = paint_custom_theme_backdrop(
+        paint_custom_card_backdrop_cached(
             ui.ctx(),
             painter,
             banner_rect,
             banner_rounding,
             custom,
             ambient_effects,
-            BackdropMode::PreviewCard,
+            hovered,
             time_secs,
         );
 
@@ -551,7 +716,7 @@ impl MainWindow {
             let prev_h = 84.0_f32;
             let (prev_rect, _) =
                 ui.allocate_exact_size(Vec2::new(prev_w, prev_h), Sense::hover());
-            {
+            if ui.is_rect_visible(prev_rect) {
                 let painter = ui.painter();
                 painter.rect_filled(prev_rect, Rounding::same(8.0), preview_p.window_bg);
                 let animated = paint_custom_theme_backdrop(
@@ -564,7 +729,13 @@ impl MainWindow {
                     BackdropMode::PreviewCard,
                     time_secs,
                 );
-                if animated && !crate::launcher::gpu_driver::is_test_harness_active() {
+                let should_animate = ui.ctx().input(|i| {
+                    i.viewport().focused.unwrap_or(true) || i.pointer.has_pointer()
+                });
+                if animated
+                    && should_animate
+                    && !crate::launcher::gpu_driver::is_test_harness_active()
+                {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(33));
                 }
@@ -794,17 +965,18 @@ impl MainWindow {
     }
 
     pub(in crate::ui) fn render_themes(&mut self, ui: &mut egui::Ui) {
-        let active_custom = self.config.active_custom_theme().cloned();
         let active_theme = self.config.ui_theme;
+        let has_active_custom = self.config.active_custom_theme().is_some();
         let palette = ThemePalette::for_config(&self.config);
         let time_secs = ui.ctx().input(|i| i.time);
 
         ui.heading("Themes & Visual Appearance");
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(
-                "Choose from 12 handcrafted animated themes (including Solar System, Star Gazer & Japanese Sakura Tree) or create your own custom deterministic themes & animated GIFs.",
-            )
+            egui::RichText::new(format!(
+                "Choose from {} handcrafted animated themes (including Solar System, Solar Eclipse, Stormfront Lightning & Japanese Sakura Tree) or create your own custom deterministic themes & animated GIFs.",
+                UiTheme::all().len()
+            ))
             .size(11.5)
             .color(palette.text_muted),
         );
@@ -814,10 +986,10 @@ impl MainWindow {
         let avail_w = ui.available_width().max(320.0);
         let hero_h = 104.0_f32;
         let (hero_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, hero_h), Sense::hover());
-        {
+        if ui.is_rect_visible(hero_rect) {
             let painter = ui.painter();
             painter.rect_filled(hero_rect, Rounding::same(9.0), palette.window_bg);
-            if let Some(ref custom) = active_custom {
+            if let Some(custom) = self.config.active_custom_theme() {
                 let _ = paint_custom_theme_backdrop(
                     ui.ctx(),
                     painter,
@@ -857,7 +1029,7 @@ impl MainWindow {
                 .max_rect(hero_text_rect)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
-        let (hero_name, hero_badge, hero_tagline) = if let Some(ref ct) = active_custom {
+        let (hero_name, hero_badge, hero_tagline) = if let Some(ct) = self.config.active_custom_theme() {
             (
                 ct.name.clone(),
                 "CUSTOM THEME".to_string(),
@@ -960,7 +1132,7 @@ impl MainWindow {
                 ));
             }
 
-            if (active_custom.is_some() || active_theme != UiTheme::OxideMidnight)
+            if (has_active_custom || active_theme != UiTheme::OxideMidnight)
                 && ui.button("Reset to Default").clicked()
             {
                 self.apply_ui_theme_selection(ui.ctx(), UiTheme::OxideMidnight);
@@ -974,7 +1146,226 @@ impl MainWindow {
 
         ui.add_space(10.0);
 
-        // --- Window Layout, UI Scale & Startup Ergonomics ---
+        // --- My Custom Themes & GIFs Section ---
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("My Custom Themes & GIFs")
+                    .strong()
+                    .size(13.5)
+                    .color(palette.title_color),
+            );
+            ui.add_space(6.0);
+            if ui.button("+ Create Custom Theme").clicked() {
+                let next_idx = self.config.custom_themes.len() + 1;
+                let seed = CustomTheme::next_deterministic_seed(
+                    0x501A_57A2_0001u64.wrapping_add(next_idx as u64),
+                );
+                let draft = CustomTheme::from_preset(
+                    format!("custom_theme_{}", next_idx),
+                    format!("Custom Theme {}", next_idx),
+                    active_theme,
+                    seed,
+                );
+                self.qol.custom_theme_seed_input = draft.seed.to_string();
+                self.qol.custom_theme_draft = Some(draft);
+                self.qol.custom_theme_draft_is_new = true;
+            }
+            if ui.button("Import Theme (.json)").clicked() {
+                if let Some(path) = super::pick_theme_json_open_file() {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| serde_json::from_str::<CustomTheme>(&s).map_err(|e| e.to_string()))
+                    {
+                        Ok(imported) => {
+                            let mut clean = imported.sanitized();
+                            clean.id = self.allocate_unique_custom_theme_id(&clean.name);
+                            let name = clean.name.clone();
+                            let id = clean.id.clone();
+                            self.config.custom_themes.push(clean);
+                            self.apply_custom_theme_selection(ui.ctx(), &id);
+                            self.status_msg = Some((
+                                format!("Imported and activated custom theme '{}'.", name),
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                        Err(e) => {
+                            self.status_msg = Some((
+                                format!("Could not import custom theme JSON: {}", e),
+                                true,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        if self.qol.custom_theme_draft.is_some() {
+            self.render_custom_theme_studio(ui, &palette, time_secs);
+            ui.add_space(8.0);
+        }
+
+        let gap = 10.0_f32;
+        let card_w = ((ui.available_width() - gap) * 0.5).max(240.0);
+
+        if !self.config.custom_themes.is_empty() {
+            enum ThemeCardAction {
+                Apply(usize),
+                Edit(usize),
+                Duplicate(usize),
+                Delete(usize),
+            }
+
+            let custom_len = self.config.custom_themes.len();
+            let active_id_ref = self.config.active_custom_theme_id.as_deref();
+            let ambient = self.config.theme_ambient_effects;
+            let mut pending_action: Option<ThemeCardAction> = None;
+
+            for row_start in (0..custom_len).step_by(2) {
+                let row_end = (row_start + 2).min(custom_len);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for idx in row_start..row_end {
+                        let ct = &self.config.custom_themes[idx];
+                        let is_act = active_id_ref == Some(ct.id.as_str());
+                        match render_custom_theme_card(ui, ct, is_act, ambient, card_w, time_secs) {
+                            CustomCardAction::Apply => {
+                                pending_action = Some(ThemeCardAction::Apply(idx));
+                            }
+                            CustomCardAction::Edit => {
+                                pending_action = Some(ThemeCardAction::Edit(idx));
+                            }
+                            CustomCardAction::Duplicate => {
+                                pending_action = Some(ThemeCardAction::Duplicate(idx));
+                            }
+                            CustomCardAction::Delete => {
+                                pending_action = Some(ThemeCardAction::Delete(idx));
+                            }
+                            CustomCardAction::None => {}
+                        }
+                    }
+                });
+                ui.add_space(gap);
+            }
+
+            match pending_action {
+                Some(ThemeCardAction::Apply(idx)) => {
+                    let id = self.config.custom_themes[idx].id.clone();
+                    self.apply_custom_theme_selection(ui.ctx(), &id);
+                }
+                Some(ThemeCardAction::Edit(idx)) => {
+                    let ct = self.config.custom_themes[idx].clone();
+                    self.qol.custom_theme_seed_input = ct.seed.to_string();
+                    self.qol.custom_theme_draft = Some(ct);
+                    self.qol.custom_theme_draft_is_new = false;
+                }
+                Some(ThemeCardAction::Duplicate(idx)) => {
+                    let mut dup = self.config.custom_themes[idx].clone();
+                    let orig_seed = dup.seed;
+                    dup.name = format!("{} Copy", dup.name);
+                    dup.id = self.allocate_unique_custom_theme_id(&dup.name);
+                    dup.seed = CustomTheme::next_deterministic_seed(orig_seed);
+                    let dup_name = dup.name.clone();
+                    self.config.custom_themes.push(dup);
+                    if self.config.autosave_enabled {
+                        let _ = self.config.save();
+                        self.last_saved_config = self.config.clone();
+                    }
+                    self.status_msg = Some((
+                        format!("Duplicated custom theme as '{}'.", dup_name),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+                Some(ThemeCardAction::Delete(idx)) => {
+                    let del_id = self.config.custom_themes.remove(idx).id;
+                    if self.config.active_custom_theme_id.as_deref() == Some(del_id.as_str()) {
+                        self.config.active_custom_theme_id = None;
+                        StyleManager::apply_theme_for_config(ui.ctx(), &self.config);
+                        self.qol.active_theme_visual_sig = self.compute_active_theme_signature();
+                    }
+                    if self
+                        .qol
+                        .custom_theme_draft
+                        .as_ref()
+                        .map_or(false, |d| d.id == del_id)
+                    {
+                        self.qol.custom_theme_draft = None;
+                    }
+                    if self.config.autosave_enabled {
+                        let _ = self.config.save();
+                        self.last_saved_config = self.config.clone();
+                    }
+                    self.status_msg = Some(("Deleted custom theme.".to_string(), false, Instant::now()));
+                }
+                None => {}
+            }
+        } else if self.qol.custom_theme_draft.is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "No custom themes yet - click '+ Create Custom Theme' to add your own palette, animated GIF, and deterministic effects.",
+                )
+                .size(10.5)
+                .color(palette.text_muted),
+            );
+            ui.add_space(6.0);
+        }
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Built-In Aesthetic Themes ({})",
+                UiTheme::all().len()
+            ))
+            .strong()
+            .size(13.5)
+            .color(palette.title_color),
+        );
+        ui.add_space(6.0);
+
+        // --- Built-In Aesthetic Themes 2-Column Visual Gallery ---
+        let mut clicked_theme: Option<UiTheme> = None;
+        let active_is_builtin = self.config.active_custom_theme().is_none();
+
+        for row in UiTheme::all().chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &theme in row {
+                    let is_active = active_is_builtin && theme == self.config.ui_theme;
+                    if render_theme_card(
+                        ui,
+                        theme,
+                        is_active,
+                        self.config.theme_ambient_effects,
+                        card_w,
+                        time_secs,
+                    ) {
+                        clicked_theme = Some(theme);
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        if let Some(chosen) = clicked_theme {
+            self.apply_ui_theme_selection(ui.ctx(), chosen);
+        }
+
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Tip: Press Ctrl+K from any tab and type a theme name (for example, 'solar', 'star gazer', 'sakura', 'aurora', or any custom theme name) to switch instantly.",
+            )
+            .size(10.5)
+            .color(palette.text_muted),
+        );
+    }
+
+    /// Window Layout, UI Scale, Compact Density & Startup Tab card (rendered in Settings & About).
+    pub(in crate::ui) fn render_window_ergonomics_card(&mut self, ui: &mut egui::Ui) {
+        let palette = ThemePalette::for_config(&self.config);
         ui.group(|ui| {
             ui.label(
                 egui::RichText::new("Window Layout, UI Scale & Startup")
@@ -1059,206 +1450,6 @@ impl MainWindow {
                 }
             });
         });
-
-        ui.add_space(10.0);
-
-        // --- My Custom Themes & GIFs Section ---
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("My Custom Themes & GIFs")
-                    .strong()
-                    .size(13.5)
-                    .color(palette.title_color),
-            );
-            ui.add_space(6.0);
-            if ui.button("+ Create Custom Theme").clicked() {
-                let next_idx = self.config.custom_themes.len() + 1;
-                let seed = CustomTheme::next_deterministic_seed(
-                    0x501A_57A2_0001u64.wrapping_add(next_idx as u64),
-                );
-                let draft = CustomTheme::from_preset(
-                    format!("custom_theme_{}", next_idx),
-                    format!("Custom Theme {}", next_idx),
-                    active_theme,
-                    seed,
-                );
-                self.qol.custom_theme_seed_input = draft.seed.to_string();
-                self.qol.custom_theme_draft = Some(draft);
-                self.qol.custom_theme_draft_is_new = true;
-            }
-            if ui.button("Import Theme (.json)").clicked() {
-                if let Some(path) = super::pick_theme_json_open_file() {
-                    match std::fs::read_to_string(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|s| serde_json::from_str::<CustomTheme>(&s).map_err(|e| e.to_string()))
-                    {
-                        Ok(imported) => {
-                            let mut clean = imported.sanitized();
-                            clean.id = self.allocate_unique_custom_theme_id(&clean.name);
-                            let name = clean.name.clone();
-                            let id = clean.id.clone();
-                            self.config.custom_themes.push(clean);
-                            self.apply_custom_theme_selection(ui.ctx(), &id);
-                            self.status_msg = Some((
-                                format!("Imported and activated custom theme '{}'.", name),
-                                false,
-                                Instant::now(),
-                            ));
-                        }
-                        Err(e) => {
-                            self.status_msg = Some((
-                                format!("Could not import custom theme JSON: {}", e),
-                                true,
-                                Instant::now(),
-                            ));
-                        }
-                    }
-                }
-            }
-        });
-        ui.add_space(6.0);
-
-        if self.qol.custom_theme_draft.is_some() {
-            self.render_custom_theme_studio(ui, &palette, time_secs);
-            ui.add_space(8.0);
-        }
-
-        let gap = 10.0_f32;
-        let card_w = ((ui.available_width() - gap) * 0.5).max(240.0);
-
-        if !self.config.custom_themes.is_empty() {
-            let custom_snapshot = self.config.custom_themes.clone();
-            let active_id = self.config.active_custom_theme_id.clone();
-            let mut pending_apply: Option<String> = None;
-            let mut pending_edit: Option<CustomTheme> = None;
-            let mut pending_dup: Option<CustomTheme> = None;
-            let mut pending_delete: Option<String> = None;
-
-            for row in custom_snapshot.chunks(2) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for ct in row {
-                        let is_act = active_id.as_deref() == Some(ct.id.as_str());
-                        match render_custom_theme_card(
-                            ui,
-                            ct,
-                            is_act,
-                            self.config.theme_ambient_effects,
-                            card_w,
-                            time_secs,
-                        ) {
-                            CustomCardAction::Apply => pending_apply = Some(ct.id.clone()),
-                            CustomCardAction::Edit => pending_edit = Some(ct.clone()),
-                            CustomCardAction::Duplicate => pending_dup = Some(ct.clone()),
-                            CustomCardAction::Delete => pending_delete = Some(ct.id.clone()),
-                            CustomCardAction::None => {}
-                        }
-                    }
-                });
-                ui.add_space(gap);
-            }
-
-            if let Some(id) = pending_apply {
-                self.apply_custom_theme_selection(ui.ctx(), &id);
-            }
-            if let Some(ct) = pending_edit {
-                self.qol.custom_theme_seed_input = ct.seed.to_string();
-                self.qol.custom_theme_draft = Some(ct);
-                self.qol.custom_theme_draft_is_new = false;
-            }
-            if let Some(ct) = pending_dup {
-                let mut dup = ct.clone();
-                dup.name = format!("{} Copy", ct.name);
-                dup.id = self.allocate_unique_custom_theme_id(&dup.name);
-                dup.seed = CustomTheme::next_deterministic_seed(ct.seed);
-                let dup_name = dup.name.clone();
-                self.config.custom_themes.push(dup);
-                if self.config.autosave_enabled {
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
-                }
-                self.status_msg = Some((
-                    format!("Duplicated custom theme as '{}'.", dup_name),
-                    false,
-                    Instant::now(),
-                ));
-            }
-            if let Some(del_id) = pending_delete {
-                self.config.custom_themes.retain(|t| t.id != del_id);
-                if self.config.active_custom_theme_id.as_deref() == Some(del_id.as_str()) {
-                    self.config.active_custom_theme_id = None;
-                    StyleManager::apply_theme_for_config(ui.ctx(), &self.config);
-                    self.qol.active_theme_visual_sig = self.compute_active_theme_signature();
-                }
-                if self
-                    .qol
-                    .custom_theme_draft
-                    .as_ref()
-                    .map_or(false, |d| d.id == del_id)
-                {
-                    self.qol.custom_theme_draft = None;
-                }
-                if self.config.autosave_enabled {
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
-                }
-                self.status_msg = Some(("Deleted custom theme.".to_string(), false, Instant::now()));
-            }
-        } else if self.qol.custom_theme_draft.is_none() {
-            ui.label(
-                egui::RichText::new(
-                    "No custom themes yet - click '+ Create Custom Theme' to add your own palette, animated GIF, and deterministic effects.",
-                )
-                .size(10.5)
-                .color(palette.text_muted),
-            );
-            ui.add_space(6.0);
-        }
-
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Built-In Aesthetic Themes (12)")
-                .strong()
-                .size(13.5)
-                .color(palette.title_color),
-        );
-        ui.add_space(6.0);
-
-        // --- 12 Built-In Aesthetic Themes 2-Column Visual Gallery ---
-        let mut clicked_theme: Option<UiTheme> = None;
-
-        for row in UiTheme::all().chunks(2) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &theme in row {
-                    let is_active = active_custom.is_none() && theme == self.config.ui_theme;
-                    if render_theme_card(
-                        ui,
-                        theme,
-                        is_active,
-                        self.config.theme_ambient_effects,
-                        card_w,
-                        time_secs,
-                    ) {
-                        clicked_theme = Some(theme);
-                    }
-                }
-            });
-            ui.add_space(gap);
-        }
-
-        if let Some(chosen) = clicked_theme {
-            self.apply_ui_theme_selection(ui.ctx(), chosen);
-        }
-
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(
-                "Tip: Press Ctrl+K from any tab and type a theme name (for example, 'solar', 'star gazer', 'sakura', 'aurora', or any custom theme name) to switch instantly.",
-            )
-            .size(10.5)
-            .color(palette.text_muted),
-        );
     }
 }
 
@@ -1577,5 +1768,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_offscreen_theme_cards_are_culled_while_preserving_scroll_height() {
+        let run_gallery = |viewport_h: f32| -> (usize, f32) {
+            let ctx = egui::Context::default();
+            StyleManager::setup_fonts(&ctx);
+            let mut content_h = 0.0_f32;
+            let mut last_shape_count = 0usize;
+            for _pass in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, viewport_h))),
+                    time: Some(1.0),
+                    ..Default::default()
+                };
+                let out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out_scroll = egui::ScrollArea::vertical().show(ui, |ui| {
+                            let gap = 10.0_f32;
+                            let card_w = ((ui.available_width() - gap) * 0.5).max(240.0);
+                            for row in UiTheme::all().chunks(2) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for &theme in row {
+                                        let _ = render_theme_card(ui, theme, false, true, card_w, 1.0);
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
+                        });
+                        content_h = out_scroll.content_size.y;
+                    });
+                });
+                last_shape_count = out.shapes.len();
+            }
+            (last_shape_count, content_h)
+        };
+
+        let (small_shapes, small_content_h) = run_gallery(150.0);
+        let (full_shapes, full_content_h) = run_gallery(1600.0);
+
+        assert!(
+            (small_content_h - full_content_h).abs() < 1.0,
+            "Off-screen culling must preserve exact scroll content height ({} vs {})",
+            small_content_h,
+            full_content_h
+        );
+        assert!(
+            small_shapes < full_shapes / 2,
+            "Scrolled-out theme cards must be culled before painting (small_shapes={}, full_shapes={})",
+            small_shapes,
+            full_shapes
+        );
     }
 }

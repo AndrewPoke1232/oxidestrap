@@ -297,6 +297,7 @@ pub fn vc_redist_download_url() -> &'static str {
 }
 
 /// Validates that a downloaded VC++ Redistributable payload is a real Windows PE executable.
+#[allow(dead_code)]
 pub fn is_valid_pe_download(bytes: &[u8]) -> bool {
     bytes.len() >= 1_000_000 && bytes.starts_with(b"MZ")
 }
@@ -307,6 +308,76 @@ pub fn is_vc_redist_success_exit_code(code: u32) -> bool {
     matches!(code, 0 | 3010 | 1638)
 }
 
+/// Streams a VC++ Redistributable download directly to `dest` using a 64 KB buffer while
+/// validating the Windows PE `MZ` header, minimum size (`>= 1 MB`), and maximum size (`max_bytes`).
+/// Automatically deletes `dest` on any I/O or validation error.
+fn stream_vc_redist_to_file<R: std::io::Read>(
+    mut reader: R,
+    dest: &std::path::Path,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    use std::io::{BufWriter, Write};
+
+    struct CleanupGuard<'a> {
+        path: &'a std::path::Path,
+        active: bool,
+    }
+    impl Drop for CleanupGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+
+    let mut guard = CleanupGuard {
+        path: dest,
+        active: true,
+    };
+
+    let mut total_bytes: u64 = 0;
+    let mut mz_magic = [0u8; 2];
+    let mut mz_len = 0usize;
+
+    {
+        let file = std::fs::File::create(dest)
+            .map_err(|e| format!("Failed to stage VC++ Runtime installer: {}", e))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut buf = vec![0u8; 64 * 1024];
+
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Failed reading VC++ Runtime download: {}", e)),
+            };
+            if mz_len < 2 {
+                let take = (2 - mz_len).min(n);
+                mz_magic[mz_len..mz_len + take].copy_from_slice(&buf[..take]);
+                mz_len += take;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > max_bytes {
+                return Err("Downloaded VC++ Runtime file was invalid or incomplete.".to_string());
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Failed to stage VC++ Runtime installer: {}", e))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to stage VC++ Runtime installer: {}", e))?;
+    }
+
+    if total_bytes < 1_000_000 || mz_len < 2 || &mz_magic != b"MZ" {
+        return Err("Downloaded VC++ Runtime file was invalid or incomplete.".to_string());
+    }
+
+    guard.active = false;
+    Ok(total_bytes)
+}
+
 /// Downloads Microsoft's official Visual C++ 2015-2022 Redistributable over HTTPS and runs it
 /// headlessly via Win32 `ShellExecuteExW` (`runas` + `/install /quiet /norestart`).
 pub fn install_vc_redist_headlessly() -> Result<String, String> {
@@ -315,7 +386,6 @@ pub fn install_vc_redist_headlessly() -> Result<String, String> {
     }
     #[cfg(windows)]
     {
-        use std::io::Read;
         use std::os::windows::ffi::OsStrExt;
         use std::time::Duration;
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
@@ -329,31 +399,20 @@ pub fn install_vc_redist_headlessly() -> Result<String, String> {
 
         const MAX_VC_REDIST_BYTES: u64 = 64 * 1024 * 1024;
         let url = vc_redist_download_url();
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(90))
-            .build();
+        let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
+            .map_err(|e| format!("Failed to initialize HTTPS client for VC++ Runtime: {}", e))?;
         let resp = agent
             .get(url)
-            .set("User-Agent", "OxideStrap/0.5.1")
+            .set("User-Agent", concat!("OxideStrap/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(90))
             .call()
             .map_err(|e| format!("Failed to download Microsoft VC++ Runtime: {}", e))?;
-
-        let mut bytes: Vec<u8> = Vec::new();
-        resp.into_reader()
-            .take(MAX_VC_REDIST_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Failed reading VC++ Runtime download: {}", e))?;
-
-        if bytes.len() as u64 > MAX_VC_REDIST_BYTES || !is_valid_pe_download(&bytes) {
-            return Err("Downloaded VC++ Runtime file was invalid or incomplete.".to_string());
-        }
 
         let temp_path = std::env::temp_dir().join(format!(
             "OxideStrap_vc_redist_{}.exe",
             std::process::id()
         ));
-        std::fs::write(&temp_path, &bytes)
-            .map_err(|e| format!("Failed to stage VC++ Runtime installer: {}", e))?;
+        stream_vc_redist_to_file(resp.into_reader(), &temp_path, MAX_VC_REDIST_BYTES)?;
 
         let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
         let file_w: Vec<u16> = temp_path
@@ -526,5 +585,22 @@ mod tests {
         assert!(is_vc_redist_success_exit_code(1638));
         assert!(!is_vc_redist_success_exit_code(1602));
         assert!(install_vc_redist_headlessly().is_err());
+
+        // Verify streaming VC++ redist helper validates PE & cleans temp file on failure
+        let tmp_ok = std::env::temp_dir().join(format!("oxidestrap_vc_stream_ok_{}.exe", std::process::id()));
+        let tmp_bad = std::env::temp_dir().join(format!("oxidestrap_vc_stream_bad_{}.exe", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_ok);
+        let _ = std::fs::remove_file(&tmp_bad);
+
+        assert!(stream_vc_redist_to_file(std::io::Cursor::new(b"<html>404</html>"), &tmp_bad, 2_000_000).is_err());
+        assert!(!tmp_bad.exists(), "invalid download temp file must be deleted");
+
+        assert!(stream_vc_redist_to_file(std::io::Cursor::new(&big_pe), &tmp_bad, 500_000).is_err());
+        assert!(!tmp_bad.exists(), "oversized download temp file must be deleted");
+
+        let written = stream_vc_redist_to_file(std::io::Cursor::new(&big_pe), &tmp_ok, 2_000_000).unwrap();
+        assert_eq!(written, 1_000_000);
+        assert!(tmp_ok.is_file());
+        let _ = std::fs::remove_file(&tmp_ok);
     }
 }

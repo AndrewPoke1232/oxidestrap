@@ -9,11 +9,20 @@ use crate::launcher::crash_doctor::{CrashDoctor, DiagnosticReport};
 use crate::launcher::updater::RobloxUpdater;
 use crate::profiles::BuiltInPreset;
 use crate::ui::app::{ActiveTab, MainWindow};
+use crate::ui::tabs::{
+    ModsSubTab, PerformanceSubTab, SettingsSubTab, SetupSubTab, SocialProfilesSubTab,
+};
 use crate::ui::themes::ThemePalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum PaletteAction {
     SwitchTab(ActiveTab),
+    OpenPerfSubTab(PerformanceSubTab),
+    OpenCrashReports,
+    OpenModsSubTab(ModsSubTab),
+    OpenSocialSubTab(SocialProfilesSubTab),
+    OpenSetupSubTab(SetupSubTab),
+    OpenSettingsSubTab(SettingsSubTab),
     SetUiTheme(UiTheme),
     SaveSettings,
     RevertUnsaved,
@@ -41,32 +50,68 @@ pub(in crate::ui) struct PaletteItem {
 
 const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
-        title: "Tab: Dashboard & Overview",
-        subtitle: "System status, Quick-Join, Active Server, Recent Game Servers, Profiles",
-        keywords: "dashboard home server rejoin history profiles quick join",
+        title: "Tab: Dashboard & Launch Overview",
+        subtitle: "Launch Roblox/Studio, Smart FPS trigger, Active Server, Quick-Join, Recent Servers",
+        keywords: "dashboard home server rejoin history quick join launch",
         action: PaletteAction::SwitchTab(ActiveTab::Dashboard),
     },
     PaletteItem {
-        title: "Tab: FastFlags & Graphics Tuning",
-        subtitle: "Target FPS, monitor refresh rates, D3D11/Vulkan, live JSON editor",
-        keywords: "fastflags fps vulkan d3d11 graphics lighting json editor",
+        title: "Tab: Performance & FastFlags",
+        subtitle: "Target FPS, graphics, OS/GPU/input latency tuning, live JSON FastFlags editor",
+        keywords: "performance fastflags fps vulkan d3d11 graphics lighting json editor latency",
         action: PaletteAction::SwitchTab(ActiveTab::FastFlags),
     },
     PaletteItem {
-        title: "Tab: Developer Console",
-        subtitle: "Live Roblox Player / Studio log stream, filter, search, export logs",
-        keywords: "console logs luau output error warning stream",
+        title: "Section: Performance -> OS, GPU & Latency Tuning",
+        subtitle: "CPU priority, P-core pinning, 0.5ms timer, Game Mode, NVAPI/ADLX/IGCL, 3s benchmarker",
+        keywords: "os gpu latency priority timer pcore x3d power game mode mouse accel benchmark nvapi",
+        action: PaletteAction::OpenPerfSubTab(PerformanceSubTab::OsGpuLatency),
+    },
+    PaletteItem {
+        title: "Section: Performance -> FastFlags Code Editor & Studio Sync",
+        subtitle: "Live ClientAppSettings.json editor, Studio <-> Player diff, 29K+ CDN catalog, Crash Doctor",
+        keywords: "fastflags editor json code studio sync diff catalog autocomplete crash doctor",
+        action: PaletteAction::OpenPerfSubTab(PerformanceSubTab::FastFlagsEditor),
+    },
+    PaletteItem {
+        title: "Tab: Console & Crashes",
+        subtitle: "Live Roblox Player / Studio log stream, filter, search, and crash reports",
+        keywords: "console logs luau output error warning stream crashes",
         action: PaletteAction::SwitchTab(ActiveTab::DeveloperConsole),
     },
     PaletteItem {
-        title: "Tab: Mods & Asset Customization",
-        subtitle: "In-game cursor live preview, fonts, sounds, modular mod packs",
-        keywords: "mods cursor font sound oof pack custom",
+        title: "Section: Console & Crashes -> Crash Reports & Settings",
+        subtitle: "Inspect saved Roblox/Studio/OxideStrap crash reports, 1-click send, and crash preferences",
+        keywords: "crash reports snapshots send developers automatic crash settings",
+        action: PaletteAction::OpenCrashReports,
+    },
+    PaletteItem {
+        title: "Tab: Mods & Assets",
+        subtitle: "Multi-state cursors, custom fonts, death sounds, and modular mod packs",
+        keywords: "mods assets cursor font sound oof pack custom",
         action: PaletteAction::SwitchTab(ActiveTab::Mods),
     },
     PaletteItem {
-        title: "Tab: Themes & Visual Appearance (12 Themes + Custom & GIFs)",
-        subtitle: "Switch built-in animated themes (Solar System, Star Gazer, Sakura) or create custom GIF themes",
+        title: "Section: Mods & Assets -> Cursors",
+        subtitle: "Built-in & multi-state custom cursor themes, hotspot adjuster, Studio Monitor-Hz overlay",
+        keywords: "cursor mouse hotspot ani gif cur crosshair studio overlay shiftlock",
+        action: PaletteAction::OpenModsSubTab(ModsSubTab::Cursors),
+    },
+    PaletteItem {
+        title: "Section: Mods & Assets -> Fonts & Sounds",
+        subtitle: "11 in-game font presets + live preview, Classic OOF / Minecraft / custom death sound",
+        keywords: "fonts ttf otf sounds oof minecraft death audio preview",
+        action: PaletteAction::OpenModsSubTab(ModsSubTab::FontsSounds),
+    },
+    PaletteItem {
+        title: "Section: Mods & Assets -> Mod Packs",
+        subtitle: "Drag & drop .zip packs, priority order, conflict checker, apply mods to Studio",
+        keywords: "mod packs zip conflicts priority folder studio mods",
+        action: PaletteAction::OpenModsSubTab(ModsSubTab::ModPacks),
+    },
+    PaletteItem {
+        title: "Tab: Themes & Visual Appearance (20 Themes + Custom & GIFs)",
+        subtitle: "Switch 20 built-in animated themes or design custom color/GIF themes",
         keywords: "themes appearance skin color sakura solar system star gazer gif custom japan dark glass",
         action: PaletteAction::SwitchTab(ActiveTab::Themes),
     },
@@ -143,22 +188,106 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::SetUiTheme(UiTheme::StarGazer),
     },
     PaletteItem {
-        title: "Tab: Integrations & HUD Notifications",
-        subtitle: "Discord RPC, Notification HUD duration/corner, Streamer Privacy, Priority",
-        keywords: "integrations discord notification hud corner duration priority crash handler",
+        title: "Theme: Glacier Frost (Arctic)",
+        subtitle: "Crisp arctic cobalt-ice glass with crystalline frost prisms & drifting snowflakes",
+        keywords: "theme glacier frost arctic snow ice winter crystal cold blue white",
+        action: PaletteAction::SetUiTheme(UiTheme::GlacierFrost),
+    },
+    PaletteItem {
+        title: "Theme: Volcanic Magma (Inferno)",
+        subtitle: "Basalt obsidian glass veined with glowing molten fissures & rising volcanic sparks",
+        keywords: "theme volcanic magma lava inferno fire ember orange basalt volcano",
+        action: PaletteAction::SetUiTheme(UiTheme::VolcanicMagma),
+    },
+    PaletteItem {
+        title: "Theme: Emerald Matrix (Terminal)",
+        subtitle: "Deep CRT phosphor-black glass with cascading digital rain columns & green glow",
+        keywords: "theme emerald matrix terminal hacker code digital rain green crt phosphor",
+        action: PaletteAction::SetUiTheme(UiTheme::EmeraldMatrix),
+    },
+    PaletteItem {
+        title: "Theme: Stormfront Lightning (Tempest)",
+        subtitle: "Thunderhead storm-slate glass lit by rolling clouds, rain & forked lightning",
+        keywords: "theme stormfront storm lightning thunder tempest electric rain clouds",
+        action: PaletteAction::SetUiTheme(UiTheme::StormfrontLightning),
+    },
+    PaletteItem {
+        title: "Theme: Autumn Maple (Momiji)",
+        subtitle: "Warm roasted-espresso glass with a silhouetted maple bough & tumbling momiji leaves",
+        keywords: "theme autumn maple fall momiji leaves japan orange amber gold bough",
+        action: PaletteAction::SetUiTheme(UiTheme::AutumnMaple),
+    },
+    PaletteItem {
+        title: "Theme: Solar Eclipse (Totality)",
+        subtitle: "Total eclipse umbra glass ringed by blazing plasma corona & diamond-ring flare",
+        keywords: "theme solar eclipse totality corona sun moon space dark gold diamond ring",
+        action: PaletteAction::SetUiTheme(UiTheme::SolarEclipse),
+    },
+    PaletteItem {
+        title: "Theme: Retro Synth Grid (Outrun 84)",
+        subtitle: "80s Outrun indigo glass with a sliced neon sun, wireframe peaks & laser grid",
+        keywords: "theme retro synth outrun 80s grid laser neon sun mountain vaporwave synthwave",
+        action: PaletteAction::SetUiTheme(UiTheme::RetroSynth),
+    },
+    PaletteItem {
+        title: "Theme: Midnight Rain (Lo-Fi)",
+        subtitle: "Cozy rain-soaked blue-charcoal glass with warm streetlamp bokeh & puddle ripples",
+        keywords: "theme midnight rain lofi lo-fi cozy night bokeh streetlamp puddle chill",
+        action: PaletteAction::SetUiTheme(UiTheme::MidnightRain),
+    },
+    PaletteItem {
+        title: "Tab: Social & Profiles",
+        subtitle: "Discord Rich Presence, Server HUD & Ping Alerts, Saved Profiles & Backups",
+        keywords: "social integrations discord notification hud corner duration privacy profiles backup bloxstrap",
         action: PaletteAction::SwitchTab(ActiveTab::Integrations),
     },
     PaletteItem {
-        title: "Tab: Installation & Protocol Registration",
-        subtitle: "Default launcher, Desktop/Taskbar shortcuts, Player/Studio versions, CDN channel",
-        keywords: "installation protocol shortcuts version pin channel prune clean",
+        title: "Section: Social & Profiles -> Server HUD & Alerts",
+        subtitle: "Windows Toast, Fullscreen HUD corner/duration, Streamer IP mask, High-Ping threshold",
+        keywords: "server hud overlay notifications toast corner duration ping threshold streamer privacy",
+        action: PaletteAction::OpenSocialSubTab(SocialProfilesSubTab::ServerHud),
+    },
+    PaletteItem {
+        title: "Section: Social & Profiles -> Profiles & Backups",
+        subtitle: "1-click presets, saved profiles, portable .zip backup, PlaceId auto-rules, Bloxstrap import",
+        keywords: "profiles presets backup zip export import placeid rules bloxstrap migration",
+        action: PaletteAction::OpenSocialSubTab(SocialProfilesSubTab::ProfilesBackups),
+    },
+    PaletteItem {
+        title: "Tab: Setup & Maintenance",
+        subtitle: "Roblox/Studio updates, version pinning & rollback, protocols, shortcuts, cache cleaner",
+        keywords: "setup maintenance installation protocol shortcuts version pin rollback channel prune clean cache",
         action: PaletteAction::SwitchTab(ActiveTab::Installation),
     },
     PaletteItem {
-        title: "Tab: Support & Donate / About",
-        subtitle: "OxideStrap updates, hardware diagnostics, donation link",
-        keywords: "about donate update hardware github diagnostic",
+        title: "Section: Setup & Maintenance -> Versions & Rollback",
+        subtitle: "Pin older Player builds, 1-click rollback, deployment channel (LIVE/zcanary), prune builds",
+        keywords: "versions pin rollback older build channel live zcanary prune",
+        action: PaletteAction::OpenSetupSubTab(SetupSubTab::VersionsRollback),
+    },
+    PaletteItem {
+        title: "Section: Setup & Maintenance -> Protocols & Shortcuts",
+        subtitle: "Register roblox-player://, roblox-studio://, .rbxm/.rbxmx, Desktop & Taskbar shortcuts",
+        keywords: "protocols register rbxm rbxmx shortcuts desktop taskbar pin",
+        action: PaletteAction::OpenSetupSubTab(SetupSubTab::ProtocolsShortcuts),
+    },
+    PaletteItem {
+        title: "Section: Setup & Maintenance -> Cache & Storage",
+        subtitle: "Selective cache/log cleaner, retention days, auto-clean on launch/exit, AppData folder",
+        keywords: "cache storage cleaner logs retention appdata disk space",
+        action: PaletteAction::OpenSetupSubTab(SetupSubTab::CacheStorage),
+    },
+    PaletteItem {
+        title: "Tab: Settings & About",
+        subtitle: "UI Scale, Compact Density, Startup Tab, Multi-Instance, System Tray, OxideStrap updates",
+        keywords: "settings about donate update tray scale compact density startup tab multi instance diagnostic",
         action: PaletteAction::SwitchTab(ActiveTab::AboutDonate),
+    },
+    PaletteItem {
+        title: "Section: Settings & About -> OxideStrap Updates & About",
+        subtitle: "Check GitHub releases, self-update, donation link, CPU portability & diagnostics",
+        keywords: "about donate self update github releases hardware cpu portability diagnostic",
+        action: PaletteAction::OpenSettingsSubTab(SettingsSubTab::UpdatesAbout),
     },
     PaletteItem {
         title: "Action: Launch Roblox Client (Ctrl+Shift+L)",
@@ -443,10 +572,16 @@ impl MainWindow {
         if !crate::launcher::gpu_driver::is_test_harness_active()
             && self.qol.cached_log_crash.1.elapsed() >= std::time::Duration::from_secs(12)
         {
-            self.qol.cached_log_crash = (
-                CrashDoctor::inspect_recent_logs_for_crashes(None),
-                Instant::now(),
-            );
+            let fp = CrashDoctor::recent_logs_fingerprint(None);
+            if self.qol.cached_log_crash_fp != Some(fp) {
+                self.qol.cached_log_crash = (
+                    CrashDoctor::inspect_recent_logs_for_crashes(None),
+                    Instant::now(),
+                );
+                self.qol.cached_log_crash_fp = Some(fp);
+            } else {
+                self.qol.cached_log_crash.1 = Instant::now();
+            }
         }
         self.ensure_flags_metadata_cache();
         if self.qol.cached_diag_hash != self.flags_cached_hash {
@@ -561,7 +696,8 @@ impl MainWindow {
         if focus_search {
             let has_visible_tab_search = match self.current_tab {
                 ActiveTab::Dashboard => !self.state.server_history.is_empty(),
-                ActiveTab::FastFlags | ActiveTab::DeveloperConsole => true,
+                ActiveTab::FastFlags => self.qol.perf_sub_tab != PerformanceSubTab::OsGpuLatency,
+                ActiveTab::DeveloperConsole => !self.qol.dev_console_show_crash_reports,
                 _ => false,
             };
             if has_visible_tab_search {
@@ -611,6 +747,31 @@ impl MainWindow {
         match action {
             PaletteAction::SwitchTab(tab) => {
                 self.current_tab = tab;
+            }
+            PaletteAction::OpenPerfSubTab(sub) => {
+                self.current_tab = ActiveTab::FastFlags;
+                self.qol.perf_sub_tab = sub;
+            }
+            PaletteAction::OpenCrashReports => {
+                self.current_tab = ActiveTab::DeveloperConsole;
+                self.qol.dev_console_show_crash_reports = true;
+                self.refresh_crash_reports_cache(true);
+            }
+            PaletteAction::OpenModsSubTab(sub) => {
+                self.current_tab = ActiveTab::Mods;
+                self.qol.mods_sub_tab = sub;
+            }
+            PaletteAction::OpenSocialSubTab(sub) => {
+                self.current_tab = ActiveTab::Integrations;
+                self.qol.social_sub_tab = sub;
+            }
+            PaletteAction::OpenSetupSubTab(sub) => {
+                self.current_tab = ActiveTab::Installation;
+                self.qol.setup_sub_tab = sub;
+            }
+            PaletteAction::OpenSettingsSubTab(sub) => {
+                self.current_tab = ActiveTab::AboutDonate;
+                self.qol.settings_sub_tab = sub;
             }
             PaletteAction::SetUiTheme(theme) => {
                 self.apply_ui_theme_selection(ctx, theme);
@@ -672,6 +833,7 @@ impl MainWindow {
             }
             PaletteAction::SwitchFastFlagsTarget(to_studio) => {
                 self.current_tab = ActiveTab::FastFlags;
+                self.qol.perf_sub_tab = PerformanceSubTab::FastFlagsEditor;
                 self.switch_fastflags_profile_target(to_studio);
             }
             PaletteAction::CopyDiagReport => {
@@ -688,6 +850,7 @@ impl MainWindow {
             }
             PaletteAction::CheckLauncherUpdates => {
                 self.current_tab = ActiveTab::AboutDonate;
+                self.qol.settings_sub_tab = SettingsSubTab::UpdatesAbout;
                 self.launcher_check_manual = true;
                 self.start_launcher_update_check();
             }
@@ -910,7 +1073,7 @@ impl MainWindow {
                         .show(ui, |ui| {
                             let palette = ThemePalette::for_config(&self.config);
                             for (key_combo, desc) in [
-                                ("Ctrl + K", "Open Quick Command & Settings Palette (12 UI Themes + Custom)"),
+                                ("Ctrl + K", "Open Quick Command & Settings Palette (20 UI Themes + Custom)"),
                                 ("Ctrl + S", "Save Settings & Sync FastFlags Now"),
                                 ("Ctrl + 1 .. 8", "Switch directly between tabs 1..8"),
                                 ("Ctrl + F", "Focus search box on active tab"),

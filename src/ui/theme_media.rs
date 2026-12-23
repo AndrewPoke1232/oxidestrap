@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use eframe::egui::epaint::{Mesh, Vertex};
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Rounding, Shape, TextureHandle, TextureOptions, Vec2};
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, DynamicImage, GenericImageView};
+use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder};
 use sha2::{Digest, Sha256};
 
 use crate::config::{BackgroundFitMode, CustomTheme, Paths};
@@ -18,6 +18,11 @@ pub const MAX_MEDIA_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_MEDIA_DIM: u32 = 960;
 const MAX_GIF_FRAMES: usize = 160;
 const MAX_CACHED_MEDIA_ITEMS: usize = 6;
+const MAX_CACHED_MEDIA_RGBA_BYTES: usize = 48 * 1024 * 1024;
+const MAX_CONTEXT_TEXTURES: usize = 16;
+const MEDIA_STAT_CACHE_TTL: Duration = Duration::from_secs(1);
+const MEDIA_STAT_CACHE_MAX_ENTRIES: usize = 64;
+const THEME_MEDIA_TEX_CACHE_ID: &str = "oxidestrap_theme_media_tex_cache";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MediaCacheKey {
@@ -30,7 +35,7 @@ pub struct MediaCacheKey {
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub image: Arc<egui::ColorImage>,
     pub delay_secs: f64,
 }
 
@@ -65,6 +70,13 @@ impl DecodedThemeMedia {
         }
     }
 
+    pub fn decoded_rgba_bytes(&self) -> usize {
+        self.frames
+            .iter()
+            .map(|f| f.image.pixels.len().saturating_mul(std::mem::size_of::<Color32>()))
+            .sum()
+    }
+
     pub fn summary_label(&self) -> String {
         if self.is_animated {
             format!(
@@ -81,13 +93,78 @@ impl DecodedThemeMedia {
 
 struct MediaCacheEntry {
     media: Arc<DecodedThemeMedia>,
+    rgba_bytes: usize,
     last_used_seq: u64,
 }
 
 #[derive(Default)]
 struct GlobalMediaCache {
     seq: u64,
+    total_rgba_bytes: usize,
     entries: HashMap<MediaCacheKey, MediaCacheEntry>,
+    stat_cache: HashMap<PathBuf, (Instant, MediaCacheKey)>,
+    resolve_cache: HashMap<(PathBuf, String), (Instant, Option<PathBuf>)>,
+    animated_cache: HashMap<PathBuf, (Instant, bool)>,
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+impl GlobalMediaCache {
+    fn insert_with_budget(
+        &mut self,
+        key: MediaCacheKey,
+        media: Arc<DecodedThemeMedia>,
+        max_items: usize,
+        max_rgba_bytes: usize,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let new_bytes = media.decoded_rgba_bytes();
+
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_rgba_bytes = self.total_rgba_bytes.saturating_sub(prev.rgba_bytes);
+        }
+
+        // Evict LRU entries until both item count and decoded RGBA byte budget are respected,
+        // while always allowing at least 1 active item in the cache.
+        while !self.entries.is_empty()
+            && (self.entries.len() >= max_items
+                || self.total_rgba_bytes.saturating_add(new_bytes) > max_rgba_bytes)
+        {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_seq)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(removed) = self.entries.remove(&oldest_key) {
+                    self.total_rgba_bytes =
+                        self.total_rgba_bytes.saturating_sub(removed.rgba_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.total_rgba_bytes = self.total_rgba_bytes.saturating_add(new_bytes);
+        self.entries.insert(
+            key,
+            MediaCacheEntry {
+                media,
+                rgba_bytes: new_bytes,
+                last_used_seq: seq,
+            },
+        );
+    }
 }
 
 static GLOBAL_MEDIA_CACHE: OnceLock<Mutex<GlobalMediaCache>> = OnceLock::new();
@@ -96,25 +173,380 @@ fn media_cache() -> &'static Mutex<GlobalMediaCache> {
     GLOBAL_MEDIA_CACHE.get_or_init(|| Mutex::new(GlobalMediaCache::default()))
 }
 
-#[derive(Clone, Default)]
-struct ContextTextureCache {
-    entries: HashMap<(MediaCacheKey, usize), TextureHandle>,
+#[derive(Clone)]
+struct ContextTextureEntry {
+    last_frame_idx: usize,
+    last_used_seq: u64,
+    handle: TextureHandle,
 }
 
-fn downscale_if_needed(img: DynamicImage) -> (u32, u32, Vec<u8>) {
-    let (w, h) = img.dimensions();
+#[derive(Clone, Default)]
+struct ContextTextureCache {
+    seq: u64,
+    entries: HashMap<MediaCacheKey, ContextTextureEntry>,
+}
+
+/// Evicts all decoded media entries from `GLOBAL_MEDIA_CACHE` except `active_path`
+/// (or clears all entries when `active_path` is `None`).
+pub fn evict_unused_theme_media(active_path: Option<&Path>) {
+    if let Ok(mut guard) = media_cache().lock() {
+        match active_path {
+            Some(keep) => {
+                let prev_len = guard.entries.len();
+                guard.entries.retain(|k, _| paths_match(&k.path, keep));
+                guard.total_rgba_bytes = guard
+                    .entries
+                    .values()
+                    .map(|e| e.rgba_bytes)
+                    .sum();
+                if guard.entries.len() < prev_len {
+                    guard.entries.shrink_to_fit();
+                }
+            }
+            None => {
+                guard.entries.clear();
+                guard.entries.shrink_to_fit();
+                guard.total_rgba_bytes = 0;
+            }
+        }
+    }
+}
+
+/// Clears all decoded theme media and metadata caches from `GLOBAL_MEDIA_CACHE` and shrinks maps.
+pub fn clear_global_media_cache() {
+    if let Ok(mut guard) = media_cache().lock() {
+        guard.entries.clear();
+        guard.entries.shrink_to_fit();
+        guard.stat_cache.clear();
+        guard.stat_cache.shrink_to_fit();
+        guard.resolve_cache.clear();
+        guard.resolve_cache.shrink_to_fit();
+        guard.animated_cache.clear();
+        guard.animated_cache.shrink_to_fit();
+        guard.total_rgba_bytes = 0;
+    }
+}
+
+/// Fast raw GIF87a/89a block scanner that counts `0x2C` image descriptors while skipping
+/// Global/Local Color Tables, extension sub-blocks (including Graphic Control Extension
+/// `0x21 0xF9`), and LZW image data sub-blocks so `0x2C` payload bytes are never miscounted.
+pub(crate) fn count_gif_frames_fast(bytes: &[u8]) -> usize {
+    if bytes.len() < 13 || (&bytes[..6] != b"GIF89a" && &bytes[..6] != b"GIF87a") {
+        return 0;
+    }
+    let mut pos: usize = 13;
+    let packed = bytes[10];
+    if (packed & 0x80) != 0 {
+        let gct_entries = 1usize << ((packed & 0x07) as usize + 1);
+        pos = pos.saturating_add(gct_entries * 3);
+    }
+
+    let mut frame_count: usize = 0;
+    while pos < bytes.len() {
+        let introducer = bytes[pos];
+        pos += 1;
+        match introducer {
+            0x3B => break, // GIF Trailer
+            0x21 => {
+                // Extension block: label byte + length-prefixed sub-blocks terminated by 0x00
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1;
+                while pos < bytes.len() {
+                    let sub_len = bytes[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = pos.saturating_add(sub_len);
+                }
+            }
+            0x2C => {
+                // Image Descriptor: 9 bytes + optional LCT + 1-byte LZW min code size + sub-blocks
+                frame_count += 1;
+                if pos.saturating_add(9) > bytes.len() {
+                    break;
+                }
+                let img_packed = bytes[pos + 8];
+                pos += 9;
+                if (img_packed & 0x80) != 0 {
+                    let lct_entries = 1usize << ((img_packed & 0x07) as usize + 1);
+                    pos = pos.saturating_add(lct_entries * 3);
+                }
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1; // LZW minimum code size
+                while pos < bytes.len() {
+                    let sub_len = bytes[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = pos.saturating_add(sub_len);
+                }
+            }
+            0x00 => {
+                // Stray padding byte emitted by some encoders
+                continue;
+            }
+            _ => break,
+        }
+    }
+    frame_count
+}
+
+fn file_gif_has_multiple_frames(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(8192, file);
+    let mut hdr = [0u8; 13];
+    if reader.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if &hdr[..6] != b"GIF89a" && &hdr[..6] != b"GIF87a" {
+        return false;
+    }
+    if (hdr[10] & 0x80) != 0 {
+        let gct_bytes = 3 * (1usize << ((hdr[10] & 0x07) as usize + 1));
+        if reader.seek_relative(gct_bytes as i64).is_err() {
+            return false;
+        }
+    }
+
+    let read_u8 = |r: &mut BufReader<fs::File>| -> Option<u8> {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).ok().map(|()| b[0])
+    };
+
+    let mut frames: usize = 0;
+    while let Some(introducer) = read_u8(&mut reader) {
+        match introducer {
+            0x3B => return false,
+            0x21 => {
+                if read_u8(&mut reader).is_none() {
+                    return false;
+                }
+                while let Some(sub_len) = read_u8(&mut reader) {
+                    if sub_len == 0 {
+                        break;
+                    }
+                    if reader.seek_relative(sub_len as i64).is_err() {
+                        return false;
+                    }
+                }
+            }
+            0x2C => {
+                frames += 1;
+                if frames >= 2 {
+                    return true;
+                }
+                let mut desc = [0u8; 9];
+                if reader.read_exact(&mut desc).is_err() {
+                    return false;
+                }
+                if (desc[8] & 0x80) != 0 {
+                    let lct_bytes = 3 * (1usize << ((desc[8] & 0x07) as usize + 1));
+                    if reader.seek_relative(lct_bytes as i64).is_err() {
+                        return false;
+                    }
+                }
+                if read_u8(&mut reader).is_none() {
+                    return false;
+                }
+                while let Some(sub_len) = read_u8(&mut reader) {
+                    if sub_len == 0 {
+                        break;
+                    }
+                    if reader.seek_relative(sub_len as i64).is_err() {
+                        return false;
+                    }
+                }
+            }
+            0x00 => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Fast check returning `true` only when `path` is an animated multi-frame GIF.
+/// Returns `false` immediately for static formats (`.png`, `.jpg`, `.jpeg`, `.webp`),
+/// checks `GLOBAL_MEDIA_CACHE` if already decoded, and otherwise scans only GIF block headers.
+pub fn is_media_path_animated(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+        return false;
+    }
+
+    if let Ok(guard) = media_cache().lock() {
+        for (k, entry) in &guard.entries {
+            if paths_match(&k.path, path) {
+                return entry.media.is_animated;
+            }
+        }
+        if let Some((checked_at, cached)) = guard.animated_cache.get(path) {
+            if checked_at.elapsed() < MEDIA_STAT_CACHE_TTL {
+                return *cached;
+            }
+        }
+    }
+
+    let animated = file_gif_has_multiple_frames(path);
+    if let Ok(mut guard) = media_cache().lock() {
+        if guard.animated_cache.len() >= MEDIA_STAT_CACHE_MAX_ENTRIES {
+            guard
+                .animated_cache
+                .retain(|_, (ts, _)| ts.elapsed() < MEDIA_STAT_CACHE_TTL);
+            if guard.animated_cache.len() >= MEDIA_STAT_CACHE_MAX_ENTRIES {
+                guard.animated_cache.clear();
+            }
+        }
+        guard
+            .animated_cache
+            .insert(path.to_path_buf(), (Instant::now(), animated));
+    }
+    animated
+}
+
+/// Releases all cached theme media GPU textures for the given egui context
+/// (for example when minimizing to taskbar or tray to reclaim GPU VRAM).
+pub fn clear_context_texture_cache(ctx: &egui::Context) {
+    let cache_id = egui::Id::new(THEME_MEDIA_TEX_CACHE_ID);
+    ctx.data_mut(|d| {
+        d.remove::<ContextTextureCache>(cache_id);
+    });
+}
+
+fn acquire_or_update_texture(
+    ctx: &egui::Context,
+    key: &MediaCacheKey,
+    frame_idx: usize,
+    frame: &DecodedFrame,
+) -> TextureHandle {
+    let cache_id = egui::Id::new(THEME_MEDIA_TEX_CACHE_ID);
+    let existing = ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<ContextTextureCache>(cache_id);
+        cache.seq = cache.seq.wrapping_add(1);
+        let seq = cache.seq;
+        if let Some(entry) = cache.entries.get_mut(key) {
+            entry.last_used_seq = seq;
+            Some((entry.last_frame_idx, entry.handle.clone()))
+        } else {
+            None
+        }
+    });
+
+    match existing {
+        Some((last_frame_idx, mut handle)) => {
+            if last_frame_idx != frame_idx {
+                handle.set(Arc::clone(&frame.image), TextureOptions::LINEAR);
+                ctx.data_mut(|d| {
+                    let cache = d.get_temp_mut_or_default::<ContextTextureCache>(cache_id);
+                    if let Some(entry) = cache.entries.get_mut(key) {
+                        entry.last_frame_idx = frame_idx;
+                        entry.handle = handle.clone();
+                    }
+                });
+            }
+            handle
+        }
+        None => {
+            let tex_name = format!("theme_media_{}_{}", key.len, key.mtime_nanos);
+            let handle =
+                ctx.load_texture(tex_name, Arc::clone(&frame.image), TextureOptions::LINEAR);
+            ctx.data_mut(|d| {
+                let cache = d.get_temp_mut_or_default::<ContextTextureCache>(cache_id);
+                cache.seq = cache.seq.wrapping_add(1);
+                let seq = cache.seq;
+                while cache.entries.len() >= MAX_CONTEXT_TEXTURES {
+                    if let Some(oldest_key) = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_used_seq)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.entries.remove(&oldest_key);
+                    } else {
+                        break;
+                    }
+                }
+                cache.entries.insert(
+                    key.clone(),
+                    ContextTextureEntry {
+                        last_frame_idx: frame_idx,
+                        last_used_seq: seq,
+                        handle: handle.clone(),
+                    },
+                );
+            });
+            handle
+        }
+    }
+}
+
+fn compute_scaled_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     let max_side = w.max(h);
-    let final_img = if max_side > MAX_MEDIA_DIM && max_side > 0 {
-        let scale = (MAX_MEDIA_DIM as f32) / (max_side as f32);
+    if max_side > max_dim && max_side > 0 {
+        let scale = (max_dim as f32) / (max_side as f32);
         let nw = ((w as f32) * scale).round().max(1.0) as u32;
         let nh = ((h as f32) * scale).round().max(1.0) as u32;
+        (nw, nh)
+    } else {
+        (w.max(1), h.max(1))
+    }
+}
+
+fn compute_effective_gif_max_dim(src_w: u32, src_h: u32, expected_kept: usize) -> u32 {
+    let kept = expected_kept.max(1);
+    let (base_w, base_h) = compute_scaled_dims(src_w.max(1), src_h.max(1), MAX_MEDIA_DIM);
+    let base_pixels = (base_w as usize).saturating_mul(base_h as usize).max(1);
+    let per_frame_budget_pixels = (MAX_CACHED_MEDIA_RGBA_BYTES / (kept.saturating_mul(4))).max(1);
+    if base_pixels <= per_frame_budget_pixels {
+        return MAX_MEDIA_DIM;
+    }
+    let shrink = (per_frame_budget_pixels as f64 / base_pixels as f64).sqrt();
+    let base_max = base_w.max(base_h) as f64;
+    let mut eff_max_dim = (base_max * shrink)
+        .floor()
+        .clamp(32.0, MAX_MEDIA_DIM as f64) as u32;
+    while eff_max_dim > 32 {
+        let (tw, th) = compute_scaled_dims(src_w.max(1), src_h.max(1), eff_max_dim);
+        if (tw as usize)
+            .saturating_mul(th as usize)
+            .saturating_mul(4)
+            .saturating_mul(kept)
+            <= MAX_CACHED_MEDIA_RGBA_BYTES
+        {
+            break;
+        }
+        eff_max_dim -= 1;
+    }
+    eff_max_dim
+}
+
+fn downscale_and_premultiply(img: DynamicImage, max_dim: u32) -> (u32, u32, Arc<egui::ColorImage>) {
+    let (w, h) = img.dimensions();
+    let max_side = w.max(h);
+    let final_img = if max_side > max_dim && max_side > 0 {
+        let (nw, nh) = compute_scaled_dims(w, h, max_dim);
         img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
     } else {
         img
     };
     let rgba = final_img.to_rgba8();
     let (fw, fh) = rgba.dimensions();
-    (fw, fh, rgba.into_raw())
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [fw as usize, fh as usize],
+        rgba.as_raw(),
+    );
+    (fw, fh, Arc::new(color_image))
 }
 
 /// Decodes PNG, JPEG, WebP, or single/multi-frame GIF bytes into a normalized `DecodedThemeMedia`.
@@ -133,22 +565,22 @@ pub fn decode_theme_media_bytes(bytes: &[u8]) -> Result<DecodedThemeMedia, Strin
     if is_gif_magic {
         let decoder = GifDecoder::new(Cursor::new(bytes))
             .map_err(|e| format!("Failed to decode GIF header: {}", e))?;
-        let raw_frames = decoder
-            .into_frames()
-            .collect_frames()
-            .map_err(|e| format!("Failed to decode GIF frames: {}", e))?;
-        if raw_frames.is_empty() {
-            return Err("GIF contains zero frames.".to_string());
-        }
+        let (src_w, src_h) = decoder.dimensions();
+        let total_frames_est = count_gif_frames_fast(bytes).max(1);
 
-        // Uniformly subsample ultra-long GIFs while preserving total animation timing
-        let stride = ((raw_frames.len() + MAX_GIF_FRAMES - 1) / MAX_GIF_FRAMES).max(1);
-        let mut frames = Vec::with_capacity((raw_frames.len() / stride).max(1));
-        let mut cumulative_ends = Vec::with_capacity((raw_frames.len() / stride).max(1));
+        // Compute stride and adaptive downscale cap BEFORE decoding frames so streaming decode
+        // never buffers all raw frames in RAM and stays strictly inside MAX_CACHED_MEDIA_RGBA_BYTES.
+        let stride = ((total_frames_est + MAX_GIF_FRAMES - 1) / MAX_GIF_FRAMES).max(1);
+        let expected_kept = ((total_frames_est + stride - 1) / stride).clamp(1, MAX_GIF_FRAMES);
+        let effective_max_dim = compute_effective_gif_max_dim(src_w, src_h, expected_kept);
+
+        let mut frames: Vec<DecodedFrame> = Vec::with_capacity(expected_kept);
+        let mut cumulative_ends: Vec<f64> = Vec::with_capacity(expected_kept);
         let mut total_dur = 0.0_f64;
-        let mut pending_delay = 0.0_f64;
+        let mut accumulated_bytes: usize = 0;
 
-        for (idx, frame) in raw_frames.into_iter().enumerate() {
+        for (idx, frame_res) in decoder.into_frames().enumerate() {
+            let frame = frame_res.map_err(|e| format!("Failed to decode GIF frames: {}", e))?;
             let (num, den) = frame.delay().numer_denom_ms();
             let raw_ms = if den == 0 {
                 100.0
@@ -156,31 +588,50 @@ pub fn decode_theme_media_bytes(bytes: &[u8]) -> Result<DecodedThemeMedia, Strin
                 (num as f64) / (den as f64)
             };
             let clamped_secs = (raw_ms / 1000.0).clamp(0.02, 5.0);
-            pending_delay += clamped_secs;
 
-            if idx % stride == 0 {
+            let want_keep = idx % stride == 0 && frames.len() < MAX_GIF_FRAMES;
+            if want_keep {
                 let dyn_img = DynamicImage::ImageRgba8(frame.into_buffer());
-                let (w, h, rgba) = downscale_if_needed(dyn_img);
-                let dur = pending_delay.max(0.02);
-                total_dur += dur;
-                cumulative_ends.push(total_dur);
-                frames.push(DecodedFrame {
-                    width: w,
-                    height: h,
-                    rgba,
-                    delay_secs: dur,
-                });
-                pending_delay = 0.0;
-            }
-        }
-        if pending_delay > 0.0 {
-            if let Some(last) = frames.last_mut() {
-                last.delay_secs += pending_delay;
-                total_dur += pending_delay;
-                if let Some(last_end) = cumulative_ends.last_mut() {
-                    *last_end = total_dur;
+                let (w, h, image) = downscale_and_premultiply(dyn_img, effective_max_dim);
+                let frame_bytes = image
+                    .pixels
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Color32>());
+                if frames.is_empty()
+                    || accumulated_bytes.saturating_add(frame_bytes) <= MAX_CACHED_MEDIA_RGBA_BYTES
+                {
+                    accumulated_bytes = accumulated_bytes.saturating_add(frame_bytes);
+                    total_dur += clamped_secs;
+                    cumulative_ends.push(total_dur);
+                    frames.push(DecodedFrame {
+                        width: w,
+                        height: h,
+                        image,
+                        delay_secs: clamped_secs,
+                    });
+                } else if let Some(last) = frames.last_mut() {
+                    last.delay_secs += clamped_secs;
+                    total_dur += clamped_secs;
+                    if let Some(last_end) = cumulative_ends.last_mut() {
+                        *last_end = total_dur;
+                    }
+                }
+            } else {
+                // Immediately drop skipped frame and fold its duration into the previous kept frame
+                // so total animation pacing remains identical.
+                drop(frame);
+                if let Some(last) = frames.last_mut() {
+                    last.delay_secs += clamped_secs;
+                    total_dur += clamped_secs;
+                    if let Some(last_end) = cumulative_ends.last_mut() {
+                        *last_end = total_dur;
+                    }
                 }
             }
+        }
+
+        if frames.is_empty() {
+            return Err("GIF contains zero frames.".to_string());
         }
 
         let (width, height) = frames
@@ -200,7 +651,7 @@ pub fn decode_theme_media_bytes(bytes: &[u8]) -> Result<DecodedThemeMedia, Strin
 
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("Unsupported or invalid image file: {}", e))?;
-    let (width, height, rgba) = downscale_if_needed(img);
+    let (width, height, image) = downscale_and_premultiply(img, MAX_MEDIA_DIM);
     if width == 0 || height == 0 {
         return Err("Image has zero dimensions.".to_string());
     }
@@ -211,7 +662,7 @@ pub fn decode_theme_media_bytes(bytes: &[u8]) -> Result<DecodedThemeMedia, Strin
         frames: vec![DecodedFrame {
             width,
             height,
-            rgba,
+            image,
             delay_secs: 1.0,
         }],
         cumulative_ends: vec![1.0],
@@ -220,21 +671,81 @@ pub fn decode_theme_media_bytes(bytes: &[u8]) -> Result<DecodedThemeMedia, Strin
 }
 
 fn cache_key_for_path(path: &Path) -> Option<MediaCacheKey> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MEDIA_FILE_BYTES {
-        return None;
+    if let Ok(guard) = media_cache().lock() {
+        if let Some((checked_at, cached_key)) = guard.stat_cache.get(path) {
+            if checked_at.elapsed() < MEDIA_STAT_CACHE_TTL {
+                return Some(cached_key.clone());
+            }
+        }
     }
+
+    let meta = match fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() > 0 && m.len() <= MAX_MEDIA_FILE_BYTES => m,
+        _ => {
+            if let Ok(mut guard) = media_cache().lock() {
+                guard.stat_cache.remove(path);
+            }
+            return None;
+        }
+    };
     let mtime_nanos = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Some(MediaCacheKey {
+    let key = MediaCacheKey {
         path: path.to_path_buf(),
         len: meta.len(),
         mtime_nanos,
-    })
+    };
+
+    if let Ok(mut guard) = media_cache().lock() {
+        if guard.stat_cache.len() >= MEDIA_STAT_CACHE_MAX_ENTRIES {
+            guard
+                .stat_cache
+                .retain(|_, (ts, _)| ts.elapsed() < MEDIA_STAT_CACHE_TTL);
+            if guard.stat_cache.len() >= MEDIA_STAT_CACHE_MAX_ENTRIES {
+                guard.stat_cache.clear();
+            }
+        }
+        guard
+            .stat_cache
+            .insert(path.to_path_buf(), (Instant::now(), key.clone()));
+    }
+
+    Some(key)
+}
+
+fn resolve_media_path_cached(custom: &CustomTheme) -> Option<PathBuf> {
+    let raw = custom.background_media.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cache_key = (Paths::themes_dir(), raw.to_string());
+    if let Ok(guard) = media_cache().lock() {
+        if let Some((checked_at, cached_path)) = guard.resolve_cache.get(&cache_key) {
+            if checked_at.elapsed() < MEDIA_STAT_CACHE_TTL {
+                return cached_path.clone();
+            }
+        }
+    }
+
+    let resolved = custom.resolve_media_path();
+    if let Ok(mut guard) = media_cache().lock() {
+        if guard.resolve_cache.len() >= MEDIA_STAT_CACHE_MAX_ENTRIES {
+            guard
+                .resolve_cache
+                .retain(|_, (ts, _)| ts.elapsed() < MEDIA_STAT_CACHE_TTL);
+            if guard.resolve_cache.len() >= MEDIA_STAT_CACHE_MAX_ENTRIES {
+                guard.resolve_cache.clear();
+            }
+        }
+        guard
+            .resolve_cache
+            .insert(cache_key, (Instant::now(), resolved.clone()));
+    }
+    resolved
 }
 
 /// Loads (or retrieves from cache) a decoded static image or animated GIF from disk.
@@ -251,28 +762,23 @@ pub fn load_cached_theme_media(path: &Path) -> Result<(MediaCacheKey, Arc<Decode
         }
     }
 
-    let bytes = fs::read(path).map_err(|e| format!("Failed to read media file: {}", e))?;
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            if let Ok(mut guard) = media_cache().lock() {
+                guard.stat_cache.remove(path);
+            }
+            return Err(format!("Failed to read media file: {}", e));
+        }
+    };
     let decoded = Arc::new(decode_theme_media_bytes(&bytes)?);
 
     if let Ok(mut guard) = media_cache().lock() {
-        guard.seq = guard.seq.wrapping_add(1);
-        let seq = guard.seq;
-        if guard.entries.len() >= MAX_CACHED_MEDIA_ITEMS {
-            if let Some(oldest_key) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_used_seq)
-                .map(|(k, _)| k.clone())
-            {
-                guard.entries.remove(&oldest_key);
-            }
-        }
-        guard.entries.insert(
+        guard.insert_with_budget(
             key.clone(),
-            MediaCacheEntry {
-                media: Arc::clone(&decoded),
-                last_used_seq: seq,
-            },
+            Arc::clone(&decoded),
+            MAX_CACHED_MEDIA_ITEMS,
+            MAX_CACHED_MEDIA_RGBA_BYTES,
         );
     }
 
@@ -313,6 +819,11 @@ pub fn import_media_file_for_theme(theme_id: &str, src_path: &Path) -> Result<(S
 
     if fs::read(&dst).ok().as_deref() != Some(bytes.as_slice()) {
         fs::write(&dst, &bytes).map_err(|e| format!("Failed to save theme media: {}", e))?;
+    }
+    if let Ok(mut guard) = media_cache().lock() {
+        guard.stat_cache.remove(&dst);
+        guard.animated_cache.remove(&dst);
+        guard.resolve_cache.remove(&(themes_dir, rel_name.clone()));
     }
 
     Ok((rel_name, summary))
@@ -442,7 +953,7 @@ pub fn paint_custom_theme_media(
     if rect.width() <= 8.0 || rect.height() <= 8.0 {
         return false;
     }
-    let Some(media_path) = custom.resolve_media_path() else {
+    let Some(media_path) = resolve_media_path_cached(custom) else {
         return false;
     };
     let Ok((key, media)) = load_cached_theme_media(&media_path) else {
@@ -453,37 +964,7 @@ pub fn paint_custom_theme_media(
         return false;
     };
 
-    let cache_id = egui::Id::new("oxidestrap_theme_media_tex_cache");
-    let tex_handle: TextureHandle = {
-        let existing = ctx.data_mut(|d| {
-            d.get_temp_mut_or_default::<ContextTextureCache>(cache_id)
-                .entries
-                .get(&(key.clone(), frame_idx))
-                .cloned()
-        });
-        if let Some(h) = existing {
-            h
-        } else {
-            let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                [frame.width as usize, frame.height as usize],
-                &frame.rgba,
-            );
-            let tex_name = format!(
-                "theme_media_{}_{}_{}",
-                key.len, key.mtime_nanos, frame_idx
-            );
-            let handle = ctx.load_texture(tex_name, color_image, TextureOptions::LINEAR);
-            ctx.data_mut(|d| {
-                let cache = d.get_temp_mut_or_default::<ContextTextureCache>(cache_id);
-                // Keep per-context texture cache bounded when user switches many GIFs
-                if cache.entries.len() > MAX_GIF_FRAMES * 2 {
-                    cache.entries.retain(|(k, _), _| k == &key);
-                }
-                cache.entries.insert((key.clone(), frame_idx), handle.clone());
-            });
-            handle
-        }
-    };
+    let tex_handle = acquire_or_update_texture(ctx, &key, frame_idx, frame);
 
     let (quad_rect, uv_rect) = compute_fit_quad(rect, frame.width, frame.height, custom.media_fit);
     let clip_poly = build_rounded_rect_clip_poly(rect, rounding);
@@ -528,7 +1009,7 @@ pub fn paint_custom_theme_media(
 
 /// Returns a brief metadata label for a custom theme's current background media, if valid.
 pub fn describe_custom_theme_media(custom: &CustomTheme) -> Option<String> {
-    let path = custom.resolve_media_path()?;
+    let path = resolve_media_path_cached(custom)?;
     let (_, media) = load_cached_theme_media(&path).ok()?;
     Some(media.summary_label())
 }
@@ -595,5 +1076,232 @@ mod tests {
                 assert!(d <= radius + 0.15, "Corner bleed at {:?} (d={})", p, d);
             }
         }
+    }
+
+    #[test]
+    fn test_context_texture_cache_reuses_single_handle_across_frames_and_caps_lru() {
+        let gif_bytes = build_two_frame_test_gif();
+        let decoded = decode_theme_media_bytes(&gif_bytes).expect("2-frame GIF must decode");
+        let ctx = egui::Context::default();
+        let cache_id = egui::Id::new(THEME_MEDIA_TEX_CACHE_ID);
+
+        let key = MediaCacheKey {
+            path: PathBuf::from("anim_reuse.gif"),
+            len: gif_bytes.len() as u64,
+            mtime_nanos: 12345,
+        };
+
+        let h0 = acquire_or_update_texture(&ctx, &key, 0, &decoded.frames[0]);
+        let h0_same = acquire_or_update_texture(&ctx, &key, 0, &decoded.frames[0]);
+        let h1 = acquire_or_update_texture(&ctx, &key, 1, &decoded.frames[1]);
+        let h0_again = acquire_or_update_texture(&ctx, &key, 0, &decoded.frames[0]);
+
+        assert_eq!(h0.id(), h0_same.id());
+        assert_eq!(h0.id(), h1.id(), "Frame advance must reuse the same GPU texture handle in-place");
+        assert_eq!(h0.id(), h0_again.id());
+
+        let (entry_count, stored_idx) = ctx.data_mut(|d| {
+            let cache = d.get_temp_mut_or_default::<ContextTextureCache>(cache_id);
+            (
+                cache.entries.len(),
+                cache.entries.get(&key).map(|e| e.last_frame_idx),
+            )
+        });
+        assert_eq!(entry_count, 1, "Cache must hold exactly 1 TextureHandle per MediaCacheKey");
+        assert_eq!(stored_idx, Some(0));
+
+        // Verify LRU eviction caps distinct media keys at MAX_CONTEXT_TEXTURES
+        for i in 1..=(MAX_CONTEXT_TEXTURES + 4) {
+            let k = MediaCacheKey {
+                path: PathBuf::from(format!("card_{}.gif", i)),
+                len: 64 + i as u64,
+                mtime_nanos: i as u128,
+            };
+            let _ = acquire_or_update_texture(&ctx, &k, 0, &decoded.frames[0]);
+        }
+        let capped_len = ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<ContextTextureCache>(cache_id)
+                .entries
+                .len()
+        });
+        assert_eq!(capped_len, MAX_CONTEXT_TEXTURES);
+
+        // Clearing context texture cache drops all handles cleanly
+        clear_context_texture_cache(&ctx);
+        let cleared_len = ctx.data_mut(|d| {
+            d.get_temp::<ContextTextureCache>(cache_id)
+                .map_or(0, |c| c.entries.len())
+        });
+        assert_eq!(cleared_len, 0);
+    }
+
+    #[test]
+    fn test_global_media_cache_enforces_rgba_byte_budget_and_retains_active_item() {
+        let make_media = |byte_len: usize| {
+            let px_count = (byte_len / 4).max(1);
+            Arc::new(DecodedThemeMedia {
+                width: px_count as u32,
+                height: 1,
+                is_animated: false,
+                frames: vec![DecodedFrame {
+                    width: px_count as u32,
+                    height: 1,
+                    image: Arc::new(egui::ColorImage {
+                        size: [px_count, 1],
+                        pixels: vec![Color32::WHITE; px_count],
+                    }),
+                    delay_secs: 1.0,
+                }],
+                cumulative_ends: vec![1.0],
+                total_duration_secs: 1.0,
+            })
+        };
+        let make_key = |name: &str| MediaCacheKey {
+            path: PathBuf::from(name),
+            len: 100,
+            mtime_nanos: 1,
+        };
+
+        let mut cache = GlobalMediaCache::default();
+        cache.insert_with_budget(make_key("a"), make_media(600), 6, 1000);
+        cache.insert_with_budget(make_key("b"), make_media(360), 6, 1000);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_rgba_bytes, 960);
+
+        // Inserting 400 bytes exceeds 1000-byte budget -> evicts LRU "a" (600B), leaving "b" + "c" (760B)
+        cache.insert_with_budget(make_key("c"), make_media(400), 6, 1000);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(!cache.entries.contains_key(&make_key("a")));
+        assert!(cache.entries.contains_key(&make_key("b")));
+        assert!(cache.entries.contains_key(&make_key("c")));
+        assert_eq!(cache.total_rgba_bytes, 760);
+
+        // Oversized single item (1500B > 1000B budget) evicts older items but is still retained as sole active item
+        cache.insert_with_budget(make_key("huge"), make_media(1500), 6, 1000);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key(&make_key("huge")));
+        assert_eq!(cache.total_rgba_bytes, 1500);
+    }
+
+    #[test]
+    fn test_streaming_gif_decode_frame_counter_timing_and_adaptive_budget() {
+        // Synthetic GIF containing 0x2C bytes inside both Graphic Control Extension and LZW payload
+        let mut synthetic = Vec::new();
+        synthetic.extend_from_slice(b"GIF89a");
+        synthetic.extend_from_slice(&[10, 0, 10, 0, 0x00, 0, 0]); // 10x10, no GCT
+        // Graphic Control Extension (0x21 0xF9) containing 0x2C in delay bytes
+        synthetic.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x2C, 0x00, 0x2C, 0x00]);
+        // Image Descriptor #1 (0x2C) with LZW sub-block containing three 0x2C bytes
+        synthetic.extend_from_slice(&[0x2C, 0, 0, 0, 0, 10, 0, 10, 0, 0x00]);
+        synthetic.push(0x02); // LZW min code size
+        synthetic.extend_from_slice(&[0x03, 0x2C, 0x2C, 0x2C, 0x00]); // sub-block + terminator
+        // Image Descriptor #2 (0x2C)
+        synthetic.extend_from_slice(&[0x2C, 0, 0, 0, 0, 10, 0, 10, 0, 0x00]);
+        synthetic.push(0x02);
+        synthetic.extend_from_slice(&[0x02, 0x2C, 0x3B, 0x00]);
+        synthetic.push(0x3B); // Trailer
+        assert_eq!(
+            count_gif_frames_fast(&synthetic),
+            2,
+            "GIF frame counter must ignore 0x2C/0x3B inside extensions and LZW sub-blocks"
+        );
+
+        // Verify adaptive effective_max_dim bounds a heavy 160-frame 960x540 GIF within 48 MB
+        let eff_dim = compute_effective_gif_max_dim(960, 540, MAX_GIF_FRAMES);
+        let (ew, eh) = compute_scaled_dims(960, 540, eff_dim);
+        let total_bytes = (ew as usize) * (eh as usize) * 4 * MAX_GIF_FRAMES;
+        assert!(
+            total_bytes <= MAX_CACHED_MEDIA_RGBA_BYTES,
+            "Adaptive GIF downscale exceeded 48 MB budget: {} bytes ({}x{})",
+            total_bytes,
+            ew,
+            eh
+        );
+
+        // Encode a 5-frame GIF with distinct delays and verify exact timing preservation
+        let mut gif5 = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif5);
+            for i in 0..5u8 {
+                let img = RgbaImage::from_pixel(12, 12, Rgba([i * 40, 120, 200, 255]));
+                enc.encode_frame(Frame::from_parts(
+                    img,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms((i as u32 + 1) * 50, 1),
+                ))
+                .unwrap();
+            }
+        }
+        assert_eq!(count_gif_frames_fast(&gif5), 5);
+        let decoded = decode_theme_media_bytes(&gif5).expect("5-frame GIF must decode");
+        assert_eq!(decoded.frames.len(), 5);
+        assert!((decoded.total_duration_secs - 0.75).abs() < 0.03);
+        assert!(decoded.decoded_rgba_bytes() <= MAX_CACHED_MEDIA_RGBA_BYTES);
+    }
+
+    #[test]
+    fn test_evict_unused_clear_cache_and_is_media_path_animated() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_theme_media_evict_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let png_path = dir.join("static.png");
+        RgbaImage::from_pixel(16, 16, Rgba([100, 150, 220, 255]))
+            .save(&png_path)
+            .unwrap();
+
+        let anim_gif_path = dir.join("anim.gif");
+        fs::write(&anim_gif_path, build_two_frame_test_gif()).unwrap();
+
+        let single_gif_path = dir.join("single.gif");
+        let mut single_gif = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut single_gif);
+            let f0 = RgbaImage::from_pixel(16, 12, Rgba([20, 180, 100, 255]));
+            enc.encode_frame(Frame::from_parts(f0, 0, 0, Delay::from_numer_denom_ms(100, 1)))
+                .unwrap();
+        }
+        fs::write(&single_gif_path, &single_gif).unwrap();
+
+        // Check fast animation detection before loading into GLOBAL_MEDIA_CACHE
+        assert!(!is_media_path_animated(&png_path));
+        assert!(is_media_path_animated(&anim_gif_path));
+        assert!(!is_media_path_animated(&single_gif_path));
+
+        // Load both PNG and animated GIF into GLOBAL_MEDIA_CACHE
+        let _ = load_cached_theme_media(&png_path).unwrap();
+        let _ = load_cached_theme_media(&anim_gif_path).unwrap();
+
+        // Evict everything except anim_gif_path
+        evict_unused_theme_media(Some(&anim_gif_path));
+        if let Ok(guard) = media_cache().lock() {
+            assert!(
+                guard.entries.keys().any(|k| paths_match(&k.path, &anim_gif_path)),
+                "Active media path must remain cached"
+            );
+            assert!(
+                !guard.entries.keys().any(|k| paths_match(&k.path, &png_path)),
+                "Unused media path must be evicted"
+            );
+        }
+
+        // Full clear removes all cached entries (assert on our test paths to stay race-free under parallel tests)
+        clear_global_media_cache();
+        if let Ok(guard) = media_cache().lock() {
+            assert!(
+                !guard.entries.keys().any(|k| paths_match(&k.path, &anim_gif_path)),
+                "clear_global_media_cache must drop anim_gif_path"
+            );
+            assert!(
+                !guard.entries.keys().any(|k| paths_match(&k.path, &png_path)),
+                "clear_global_media_cache must drop png_path"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

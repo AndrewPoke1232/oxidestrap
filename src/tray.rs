@@ -68,6 +68,55 @@ impl TrayCompanion {
         false
     }
 
+    #[cfg(windows)]
+    fn active_sessions_from_state(
+        active_server: Option<&crate::launcher::server_tracker::ActiveServerState>,
+    ) -> Vec<crate::launcher::server_tracker::RobloxSession> {
+        let Some(state) = active_server else {
+            return Vec::new();
+        };
+        if !state.sessions.is_empty() {
+            let mut list: Vec<crate::launcher::server_tracker::RobloxSession> =
+                state.sessions.values().cloned().collect();
+            list.sort_by_key(|s| s.pid);
+            return list;
+        }
+        if state.status != crate::config::ServerStatus::NotRunning {
+            return vec![crate::launcher::server_tracker::RobloxSession {
+                pid: state.pid.unwrap_or(0),
+                username: state.username.clone(),
+                server_ip: state.ip.clone(),
+                server_location: state.location.clone(),
+                ping_ms: state.ping_ms,
+                job_id: state.job_id.clone(),
+                place_id: state.place_id,
+                status: state.status,
+                updated_at: state.updated_at,
+                ..Default::default()
+            }];
+        }
+        Vec::new()
+    }
+
+    fn rejoin_uri_from(
+        sessions: &[crate::launcher::server_tracker::RobloxSession],
+        state: &crate::config::AppState,
+    ) -> Option<String> {
+        if let Some((place, job)) = sessions.iter().find_map(|s| {
+            s.place_id.map(|p| (p, s.job_id.as_deref()))
+        }) {
+            return Some(Self::format_join_uri(place, job));
+        }
+
+        if let Some(place) = state.last_place_id {
+            return Some(Self::format_join_uri(place, state.last_job_id.as_deref()));
+        }
+        state
+            .server_history
+            .first()
+            .and_then(|e| e.place_id.map(|p| Self::format_join_uri(p, e.job_id.as_deref())))
+    }
+
     /// Builds a direct `roblox://` rejoin link from active sessions or persisted server history.
     pub fn latest_rejoin_uri() -> Option<String> {
         let sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
@@ -78,13 +127,7 @@ impl TrayCompanion {
         }
 
         let state = crate::config::AppState::load_raw();
-        if let Some(place) = state.last_place_id {
-            return Some(Self::format_join_uri(place, state.last_job_id.as_deref()));
-        }
-        state
-            .server_history
-            .first()
-            .and_then(|e| e.place_id.map(|p| Self::format_join_uri(p, e.job_id.as_deref())))
+        Self::rejoin_uri_from(&[], &state)
     }
 
     pub fn format_join_uri(place_id: u64, job_id: Option<&str>) -> String {
@@ -341,16 +384,119 @@ impl TrayCompanion {
             return Ok(());
         }
 
-        let _ = crate::config::Paths::ensure_directories();
-
         thread_local! {
             static TRAY_HICON: RefCell<Option<(HICON, bool)>> = const { RefCell::new(None) };
             static LAST_TRAY_MENU_MODEL: RefCell<Option<crate::tray::TrayDynamicMenuModel>> = const { RefCell::new(None) };
         }
 
         unsafe fn spawn_self_with_args(args: &[&str]) {
+            use std::os::windows::process::CommandExt;
+            const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
-            let _ = std::process::Command::new(exe).args(args).spawn();
+            let _ = std::process::Command::new(exe)
+                .args(args)
+                .creation_flags(NORMAL_PRIORITY_CLASS)
+                .spawn();
+        }
+
+        unsafe fn handle_menu_command(hwnd: HWND, cmd: usize) {
+            match cmd {
+                TrayCompanion::CMD_OPEN_DASHBOARD => {
+                    spawn_self_with_args(&[]);
+                }
+                TrayCompanion::CMD_LAUNCH_PLAYER => {
+                    spawn_self_with_args(&["--splash"]);
+                }
+                TrayCompanion::CMD_LAUNCH_STUDIO => {
+                    spawn_self_with_args(&["--splash-studio"]);
+                }
+                TrayCompanion::CMD_FPS_60
+                | TrayCompanion::CMD_FPS_144
+                | TrayCompanion::CMD_FPS_240
+                | TrayCompanion::CMD_FPS_UNCAPPED => {
+                    let new_fps = match cmd {
+                        TrayCompanion::CMD_FPS_60 => 60,
+                        TrayCompanion::CMD_FPS_144 => 144,
+                        TrayCompanion::CMD_FPS_240 => 240,
+                        _ => crate::config::UNLIMITED_FPS,
+                    };
+                    let mut cfg = crate::config::AppConfig::load();
+                    cfg.target_fps = new_fps;
+                    let _ = cfg.save();
+                    spawn_self_with_args(&["--sync-settings"]);
+                }
+                TrayCompanion::CMD_TOGGLE_PRIVACY => {
+                    let mut cfg = crate::config::AppConfig::load();
+                    cfg.hide_server_ip = !cfg.hide_server_ip;
+                    let _ = cfg.save();
+                }
+                TrayCompanion::CMD_REJOIN_LAST => {
+                    if let Some(uri) = TrayCompanion::latest_rejoin_uri() {
+                        spawn_self_with_args(&[&uri]);
+                    }
+                }
+                TrayCompanion::CMD_COPY_LINK => {
+                    if let Some(uri) = TrayCompanion::latest_rejoin_uri() {
+                        let _ = TrayCompanion::copy_text_to_clipboard(&uri);
+                    }
+                }
+                TrayCompanion::CMD_SHOW_SERVER_HUD => {
+                    let cfg = crate::config::AppConfig::load();
+                    if let Some((title, message)) = TrayCompanion::latest_hud_reshow_payload(&cfg) {
+                        if !crate::launcher::gpu_driver::is_test_harness_active() {
+                            let duration_arg =
+                                format!("{:.2}", cfg.overlay_duration_secs.clamp(1.5, 15.0));
+                            spawn_self_with_args(&[
+                                "--notify-overlay",
+                                &title,
+                                &message,
+                                &duration_arg,
+                                cfg.overlay_position.as_cli_arg(),
+                            ]);
+                        }
+                    }
+                }
+                TrayCompanion::CMD_KILL_ROBLOX => {
+                    let _ = crate::launcher::process::kill_roblox_processes();
+                }
+                TrayCompanion::CMD_CLEAN_CACHE => {
+                    std::thread::spawn(|| {
+                        let (_res, summary) = TrayCompanion::clean_cache_with_summary(None);
+                        if !crate::launcher::gpu_driver::is_test_harness_active() {
+                            crate::launcher::notification::OsNotifier::send_notification(
+                                "OxideStrap Cache Cleaned",
+                                &summary,
+                            );
+                        }
+                    });
+                }
+                cmd if (TrayCompanion::CMD_PROFILE_BASE..=TrayCompanion::CMD_PROFILE_MAX).contains(&cmd) => {
+                    let action_opt = LAST_TRAY_MENU_MODEL.with(|cell| {
+                        cell.borrow().as_ref().and_then(|m| {
+                            m.profiles.iter().find(|p| p.cmd_id == cmd).map(|p| p.action.clone())
+                        })
+                    });
+                    if let Some(action) = action_opt {
+                        if TrayCompanion::apply_profile_action(&action).is_ok() {
+                            spawn_self_with_args(&["--sync-settings"]);
+                        }
+                    }
+                }
+                cmd if (TrayCompanion::CMD_FAV_SERVER_BASE..=TrayCompanion::CMD_FAV_SERVER_MAX).contains(&cmd) => {
+                    let uri_opt = LAST_TRAY_MENU_MODEL.with(|cell| {
+                        cell.borrow().as_ref().and_then(|m| {
+                            m.favorites.iter().find(|f| f.cmd_id == cmd).map(|f| f.uri.clone())
+                        })
+                    });
+                    if let Some(uri) = uri_opt {
+                        spawn_self_with_args(&[&uri]);
+                    }
+                }
+                TrayCompanion::CMD_QUIT_TRAY => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
         }
 
         unsafe extern "system" fn wnd_proc(
@@ -359,6 +505,7 @@ impl TrayCompanion {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
+            const TPM_RETURNCMD_FLAG: u32 = 0x0100;
             match msg {
                 WM_TRAY_CALLBACK => {
                     let event = (lparam as u32) & 0xFFFF;
@@ -370,12 +517,17 @@ impl TrayCompanion {
                         let hmenu = CreatePopupMenu();
                         if !hmenu.is_null() {
                             let is_running = crate::launcher::process::is_roblox_running();
-                            let rejoin_opt = TrayCompanion::latest_rejoin_uri();
+                            let active_server = crate::launcher::server_tracker::ActiveServerState::load();
+                            let all_active_sessions =
+                                TrayCompanion::active_sessions_from_state(active_server.as_ref());
+                            let state_raw = crate::config::AppState::load_raw();
                             let cfg = crate::config::AppConfig::load();
+                            let rejoin_opt =
+                                TrayCompanion::rejoin_uri_from(&all_active_sessions, &state_raw);
                             let active_sessions = if is_running {
-                                crate::launcher::server_tracker::ActiveServerState::get_active_sessions()
+                                &all_active_sessions[..]
                             } else {
-                                Vec::new()
+                                &[]
                             };
 
                             let status_line = if let Some(s) = active_sessions.iter().find(|s| s.status == crate::config::ServerStatus::InGame) {
@@ -419,7 +571,6 @@ impl TrayCompanion {
                             let priv_lbl: Vec<u16> = "Streamer Privacy Mode (Hide Server IP)\0".encode_utf16().collect();
                             AppendMenuW(hmenu, MF_STRING | priv_checked, TrayCompanion::CMD_TOGGLE_PRIVACY, priv_lbl.as_ptr());
 
-                            let state_raw = crate::config::AppState::load_raw();
                             let saved_profiles = crate::profiles::ProfileManager::list_profiles();
                             let dyn_model = TrayCompanion::build_dynamic_menu_model(&cfg, &state_raw, &saved_profiles);
                             LAST_TRAY_MENU_MODEL.with(|cell| {
@@ -486,7 +637,9 @@ impl TrayCompanion {
                             let copy_lbl: Vec<u16> = "Copy Current / Last Server Link\0".encode_utf16().collect();
                             AppendMenuW(hmenu, rejoin_flags, TrayCompanion::CMD_COPY_LINK, copy_lbl.as_ptr());
 
-                            let hud_payload_opt = TrayCompanion::latest_hud_reshow_payload(&cfg);
+                            let hud_payload_opt = active_server
+                                .as_ref()
+                                .and_then(|s| s.format_hud_reshow_payload(&cfg));
                             let hud_flags = if hud_payload_opt.is_some() {
                                 MF_STRING
                             } else {
@@ -506,9 +659,9 @@ impl TrayCompanion {
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_QUIT_TRAY, quit_lbl.as_ptr());
 
                             SetForegroundWindow(hwnd);
-                            TrackPopupMenu(
+                            let selected = TrackPopupMenu(
                                 hmenu,
-                                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD_FLAG,
                                 pt.x,
                                 pt.y,
                                 0,
@@ -517,109 +670,22 @@ impl TrayCompanion {
                             );
                             PostMessageW(hwnd, WM_NULL, 0, 0);
                             DestroyMenu(hmenu);
+                            if selected != 0 {
+                                handle_menu_command(hwnd, selected as usize);
+                            }
+                            LAST_TRAY_MENU_MODEL.with(|cell| {
+                                *cell.borrow_mut() = None;
+                            });
+                            if selected as usize != TrayCompanion::CMD_QUIT_TRAY {
+                                crate::launcher::process::trim_current_process_working_set();
+                            }
                         }
                     }
                     0
                 }
                 WM_COMMAND => {
                     let cmd = (wparam as usize) & 0xFFFF;
-                    match cmd {
-                        TrayCompanion::CMD_OPEN_DASHBOARD => {
-                            spawn_self_with_args(&[]);
-                        }
-                        TrayCompanion::CMD_LAUNCH_PLAYER => {
-                            spawn_self_with_args(&["--splash"]);
-                        }
-                        TrayCompanion::CMD_LAUNCH_STUDIO => {
-                            spawn_self_with_args(&["--splash-studio"]);
-                        }
-                        TrayCompanion::CMD_FPS_60
-                        | TrayCompanion::CMD_FPS_144
-                        | TrayCompanion::CMD_FPS_240
-                        | TrayCompanion::CMD_FPS_UNCAPPED => {
-                            let new_fps = match cmd {
-                                TrayCompanion::CMD_FPS_60 => 60,
-                                TrayCompanion::CMD_FPS_144 => 144,
-                                TrayCompanion::CMD_FPS_240 => 240,
-                                _ => crate::config::UNLIMITED_FPS,
-                            };
-                            let mut cfg = crate::config::AppConfig::load();
-                            cfg.target_fps = new_fps;
-                            let _ = cfg.save();
-                            spawn_self_with_args(&["--sync-settings"]);
-                        }
-                        TrayCompanion::CMD_TOGGLE_PRIVACY => {
-                            let mut cfg = crate::config::AppConfig::load();
-                            cfg.hide_server_ip = !cfg.hide_server_ip;
-                            let _ = cfg.save();
-                        }
-                        TrayCompanion::CMD_REJOIN_LAST => {
-                            if let Some(uri) = TrayCompanion::latest_rejoin_uri() {
-                                spawn_self_with_args(&[&uri]);
-                            }
-                        }
-                        TrayCompanion::CMD_COPY_LINK => {
-                            if let Some(uri) = TrayCompanion::latest_rejoin_uri() {
-                                let _ = TrayCompanion::copy_text_to_clipboard(&uri);
-                            }
-                        }
-                        TrayCompanion::CMD_SHOW_SERVER_HUD => {
-                            let cfg = crate::config::AppConfig::load();
-                            if let Some((title, message)) = TrayCompanion::latest_hud_reshow_payload(&cfg) {
-                                if !crate::launcher::gpu_driver::is_test_harness_active() {
-                                    let duration_arg =
-                                        format!("{:.2}", cfg.overlay_duration_secs.clamp(1.5, 15.0));
-                                    spawn_self_with_args(&[
-                                        "--notify-overlay",
-                                        &title,
-                                        &message,
-                                        &duration_arg,
-                                        cfg.overlay_position.as_cli_arg(),
-                                    ]);
-                                }
-                            }
-                        }
-                        TrayCompanion::CMD_KILL_ROBLOX => {
-                            let _ = crate::launcher::process::kill_roblox_processes();
-                        }
-                        TrayCompanion::CMD_CLEAN_CACHE => {
-                            std::thread::spawn(|| {
-                                let (_res, summary) = TrayCompanion::clean_cache_with_summary(None);
-                                if !crate::launcher::gpu_driver::is_test_harness_active() {
-                                    crate::launcher::notification::OsNotifier::send_notification(
-                                        "OxideStrap Cache Cleaned",
-                                        &summary,
-                                    );
-                                }
-                            });
-                        }
-                        cmd if (TrayCompanion::CMD_PROFILE_BASE..=TrayCompanion::CMD_PROFILE_MAX).contains(&cmd) => {
-                            let action_opt = LAST_TRAY_MENU_MODEL.with(|cell| {
-                                cell.borrow().as_ref().and_then(|m| {
-                                    m.profiles.iter().find(|p| p.cmd_id == cmd).map(|p| p.action.clone())
-                                })
-                            });
-                            if let Some(action) = action_opt {
-                                if TrayCompanion::apply_profile_action(&action).is_ok() {
-                                    spawn_self_with_args(&["--sync-settings"]);
-                                }
-                            }
-                        }
-                        cmd if (TrayCompanion::CMD_FAV_SERVER_BASE..=TrayCompanion::CMD_FAV_SERVER_MAX).contains(&cmd) => {
-                            let uri_opt = LAST_TRAY_MENU_MODEL.with(|cell| {
-                                cell.borrow().as_ref().and_then(|m| {
-                                    m.favorites.iter().find(|f| f.cmd_id == cmd).map(|f| f.uri.clone())
-                                })
-                            });
-                            if let Some(uri) = uri_opt {
-                                spawn_self_with_args(&[&uri]);
-                            }
-                        }
-                        TrayCompanion::CMD_QUIT_TRAY => {
-                            DestroyWindow(hwnd);
-                        }
-                        _ => {}
-                    }
+                    handle_menu_command(hwnd, cmd);
                     0
                 }
                 WM_DESTROY => {
@@ -703,6 +769,9 @@ impl TrayCompanion {
             if Shell_NotifyIconW(NIM_ADD, &mut nid) != 0 {
                 Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
             }
+
+            // Trim startup working-set pages once tray registration is complete before sleeping on GetMessageW
+            crate::launcher::process::trim_current_process_working_set();
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

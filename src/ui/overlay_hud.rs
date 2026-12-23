@@ -367,8 +367,19 @@ pub fn compute_overlay_alpha(elapsed_secs: f32) -> Option<u8> {
 struct SoftTexture {
     width: usize,
     height: usize,
-    pixels: Vec<[f32; 4]>,
+    pixels: Vec<[u8; 4]>,
     linear: bool,
+}
+
+#[inline]
+fn rgba8_to_norm(c: [u8; 4]) -> [f32; 4] {
+    const INV_255: f32 = 1.0 / 255.0;
+    [
+        c[0] as f32 * INV_255,
+        c[1] as f32 * INV_255,
+        c[2] as f32 * INV_255,
+        c[3] as f32 * INV_255,
+    ]
 }
 
 impl SoftTexture {
@@ -383,7 +394,7 @@ impl SoftTexture {
         if !self.linear || (self.width == 1 && self.height == 1) {
             let x = ((u * self.width as f32).floor() as usize).min(self.width - 1);
             let y = ((v * self.height as f32).floor() as usize).min(self.height - 1);
-            return self.pixels[y * self.width + x];
+            return rgba8_to_norm(self.pixels[y * self.width + x]);
         }
 
         let fx = u * (self.width as f32) - 0.5;
@@ -401,7 +412,7 @@ impl SoftTexture {
         let y1 = (y0_i + 1).clamp(0, max_y) as usize;
 
         if tx == 0.0 && ty == 0.0 {
-            return self.pixels[y0 * self.width + x0];
+            return rgba8_to_norm(self.pixels[y0 * self.width + x0]);
         }
 
         let c00 = self.pixels[y0 * self.width + x0];
@@ -409,18 +420,19 @@ impl SoftTexture {
         let c01 = self.pixels[y1 * self.width + x0];
         let c11 = self.pixels[y1 * self.width + x1];
 
+        const INV_255: f32 = 1.0 / 255.0;
         let inv_tx = 1.0 - tx;
         let inv_ty = 1.0 - ty;
-        let w00 = inv_tx * inv_ty;
-        let w10 = tx * inv_ty;
-        let w01 = inv_tx * ty;
-        let w11 = tx * ty;
+        let w00 = inv_tx * inv_ty * INV_255;
+        let w10 = tx * inv_ty * INV_255;
+        let w01 = inv_tx * ty * INV_255;
+        let w11 = tx * ty * INV_255;
 
         [
-            c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
-            c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
-            c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
-            c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+            c00[0] as f32 * w00 + c10[0] as f32 * w10 + c01[0] as f32 * w01 + c11[0] as f32 * w11,
+            c00[1] as f32 * w00 + c10[1] as f32 * w10 + c01[1] as f32 * w01 + c11[1] as f32 * w11,
+            c00[2] as f32 * w00 + c10[2] as f32 * w10 + c01[2] as f32 * w01 + c11[2] as f32 * w11,
+            c00[3] as f32 * w00 + c10[3] as f32 * w10 + c01[3] as f32 * w01 + c11[3] as f32 * w11,
         ]
     }
 }
@@ -468,13 +480,16 @@ impl EguiSoftwareRenderer {
             let linear = matches!(delta.options.magnification, egui::TextureFilter::Linear)
                 || matches!(delta.options.minification, egui::TextureFilter::Linear);
 
-            let patch_pixels: Vec<[f32; 4]> = match &delta.image {
-                egui::ImageData::Color(color_img) => {
-                    color_img.pixels.iter().copied().map(color32_to_norm).collect()
-                }
-                egui::ImageData::Font(font_img) => {
-                    font_img.srgba_pixels(None).map(color32_to_norm).collect()
-                }
+            let patch_pixels: Vec<[u8; 4]> = match &delta.image {
+                egui::ImageData::Color(color_img) => color_img
+                    .pixels
+                    .iter()
+                    .map(|c| [c.r(), c.g(), c.b(), c.a()])
+                    .collect(),
+                egui::ImageData::Font(font_img) => font_img
+                    .srgba_pixels(None)
+                    .map(|c| [c.r(), c.g(), c.b(), c.a()])
+                    .collect(),
             };
 
             if let Some([ox, oy]) = delta.pos {
@@ -695,6 +710,115 @@ fn build_sharp_icon_image(pixels_per_point: f32) -> egui::ColorImage {
     crate::assets::icon_data::get_color_image()
 }
 
+/// Updates ONLY the ~2.5 pt bottom progress bar strip inside a cached premultiplied BGRA
+/// notification card buffer, restoring the track from `base_bgra` and compositing an anti-aliased
+/// rounded bar fill in exact premultiplied sRGBA BGRA without re-running full triangle rasterization.
+pub(crate) fn paint_progress_bar_strip_bgra(
+    base_bgra: &[u8],
+    dst_bgra: &mut [u8],
+    phys_w: usize,
+    phys_h: usize,
+    ppp: f32,
+    bar_rect: egui::Rect,
+    remaining_ratio: f32,
+    fill_color: egui::Color32,
+) {
+    let expected_len = phys_w.saturating_mul(phys_h).saturating_mul(4);
+    if phys_w == 0 || phys_h == 0 || base_bgra.len() < expected_len || dst_bgra.len() < expected_len
+    {
+        return;
+    }
+
+    let y0 = ((bar_rect.min.y * ppp).floor() as isize - 1).clamp(0, phys_h as isize) as usize;
+    let y1 = ((bar_rect.max.y * ppp).ceil() as isize + 1).clamp(0, phys_h as isize) as usize;
+    let x0 = ((bar_rect.min.x * ppp).floor() as isize - 1).clamp(0, phys_w as isize) as usize;
+    let x1 = ((bar_rect.max.x * ppp).ceil() as isize + 1).clamp(0, phys_w as isize) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    // 1. Restore only the bar strip from the cached empty-track base card.
+    for y in y0..y1 {
+        let row_start = (y * phys_w + x0) * 4;
+        let row_end = (y * phys_w + x1) * 4;
+        dst_bgra[row_start..row_end].copy_from_slice(&base_bgra[row_start..row_end]);
+    }
+
+    let fill_w_pt = (bar_rect.width() * remaining_ratio.clamp(0.0, 1.0)).max(0.0);
+    if fill_w_pt <= 0.5 {
+        return;
+    }
+
+    // 2. Composite anti-aliased rounded fill rect over the restored strip.
+    let fx0 = bar_rect.min.x * ppp;
+    let fy0 = bar_rect.min.y * ppp;
+    let fx1 = (bar_rect.min.x + fill_w_pt) * ppp;
+    let fy1 = bar_rect.max.y * ppp;
+    let half_w = (fx1 - fx0) * 0.5;
+    let half_h = (fy1 - fy0) * 0.5;
+    if half_w <= 0.0 || half_h <= 0.0 {
+        return;
+    }
+    let cx = (fx0 + fx1) * 0.5;
+    let cy = (fy0 + fy1) * 0.5;
+    let rad = (1.5 * ppp).min(half_w).min(half_h);
+    let inner_hw = (half_w - rad).max(0.0);
+    let inner_hh = (half_h - rad).max(0.0);
+
+    let fill_x0 = ((fx0.floor() as isize) - 1).clamp(x0 as isize, x1 as isize) as usize;
+    let fill_x1 = ((fx1.ceil() as isize) + 1).clamp(x0 as isize, x1 as isize) as usize;
+
+    const INV_255: f32 = 1.0 / 255.0;
+    let fc_r = fill_color.r() as f32 * INV_255;
+    let fc_g = fill_color.g() as f32 * INV_255;
+    let fc_b = fill_color.b() as f32 * INV_255;
+    let fc_a = fill_color.a() as f32 * INV_255;
+
+    for py_i in y0..y1 {
+        let py = py_i as f32 + 0.5;
+        let qy = (py - cy).abs() - inner_hh;
+        let row_off = py_i * phys_w;
+        for px_i in fill_x0..fill_x1 {
+            let px = px_i as f32 + 0.5;
+            let qx = (px - cx).abs() - inner_hw;
+            let outside = qx.max(0.0).hypot(qy.max(0.0));
+            let inside = qx.max(qy).min(0.0);
+            let sdf = outside + inside - rad;
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov <= (0.5 / 255.0) {
+                continue;
+            }
+
+            let src_a = (fc_a * cov).clamp(0.0, 1.0);
+            let src_r = fc_r * cov;
+            let src_g = fc_g * cov;
+            let src_b = fc_b * cov;
+
+            let base = (row_off + px_i) * 4;
+            let dst_b = dst_bgra[base] as f32 * INV_255;
+            let dst_g = dst_bgra[base + 1] as f32 * INV_255;
+            let dst_r = dst_bgra[base + 2] as f32 * INV_255;
+            let dst_a = dst_bgra[base + 3] as f32 * INV_255;
+
+            let inv = 1.0 - src_a;
+            let out_a = (src_a + dst_a * inv).clamp(0.0, 1.0);
+            let out_r = (src_r + dst_r * inv).clamp(0.0, 1.0);
+            let out_g = (src_g + dst_g * inv).clamp(0.0, 1.0);
+            let out_b = (src_b + dst_b * inv).clamp(0.0, 1.0);
+
+            let a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            let r_u8 = ((out_r * 255.0).round().clamp(0.0, 255.0) as u8).min(a_u8);
+            let g_u8 = ((out_g * 255.0).round().clamp(0.0, 255.0) as u8).min(a_u8);
+            let b_u8 = ((out_b * 255.0).round().clamp(0.0, 255.0) as u8).min(a_u8);
+
+            dst_bgra[base] = b_u8;
+            dst_bgra[base + 1] = g_u8;
+            dst_bgra[base + 2] = r_u8;
+            dst_bgra[base + 3] = a_u8;
+        }
+    }
+}
+
 pub struct ServerOverlayApp {
     banner: ParsedOverlayBanner,
     icon_tex: Option<egui::TextureHandle>,
@@ -703,6 +827,7 @@ pub struct ServerOverlayApp {
     custom_theme: Option<crate::config::CustomTheme>,
     theme_ambient_effects: bool,
     high_ping_alert_threshold_ms: u32,
+    last_progress_bar_rect: Option<egui::Rect>,
 }
 
 impl ServerOverlayApp {
@@ -724,6 +849,7 @@ impl ServerOverlayApp {
             custom_theme: None,
             theme_ambient_effects,
             high_ping_alert_threshold_ms: 150,
+            last_progress_bar_rect: None,
         }
     }
 
@@ -736,6 +862,19 @@ impl ServerOverlayApp {
             custom_theme: options.custom_theme,
             theme_ambient_effects: options.theme_ambient_effects,
             high_ping_alert_threshold_ms: options.high_ping_alert_threshold_ms,
+            last_progress_bar_rect: None,
+        }
+    }
+
+    pub(crate) fn progress_bar_fill_color(&self) -> egui::Color32 {
+        let high_ping =
+            is_high_ping_alert(self.banner.ping_ms, self.high_ping_alert_threshold_ms);
+        if high_ping {
+            egui::Color32::from_rgb(255, 95, 75)
+        } else if let Some(ref ct) = self.custom_theme {
+            crate::ui::themes::ThemePalette::from_custom(ct).accent_primary
+        } else {
+            crate::ui::themes::ThemePalette::for_theme(self.ui_theme).accent_primary
         }
     }
 
@@ -1111,6 +1250,7 @@ impl ServerOverlayApp {
             let bar_width = ui.available_width().max(1.0);
             let (bar_rect, _) =
                 ui.allocate_exact_size(egui::vec2(bar_width, 2.5), egui::Sense::hover());
+            self.last_progress_bar_rect = Some(bar_rect);
             let painter = ui.painter();
             painter.rect_filled(bar_rect, 1.5, palette.input_bg);
             let fill_w = (bar_rect.width() * remaining_ratio.clamp(0.0, 1.0)).max(0.0);
@@ -1182,7 +1322,9 @@ pub fn render_banner_to_rgba_image_with_options(
     let phys_h = (OVERLAY_HEIGHT * ppp).round() as usize;
 
     let ctx = egui::Context::default();
-    crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+    crate::ui::style::StyleManager::setup_minimal_ascii_fonts(&ctx);
+    crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&ctx, title);
+    crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&ctx, message);
     if let Some(ref ct) = options.custom_theme {
         crate::ui::style::StyleManager::apply_palette(
             &ctx,
@@ -1490,7 +1632,9 @@ fn run_win32_layered_egui_overlay(
         let old_bmp = SelectObject(mem_dc, hbmp as _);
 
         let ctx = egui::Context::default();
-        crate::ui::style::StyleManager::setup_splash_fonts(&ctx);
+        crate::ui::style::StyleManager::setup_minimal_ascii_fonts(&ctx);
+        crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&ctx, &banner.headline);
+        crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&ctx, &banner.detail);
         if let Some(ref ct) = options.custom_theme {
             crate::ui::style::StyleManager::apply_palette(
                 &ctx,
@@ -1503,7 +1647,7 @@ fn run_win32_layered_egui_overlay(
         let duration_secs = options.duration_secs;
         let mut app = ServerOverlayApp::new_with_options(banner, options);
         let mut soft = EguiSoftwareRenderer::new();
-        let mut bgra_buf = Vec::with_capacity((phys_w as usize) * (phys_h as usize) * 4);
+        let bar_fill_color = app.progress_bar_fill_color();
 
         // Warm-up pass 0 so font atlas and right-to-left pill alignment settle before first paint
         {
@@ -1520,7 +1664,7 @@ fn run_win32_layered_egui_overlay(
                 .or_default()
                 .native_pixels_per_point = Some(ppp);
             let out = ctx.run(warm_in, |ctx| {
-                app.render_contents(ctx, 1.0, false);
+                app.render_contents(ctx, 0.0, false);
             });
             soft.apply_textures_set(&out.textures_delta.set);
             for id in &out.textures_delta.free {
@@ -1536,37 +1680,83 @@ fn run_win32_layered_egui_overlay(
         };
         let byte_count = (phys_w as usize) * (phys_h as usize) * 4;
 
-        let mut render_and_present =
-            |remaining_ratio: f32, alpha: u8, is_hovered: bool, rerasterize: bool| {
-                if rerasterize {
-                    let mut raw_input = egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
-                        )),
-                        ..Default::default()
-                    };
-                    raw_input
-                        .viewports
-                        .entry(egui::ViewportId::ROOT)
-                        .or_default()
-                        .native_pixels_per_point = Some(ppp);
+        // Cache static card pixel buffers once per hover state (unhovered / hovered) with an empty
+        // progress track so countdown ticks update ONLY the ~2.5pt progress bar strip in <5 us
+        // instead of re-running full software triangle rasterization 41.7-100 times/sec.
+        let mut base_unhovered: Option<Vec<u8>> = None;
+        let mut base_hovered: Option<Vec<u8>> = None;
+        let mut active_base_hovered: Option<bool> = None;
+        let mut cached_bar_rect: Option<egui::Rect> = app.last_progress_bar_rect;
 
-                    let out = ctx.run(raw_input, |ctx| {
-                        app.render_contents(ctx, remaining_ratio, is_hovered);
-                    });
-                    soft.render_output_to_bgra(
-                        &ctx,
-                        out,
-                        phys_w as usize,
-                        phys_h as usize,
-                        &mut bgra_buf,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        bgra_buf.as_ptr(),
-                        dib_bits as *mut u8,
-                        byte_count,
-                    );
+        let mut render_and_present =
+            |remaining_ratio: f32, alpha: u8, is_hovered: bool, bar_dirty: bool| {
+                let state_changed = active_base_hovered != Some(is_hovered);
+                if state_changed {
+                    let target_slot = if is_hovered {
+                        &mut base_hovered
+                    } else {
+                        &mut base_unhovered
+                    };
+                    if target_slot.is_none() {
+                        let mut raw_input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
+                            )),
+                            ..Default::default()
+                        };
+                        raw_input
+                            .viewports
+                            .entry(egui::ViewportId::ROOT)
+                            .or_default()
+                            .native_pixels_per_point = Some(ppp);
+
+                        let out = ctx.run(raw_input, |ctx| {
+                            app.render_contents(ctx, 0.0, is_hovered);
+                        });
+                        if let Some(rect) = app.last_progress_bar_rect {
+                            cached_bar_rect = Some(rect);
+                        }
+                        let mut buf = Vec::with_capacity(byte_count);
+                        soft.render_output_to_bgra(
+                            &ctx,
+                            out,
+                            phys_w as usize,
+                            phys_h as usize,
+                            &mut buf,
+                        );
+                        *target_slot = Some(buf);
+                    }
+                    if let Some(base) = target_slot.as_deref() {
+                        std::ptr::copy_nonoverlapping(
+                            base.as_ptr(),
+                            dib_bits as *mut u8,
+                            byte_count,
+                        );
+                    }
+                    active_base_hovered = Some(is_hovered);
+                }
+
+                if state_changed || bar_dirty {
+                    let active_base = if is_hovered {
+                        base_hovered.as_deref()
+                    } else {
+                        base_unhovered.as_deref()
+                    };
+                    if let (Some(base), Some(bar_rect)) = (active_base, cached_bar_rect) {
+                        let dib_slice =
+                            std::slice::from_raw_parts_mut(dib_bits as *mut u8, byte_count);
+                        paint_progress_bar_strip_bgra(
+                            base,
+                            dib_slice,
+                            phys_w as usize,
+                            phys_h as usize,
+                            ppp,
+                            bar_rect,
+                            remaining_ratio,
+                            bar_fill_color,
+                        );
+                    }
                 }
 
                 let blend = BLENDFUNCTION {
@@ -1603,8 +1793,7 @@ fn run_win32_layered_egui_overlay(
         let mut lifecycle = OverlayLifecycle::new(duration_secs);
         let mut last_tick = Instant::now();
         let mut last_topmost_refresh = Instant::now();
-        let mut last_ratio_bucket: i32 = 1000;
-        let mut prev_hovered = false;
+        let mut last_ratio_bucket: i32 = 420;
         let mut msg: MSG = std::mem::zeroed();
 
         loop {
@@ -1643,14 +1832,12 @@ fn run_win32_layered_egui_overlay(
             };
 
             let ratio_bucket = (remaining_ratio * 420.0).round() as i32;
-            let need_rerasterize =
-                ratio_bucket != last_ratio_bucket || is_hovered != prev_hovered;
-            if need_rerasterize {
+            let bar_dirty = ratio_bucket != last_ratio_bucket;
+            if bar_dirty {
                 last_ratio_bucket = ratio_bucket;
-                prev_hovered = is_hovered;
             }
 
-            render_and_present(remaining_ratio, alpha, is_hovered, need_rerasterize);
+            render_and_present(remaining_ratio, alpha, is_hovered, bar_dirty);
 
             if !lifecycle.is_dismissing() && last_topmost_refresh.elapsed() >= Duration::from_millis(400) {
                 last_topmost_refresh = Instant::now();
@@ -1889,5 +2076,66 @@ mod tests {
             "Expected red HIGH PING alert pixels in HUD, got {}",
             red_alert_pixels
         );
+    }
+
+    #[test]
+    fn test_soft_texture_u8_sampling_preserves_nearest_and_bilinear_blending() {
+        let tex = SoftTexture {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [255, 255, 255, 255],
+            ],
+            linear: true,
+        };
+        let center = tex.sample(0.5, 0.5);
+        assert!((center[0] - 0.5).abs() < 1e-4);
+        assert!((center[1] - 0.5).abs() < 1e-4);
+        assert!((center[2] - 0.5).abs() < 1e-4);
+        assert!((center[3] - 1.0).abs() < 1e-4);
+
+        let nearest = SoftTexture {
+            linear: false,
+            ..tex
+        };
+        let top_left = nearest.sample(0.1, 0.1);
+        assert_eq!(top_left, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn test_progress_bar_strip_updates_only_strip_and_clears_shrink_trail() {
+        let w = 200usize;
+        let h = 40usize;
+        let mut base = vec![0u8; w * h * 4];
+        for px in base.chunks_exact_mut(4) {
+            // Premultiplied dark track BGRA (B=20, G=14, R=12, A=240)
+            px.copy_from_slice(&[20, 14, 12, 240]);
+        }
+        let mut dst = base.clone();
+        let bar_rect = egui::Rect::from_min_size(egui::pos2(10.0, 30.0), egui::vec2(180.0, 2.5));
+        let cyan = egui::Color32::from_rgb(0, 210, 255);
+
+        // Full bar fill (1.0)
+        paint_progress_bar_strip_bgra(&base, &mut dst, w, h, 1.0, bar_rect, 1.0, cyan);
+
+        // Pixels outside the strip (top 20 rows) must remain byte-for-byte untouched
+        assert_eq!(&dst[0..(20 * w * 4)], &base[0..(20 * w * 4)]);
+        // Pixel inside right half of bar (x=150, y=31) must now be cyan (B=255, G=210, R=0, A=255)
+        let right_idx = (31 * w + 150) * 4;
+        assert_eq!(&dst[right_idx..right_idx + 4], &[255, 210, 0, 255]);
+
+        // Shrink to 0.5: right half must cleanly revert to base track with zero ghost trail
+        paint_progress_bar_strip_bgra(&base, &mut dst, w, h, 1.0, bar_rect, 0.5, cyan);
+        assert_eq!(&dst[right_idx..right_idx + 4], &[20, 14, 12, 240]);
+        let left_idx = (31 * w + 40) * 4;
+        assert_eq!(&dst[left_idx..left_idx + 4], &[255, 210, 0, 255]);
+
+        // Premultiplied alpha invariant (B, G, R <= A) must hold for every pixel
+        for px in dst.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
     }
 }

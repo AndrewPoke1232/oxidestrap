@@ -208,6 +208,73 @@ fn run_window_frames(
     out
 }
 
+fn find_text_rect_in_shape(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Rect> {
+    match shape {
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                if let Some(r) = find_text_rect_in_shape(child, needle) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        egui::epaint::Shape::Text(ts) => {
+            if ts.galley.text().contains(needle) {
+                Some(ts.visual_bounding_rect())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn click_text_sized(
+    ctx: &egui::Context,
+    win: &mut MainWindow,
+    prev_out: &egui::FullOutput,
+    needle: &str,
+    size: egui::Vec2,
+) -> egui::FullOutput {
+    let rect = prev_out
+        .shapes
+        .iter()
+        .find_map(|c| find_text_rect_in_shape(&c.shape, needle))
+        .unwrap_or_else(|| panic!("Could not find '{}' in frame", needle));
+    let pos = rect.center();
+    let _ = run_window_frame_sized(
+        ctx,
+        win,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+        size,
+    );
+    let _ = run_window_frame_sized(
+        ctx,
+        win,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+        size,
+    );
+    run_window_frame_sized(ctx, win, Vec::new(), egui::Modifiers::NONE, size)
+}
+
 fn send_key_frame_sized(
     ctx: &egui::Context,
     win: &mut MainWindow,
@@ -663,19 +730,16 @@ fn t4_s02_new_pc_migration_portable_backup_and_player_rollback() {
         set_mock_roblox_pids(Some(vec![]));
         let ctx = create_headless_ctx();
         let mut win = MainWindow::new();
-        let dash_frame = run_window_frame(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
+        let sz = egui::vec2(1024.0, 2600.0);
+        let tab7 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers(), sz);
+        let ver_tab = click_text_sized(&ctx, &mut win, &tab7, "[Versions & Rollback]", sz);
+        let ver_txt = extract_egui_texts(&ver_tab);
         assert!(
-            extract_egui_texts(&dash_frame).contains("Rollback to Previous Build"),
-            "Dashboard must expose 'Rollback to Previous Build' button when previous_player_version is recorded"
+            ver_txt.contains("Rollback to Previous Build") || ver_txt.contains("Re-download & Rollback"),
+            "Setup & Maintenance -> Versions & Rollback must expose rollback button when previous_player_version is recorded"
         );
-        let tab7 = send_key_frame_sized(
-            &ctx,
-            &mut win,
-            egui::Key::Num7,
-            ctrl_modifiers(),
-            egui::vec2(1024.0, 2600.0),
-        );
-        let tab7_txt = extract_egui_texts(&tab7);
+        let cache_tab = click_text_sized(&ctx, &mut win, &ver_tab, "[Cache & Storage]", sz);
+        let tab7_txt = extract_egui_texts(&cache_tab);
         assert!(tab7_txt.contains("Logs"));
         assert!(tab7_txt.contains("HTTP / Texture Cache"));
         assert!(tab7_txt.contains("Crash Dumps (.dmp/.mdmp)"));
@@ -756,8 +820,9 @@ fn t4_s03_power_user_fastflags_tuning_undo_redo_and_studio_sync() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab2 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num2, ctrl_modifiers(), tall);
-    let tab2_txt = extract_egui_texts(&tab2);
-    assert!(tab2_txt.contains("FastFlags & Graphics Tuning"));
+    assert!(extract_egui_texts(&tab2).contains("Performance & FastFlags"));
+    let tab2_ed = click_text_sized(&ctx, &mut win, &tab2, "[FastFlags Editor & Sync]", tall);
+    let tab2_txt = extract_egui_texts(&tab2_ed);
     assert!(tab2_txt.contains("Undo (Ctrl+Z)"));
     assert!(tab2_txt.contains("Redo (Ctrl+Y)"));
     assert!(tab2_txt.contains("Studio <-> Player Sync & Diff"));
@@ -1044,24 +1109,24 @@ fn t4_s04_multi_account_tray_companion_workstation() {
     });
     write_json_file(&Paths::server_state_file(), &multi).unwrap();
 
-    // Headless MainWindow renders configured startup_tab on frame 1, Tray startup checkbox on Ctrl+6,
+    // Headless MainWindow renders configured startup_tab on frame 1, Tray startup checkbox on Ctrl+8,
     // and multi-session controls on Ctrl+1
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let frame = run_window_frame(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
-    assert!(extract_egui_texts(&frame).contains("FastFlags & Graphics Tuning"));
+    assert!(extract_egui_texts(&frame).contains("Performance & FastFlags"));
 
-    let tab6 = send_key_frame_sized(
+    let tab8 = send_key_frame_sized(
         &ctx,
         &mut win,
-        egui::Key::Num6,
+        egui::Key::Num8,
         ctrl_modifiers(),
         egui::vec2(1024.0, 1800.0),
     );
     assert!(
-        extract_egui_texts(&tab6)
+        extract_egui_texts(&tab8)
             .contains("Start Tray Companion automatically with Windows (Sign-in)"),
-        "Integrations tab must render Tray startup checkbox"
+        "Settings & About -> App Settings & Tray must render Tray startup checkbox"
     );
 
     let tab1 = send_key_frame_sized(
@@ -1256,15 +1321,12 @@ fn t4_s05_modder_zip_import_priority_conflict_and_audio_test() {
         set_mock_roblox_pids(Some(vec![]));
         let ctx = create_headless_ctx();
         let mut win = MainWindow::new();
-        let tab4 = send_key_frame_sized(
-            &ctx,
-            &mut win,
-            egui::Key::Num4,
-            ctrl_modifiers(),
-            egui::vec2(1024.0, 2600.0),
-        );
-        let tab4_txt = extract_egui_texts(&tab4);
-        assert!(tab4_txt.contains("Play Test Audio"));
+        let sz = egui::vec2(1024.0, 2600.0);
+        let tab4 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers(), sz);
+        let tab4_fs = click_text_sized(&ctx, &mut win, &tab4, "[Fonts & Sounds]", sz);
+        assert!(extract_egui_texts(&tab4_fs).contains("Play Test Audio"));
+        let tab4_packs = click_text_sized(&ctx, &mut win, &tab4_fs, "[Mod Packs]", sz);
+        let tab4_txt = extract_egui_texts(&tab4_packs);
         assert!(tab4_txt.contains("Import .zip Pack..."));
         assert!(tab4_txt.contains("Move Up"));
         assert!(tab4_txt.contains("Move Down"));
@@ -1406,7 +1468,7 @@ fn t4_s06_ultrawide_high_dpi_workspace_and_keyboard_navigation() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let frame2 = run_window_frames(&ctx, &mut win, 2);
-    assert!(extract_egui_texts(&frame2).contains("FastFlags & Graphics Tuning"));
+    assert!(extract_egui_texts(&frame2).contains("Performance & FastFlags"));
 
     let scaled_spacing = ctx.style().spacing.clone();
     let scaled_zoom = ctx.zoom_factor();
@@ -1419,19 +1481,19 @@ fn t4_s06_ultrawide_high_dpi_workspace_and_keyboard_navigation() {
 
     let tab_checks = [
         (egui::Key::Num1, "System & Launch Overview"),
-        (egui::Key::Num3, "Developer Console (Live Output & Logs)"),
-        (egui::Key::Num4, "Mods & Asset Customization"),
+        (egui::Key::Num3, "Console & Crashes"),
+        (egui::Key::Num4, "Mods & Assets"),
         (egui::Key::Num5, "Active Theme:"),
-        (egui::Key::Num6, "Integrations & System Tweaks"),
-        (egui::Key::Num7, "Installation & Protocol Registration"),
-        (egui::Key::Num8, "Support & Donate / About"),
-        (egui::Key::Num2, "FastFlags & Graphics Tuning"),
+        (egui::Key::Num6, "Social & Profiles"),
+        (egui::Key::Num7, "Setup & Maintenance"),
+        (egui::Key::Num8, "Settings & About"),
+        (egui::Key::Num2, "Performance & FastFlags"),
     ];
     for (key, heading) in tab_checks {
         let out_frame = send_key_frame(&ctx, &mut win, key, ctrl_modifiers());
         let txt = extract_egui_texts(&out_frame);
         assert!(txt.contains(heading), "Ctrl+{:?} must render '{}'", key, heading);
-        if key == egui::Key::Num5 {
+        if key == egui::Key::Num8 {
             for scale in ["90%", "100%", "115%", "125%"] {
                 assert!(txt.contains(scale));
             }
@@ -1439,8 +1501,10 @@ fn t4_s06_ultrawide_high_dpi_workspace_and_keyboard_navigation() {
         }
     }
 
-    // Currently on tab 2 (FastFlags); Ctrl+F focuses unified FastFlags search input and filters live
+    // Currently on tab 2 (Performance & FastFlags); switch to FastFlags Editor & Sync, Ctrl+F focuses unified search
     let tall = egui::vec2(1024.0, 2600.0);
+    let tab2_frame = run_window_frame_sized(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE, tall);
+    let _tab2_ed = click_text_sized(&ctx, &mut win, &tab2_frame, "[FastFlags Editor & Sync]", tall);
     let _ = send_key_frame_sized(&ctx, &mut win, egui::Key::F, ctrl_modifiers(), tall);
     assert!(ctx.memory(|m| m.focused()).is_some());
     let search_out = run_window_frame_sized(
@@ -1640,16 +1704,12 @@ fn t4_s07_custom_death_sound_and_cursor_asset_pack_backup_round_trip() {
         set_mock_roblox_pids(Some(vec![]));
         let ctx = create_headless_ctx();
         let mut win = MainWindow::new();
-        let tab4 = send_key_frame_sized(
-            &ctx,
-            &mut win,
-            egui::Key::Num4,
-            ctrl_modifiers(),
-            egui::vec2(1024.0, 2600.0),
-        );
-        let tab4_txt = extract_egui_texts(&tab4);
-        assert!(tab4_txt.contains("Play Test Audio"));
-        assert!(tab4_txt.contains("Import .zip Pack..."));
+        let sz = egui::vec2(1024.0, 2600.0);
+        let tab4 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers(), sz);
+        let tab4_fs = click_text_sized(&ctx, &mut win, &tab4, "[Fonts & Sounds]", sz);
+        assert!(extract_egui_texts(&tab4_fs).contains("Play Test Audio"));
+        let tab4_packs = click_text_sized(&ctx, &mut win, &tab4_fs, "[Mod Packs]", sz);
+        assert!(extract_egui_texts(&tab4_packs).contains("Import .zip Pack..."));
     }
 }
 
@@ -1974,14 +2034,10 @@ fn t4_s08_server_hopper_multi_session_analytics_export_and_high_ping_hud() {
         assert!(tab1_1818_txt.contains("Visits: 4"));
         assert!(tab1_1818_txt.contains("Best: 21 ms"));
 
-        let tab6 = send_key_frame_sized(
-            &ctx,
-            &mut win,
-            egui::Key::Num6,
-            ctrl_modifiers(),
-            egui::vec2(1024.0, 2200.0),
-        );
-        let tab6_txt = extract_egui_texts(&tab6);
+        let sz = egui::vec2(1024.0, 2200.0);
+        let tab6 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers(), sz);
+        let hud_tab = click_text_sized(&ctx, &mut win, &tab6, "[Server HUD & Alerts]", sz);
+        let tab6_txt = extract_egui_texts(&hud_tab);
         assert!(tab6_txt.contains("High-Ping Alert Threshold (ms):"));
         assert!(tab6_txt.contains("Show Active Server HUD"));
 
@@ -2197,7 +2253,7 @@ fn t4_s09_luau_dev_debugging_session_channel_and_exclude_filters() {
             win.log_mirror().push_entry(entry);
         }
         let dash = run_window_frame(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
-        assert!(extract_egui_texts(&dash).contains("Developer Console [1E 2W]"));
+        assert!(extract_egui_texts(&dash).contains("Console & Crashes [1E 2W]"));
 
         let tab3 = send_key_frame_sized(
             &ctx,
@@ -2772,10 +2828,13 @@ fn t4_s12_post_update_regression_recovery_pipeline() {
         set_mock_roblox_pids(Some(vec![]));
         let ctx = create_headless_ctx();
         let mut win = MainWindow::new();
-        let dash_frame = run_window_frame(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
+        let sz = egui::vec2(1024.0, 1600.0);
+        let tab7 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers(), sz);
+        let ver_tab = click_text_sized(&ctx, &mut win, &tab7, "[Versions & Rollback]", sz);
+        let ver_txt = extract_egui_texts(&ver_tab);
         assert!(
-            extract_egui_texts(&dash_frame).contains("Rollback to Previous Build"),
-            "Dashboard must expose 'Rollback to Previous Build' when previous_player_version is set"
+            ver_txt.contains("Rollback to Previous Build") || ver_txt.contains("Re-download & Rollback"),
+            "Setup & Maintenance -> Versions & Rollback must expose rollback when previous_player_version is set"
         );
     }
 

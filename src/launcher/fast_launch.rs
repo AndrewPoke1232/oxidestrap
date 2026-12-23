@@ -78,6 +78,73 @@ pub fn evaluate_launch_update_decision(
     }
 }
 
+pub const LAUNCH_UPDATE_TTL_SECS: u64 = 600;
+
+/// Result of pre-launch local asset/flag/GPU preparation executed in parallel with a live CDN update check.
+#[derive(Debug, Clone)]
+pub struct PreflightPrepOutcome {
+    pub version_dir: std::path::PathBuf,
+    pub stage1_warn: bool,
+    pub stage2_warn: bool,
+}
+
+/// Returns `true` when `state` confirms `local_version` was already verified up-to-date
+/// within the 10-minute launch update TTL window.
+pub fn is_player_update_check_fresh(
+    state: &AppState,
+    local_version: &str,
+    now_secs: u64,
+) -> bool {
+    state.last_version_check > 0
+        && now_secs >= state.last_version_check
+        && (now_secs - state.last_version_check) < LAUNCH_UPDATE_TTL_SECS
+        && state
+            .cached_version_guid
+            .as_deref()
+            .map_or(false, |cached| cached.eq_ignore_ascii_case(local_version))
+}
+
+const NORMAL_PRIORITY_CLASS_FLAG: u32 = 0x0000_0020;
+const ABOVE_NORMAL_PRIORITY_CLASS_FLAG: u32 = 0x0000_8000;
+
+/// Computes the explicit Win32 `CreateProcess` priority creation flag so Roblox Player/Studio
+/// never inherits `BELOW_NORMAL_PRIORITY_CLASS` or EcoQoS from a background/tray launcher.
+pub(crate) fn compute_spawn_priority_creation_flags(config: &AppConfig, safe_mode: bool) -> u32 {
+    if config.high_priority_process && !safe_mode {
+        ABOVE_NORMAL_PRIORITY_CLASS_FLAG
+    } else {
+        NORMAL_PRIORITY_CLASS_FLAG
+    }
+}
+
+#[cfg(windows)]
+fn apply_spawn_priority_flags(cmd: &mut Command, config: &AppConfig, safe_mode: bool) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(compute_spawn_priority_creation_flags(config, safe_mode));
+}
+
+#[cfg(not(windows))]
+fn apply_spawn_priority_flags(_cmd: &mut Command, _config: &AppConfig, _safe_mode: bool) {}
+
+fn spawn_auto_clean_on_launch_if_enabled(params: &LaunchParams, config: &AppConfig) {
+    if params.safe_mode || !config.auto_clean_on_launch {
+        return;
+    }
+    if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+        let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_launch(None, config);
+    } else {
+        let cfg_clone = config.clone();
+        let _ = thread::Builder::new()
+            .name("oxidestrap-auto-clean".to_string())
+            .spawn(move || {
+                let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_launch(
+                    None,
+                    &cfg_clone,
+                );
+            });
+    }
+}
+
 #[allow(dead_code)]
 pub struct LaunchResult {
     pub success: bool,
@@ -94,9 +161,7 @@ impl FastLaunchEngine {
         params: &LaunchParams,
         config: &AppConfig,
     ) {
-        if !params.safe_mode {
-            let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_launch(None, config);
-        }
+        spawn_auto_clean_on_launch_if_enabled(params, config);
         crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
         if params.safe_mode {
             let _ = FastFlagManager::clear_version_flags_for_safe_mode(version_path, false, config);
@@ -122,9 +187,12 @@ impl FastLaunchEngine {
                 .as_deref()
                 .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
             {
-                let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile));
+                let _ = FastFlagManager::apply_engine_xml_boost_profile_xml_only(
+                    config.target_fps,
+                    Some(profile),
+                );
             } else {
-                let _ = FastFlagManager::update_global_basic_settings(config.target_fps);
+                let _ = FastFlagManager::update_global_basic_settings_xml_only(config.target_fps);
             }
         }
     }
@@ -148,7 +216,7 @@ impl FastLaunchEngine {
         // 2. Pre-inject FastFlags (or strip in Safe Mode), guarantee AppSettings.xml, and configure mods/GPU/XML
         Self::prepare_optimistic_launch_version_dir(&version_path, params, config);
 
-        // 3. Spawn process cleanly with standard priority to avoid anti-cheat flag triggers
+        // 3. Spawn process cleanly with Instruction-0 priority class when enabled
         let exec_args = params.to_exec_args();
         let mut cmd = Command::new(&player_exe);
         cmd.args(&exec_args);
@@ -156,6 +224,7 @@ impl FastLaunchEngine {
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
+        apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
 
         let child = cmd
             .spawn()
@@ -229,13 +298,74 @@ impl FastLaunchEngine {
         })
     }
 
-    /// Performs a bounded pre-launch check against Roblox CDN to determine whether the Splash Window
-    /// should prompt `Install & Play` vs `Skip`, auto-install a missing client/Studio, or proceed directly.
-    pub fn check_launch_update_status(
+    /// Pre-evaluates whether the pre-launch update check can be answered locally without network I/O
+    /// (OAuth callback, auto-update disabled, pinned build, or fresh 10-minute `UpToDate` TTL).
+    /// Returns `None` when a live CDN check is required.
+    pub fn try_resolve_launch_update_locally(
         params: &LaunchParams,
         config: &AppConfig,
-        timeout: std::time::Duration,
-    ) -> LaunchUpdateCheckOutcome {
+        resolved_local_version: Option<&str>,
+    ) -> Option<LaunchUpdateCheckOutcome> {
+        let is_studio_auth = params
+            .raw
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("roblox-studio-auth:");
+        if is_studio_auth {
+            return Some(LaunchUpdateCheckOutcome::Skipped);
+        }
+
+        let auto_update_enabled = if params.is_studio {
+            config.auto_update_roblox_studio
+        } else {
+            config.auto_update_roblox_player
+        };
+        let is_pinned = !params.is_studio
+            && config
+                .pinned_player_version
+                .as_deref()
+                .map_or(false, |v| !v.trim().is_empty());
+
+        let local_ver = resolved_local_version
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Fast-path skip when a local build exists and auto-update is off or Player is explicitly pinned
+        // (unless the user explicitly requested `--install-and-play`).
+        if local_ver.is_some()
+            && !params.install_and_play_update
+            && (!auto_update_enabled || is_pinned)
+        {
+            return Some(LaunchUpdateCheckOutcome::Skipped);
+        }
+
+        // 10-minute UpToDate TTL for Roblox Player so repeat launches skip blocking HTTPS wait
+        if !params.is_studio && !params.install_and_play_update {
+            if let Some(ver) = local_ver {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let state = AppState::load_raw();
+                if is_player_update_check_fresh(&state, ver, now_secs) {
+                    return Some(LaunchUpdateCheckOutcome::UpToDate);
+                }
+            }
+        }
+
+        None
+    }
+
+    fn check_launch_update_status_with_fetcher<F>(
+        params: &LaunchParams,
+        config: &AppConfig,
+        resolved_local_version: Option<&str>,
+        now_secs: u64,
+        fetch_remote: F,
+    ) -> LaunchUpdateCheckOutcome
+    where
+        F: FnOnce(&str) -> Option<String>,
+    {
         let is_studio_auth = params
             .raw
             .trim()
@@ -261,11 +391,9 @@ impl FastLaunchEngine {
                 .as_deref()
                 .map_or(false, |v| !v.trim().is_empty());
 
-        let local_version = if params.is_studio {
-            RobloxUpdater::find_local_studio().map(|s| s.version_name)
-        } else {
-            RobloxUpdater::resolve_player_version_for_launch(config).map(|(name, _)| name)
-        };
+        let local_version = resolved_local_version
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         // Fast-path skip when a local build exists and auto-update is off or Player is explicitly pinned
         // (unless the user explicitly requested `--install-and-play`).
@@ -276,34 +404,209 @@ impl FastLaunchEngine {
             return LaunchUpdateCheckOutcome::Skipped;
         }
 
-        if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
-            return evaluate_launch_update_decision(
-                is_studio_auth,
-                auto_update_enabled || params.install_and_play_update,
-                is_pinned && !params.install_and_play_update,
-                local_version.as_deref(),
-                None,
-                &channel,
-            );
+        // 10-minute UpToDate TTL for Roblox Player so repeat launches avoid blocking HTTPS waits
+        if !params.is_studio && !params.install_and_play_update {
+            if let Some(local_ver) = local_version {
+                let state = AppState::load_raw();
+                if is_player_update_check_fresh(&state, local_ver, now_secs) {
+                    return LaunchUpdateCheckOutcome::UpToDate;
+                }
+            }
         }
 
-        let remote_res = if params.is_studio {
-            crate::launcher::updater::RobloxStudioUpdater::fetch_latest_studio_version_with_timeout(
-                timeout,
-            )
-        } else {
-            RobloxUpdater::fetch_latest_version_for_channel_with_timeout(&channel, timeout)
-        };
-        let remote_version = remote_res.ok().map(|r| r.client_version_upload);
-
-        evaluate_launch_update_decision(
+        let remote_version = fetch_remote(&channel);
+        let outcome = evaluate_launch_update_decision(
             is_studio_auth,
             auto_update_enabled || params.install_and_play_update,
             is_pinned && !params.install_and_play_update,
-            local_version.as_deref(),
+            local_version,
             remote_version.as_deref(),
             &channel,
+        );
+
+        // Stamp UpToDate TTL only after a real live HTTPS response confirmed local == remote
+        if !params.is_studio && outcome == LaunchUpdateCheckOutcome::UpToDate {
+            if let (Some(local_ver), Some(_remote_ver)) = (local_version, remote_version.as_deref())
+            {
+                let _lock = crate::config::ConfigFileLock::acquire();
+                let mut state = AppState::load_raw();
+                state.cached_version_guid = Some(local_ver.to_string());
+                state.last_version_check = now_secs;
+                let _ = state.save();
+            }
+        }
+
+        outcome
+    }
+
+    /// Performs a bounded pre-launch check against Roblox CDN using an already-resolved local
+    /// Player or Studio version string (avoids duplicate local version scans in Splash).
+    pub fn check_launch_update_status_with_local(
+        params: &LaunchParams,
+        config: &AppConfig,
+        timeout: std::time::Duration,
+        resolved_local_version: Option<&str>,
+    ) -> LaunchUpdateCheckOutcome {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Self::check_launch_update_status_with_fetcher(
+            params,
+            config,
+            resolved_local_version,
+            now_secs,
+            |channel| {
+                if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+                    return None;
+                }
+                let remote_res = if params.is_studio {
+                    crate::launcher::updater::RobloxStudioUpdater::fetch_latest_studio_version_with_timeout(
+                        timeout,
+                    )
+                } else {
+                    RobloxUpdater::fetch_latest_version_for_channel_with_timeout(channel, timeout)
+                };
+                remote_res.ok().map(|r| r.client_version_upload)
+            },
         )
+    }
+
+    /// Performs a bounded pre-launch check against Roblox CDN to determine whether the Splash Window
+    /// should prompt `Install & Play` vs `Skip`, auto-install a missing client/Studio, or proceed directly.
+    #[allow(dead_code)]
+    pub fn check_launch_update_status(
+        params: &LaunchParams,
+        config: &AppConfig,
+        timeout: std::time::Duration,
+    ) -> LaunchUpdateCheckOutcome {
+        let local_version = if params.is_studio {
+            RobloxUpdater::find_local_studio().map(|s| s.version_name)
+        } else {
+            RobloxUpdater::resolve_player_version_for_launch(config).map(|(name, _)| name)
+        };
+        Self::check_launch_update_status_with_local(
+            params,
+            config,
+            timeout,
+            local_version.as_deref(),
+        )
+    }
+
+    fn run_player_stage1_flags(
+        version_path: &Path,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> bool {
+        let mut warn = false;
+        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        if params.safe_mode {
+            if let Err(e) =
+                FastFlagManager::clear_version_flags_for_safe_mode(version_path, false, config)
+            {
+                eprintln!(
+                    "[OxideStrap] Warning: Failed to clear FastFlags for Safe Mode: {}",
+                    e
+                );
+                warn = true;
+            }
+        } else {
+            if crate::launcher::process::configure_crash_handler(
+                version_path,
+                config.disable_crash_handler,
+            )
+            .is_err()
+            {
+                warn = true;
+            }
+            if let Err(e) = FastFlagManager::apply_to_version(version_path, config) {
+                eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
+                warn = true;
+            }
+        }
+        if RobloxUpdater::ensure_app_settings_xml(version_path).is_err() {
+            warn = true;
+        }
+        warn
+    }
+
+    fn run_player_stage1_gpu_xml(
+        player_exe: &Path,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> bool {
+        if params.safe_mode {
+            return false;
+        }
+        let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy(
+            config.target_fps,
+            player_exe,
+            false,
+            gpu_policy,
+        );
+        let xml_res = if let Some(profile) = config
+            .active_network_boost
+            .as_deref()
+            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+        {
+            FastFlagManager::apply_engine_xml_boost_profile_xml_only(
+                config.target_fps,
+                Some(profile),
+            )
+        } else {
+            FastFlagManager::update_global_basic_settings_xml_only(config.target_fps)
+        };
+        xml_res.is_err()
+    }
+
+    fn run_player_stage2_mods(
+        version_path: &Path,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> std::io::Result<()> {
+        if params.safe_mode {
+            AssetModManager::strip_mods_for_safe_mode(version_path)
+        } else {
+            AssetModManager::apply_mods(version_path, config)
+        }
+    }
+
+    /// Runs idempotent Player Stage 1 (FastFlags, CrashHandler, AppSettings, GPU/XML) and Stage 2 (Mods)
+    /// preparation in parallel so Splash can overlap local prep with live CDN update checks.
+    pub fn prepare_player_launch_stages(
+        version_path: &Path,
+        player_exe: &Path,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> PreflightPrepOutcome {
+        spawn_auto_clean_on_launch_if_enabled(params, config);
+        let (stage1_warn, mod_res) = std::thread::scope(|s| {
+            let h_flags = s.spawn(|| Self::run_player_stage1_flags(version_path, params, config));
+            let h_gpu_xml = s.spawn(|| Self::run_player_stage1_gpu_xml(player_exe, params, config));
+            let h_mods = s.spawn(|| Self::run_player_stage2_mods(version_path, params, config));
+
+            let flags_warn = h_flags.join().unwrap_or(true);
+            let xml_warn = h_gpu_xml.join().unwrap_or(true);
+            let mods_res = h_mods.join().unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "Mod worker panicked",
+                ))
+            });
+            (flags_warn || xml_warn, mods_res)
+        });
+        let stage2_warn = if let Err(e) = mod_res {
+            eprintln!("[OxideStrap] Warning: Failed to apply mods: {}", e);
+            true
+        } else {
+            false
+        };
+        PreflightPrepOutcome {
+            version_dir: version_path.to_path_buf(),
+            stage1_warn,
+            stage2_warn,
+        }
     }
 
     /// Launches Roblox Player Beta while reporting real per-stage completion and failure state.
@@ -322,6 +625,26 @@ impl FastLaunchEngine {
         config: &AppConfig,
         explicit_version: Option<(String, std::path::PathBuf)>,
         suppress_update_toast: bool,
+        telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        Self::launch_with_telemetry_prepared(
+            params,
+            config,
+            explicit_version,
+            None,
+            suppress_update_toast,
+            telemetry_cb,
+        )
+    }
+
+    /// Launches Roblox Player Beta targeting an optional explicit version and optional already-completed
+    /// parallel preflight preparation result (eliminates duplicate prep when Splash ran prep alongside CDN check).
+    pub fn launch_with_telemetry_prepared(
+        params: &LaunchParams,
+        config: &AppConfig,
+        explicit_version: Option<(String, std::path::PathBuf)>,
+        preflight_prep: Option<PreflightPrepOutcome>,
+        suppress_update_toast: bool,
         mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
     ) -> Result<LaunchResult, String> {
         let mut stages = [
@@ -334,12 +657,6 @@ impl FastLaunchEngine {
         let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
         if active_sessions.is_empty() {
             crate::launcher::server_tracker::ActiveServerState::set_connecting(None);
-            let mut state = AppState::load();
-            state.last_server_ip = None;
-            state.last_server_location = None;
-            state.last_server_ping = None;
-            state.server_status = crate::config::ServerStatus::Connecting;
-            let _ = state.save();
         }
 
         let handshake_label = params.handshake_summary();
@@ -444,112 +761,73 @@ impl FastLaunchEngine {
 
         // Stage 0 verified -> transition cleanly to Stage 1
         stages[0] = StageState::Done;
-        stages[1] = StageState::Active;
-        if params.safe_mode {
-            telemetry_cb(
-                0.32,
-                &format!(
-                    "Safe Mode -> build {}; clearing FastFlags & restoring vanilla assets...",
-                    version_name
-                ),
-                stages,
-            );
-        } else {
-            telemetry_cb(
-                0.32,
-                &format!("Handshake ready -> build {}; injecting FastFlags & GPU...", version_name),
-                stages,
-            );
-        }
-
-        // Run Stage 1 (FastFlags, CrashHandler, AppSettings, GPU/XML) and Stage 2 (Mods) in parallel
-        if !params.safe_mode {
-            let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_launch(None, config);
-        }
-        let (stage1_warn, mod_res) = std::thread::scope(|s| {
-            let h_flags = s.spawn(|| {
-                let mut warn = false;
-                crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
-                if params.safe_mode {
-                    if let Err(e) = FastFlagManager::clear_version_flags_for_safe_mode(&version_path, false, config) {
-                        eprintln!("[OxideStrap] Warning: Failed to clear FastFlags for Safe Mode: {}", e);
-                        warn = true;
-                    }
-                } else {
-                    if crate::launcher::process::configure_crash_handler(&version_path, config.disable_crash_handler).is_err() {
-                        warn = true;
-                    }
-                    if let Err(e) = FastFlagManager::apply_to_version(&version_path, config) {
-                        eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
-                        warn = true;
-                    }
-                }
-                if RobloxUpdater::ensure_app_settings_xml(&version_path).is_err() {
-                    warn = true;
-                }
-                warn
-            });
-
-            let h_gpu_xml = s.spawn(|| {
-                if params.safe_mode {
-                    return false;
-                }
-                let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
-                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy(
-                    config.target_fps,
-                    &player_exe,
-                    false,
-                    gpu_policy,
-                );
-                let xml_res = if let Some(profile) = config
-                    .active_network_boost
-                    .as_deref()
-                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
-                {
-                    FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile))
-                } else {
-                    FastFlagManager::update_global_basic_settings(config.target_fps)
-                };
-                xml_res.is_err()
-            });
-
-            let h_mods = s.spawn(|| {
-                if params.safe_mode {
-                    AssetModManager::strip_mods_for_safe_mode(&version_path)
-                } else {
-                    AssetModManager::apply_mods(&version_path, config)
-                }
-            });
-
-            let flags_warn = h_flags.join().unwrap_or(true);
-            let xml_warn = h_gpu_xml.join().unwrap_or(true);
-            let s1_warn = flags_warn || xml_warn;
-
-            stages[1] = if s1_warn {
+        if let Some(prep) = preflight_prep.filter(|p| p.version_dir == version_path) {
+            stages[1] = if prep.stage1_warn {
                 StageState::Warned
             } else {
                 StageState::Done
             };
-            stages[2] = StageState::Active;
-            if params.safe_mode {
-                telemetry_cb(0.68, "Safe Mode: Restoring vanilla fonts, sounds, cursors & assets...", stages);
+            stages[2] = if prep.stage2_warn {
+                StageState::Warned
             } else {
-                telemetry_cb(0.68, "Applying sound, font & asset mods...", stages);
+                StageState::Done
+            };
+        } else {
+            stages[1] = StageState::Active;
+            if params.safe_mode {
+                telemetry_cb(
+                    0.32,
+                    &format!(
+                        "Safe Mode -> build {}; clearing FastFlags & restoring vanilla assets...",
+                        version_name
+                    ),
+                    stages,
+                );
+            } else {
+                telemetry_cb(
+                    0.32,
+                    &format!("Handshake ready -> build {}; injecting FastFlags & GPU...", version_name),
+                    stages,
+                );
             }
 
-            let mods_res = h_mods
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::Other, "Mod worker panicked")));
-            (s1_warn, mods_res)
-        });
-        let _ = stage1_warn;
+            // Run Stage 1 (FastFlags, CrashHandler, AppSettings, GPU/XML) and Stage 2 (Mods) in parallel
+            spawn_auto_clean_on_launch_if_enabled(params, config);
+            let (stage1_warn, mod_res) = std::thread::scope(|s| {
+                let h_flags = s.spawn(|| Self::run_player_stage1_flags(&version_path, params, config));
+                let h_gpu_xml = s.spawn(|| Self::run_player_stage1_gpu_xml(&player_exe, params, config));
+                let h_mods = s.spawn(|| Self::run_player_stage2_mods(&version_path, params, config));
 
-        stages[2] = if let Err(e) = mod_res {
-            eprintln!("[OxideStrap] Warning: Failed to apply mods: {}", e);
-            StageState::Warned
-        } else {
-            StageState::Done
-        };
+                let flags_warn = h_flags.join().unwrap_or(true);
+                let xml_warn = h_gpu_xml.join().unwrap_or(true);
+                let s1_warn = flags_warn || xml_warn;
+
+                stages[1] = if s1_warn {
+                    StageState::Warned
+                } else {
+                    StageState::Done
+                };
+                stages[2] = StageState::Active;
+                if params.safe_mode {
+                    telemetry_cb(0.68, "Safe Mode: Restoring vanilla fonts, sounds, cursors & assets...", stages);
+                } else {
+                    telemetry_cb(0.68, "Applying sound, font & asset mods...", stages);
+                }
+
+                let mods_res = h_mods
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::Other, "Mod worker panicked")));
+                (s1_warn, mods_res)
+            });
+            let _ = stage1_warn;
+
+            stages[2] = if let Err(e) = mod_res {
+                eprintln!("[OxideStrap] Warning: Failed to apply mods: {}", e);
+                StageState::Warned
+            } else {
+                StageState::Done
+            };
+        }
         stages[3] = StageState::Active;
         telemetry_cb(
             0.90,
@@ -557,7 +835,7 @@ impl FastLaunchEngine {
             stages,
         );
 
-        // Stage 3: Instant Process Spawn with standard process flags
+        // Stage 3: Instant Process Spawn with Instruction-0 priority class when enabled
         let exec_args = params.to_exec_args();
         let mut cmd = Command::new(&player_exe);
         cmd.args(&exec_args);
@@ -565,6 +843,7 @@ impl FastLaunchEngine {
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
+        apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -713,12 +992,131 @@ impl FastLaunchEngine {
         Self::launch_studio_with_telemetry_for_version(params, config, None, false, telemetry_cb)
     }
 
+    fn run_studio_stage1(
+        studio: &crate::launcher::updater::RobloxStudioInfo,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> bool {
+        let flags_res: std::io::Result<()> = if params.safe_mode {
+            let r = FastFlagManager::clear_version_flags_for_safe_mode(&studio.version_dir, true, config);
+            let _ = AssetModManager::strip_mods_for_safe_mode(&studio.version_dir);
+            r
+        } else {
+            let r = FastFlagManager::apply_to_studio_version(&studio.version_dir, config).map(|_| ());
+            if let Err(ref e) = r {
+                eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
+            }
+            if config.apply_mods_to_studio {
+                let _ = AssetModManager::apply_mods(&studio.version_dir, config);
+            } else {
+                let _ = AssetModManager::sync_studio_cursor_overlay(&studio.version_dir, config);
+            }
+            r
+        };
+
+        let mut warn = flags_res.is_err();
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
+            if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
+                && !crate::installer::registry::RegistryManager::is_studio_registered(&oxidestrap_exe)
+                && crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe).is_err()
+            {
+                warn = true;
+            }
+        }
+        warn
+    }
+
+    fn run_studio_stage2(
+        studio: &crate::launcher::updater::RobloxStudioInfo,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> (std::io::Result<()>, std::io::Result<()>) {
+        let app_res = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
+        if params.safe_mode {
+            return (app_res, Ok(()));
+        }
+        let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy(
+            config.target_fps,
+            &studio.exe_path,
+            true,
+            gpu_policy,
+        );
+        let eng_res = if let Some(profile) = config
+            .active_network_boost
+            .as_deref()
+            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
+        {
+            FastFlagManager::apply_engine_xml_boost_profile_xml_only(
+                config.target_fps,
+                Some(profile),
+            )
+        } else {
+            FastFlagManager::update_global_basic_settings_xml_only(config.target_fps)
+        };
+        (app_res, eng_res)
+    }
+
+    /// Runs idempotent Studio Stage 1 (isolated Studio FastFlags + mods/cursor + protocol check)
+    /// and Stage 2 (AppSettings + GPU/XML) in parallel so Splash can overlap local prep with live CDN checks.
+    pub fn prepare_studio_launch_stages(
+        studio: &crate::launcher::updater::RobloxStudioInfo,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> PreflightPrepOutcome {
+        let (stage1_warn, app_xml_res, engine_xml_res) = std::thread::scope(|s| {
+            let h_stage1 = s.spawn(|| Self::run_studio_stage1(studio, params, config));
+            let h_stage2 = s.spawn(|| Self::run_studio_stage2(studio, params, config));
+
+            let s1_warn = h_stage1.join().unwrap_or(true);
+            let (app_res, eng_res) = h_stage2.join().unwrap_or_else(|_| {
+                (
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "AppSettings worker panicked",
+                    )),
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "XML worker panicked",
+                    )),
+                )
+            });
+            (s1_warn, app_res, eng_res)
+        });
+        PreflightPrepOutcome {
+            version_dir: studio.version_dir.clone(),
+            stage1_warn,
+            stage2_warn: app_xml_res.is_err() || engine_xml_res.is_err(),
+        }
+    }
+
     /// Launches Roblox Studio targeting an optional explicit `RobloxStudioInfo` (used right after
     /// an inline Splash Studio update install so the brand-new Studio build is guaranteed to spawn).
     pub fn launch_studio_with_telemetry_for_version(
         params: &LaunchParams,
         config: &AppConfig,
         explicit_studio: Option<crate::launcher::updater::RobloxStudioInfo>,
+        suppress_update_toast: bool,
+        telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        Self::launch_studio_with_telemetry_prepared(
+            params,
+            config,
+            explicit_studio,
+            None,
+            suppress_update_toast,
+            telemetry_cb,
+        )
+    }
+
+    /// Launches Roblox Studio targeting an optional explicit `RobloxStudioInfo` and optional already-completed
+    /// parallel preflight preparation outcome.
+    pub fn launch_studio_with_telemetry_prepared(
+        params: &LaunchParams,
+        config: &AppConfig,
+        explicit_studio: Option<crate::launcher::updater::RobloxStudioInfo>,
+        preflight_prep: Option<PreflightPrepOutcome>,
         suppress_update_toast: bool,
         mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
     ) -> Result<LaunchResult, String> {
@@ -787,106 +1185,67 @@ impl FastLaunchEngine {
 
         // Stage 0 passed -> transition to Stage 1
         stages[0] = StageState::Done;
-        stages[1] = StageState::Active;
-        if params.safe_mode {
-            telemetry_cb(
-                0.34,
-                &format!("Safe Mode: Clearing Studio FastFlags & mods ({})...", studio.version_name),
-                stages,
-            );
-        } else {
-            telemetry_cb(
-                0.34,
-                &format!("Injecting Studio FastFlags ({})...", studio.version_name),
-                stages,
-            );
-        }
-
-        // Run Stage 1 (isolated Studio FastFlags + protocol check) and Stage 2 (AppSettings, XML, GPU/Qt frame) in parallel
-        let (stage1_warn, app_xml_res, engine_xml_res) = std::thread::scope(|s| {
-            let h_stage1 = s.spawn(|| {
-                let flags_res: std::io::Result<()> = if params.safe_mode {
-                    let r = FastFlagManager::clear_version_flags_for_safe_mode(&studio.version_dir, true, config);
-                    let _ = AssetModManager::strip_mods_for_safe_mode(&studio.version_dir);
-                    r
-                } else {
-                    let r = FastFlagManager::apply_to_studio_version(&studio.version_dir, config).map(|_| ());
-                    if let Err(ref e) = r {
-                        eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
-                    }
-                    if config.apply_mods_to_studio {
-                        let _ = AssetModManager::apply_mods(&studio.version_dir, config);
-                    } else {
-                        let _ = AssetModManager::sync_studio_cursor_overlay(&studio.version_dir, config);
-                    }
-                    r
-                };
-
-                let mut warn = flags_res.is_err();
-                if !crate::launcher::gpu_driver::is_test_harness_active() {
-                    let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
-                    if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
-                        && !crate::installer::registry::RegistryManager::is_studio_registered(&oxidestrap_exe)
-                        && crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe).is_err()
-                    {
-                        warn = true;
-                    }
-                }
-                warn
-            });
-
-            let h_stage2 = s.spawn(|| {
-                let app_res = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
-                if params.safe_mode {
-                    return (app_res, Ok(()));
-                }
-                let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
-                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy(
-                    config.target_fps,
-                    &studio.exe_path,
-                    true,
-                    gpu_policy,
-                );
-                let eng_res = if let Some(profile) = config
-                    .active_network_boost
-                    .as_deref()
-                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
-                {
-                    FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, Some(profile))
-                } else {
-                    FastFlagManager::update_global_basic_settings(config.target_fps)
-                };
-                (app_res, eng_res)
-            });
-
-            let s1_warn = h_stage1.join().unwrap_or(true);
-            stages[1] = if s1_warn {
+        if let Some(prep) = preflight_prep.filter(|p| p.version_dir == studio.version_dir) {
+            stages[1] = if prep.stage1_warn {
                 StageState::Warned
             } else {
                 StageState::Done
             };
-            stages[2] = StageState::Active;
-            telemetry_cb(
-                0.66,
-                "Synchronizing Studio engine XML & GPU presentation...",
-                stages,
-            );
-
-            let (app_res, eng_res) = h_stage2.join().unwrap_or_else(|_| {
-                (
-                    Err(std::io::Error::new(std::io::ErrorKind::Other, "AppSettings worker panicked")),
-                    Err(std::io::Error::new(std::io::ErrorKind::Other, "XML worker panicked")),
-                )
-            });
-            (s1_warn, app_res, eng_res)
-        });
-        let _ = stage1_warn;
-
-        stages[2] = if app_xml_res.is_err() || engine_xml_res.is_err() {
-            StageState::Warned
+            stages[2] = if prep.stage2_warn {
+                StageState::Warned
+            } else {
+                StageState::Done
+            };
         } else {
-            StageState::Done
-        };
+            stages[1] = StageState::Active;
+            if params.safe_mode {
+                telemetry_cb(
+                    0.34,
+                    &format!("Safe Mode: Clearing Studio FastFlags & mods ({})...", studio.version_name),
+                    stages,
+                );
+            } else {
+                telemetry_cb(
+                    0.34,
+                    &format!("Injecting Studio FastFlags ({})...", studio.version_name),
+                    stages,
+                );
+            }
+
+            // Run Stage 1 (isolated Studio FastFlags + protocol check) and Stage 2 (AppSettings, XML, GPU/Qt frame) in parallel
+            let (stage1_warn, app_xml_res, engine_xml_res) = std::thread::scope(|s| {
+                let h_stage1 = s.spawn(|| Self::run_studio_stage1(&studio, params, config));
+                let h_stage2 = s.spawn(|| Self::run_studio_stage2(&studio, params, config));
+
+                let s1_warn = h_stage1.join().unwrap_or(true);
+                stages[1] = if s1_warn {
+                    StageState::Warned
+                } else {
+                    StageState::Done
+                };
+                stages[2] = StageState::Active;
+                telemetry_cb(
+                    0.66,
+                    "Synchronizing Studio engine XML & GPU presentation...",
+                    stages,
+                );
+
+                let (app_res, eng_res) = h_stage2.join().unwrap_or_else(|_| {
+                    (
+                        Err(std::io::Error::new(std::io::ErrorKind::Other, "AppSettings worker panicked")),
+                        Err(std::io::Error::new(std::io::ErrorKind::Other, "XML worker panicked")),
+                    )
+                });
+                (s1_warn, app_res, eng_res)
+            });
+            let _ = stage1_warn;
+
+            stages[2] = if app_xml_res.is_err() || engine_xml_res.is_err() {
+                StageState::Warned
+            } else {
+                StageState::Done
+            };
+        }
         stages[3] = StageState::Active;
         telemetry_cb(0.88, "Spawning RobloxStudioBeta.exe...", stages);
 
@@ -898,6 +1257,7 @@ impl FastLaunchEngine {
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
+        apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -1480,6 +1840,177 @@ mod tests {
                 latest_version: Some("version-latest".to_string()),
                 channel: "LIVE".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn test_launch_update_check_10min_ttl_hit_miss_and_stamp() {
+        struct TtlSandboxGuard(PathBuf);
+        impl Drop for TtlSandboxGuard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let ox_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_update_ttl_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ox_dir);
+        fs::create_dir_all(&ox_dir).unwrap();
+        let _guard = TtlSandboxGuard(ox_dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(ox_dir));
+
+        let mut cfg = AppConfig::default();
+        cfg.auto_update_roblox_player = true;
+        cfg.pinned_player_version = None;
+        let params = LaunchParams::default();
+        let local_ver = "version-ttl-001";
+        let t0: u64 = 1_750_000_000;
+
+        // 1. Fresh sandbox (last_version_check == 0): TTL miss -> invokes live fetcher and stamps TTL
+        let mut fetch_calls = 0usize;
+        let out_cold = FastLaunchEngine::check_launch_update_status_with_fetcher(
+            &params,
+            &cfg,
+            Some(local_ver),
+            t0,
+            |_| {
+                fetch_calls += 1;
+                Some(local_ver.to_string())
+            },
+        );
+        assert_eq!(out_cold, LaunchUpdateCheckOutcome::UpToDate);
+        assert_eq!(fetch_calls, 1);
+        let stamped = AppState::load_raw();
+        assert_eq!(stamped.cached_version_guid.as_deref(), Some(local_ver));
+        assert_eq!(stamped.last_version_check, t0);
+
+        // 2. Within 10-minute TTL (+120s): TTL hit -> skips live fetcher completely
+        let out_hit = FastLaunchEngine::check_launch_update_status_with_fetcher(
+            &params,
+            &cfg,
+            Some(local_ver),
+            t0 + 120,
+            |_| {
+                fetch_calls += 1;
+                Some("version-newer-should-not-be-fetched".to_string())
+            },
+        );
+        assert_eq!(out_hit, LaunchUpdateCheckOutcome::UpToDate);
+        assert_eq!(fetch_calls, 1, "TTL hit must skip blocking HTTPS fetch");
+
+        // 3. Explicit --install-and-play bypasses TTL even inside 10-minute window
+        let mut install_params = LaunchParams::default();
+        install_params.install_and_play_update = true;
+        let out_force = FastLaunchEngine::check_launch_update_status_with_fetcher(
+            &install_params,
+            &cfg,
+            Some(local_ver),
+            t0 + 125,
+            |_| {
+                fetch_calls += 1;
+                Some("version-ttl-002".to_string())
+            },
+        );
+        assert_eq!(
+            out_force,
+            LaunchUpdateCheckOutcome::UpdateAvailable {
+                current_version: local_ver.to_string(),
+                latest_version: "version-ttl-002".to_string(),
+                channel: "LIVE".to_string(),
+            }
+        );
+        assert_eq!(fetch_calls, 2);
+
+        // 4. After 10-minute TTL expires (+600s): TTL miss -> invokes live fetcher again
+        let out_expired = FastLaunchEngine::check_launch_update_status_with_fetcher(
+            &params,
+            &cfg,
+            Some(local_ver),
+            t0 + LAUNCH_UPDATE_TTL_SECS,
+            |_| {
+                fetch_calls += 1;
+                Some("version-ttl-002".to_string())
+            },
+        );
+        assert_eq!(
+            out_expired,
+            LaunchUpdateCheckOutcome::UpdateAvailable {
+                current_version: local_ver.to_string(),
+                latest_version: "version-ttl-002".to_string(),
+                channel: "LIVE".to_string(),
+            }
+        );
+        assert_eq!(fetch_calls, 3);
+
+        // 5. Offline / timeout live fetch (None) must NOT stamp last_version_check
+        let mut state_reset = AppState::load_raw();
+        state_reset.cached_version_guid = None;
+        state_reset.last_version_check = 0;
+        state_reset.save().unwrap();
+
+        let out_offline = FastLaunchEngine::check_launch_update_status_with_fetcher(
+            &params,
+            &cfg,
+            Some(local_ver),
+            t0 + 700,
+            |_| {
+                fetch_calls += 1;
+                None
+            },
+        );
+        assert_eq!(out_offline, LaunchUpdateCheckOutcome::UpToDate);
+        assert_eq!(fetch_calls, 4);
+        assert_eq!(AppState::load_raw().last_version_check, 0);
+
+        // 6. Helper check for try_resolve_launch_update_locally with fresh wall-clock stamp
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut fresh_state = AppState::load_raw();
+        fresh_state.cached_version_guid = Some(local_ver.to_string());
+        fresh_state.last_version_check = now_secs;
+        fresh_state.save().unwrap();
+        assert_eq!(
+            FastLaunchEngine::try_resolve_launch_update_locally(&params, &cfg, Some(local_ver)),
+            Some(LaunchUpdateCheckOutcome::UpToDate)
+        );
+        // Different local version than cached_version_guid must miss local TTL
+        assert_eq!(
+            FastLaunchEngine::try_resolve_launch_update_locally(
+                &params,
+                &cfg,
+                Some("version-other-999"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_spawn_priority_flags_explicit_normal_and_above_normal() {
+        let mut cfg = AppConfig::default();
+        cfg.high_priority_process = true;
+        assert_eq!(
+            compute_spawn_priority_creation_flags(&cfg, false),
+            ABOVE_NORMAL_PRIORITY_CLASS_FLAG
+        );
+        // Safe mode must explicitly pass NORMAL_PRIORITY_CLASS (never 0 / inherited BELOW_NORMAL)
+        assert_eq!(
+            compute_spawn_priority_creation_flags(&cfg, true),
+            NORMAL_PRIORITY_CLASS_FLAG
+        );
+
+        cfg.high_priority_process = false;
+        assert_eq!(
+            compute_spawn_priority_creation_flags(&cfg, false),
+            NORMAL_PRIORITY_CLASS_FLAG
+        );
+        assert_eq!(
+            compute_spawn_priority_creation_flags(&cfg, true),
+            NORMAL_PRIORITY_CLASS_FLAG
         );
     }
 }

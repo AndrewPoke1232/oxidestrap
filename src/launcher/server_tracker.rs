@@ -1,13 +1,197 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::launcher::notification::OsNotifier;
 
 static LOCATION_CACHE: OnceLock<Mutex<HashMap<String, ServerLocation>>> = OnceLock::new();
+const ICMP_WINNER_CACHE_CAP: usize = 64;
+const STATIC_LOOKUP_CACHE_CAP: usize = 256;
+
+fn bounded_cache_insert<K, V>(map: &mut HashMap<K, V>, key: K, value: V, cap: usize)
+where
+    K: std::hash::Hash + Eq + Clone,
+{
+    if !map.contains_key(&key) && map.len() >= cap {
+        let remove_count = (map.len() / 2).max(1);
+        let keys_to_remove: Vec<K> = map.keys().take(remove_count).cloned().collect();
+        for k in keys_to_remove {
+            map.remove(&k);
+        }
+    }
+    map.insert(key, value);
+}
+
+#[cfg(windows)]
+mod icmp_native {
+    use std::cell::RefCell;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, BOOL, ERROR_INVALID_HANDLE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        pub(super) fn IcmpCreateFile() -> HANDLE;
+        pub(super) fn IcmpSendEcho(
+            icmp_handle: HANDLE,
+            destination_address: u32,
+            request_data: *const u8,
+            request_size: u16,
+            request_options: *const std::ffi::c_void,
+            reply_buffer: *mut u8,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+        pub(super) fn IcmpCloseHandle(icmp_handle: HANDLE) -> BOOL;
+    }
+
+    struct ThreadIcmpHandle {
+        handle: HANDLE,
+    }
+
+    impl ThreadIcmpHandle {
+        fn get_or_open(&mut self) -> Option<HANDLE> {
+            if self.handle.is_null() || self.handle == INVALID_HANDLE_VALUE {
+                let h = unsafe { IcmpCreateFile() };
+                if h.is_null() || h == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+                self.handle = h;
+            }
+            Some(self.handle)
+        }
+
+        fn reset(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                unsafe {
+                    IcmpCloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for ThreadIcmpHandle {
+        fn drop(&mut self) {
+            self.reset();
+        }
+    }
+
+    thread_local! {
+        static THREAD_ICMP_HANDLE: RefCell<ThreadIcmpHandle> = RefCell::new(ThreadIcmpHandle {
+            handle: std::ptr::null_mut(),
+        });
+    }
+
+    pub(super) fn send_echo_reused(
+        target_ip_u32: u32,
+        send_data: &[u8],
+        reply_buf: &mut [u8],
+        timeout_ms: u32,
+    ) -> u32 {
+        THREAD_ICMP_HANDLE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let Some(handle) = guard.get_or_open() else {
+                return 0;
+            };
+            let replies = unsafe {
+                IcmpSendEcho(
+                    handle,
+                    target_ip_u32,
+                    send_data.as_ptr(),
+                    send_data.len() as u16,
+                    std::ptr::null(),
+                    reply_buf.as_mut_ptr(),
+                    reply_buf.len() as u32,
+                    timeout_ms,
+                )
+            };
+            if replies == 0 && unsafe { GetLastError() } == ERROR_INVALID_HANDLE {
+                guard.reset();
+            }
+            replies
+        })
+    }
+}
+
+struct IcmpWinnerCache {
+    entries: HashMap<String, String>,
+}
+
+impl IcmpWinnerCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&self, server_ip: &str) -> Option<String> {
+        self.entries.get(server_ip).cloned()
+    }
+
+    fn insert(&mut self, server_ip: &str, winning_ip: String) {
+        if !self.entries.contains_key(server_ip) && self.entries.len() >= ICMP_WINNER_CACHE_CAP {
+            if let Some(evict_key) = self.entries.keys().next().cloned() {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.entries.insert(server_ip.to_string(), winning_ip);
+    }
+
+    fn remove(&mut self, server_ip: &str) {
+        self.entries.remove(server_ip);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static ICMP_WINNER_CACHE: OnceLock<Mutex<IcmpWinnerCache>> = OnceLock::new();
 
 fn get_cache() -> &'static Mutex<HashMap<String, ServerLocation>> {
     LOCATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_icmp_winner_cache() -> &'static Mutex<IcmpWinnerCache> {
+    ICMP_WINNER_CACHE.get_or_init(|| Mutex::new(IcmpWinnerCache::new()))
+}
+
+fn get_cached_icmp_winner(server_ip: &str) -> Option<String> {
+    get_icmp_winner_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(server_ip))
+}
+
+fn store_cached_icmp_winner(server_ip: &str, winning_ip: String) {
+    if let Ok(mut cache) = get_icmp_winner_cache().lock() {
+        cache.insert(server_ip, winning_ip);
+    }
+}
+
+fn evict_cached_icmp_winner(server_ip: &str) {
+    if let Ok(mut cache) = get_icmp_winner_cache().lock() {
+        cache.remove(server_ip);
+    }
+}
+
+/// Fast zero-allocation ASCII case-insensitive substring check (`needle` must be ASCII).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if hb.len() < n {
+        return false;
+    }
+    hb.windows(n).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -139,39 +323,32 @@ pub fn clean_isp_name(raw: &str) -> String {
 
 /// Checks whether an IPv4 address belongs to Roblox Autonomous System blocks (AS22697, AS11281)
 pub fn is_roblox_ip(ip: &str) -> bool {
-    let parts: Vec<&str> = ip.split('.').collect();
-    if parts.len() != 4 {
+    let Ok(addr) = Ipv4Addr::from_str(ip) else {
         return false;
-    }
-    if let (Ok(o0), Ok(o1), Ok(o2)) = (parts[0].parse::<u8>(), parts[1].parse::<u8>(), parts[2].parse::<u8>()) {
-        // AS22697: 128.116.0.0/16
-        if o0 == 128 && o1 == 116 { return true; }
-        // AS22697: 103.140.28.0/23
-        if o0 == 103 && o1 == 140 && (o2 == 28 || o2 == 29) { return true; }
-        // AS22697: 205.201.62.0/23
-        if o0 == 205 && o1 == 201 && (o2 == 62 || o2 == 63) { return true; }
-        // AS22697: 141.193.32.0/23
-        if o0 == 141 && o1 == 193 && (o2 == 32 || o2 == 33) { return true; }
-        // AS11281 / AS11284 (Roblox Corporate): 204.13.168.0/21
-        if o0 == 204 && o1 == 13 && (168..=175).contains(&o2) { return true; }
-        // AS11281 / AS11284: 204.9.184.0/24
-        if o0 == 204 && o1 == 9 && o2 == 184 { return true; }
-        // AS11281 / AS11284: 23.173.192.0/24
-        if o0 == 23 && o1 == 173 && o2 == 192 { return true; }
-    }
+    };
+    let [o0, o1, o2, _] = addr.octets();
+    // AS22697: 128.116.0.0/16
+    if o0 == 128 && o1 == 116 { return true; }
+    // AS22697: 103.140.28.0/23
+    if o0 == 103 && o1 == 140 && (o2 == 28 || o2 == 29) { return true; }
+    // AS22697: 205.201.62.0/23
+    if o0 == 205 && o1 == 201 && (o2 == 62 || o2 == 63) { return true; }
+    // AS22697: 141.193.32.0/23
+    if o0 == 141 && o1 == 193 && (o2 == 32 || o2 == 33) { return true; }
+    // AS11281 / AS11284 (Roblox Corporate): 204.13.168.0/21
+    if o0 == 204 && o1 == 13 && (168..=175).contains(&o2) { return true; }
+    // AS11281 / AS11284: 204.9.184.0/24
+    if o0 == 204 && o1 == 9 && o2 == 184 { return true; }
+    // AS11281 / AS11284: 23.173.192.0/24
+    if o0 == 23 && o1 == 173 && o2 == 192 { return true; }
     false
 }
 
 /// Authoritative mapping table for known Roblox datacenters and game server subnets.
 /// Sub-millisecond lookup, eliminates false provider mapping (e.g. Poland for Atlanta, Hong Kong for Dallas).
 pub fn lookup_roblox_datacenter(ip: &str) -> Option<ServerLocation> {
-    let parts: Vec<&str> = ip.split('.').collect();
-    if parts.len() != 4 {
-        return None;
-    }
-    let o0: u8 = parts[0].parse().ok()?;
-    let o1: u8 = parts[1].parse().ok()?;
-    let o2: u8 = parts[2].parse().ok()?;
+    let addr = Ipv4Addr::from_str(ip).ok()?;
+    let [o0, o1, o2, _] = addr.octets();
 
     // AS22697: 128.116.0.0/16
     if o0 == 128 && o1 == 116 {
@@ -311,6 +488,54 @@ pub fn lookup_roblox_datacenter(ip: &str) -> Option<ServerLocation> {
 impl ServerTracker {
     /// Inspects a Roblox client log line and extracts the public game server IP address
     pub fn extract_server_ip(line: &str) -> Option<String> {
+        let mut candidate: Option<&str> = None;
+
+        // Pattern 1: UDMUX Address = 128.116.86.33, Port = 57130 | RCC Server Address = 10.33.4.158
+        if let Some(idx) = line.find("UDMUX Address = ") {
+            let slice = &line[idx + "UDMUX Address = ".len()..];
+            let ip_len = slice.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+            let ip = &slice[..ip_len];
+            if Self::is_valid_public_ipv4(ip) {
+                candidate = Some(ip);
+            }
+        }
+
+        // Pattern 2: Bloxstrap serverId: 128.116.2.33|49672
+        if candidate.is_none() {
+            if let Some(idx) = line.find("serverId: ") {
+                let slice = &line[idx + "serverId: ".len()..];
+                let ip_len = slice.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+                let ip = &slice[..ip_len];
+                if Self::is_valid_public_ipv4(ip) {
+                    candidate = Some(ip);
+                }
+            }
+        }
+
+        // Pattern 3: Established connection log strings
+        if candidate.is_none() {
+            let patterns = [
+                "Connected to server at ",
+                "Connection accepted from ",
+                "Creating connection to ",
+                "will connect to server ",
+                "Connecting to ",
+            ];
+
+            for pat in patterns {
+                if let Some(idx) = line.find(pat) {
+                    let slice = &line[idx + pat.len()..];
+                    let ip_len = slice.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+                    let ip = &slice[..ip_len];
+                    if Self::is_valid_public_ipv4(ip) {
+                        candidate = Some(ip);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let ip = candidate?;
         // Disconnection, leave, and cleanup log lines must NEVER be interpreted as connection events!
         if Self::is_leave_event(line)
             || line.contains("Closing connection")
@@ -319,77 +544,32 @@ impl ServerTracker {
         {
             return None;
         }
-
-        // Pattern 1: UDMUX Address = 128.116.86.33, Port = 57130 | RCC Server Address = 10.33.4.158
-        if let Some(idx) = line.find("UDMUX Address = ") {
-            let slice = &line[idx + "UDMUX Address = ".len()..];
-            let ip: String = slice.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if Self::is_valid_public_ipv4(&ip) {
-                return Some(ip);
-            }
-        }
-
-        // Pattern 2: Bloxstrap serverId: 128.116.2.33|49672
-        if let Some(idx) = line.find("serverId: ") {
-            let slice = &line[idx + "serverId: ".len()..];
-            let ip: String = slice.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if Self::is_valid_public_ipv4(&ip) {
-                return Some(ip);
-            }
-        }
-
-        // Pattern 3: Established connection log strings
-        let patterns = [
-            "Connected to server at ",
-            "Connection accepted from ",
-            "Creating connection to ",
-            "will connect to server ",
-            "Connecting to ",
-        ];
-
-        for pat in patterns {
-            if let Some(idx) = line.find(pat) {
-                let slice = &line[idx + pat.len()..];
-                let ip: String = slice.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-                if Self::is_valid_public_ipv4(&ip) {
-                    return Some(ip);
-                }
-            }
-        }
-
-        None
+        Some(ip.to_string())
     }
 
     /// Validates that an IPv4 address is public and routable (filtering out RFC1918 private / loopback)
     pub fn is_valid_public_ipv4(ip: &str) -> bool {
-        let parts: Vec<&str> = ip.split('.').collect();
-        if parts.len() != 4 {
+        let Ok(addr) = Ipv4Addr::from_str(ip) else {
             return false;
-        }
+        };
+        let [o0, o1, _, _] = addr.octets();
 
-        let octets: Result<Vec<u8>, _> = parts.iter().map(|p| p.parse::<u8>()).collect();
-        if let Ok(oct) = octets {
-            let o0 = oct[0];
-            let o1 = oct[1];
+        // 0.0.0.0/8
+        if o0 == 0 { return false; }
+        // 10.0.0.0/8 (RFC 1918 private)
+        if o0 == 10 { return false; }
+        // 127.0.0.0/8 (Loopback)
+        if o0 == 127 { return false; }
+        // 172.16.0.0/12 (RFC 1918 private)
+        if o0 == 172 && (16..=31).contains(&o1) { return false; }
+        // 192.168.0.0/16 (RFC 1918 private)
+        if o0 == 192 && o1 == 168 { return false; }
+        // 169.254.0.0/16 (Link local)
+        if o0 == 169 && o1 == 254 { return false; }
+        // 224.0.0.0+ (Multicast / Reserved)
+        if o0 >= 224 { return false; }
 
-            // 0.0.0.0/8
-            if o0 == 0 { return false; }
-            // 10.0.0.0/8 (RFC 1918 private)
-            if o0 == 10 { return false; }
-            // 127.0.0.0/8 (Loopback)
-            if o0 == 127 { return false; }
-            // 172.16.0.0/12 (RFC 1918 private)
-            if o0 == 172 && (16..=31).contains(&o1) { return false; }
-            // 192.168.0.0/16 (RFC 1918 private)
-            if o0 == 192 && o1 == 168 { return false; }
-            // 169.254.0.0/16 (Link local)
-            if o0 == 169 && o1 == 254 { return false; }
-            // 224.0.0.0+ (Multicast / Reserved)
-            if o0 >= 224 { return false; }
-
-            return true;
-        }
-        false
+        true
     }
 
     /// Resolves an IP address to geographical location details (Country, City, Region, ISP).
@@ -447,7 +627,12 @@ impl ServerTracker {
 
     fn cache_resolved_location(ip: &str, loc: &ServerLocation) {
         if let Ok(mut cache) = get_cache().lock() {
-            cache.insert(ip.to_string(), loc.clone());
+            bounded_cache_insert(
+                &mut cache,
+                ip.to_string(),
+                loc.clone(),
+                STATIC_LOOKUP_CACHE_CAP,
+            );
         }
     }
 
@@ -590,13 +775,19 @@ impl ServerTracker {
     /// Extracts ping / round-trip latency in milliseconds from Roblox client log lines if reported.
     /// Handles engine outputs such as: "[Net] rtt 26 ms", "ping: 45 ms", etc.
     pub fn extract_ping(line: &str) -> Option<u32> {
+        if !contains_ascii_ci(line, b"rtt")
+            && !contains_ascii_ci(line, b"ping")
+            && !contains_ascii_ci(line, b"latency")
+        {
+            return None;
+        }
         let lower = line.to_lowercase();
         let patterns = ["rtt ", "rtt: ", "ping: ", "ping ", "latency: ", "latency "];
         for pat in patterns {
             if let Some(idx) = lower.find(pat) {
                 let slice = &lower[idx + pat.len()..];
-                let num_str: String = slice.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(ping) = num_str.parse::<u32>() {
+                let num_len = slice.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if let Ok(ping) = slice[..num_len].parse::<u32>() {
                     if (1..=2000).contains(&ping) {
                         return Some(ping);
                     }
@@ -611,10 +802,15 @@ impl ServerTracker {
     /// raw JSON `"userName": "<Name>"`, "UserName: <Name>", "setPlayerName: <Name>", "PlayerName: <Name>",
     /// "UserName=<Name>", "setPlayerName(<Name>)", etc.
     pub fn extract_username(line: &str) -> Option<String> {
-        let normalized = if line.contains('%') {
-            Self::url_decode_line(line)
+        if !contains_ascii_ci(line, b"name")
+            || (!contains_ascii_ci(line, b"user") && !contains_ascii_ci(line, b"player"))
+        {
+            return None;
+        }
+        let normalized: Cow<'_, str> = if line.contains('%') {
+            Cow::Owned(Self::url_decode_line(line))
         } else {
-            line.to_string()
+            Cow::Borrowed(line)
         };
 
         let lower = normalized.to_lowercase();
@@ -657,10 +853,13 @@ impl ServerTracker {
     /// Extracts numeric Roblox `userid` from client log lines (for example
     /// `[FLog::GameJoinLoadTime] Report game_join_loadtime: ..., userid:2827905923,`).
     pub fn extract_user_id(line: &str) -> Option<u64> {
-        let normalized = if line.contains('%') {
-            Self::url_decode_line(line)
+        if !contains_ascii_ci(line, b"userid") && !contains_ascii_ci(line, b"user_id") {
+            return None;
+        }
+        let normalized: Cow<'_, str> = if line.contains('%') {
+            Cow::Owned(Self::url_decode_line(line))
         } else {
-            line.to_string()
+            Cow::Borrowed(line)
         };
         let lower = normalized.to_lowercase();
         let patterns = [
@@ -681,8 +880,8 @@ impl ServerTracker {
                 let trimmed = slice.trim_start_matches(|c: char| {
                     c.is_whitespace() || c == '"' || c == '\'' || c == ':' || c == '='
                 });
-                let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(uid) = digits.parse::<u64>() {
+                let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if let Ok(uid) = trimmed[..digit_len].parse::<u64>() {
                     if uid > 0 {
                         return Some(uid);
                     }
@@ -727,18 +926,25 @@ impl ServerTracker {
 
     /// Extracts game instance JobId (UUID) from Roblox client log lines
     pub fn extract_job_id(line: &str) -> Option<String> {
+        if !contains_ascii_ci(line, b"joining game ")
+            && !contains_ascii_ci(line, b"job")
+            && !contains_ascii_ci(line, b"gameid")
+            && !contains_ascii_ci(line, b"instance")
+        {
+            return None;
+        }
         let lower = line.to_lowercase();
 
         // Pattern 1: Joining game 'UUID' or "UUID" or UUID
         if let Some(idx) = lower.find("joining game ") {
             let slice = &lower[idx + "joining game ".len()..];
             let trimmed = slice.trim_start_matches(|c: char| c == '\'' || c == '"' || c.is_whitespace());
-            let jid: String = trimmed
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-                .collect();
-            if jid.len() >= 8 {
-                return Some(jid);
+            let jid_len = trimmed
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                .count();
+            if jid_len >= 8 {
+                return Some(trimmed[..jid_len].to_string());
             }
         }
 
@@ -757,12 +963,12 @@ impl ServerTracker {
             if let Some(idx) = lower.find(pat) {
                 let slice = &lower[idx + pat.len()..];
                 let trimmed = slice.trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ':');
-                let jid: String = trimmed
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-                    .collect();
-                if jid.len() >= 8 {
-                    return Some(jid);
+                let jid_len = trimmed
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                    .count();
+                if jid_len >= 8 {
+                    return Some(trimmed[..jid_len].to_string());
                 }
             }
         }
@@ -772,13 +978,16 @@ impl ServerTracker {
 
     /// Extracts place ID from Roblox client log lines
     pub fn extract_place_id(line: &str) -> Option<u64> {
+        if !contains_ascii_ci(line, b"place") {
+            return None;
+        }
         let lower = line.to_lowercase();
 
         // Pattern 1: place 117398147513099 (e.g. from "! Joining game '...' place 12345 at ...")
         if let Some(idx) = lower.find(" place ") {
             let slice = &lower[idx + " place ".len()..];
-            let digits: String = slice.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(id) = digits.parse::<u64>() {
+            let digit_len = slice.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if let Ok(id) = slice[..digit_len].parse::<u64>() {
                 if id > 0 {
                     return Some(id);
                 }
@@ -797,8 +1006,8 @@ impl ServerTracker {
             if let Some(idx) = lower.find(pat) {
                 let slice = &lower[idx + pat.len()..];
                 let trimmed = slice.trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == ':');
-                let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(id) = digits.parse::<u64>() {
+                let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if let Ok(id) = trimmed[..digit_len].parse::<u64>() {
                     if id > 0 {
                         return Some(id);
                     }
@@ -817,13 +1026,8 @@ impl ServerTracker {
     /// CRITICAL: Never return a US/California IP for foreign datacenters (e.g. Brazil, Europe, Asia),
     /// which would cause a false ~20ms ping reading when the true latency is ~200ms.
     pub fn get_regional_edge_ip(ip: &str) -> Option<&'static str> {
-        let parts: Vec<&str> = ip.split('.').collect();
-        if parts.len() != 4 {
-            return None;
-        }
-        let o0: u8 = parts[0].parse().ok()?;
-        let o1: u8 = parts[1].parse().ok()?;
-        let o2: u8 = parts[2].parse().ok()?;
+        let addr = Ipv4Addr::from_str(ip).ok()?;
+        let [o0, o1, o2, _] = addr.octets();
 
         if o0 == 128 && o1 == 116 {
             return match o2 {
@@ -904,16 +1108,8 @@ impl ServerTracker {
         None
     }
 
-    /// Measures live ICMP round-trip latency in milliseconds using Windows native iphlpapi.
     #[cfg(windows)]
-    pub fn measure_ping(ip_str: &str) -> Option<u32> {
-        use std::net::Ipv4Addr;
-        use std::str::FromStr;
-
-        let ipv4 = Ipv4Addr::from_str(ip_str).ok()?;
-        let ip_bytes = ipv4.octets();
-        let ip_u32 = u32::from_ne_bytes(ip_bytes);
-
+    fn icmp_ping_once_u32(target_ip_u32: u32, timeout_ms: u32) -> Option<u32> {
         #[repr(C)]
         #[allow(non_snake_case)]
         struct IcmpEchoReply {
@@ -926,87 +1122,93 @@ impl ServerTracker {
             Options: [u8; 8],
         }
 
-        #[link(name = "iphlpapi")]
-        extern "system" {
-            fn IcmpCreateFile() -> windows_sys::Win32::Foundation::HANDLE;
-            fn IcmpSendEcho(
-                icmp_handle: windows_sys::Win32::Foundation::HANDLE,
-                destination_address: u32,
-                request_data: *const u8,
-                request_size: u16,
-                request_options: *const std::ffi::c_void,
-                reply_buffer: *mut u8,
-                reply_size: u32,
-                timeout: u32,
-            ) -> u32;
-            fn IcmpCloseHandle(icmp_handle: windows_sys::Win32::Foundation::HANDLE) -> windows_sys::Win32::Foundation::BOOL;
+        #[repr(C, align(8))]
+        struct AlignedReplyBuf([u8; std::mem::size_of::<IcmpEchoReply>() + 5 + 8]);
+
+        let send_data = [b'O', b'x', b'i', b'd', b'e'];
+        let mut reply_buf = AlignedReplyBuf([0u8; std::mem::size_of::<IcmpEchoReply>() + 5 + 8]);
+
+        let replies = icmp_native::send_echo_reused(
+            target_ip_u32,
+            &send_data,
+            &mut reply_buf.0,
+            timeout_ms,
+        );
+
+        if replies > 0 {
+            let reply =
+                unsafe { std::ptr::read_unaligned(reply_buf.0.as_ptr() as *const IcmpEchoReply) };
+            if reply.Status == 0 {
+                return Some(reply.RoundTripTime);
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn icmp_ping_once(target_ip: &str, timeout_ms: u32) -> Option<u32> {
+        let ipv4 = Ipv4Addr::from_str(target_ip).ok()?;
+        let ip_u32 = u32::from_ne_bytes(ipv4.octets());
+        Self::icmp_ping_once_u32(ip_u32, timeout_ms)
+    }
+
+    /// Measures live ICMP round-trip latency in milliseconds using Windows native iphlpapi.
+    #[cfg(windows)]
+    pub fn measure_ping(ip_str: &str) -> Option<u32> {
+        let ipv4 = Ipv4Addr::from_str(ip_str).ok()?;
+
+        // Fast path: reuse the previously discovered winning ICMP endpoint for this server IP
+        // with a single synchronous probe (zero 6-thread fanout on steady-state 3.5s polls).
+        if let Some(winning_ip) = get_cached_icmp_winner(ip_str) {
+            if let Some(rtt) = Self::icmp_ping_once(&winning_ip, 300) {
+                return Some(rtt);
+            }
+            evict_cached_icmp_winner(ip_str);
         }
 
-        let ping_addr = |target_ip_u32: u32, timeout_ms: u32| -> Option<u32> {
-            unsafe {
-                let handle = IcmpCreateFile();
-                if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE || handle == 0 as _ {
-                    return None;
-                }
-
-                let send_data = [b'O', b'x', b'i', b'd', b'e'];
-                let reply_size = std::mem::size_of::<IcmpEchoReply>() + send_data.len() + 8;
-                let mut reply_buf = vec![0u8; reply_size];
-
-                let replies = IcmpSendEcho(
-                    handle,
-                    target_ip_u32,
-                    send_data.as_ptr(),
-                    send_data.len() as u16,
-                    std::ptr::null(),
-                    reply_buf.as_mut_ptr(),
-                    reply_size as u32,
-                    timeout_ms,
-                );
-
-                IcmpCloseHandle(handle);
-
-                if replies > 0 {
-                    let reply = &*(reply_buf.as_ptr() as *const IcmpEchoReply);
-                    if reply.Status == 0 {
-                        return Some(reply.RoundTripTime);
-                    }
-                }
-                None
-            }
-        };
+        let ip_bytes = ipv4.octets();
+        let ip_u32 = u32::from_ne_bytes(ip_bytes);
 
         // Build ordered priority probe list (direct IP -> /24 subnet edge nodes -> regional facility edge)
         // and execute concurrently to cap worst-case timeout at ~300ms instead of 2.5s sequential wait.
-        let mut probe_targets: Vec<u32> = Vec::with_capacity(6);
-        probe_targets.push(ip_u32);
+        let mut probe_targets: Vec<(Ipv4Addr, u32)> = Vec::with_capacity(6);
+        probe_targets.push((ipv4, ip_u32));
         for host in [3, 4, 1, 2] {
             if host != ip_bytes[3] {
                 let edge_octets = [ip_bytes[0], ip_bytes[1], ip_bytes[2], host];
-                probe_targets.push(u32::from_ne_bytes(edge_octets));
+                let edge_v4 = Ipv4Addr::from(edge_octets);
+                probe_targets.push((edge_v4, u32::from_ne_bytes(edge_octets)));
             }
         }
         if let Some(edge_ip_str) = Self::get_regional_edge_ip(ip_str) {
             if let Ok(edge_v4) = Ipv4Addr::from_str(edge_ip_str) {
                 let edge_u32 = u32::from_ne_bytes(edge_v4.octets());
-                if !probe_targets.contains(&edge_u32) {
-                    probe_targets.push(edge_u32);
+                if !probe_targets.iter().any(|&(_, u)| u == edge_u32) {
+                    probe_targets.push((edge_v4, edge_u32));
                 }
             }
         }
 
-        let results: Vec<Option<u32>> = std::thread::scope(|s| {
+        let results: Vec<(Ipv4Addr, Option<u32>)> = std::thread::scope(|s| {
             let handles: Vec<_> = probe_targets
                 .iter()
-                .map(|&target| s.spawn(move || ping_addr(target, 300)))
+                .map(|&(addr, target)| {
+                    s.spawn(move || (addr, Self::icmp_ping_once_u32(target, 300)))
+                })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().ok().flatten())
+                .filter_map(|h| h.join().ok())
                 .collect()
         });
 
-        results.into_iter().flatten().next()
+        for (winner_addr, rtt_opt) in results {
+            if let Some(rtt) = rtt_opt {
+                store_cached_icmp_winner(ip_str, winner_addr.to_string());
+                return Some(rtt);
+            }
+        }
+        None
     }
 
     #[cfg(not(windows))]
@@ -1081,7 +1283,12 @@ impl ServerTracker {
                                             let clean = name.trim().to_string();
                                             if !clean.is_empty() {
                                                 if let Ok(mut guard) = Self::game_name_cache().lock() {
-                                                    guard.insert(place_id, clean.clone());
+                                                    bounded_cache_insert(
+                                                        &mut guard,
+                                                        place_id,
+                                                        clean.clone(),
+                                                        STATIC_LOOKUP_CACHE_CAP,
+                                                    );
                                                 }
                                                 return Some(clean);
                                             }
@@ -1107,7 +1314,12 @@ impl ServerTracker {
                         let clean = name.trim().to_string();
                         if !clean.is_empty() {
                             if let Ok(mut guard) = Self::game_name_cache().lock() {
-                                guard.insert(place_id, clean.clone());
+                                bounded_cache_insert(
+                                    &mut guard,
+                                    place_id,
+                                    clean.clone(),
+                                    STATIC_LOOKUP_CACHE_CAP,
+                                );
                             }
                             return Some(clean);
                         }
@@ -1174,9 +1386,14 @@ impl ServerTracker {
             }
             None => {
                 let count = if let Ok(mut strikes) = Self::unreachable_strikes_cache().lock() {
-                    let c = strikes.entry(key.clone()).or_insert(0);
-                    *c = c.saturating_add(1);
-                    *c
+                    let next_count = strikes.get(&key).copied().unwrap_or(0).saturating_add(1);
+                    bounded_cache_insert(
+                        &mut strikes,
+                        key.clone(),
+                        next_count,
+                        STATIC_LOOKUP_CACHE_CAP,
+                    );
+                    next_count
                 } else {
                     2
                 };
@@ -1258,7 +1475,17 @@ impl ServerTracker {
                         }
                         let found = ids.iter().any(|id| id == job_id);
                         if let Ok(mut guard) = cache.lock() {
-                            guard.insert(place_id, (now, next_cursor_is_null, ids));
+                            if guard.len() >= STATIC_LOOKUP_CACHE_CAP {
+                                guard.retain(|_, (fetched_at, _, _)| {
+                                    now.saturating_sub(*fetched_at) < 90
+                                });
+                            }
+                            bounded_cache_insert(
+                                &mut guard,
+                                place_id,
+                                (now, next_cursor_is_null, ids),
+                                STATIC_LOOKUP_CACHE_CAP,
+                            );
                         }
                         if found {
                             return Some(false);
@@ -1358,7 +1585,12 @@ impl ServerTracker {
             return;
         }
         if let Ok(mut guard) = Self::user_id_username_cache().lock() {
-            guard.insert(user_id, clean.to_string());
+            bounded_cache_insert(
+                &mut guard,
+                user_id,
+                clean.to_string(),
+                STATIC_LOOKUP_CACHE_CAP,
+            );
         }
     }
 
@@ -1416,7 +1648,25 @@ impl ServerTracker {
     }
 
     /// Handles detection of a newly joined server: resolves geolocation + ping in parallel and sends OS Toast immediately.
-    pub fn on_server_detected(ip: &str, enable_notification: bool, initial_ping: Option<u32>, pid: Option<u32>) {
+    #[allow(dead_code)]
+    pub fn on_server_detected(
+        ip: &str,
+        enable_notification: bool,
+        initial_ping: Option<u32>,
+        pid: Option<u32>,
+    ) {
+        Self::on_server_detected_with_config(ip, enable_notification, initial_ping, pid, None);
+    }
+
+    /// Handles detection of a newly joined server while reusing caller's already-loaded `AppConfig`
+    /// to avoid redundant disk reads and JSON parses on join.
+    pub fn on_server_detected_with_config(
+        ip: &str,
+        enable_notification: bool,
+        initial_ping: Option<u32>,
+        pid: Option<u32>,
+        live_cfg: Option<&crate::config::AppConfig>,
+    ) {
         let (location_opt, ping) = std::thread::scope(|s| {
             let loc_handle = s.spawn(|| Self::resolve_location(ip));
             let ping_handle = s.spawn(|| initial_ping.or_else(|| Self::measure_ping(ip)));
@@ -1437,19 +1687,26 @@ impl ServerTracker {
 
         // Trigger configured server join notification channels first for minimal UI latency
         if enable_notification {
-            let live_cfg = crate::config::AppConfig::load();
-            if live_cfg.enable_server_notification
-                && (live_cfg.server_notify_windows_toast || live_cfg.server_notify_top_right_overlay)
+            let owned_cfg;
+            let cfg = match live_cfg {
+                Some(c) => c,
+                None => {
+                    owned_cfg = crate::config::AppConfig::load();
+                    &owned_cfg
+                }
+            };
+            if cfg.enable_server_notification
+                && (cfg.server_notify_windows_toast || cfg.server_notify_top_right_overlay)
             {
                 let title = "OxideStrap - Connected to Server";
                 let ping_str = ping.map(|p| format!(" ({} ms)", p)).unwrap_or_default();
-                let ip_display = Self::format_server_ip_display(ip, live_cfg.hide_server_ip);
+                let ip_display = Self::format_server_ip_display(ip, cfg.hide_server_ip);
                 let message = format!("{}\nServer IP: {}{}", summary, ip_display, ping_str);
                 OsNotifier::send_notification_with_options(
                     title,
                     &message,
-                    live_cfg.server_notify_windows_toast,
-                    live_cfg.server_notify_top_right_overlay,
+                    cfg.server_notify_windows_toast,
+                    cfg.server_notify_top_right_overlay,
                 );
             }
         }
@@ -1491,8 +1748,27 @@ pub struct RobloxSession {
 
 static INTRA_PROCESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(windows)]
+fn cached_active_state_mutex_handle() -> windows_sys::Win32::Foundation::HANDLE {
+    static MUTEX_HANDLE: OnceLock<isize> = OnceLock::new();
+    let raw = *MUTEX_HANDLE.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name_str = if cfg!(test) {
+            format!(
+                "Local\\OxideStrap_ActiveState_Lock_Test_{}\0",
+                std::process::id()
+            )
+        } else {
+            "Local\\OxideStrap_ActiveState_Lock\0".to_string()
+        };
+        let name: Vec<u16> = name_str.encode_utf16().collect();
+        unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) as isize }
+    });
+    raw as windows_sys::Win32::Foundation::HANDLE
+}
+
 /// Named mutex lock for safely coordinating read/write access to active_server.json
-/// across multiple simultaneous Roblox watcher processes.
+/// across multiple simultaneous Roblox watcher processes, reusing a process-lifetime Win32 mutex handle.
 struct ActiveStateFileLock {
     _intra_guard: std::sync::MutexGuard<'static, ()>,
     #[cfg(windows)]
@@ -1506,23 +1782,20 @@ impl ActiveStateFileLock {
         let guard = INTRA_PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(windows)]
         {
-            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-            let name: Vec<u16> = "Local\\OxideStrap_ActiveState_Lock\0".encode_utf16().collect();
-            unsafe {
-                let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-                let mut acquired = false;
-                if !handle.is_null() {
-                    let res = WaitForSingleObject(handle, 5000);
-                    // WAIT_OBJECT_0 = 0, WAIT_ABANDONED = 0x80
-                    if res == 0 || res == 0x80 {
-                        acquired = true;
-                    }
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let handle = cached_active_state_mutex_handle();
+            let mut acquired = false;
+            if !handle.is_null() {
+                let res = unsafe { WaitForSingleObject(handle, 5000) };
+                // WAIT_OBJECT_0 = 0, WAIT_ABANDONED = 0x80
+                if res == 0 || res == 0x80 {
+                    acquired = true;
                 }
-                ActiveStateFileLock {
-                    _intra_guard: guard,
-                    handle,
-                    acquired,
-                }
+            }
+            ActiveStateFileLock {
+                _intra_guard: guard,
+                handle,
+                acquired,
             }
         }
         #[cfg(not(windows))]
@@ -1537,13 +1810,9 @@ impl Drop for ActiveStateFileLock {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Threading::ReleaseMutex;
-            use windows_sys::Win32::Foundation::CloseHandle;
             unsafe {
-                if !self.handle.is_null() {
-                    if self.acquired {
-                        ReleaseMutex(self.handle);
-                    }
-                    CloseHandle(self.handle);
+                if !self.handle.is_null() && self.acquired {
+                    ReleaseMutex(self.handle);
                 }
             }
         }
@@ -2139,26 +2408,71 @@ impl ActiveServerState {
         Self::update_ping_for_pid(None, ping_ms);
     }
 
+    /// Fast-path watcher ping publisher: skips mutex locking and `active_server.json`
+    /// read/write completely when `ping_ms` matches `last_published_ping_ms`, while
+    /// keeping the first publish (`None`) and any changed value instant.
+    pub fn update_ping_if_changed(
+        pid: Option<u32>,
+        ping_ms: u32,
+        last_published_ping_ms: &mut Option<u32>,
+    ) -> bool {
+        if *last_published_ping_ms == Some(ping_ms) {
+            return false;
+        }
+        Self::update_ping_for_pid(pid, ping_ms);
+        *last_published_ping_ms = Some(ping_ms);
+        true
+    }
+
     pub fn update_ping_for_pid(pid: Option<u32>, ping_ms: u32) {
         let _lock = ActiveStateFileLock::acquire();
         let mut state = Self::load_raw_or_default();
         let now = current_unix_secs();
+        let mut changed = false;
+
         if let Some(p) = pid {
             if let Some(session) = state.sessions.get_mut(&p) {
                 if session.status == crate::config::ServerStatus::InGame {
+                    if session.ping_ms == Some(ping_ms) {
+                        return;
+                    }
                     session.ping_ms = Some(ping_ms);
                     session.updated_at = now;
+                    changed = true;
                 }
+            } else if state.sessions.is_empty()
+                && state.status == crate::config::ServerStatus::InGame
+            {
+                if state.ping_ms == Some(ping_ms) {
+                    return;
+                }
+                state.ping_ms = Some(ping_ms);
+                state.updated_at = now;
+                changed = true;
             }
-        } else {
+        } else if !state.sessions.is_empty() {
             for session in state.sessions.values_mut() {
-                if session.status == crate::config::ServerStatus::InGame {
+                if session.status == crate::config::ServerStatus::InGame
+                    && session.ping_ms != Some(ping_ms)
+                {
                     session.ping_ms = Some(ping_ms);
                     session.updated_at = now;
+                    changed = true;
                 }
             }
+        } else if state.status == crate::config::ServerStatus::InGame {
+            if state.ping_ms == Some(ping_ms) {
+                return;
+            }
+            state.ping_ms = Some(ping_ms);
+            state.updated_at = now;
+            changed = true;
         }
-        if state.status == crate::config::ServerStatus::InGame {
+
+        if !changed {
+            return;
+        }
+        if state.sessions.is_empty() && state.status == crate::config::ServerStatus::InGame {
             state.ping_ms = Some(ping_ms);
             state.updated_at = now;
         }
@@ -3001,6 +3315,212 @@ mod tests {
         assert_eq!(
             ServerTracker::format_server_ip_display("128.116.2.33", true),
             "[Hidden by Privacy Mode]"
+        );
+    }
+
+    #[test]
+    fn test_icmp_winner_cache_bounded_cap_and_eviction() {
+        // Verify bounded cap (64 entries) deterministically on an isolated cache instance
+        let mut local_cache = IcmpWinnerCache::new();
+        for i in 0..80u8 {
+            local_cache.insert(&format!("198.51.100.{}", i), format!("198.51.100.{}", i));
+        }
+        assert!(
+            local_cache.len() <= ICMP_WINNER_CACHE_CAP,
+            "ICMP winner cache exceeded cap {}: actual {}",
+            ICMP_WINNER_CACHE_CAP,
+            local_cache.len()
+        );
+
+        // Verify store, hit, and explicit eviction
+        local_cache.insert("203.0.113.10", "203.0.113.3".to_string());
+        assert_eq!(
+            local_cache.get("203.0.113.10").as_deref(),
+            Some("203.0.113.3")
+        );
+        local_cache.remove("203.0.113.10");
+        assert_eq!(local_cache.get("203.0.113.10"), None);
+
+        #[cfg(windows)]
+        {
+            // Inject stale blackhole winner for 127.0.0.1 -> measure_ping must evict stale entry,
+            // fall back to parallel probe, succeed, and cache 127.0.0.1 as winner.
+            store_cached_icmp_winner("127.0.0.1", "192.0.2.33".to_string());
+            let rtt = ServerTracker::measure_ping("127.0.0.1");
+            assert!(rtt.is_some(), "Loopback ping must recover from stale cached winner");
+            assert_eq!(
+                get_cached_icmp_winner("127.0.0.1").as_deref(),
+                Some("127.0.0.1")
+            );
+            // Second call hits single-probe cached fast path
+            assert!(ServerTracker::measure_ping("127.0.0.1").is_some());
+        }
+    }
+
+    #[test]
+    fn test_update_ping_for_pid_skips_unchanged_disk_rewrite() {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ActiveServerState::clear();
+                crate::config::Paths::set_test_server_state_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_ping_skip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
+        let state_file = temp_dir.join("active_server.json");
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        crate::config::Paths::set_test_server_state_path(Some(state_file.clone()));
+
+        let pid = std::process::id();
+        ActiveServerState::set_in_game("128.116.2.33", "Atlanta, US", Some(42), Some(pid));
+
+        // Stamp a deterministic sentinel timestamp into active_server.json
+        {
+            let _lock = ActiveStateFileLock::acquire();
+            let mut st = ActiveServerState::load_raw_or_default();
+            st.updated_at = 12345;
+            if let Some(s) = st.sessions.get_mut(&pid) {
+                s.updated_at = 12345;
+            }
+            st.save_unlocked().unwrap();
+        }
+
+        // Updating with the exact same ping (42) must skip rewriting active_server.json
+        ActiveServerState::update_ping_for_pid(Some(pid), 42);
+        let after_same = ActiveServerState::load_raw_or_default();
+        assert_eq!(after_same.updated_at, 12345);
+        assert_eq!(after_same.sessions.get(&pid).unwrap().updated_at, 12345);
+        assert_eq!(after_same.sessions.get(&pid).unwrap().ping_ms, Some(42));
+
+        // Updating with a changed ping (47) writes the new ping and updates timestamp
+        ActiveServerState::update_ping_for_pid(Some(pid), 47);
+        let after_diff = ActiveServerState::load_raw_or_default();
+        assert_eq!(after_diff.sessions.get(&pid).unwrap().ping_ms, Some(47));
+        assert_ne!(after_diff.sessions.get(&pid).unwrap().updated_at, 12345);
+    }
+
+    #[test]
+    fn test_log_extractors_zero_alloc_prefilters_and_ipv4_parsing() {
+        // Verify prefilters preserve all production extraction formats
+        assert_eq!(
+            ServerTracker::extract_job_id(
+                "2026-10-06T03:41:00.935Z ! Joining game '1456f354-e64b-4968' place 12345 at 10.37.9.207"
+            ),
+            Some("1456f354-e64b-4968".to_string())
+        );
+        assert_eq!(
+            ServerTracker::extract_job_id(r#"{"GameId": "abcdef12-3456-7890"}"#),
+            Some("abcdef12-3456-7890".to_string())
+        );
+        assert_eq!(
+            ServerTracker::extract_job_id("GameInstanceId = 99887766-5544-3322"),
+            Some("99887766-5544-3322".to_string())
+        );
+        assert_eq!(
+            ServerTracker::extract_place_id(
+                "! Joining game '1456f354-e64b-4968' place 117398147513099 at 10.37.9.207"
+            ),
+            Some(117398147513099)
+        );
+        assert_eq!(ServerTracker::extract_place_id("unrelated log line"), None);
+        assert_eq!(ServerTracker::extract_job_id("unrelated log line"), None);
+        assert_eq!(ServerTracker::extract_ping("unrelated log line"), None);
+
+        // Strict IPv4 parsing rejects malformed octets cleanly
+        assert!(!is_roblox_ip("128.116.2.999"));
+        assert!(!is_roblox_ip("128.116.2"));
+        assert!(is_roblox_ip("128.116.2.33"));
+        assert!(!ServerTracker::is_valid_public_ipv4("128.116.2.999"));
+        assert!(lookup_roblox_datacenter("128.116.2.999").is_none());
+        assert_eq!(ServerTracker::get_regional_edge_ip("128.116.2.999"), None);
+    }
+
+    #[test]
+    fn test_bounded_static_lookup_cache_caps_at_256_entries() {
+        let mut map: HashMap<u64, String> = HashMap::new();
+        for i in 0..400u64 {
+            bounded_cache_insert(&mut map, i, format!("val_{}", i), STATIC_LOOKUP_CACHE_CAP);
+            assert!(
+                map.len() <= STATIC_LOOKUP_CACHE_CAP,
+                "Cache exceeded cap {}: actual {}",
+                STATIC_LOOKUP_CACHE_CAP,
+                map.len()
+            );
+        }
+        assert_eq!(map.get(&399).map(String::as_str), Some("val_399"));
+    }
+
+    #[test]
+    fn test_update_ping_if_changed_skips_unchanged_reads_and_writes() {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ActiveServerState::clear();
+                crate::config::Paths::set_test_server_state_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_ping_unchanged_skip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
+        let state_file = temp_dir.join("active_server.json");
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        crate::config::Paths::set_test_server_state_path(Some(state_file.clone()));
+
+        let pid = std::process::id();
+        ActiveServerState::set_in_game("128.116.2.33", "Atlanta, US", Some(30), Some(pid));
+
+        let mut last_published: Option<u32> = None;
+        // First publish always runs
+        assert!(ActiveServerState::update_ping_if_changed(
+            Some(pid),
+            35,
+            &mut last_published
+        ));
+        assert_eq!(last_published, Some(35));
+        assert_eq!(
+            ActiveServerState::load_raw_or_default()
+                .sessions
+                .get(&pid)
+                .unwrap()
+                .ping_ms,
+            Some(35)
+        );
+
+        // Unchanged ping skips lock/read/write completely
+        assert!(!ActiveServerState::update_ping_if_changed(
+            Some(pid),
+            35,
+            &mut last_published
+        ));
+
+        // Changed ping publishes immediately
+        assert!(ActiveServerState::update_ping_if_changed(
+            Some(pid),
+            41,
+            &mut last_published
+        ));
+        assert_eq!(last_published, Some(41));
+        assert_eq!(
+            ActiveServerState::load_raw_or_default()
+                .sessions
+                .get(&pid)
+                .unwrap()
+                .ping_ms,
+            Some(41)
         );
     }
 }

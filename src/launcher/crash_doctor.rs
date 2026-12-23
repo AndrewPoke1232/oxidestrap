@@ -333,7 +333,58 @@ impl CrashDoctor {
         }
     }
 
-    /// Inspects the latest 5 Roblox logs for crash codes and security violations
+    /// Maximum bytes read from the tail of each Roblox log file (256 KiB -> <= 1.25 MiB across 5 files).
+    pub const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
+
+    /// Reads at most the final `max_bytes` of `path` using bounded seeking + `.take(max_bytes)` so
+    /// multi-gigabyte Roblox Studio logs can never OOM or stall the GUI thread.
+    pub fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len > max_bytes {
+            let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+        }
+        let cap = (len.min(max_bytes) as usize).min(max_bytes as usize);
+        let mut buf = Vec::with_capacity(cap);
+        file.take(max_bytes).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// Computes a lightweight metadata fingerprint of the latest 5 Roblox log files so UI callers
+    /// can skip re-reading disk tails when no log file has grown or rotated.
+    pub fn recent_logs_fingerprint(logs_dir: Option<&Path>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let dir = logs_dir.map(PathBuf::from).unwrap_or_else(Paths::roblox_logs_dir);
+        let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    if ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("txt") {
+                        if let Ok(meta) = entry.metadata() {
+                            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                            files.push((path, meta.len(), mtime));
+                        }
+                    }
+                }
+            }
+        }
+        files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (path, len, mtime) in files.iter().take(5) {
+            path.file_name().hash(&mut h);
+            len.hash(&mut h);
+            if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                dur.as_secs().hash(&mut h);
+                dur.subsec_nanos().hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// Inspects the bounded tail (<= 256 KiB each) of the latest 5 Roblox logs for crash codes and security violations
     pub fn inspect_recent_logs_for_crashes(logs_dir: Option<&Path>) -> Option<String> {
         let dir = logs_dir.map(PathBuf::from).unwrap_or_else(Paths::roblox_logs_dir);
         if !dir.exists() {
@@ -358,8 +409,8 @@ impl CrashDoctor {
         files.sort_by(|a, b| b.1.cmp(&a.1));
 
         for (path, _) in files.iter().take(5) {
-            if let Ok(content) = fs::read_to_string(path) {
-                let lower = content.to_lowercase();
+            if let Some(content) = Self::read_log_tail_bounded(path, Self::MAX_LOG_TAIL_BYTES) {
+                let lower = content.to_ascii_lowercase();
                 if lower.contains("0xc0000005") {
                     return Some("Access Violation (0xC0000005) - Invalid memory address or graphics crash".to_string());
                 }
@@ -737,6 +788,38 @@ mod tests {
         std::fs::write(&hang_log, "[FLog::Output] Terminated due it was hanging past timeout.\n").unwrap();
         let hang_diag = CrashDoctor::inspect_recent_logs_for_crashes(Some(&dir)).unwrap();
         assert!(hang_diag.contains("Hang Past Timeout"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_inspect_logs_bounded_tail_handles_oversized_and_non_utf8_logs() {
+        let dir = std::env::temp_dir().join(format!("oxidestrap_cd_biglog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big_log = dir.join("0.751_Studio_oversized_last.log");
+        // Write > 1 MiB of filler + invalid UTF-8 bytes before the tail + crash signature at tail
+        let mut raw = vec![b'A'; 1024 * 1024];
+        raw.extend_from_slice(&[0xFF, 0xFE, 0x80, b'\n']);
+        raw.extend_from_slice(
+            b"[FLog::Error] vkAcquireNextImageKHR failed (VK_ERROR_OUT_OF_DATE_KHR)\n",
+        );
+        std::fs::write(&big_log, &raw).unwrap();
+
+        let tail = CrashDoctor::read_log_tail_bounded(&big_log, CrashDoctor::MAX_LOG_TAIL_BYTES)
+            .expect("bounded tail read must succeed even with invalid UTF-8");
+        assert!(
+            tail.len() <= (CrashDoctor::MAX_LOG_TAIL_BYTES as usize) + 16,
+            "tail read must remain strictly bounded near MAX_LOG_TAIL_BYTES"
+        );
+        let fp1 = CrashDoctor::recent_logs_fingerprint(Some(&dir));
+        let fp2 = CrashDoctor::recent_logs_fingerprint(Some(&dir));
+        assert_eq!(fp1, fp2);
+
+        let diag = CrashDoctor::inspect_recent_logs_for_crashes(Some(&dir))
+            .expect("tail crash signature must still be detected on oversized logs");
+        assert!(diag.contains("VK_ERROR_OUT_OF_DATE_KHR"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
