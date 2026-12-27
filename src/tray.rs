@@ -545,13 +545,29 @@ impl TrayCompanion {
                             AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, status_lbl.as_ptr());
                             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-                            let open_lbl: Vec<u16> = "Open OxideStrap Dashboard\0".encode_utf16().collect();
+                            let ui_lang = crate::ui::i18n::effective_language(&cfg);
+                            let open_lbl: Vec<u16> = format!(
+                                "{}\0",
+                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayOpenOxideStrap)
+                            )
+                            .encode_utf16()
+                            .collect();
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_OPEN_DASHBOARD, open_lbl.as_ptr());
 
-                            let play_lbl: Vec<u16> = "Launch Roblox Player\0".encode_utf16().collect();
+                            let play_lbl: Vec<u16> = format!(
+                                "{}\0",
+                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayLaunchRoblox)
+                            )
+                            .encode_utf16()
+                            .collect();
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_LAUNCH_PLAYER, play_lbl.as_ptr());
 
-                            let studio_lbl: Vec<u16> = "Launch Roblox Studio\0".encode_utf16().collect();
+                            let studio_lbl: Vec<u16> = format!(
+                                "{}\0",
+                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayLaunchStudio)
+                            )
+                            .encode_utf16()
+                            .collect();
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_LAUNCH_STUDIO, studio_lbl.as_ptr());
 
                             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
@@ -639,13 +655,21 @@ impl TrayCompanion {
 
                             let hud_payload_opt = active_server
                                 .as_ref()
-                                .and_then(|s| s.format_hud_reshow_payload(&cfg));
+                                .and_then(|s| s.format_hud_reshow_payload(&cfg))
+                                .or_else(|| {
+                                    crate::launcher::server_tracker::ActiveServerState::load_hud_reshow_payload(&cfg)
+                                });
                             let hud_flags = if hud_payload_opt.is_some() {
                                 MF_STRING
                             } else {
                                 MF_STRING | MF_GRAYED
                             };
-                            let hud_lbl: Vec<u16> = "Show Active Server HUD\0".encode_utf16().collect();
+                            let hud_lbl: Vec<u16> = format!(
+                                "{}\0",
+                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayShowActiveServerHud)
+                            )
+                            .encode_utf16()
+                            .collect();
                             AppendMenuW(hmenu, hud_flags, TrayCompanion::CMD_SHOW_SERVER_HUD, hud_lbl.as_ptr());
 
                             let clean_lbl: Vec<u16> = "Clean Cache & Logs\0".encode_utf16().collect();
@@ -655,7 +679,12 @@ impl TrayCompanion {
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_KILL_ROBLOX, kill_lbl.as_ptr());
 
                             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-                            let quit_lbl: Vec<u16> = "Quit OxideStrap Tray\0".encode_utf16().collect();
+                            let quit_lbl: Vec<u16> = format!(
+                                "{}\0",
+                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayQuit)
+                            )
+                            .encode_utf16()
+                            .collect();
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_QUIT_TRAY, quit_lbl.as_ptr());
 
                             SetForegroundWindow(hwnd);

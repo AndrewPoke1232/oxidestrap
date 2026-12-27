@@ -343,6 +343,7 @@ pub struct MainWindow {
     last_watcher_check: Instant,
     last_state_refresh: Instant,
     last_ui_ping_poll: Instant,
+    ui_ping_poll_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Async installer state
     install_task_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     install_progress_pct: std::sync::Arc<std::sync::Mutex<f32>>,
@@ -454,6 +455,7 @@ pub struct MainWindow {
     last_orphan_sweep: Instant,
     last_evicted_tab: ActiveTab,
     last_evicted_mods_subtab: crate::ui::tabs::ModsSubTab,
+    last_evicted_social_subtab: crate::ui::tabs::SocialProfilesSubTab,
     // Fast-close & non-blocking startup/shortcut background channels
     is_closing: bool,
     pending_startup_update_checks: bool,
@@ -497,6 +499,9 @@ pub struct MainWindow {
         crate::launcher::perf_runtime::TimerJitterResult,
         crate::launcher::perf_runtime::MousePollResult,
     )>,
+    hud_live_preview: crate::ui::overlay_hud::EmbeddedHudPreviewState,
+    hud_preview_sample_idx: usize,
+    hud_preview_started_at: Instant,
 }
 
 impl MainWindow {
@@ -952,6 +957,7 @@ impl MainWindow {
             last_watcher_check: Instant::now() - Duration::from_secs(5),
             last_state_refresh: Instant::now(),
             last_ui_ping_poll: Instant::now() - Duration::from_secs(5),
+            ui_ping_poll_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_task_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_progress_pct: std::sync::Arc::new(std::sync::Mutex::new(0.0)),
             install_status_msg: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
@@ -1058,6 +1064,7 @@ impl MainWindow {
             last_orphan_sweep: Instant::now() - Duration::from_secs(60),
             last_evicted_tab: initial_tab,
             last_evicted_mods_subtab: initial_mods_subtab,
+            last_evicted_social_subtab: qol.social_sub_tab,
             is_closing: false,
             pending_startup_update_checks,
             startup_warm_slot: None,
@@ -1089,6 +1096,9 @@ impl MainWindow {
             cached_perf_diag: None,
             latency_bench_rx: None,
             latency_bench_result: None,
+            hud_live_preview: crate::ui::overlay_hud::EmbeddedHudPreviewState::default(),
+            hud_preview_sample_idx: 0,
+            hud_preview_started_at: Instant::now(),
         }
     }
 
@@ -4364,7 +4374,8 @@ impl MainWindow {
         }
         let mut entries_snapshot: Vec<crate::config::ServerHistoryEntry> =
             self.state.server_history.iter().take(50).cloned().collect();
-        entries_snapshot.sort_by_key(|e| (e.game_name.is_some(), e.timestamp));
+        // Probe newest servers first (top of Recent Game Servers updates immediately instead of last!)
+        entries_snapshot.sort_by_key(|e| (e.game_name.is_some(), std::cmp::Reverse(e.timestamp)));
         let active_ips: Vec<String> = self
             .cached_active_sessions
             .iter()
@@ -4428,6 +4439,8 @@ impl MainWindow {
         if let Some((title, message)) =
             crate::launcher::server_tracker::ActiveServerState::load_hud_reshow_payload(&self.config)
         {
+            self.cached_active_sessions =
+                crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
             crate::launcher::notification::OsNotifier::show_topmost_overlay_banner(&title, &message);
             self.status_msg = Some((
                 "Displayed Active Server HUD overlay (--notify-overlay).".to_string(),
@@ -4738,6 +4751,8 @@ impl MainWindow {
         }
         self.poll_startup_warm_and_shortcuts();
         self.handle_global_shortcuts(ctx);
+        let active_ui_lang = crate::ui::i18n::effective_language(&self.config);
+        crate::ui::style::StyleManager::ensure_fonts_for_language(ctx, active_ui_lang);
 
         // Keep dynamic font preview in sync when viewing Mods -> Fonts & Sounds
         if (self.active_preview_theme.as_ref() != Some(&self.config.font_theme)
@@ -5079,6 +5094,7 @@ impl MainWindow {
         // Tab-exit memory eviction & lazy FastFlags catalog activation
         if self.last_evicted_tab != self.current_tab
             || self.last_evicted_mods_subtab != self.qol.mods_sub_tab
+            || self.last_evicted_social_subtab != self.qol.social_sub_tab
         {
             if self.last_evicted_tab == ActiveTab::Themes && self.current_tab != ActiveTab::Themes {
                 let active_media = self
@@ -5096,6 +5112,15 @@ impl MainWindow {
                 self.cursor_preview_cache = None;
                 self.cursor_maker_preview = None;
             }
+            if (self.last_evicted_tab == ActiveTab::Integrations
+                && self.last_evicted_social_subtab
+                    == crate::ui::tabs::SocialProfilesSubTab::ServerHud)
+                && (self.current_tab != ActiveTab::Integrations
+                    || self.qol.social_sub_tab
+                        != crate::ui::tabs::SocialProfilesSubTab::ServerHud)
+            {
+                self.hud_live_preview.clear();
+            }
             if self.last_evicted_tab == ActiveTab::DeveloperConsole
                 && self.current_tab != ActiveTab::DeveloperConsole
                 && !self.dev_console_cached_entries.is_empty()
@@ -5106,6 +5131,7 @@ impl MainWindow {
             }
             self.last_evicted_tab = self.current_tab;
             self.last_evicted_mods_subtab = self.qol.mods_sub_tab;
+            self.last_evicted_social_subtab = self.qol.social_sub_tab;
         }
         if self.current_tab == ActiveTab::FastFlags {
             self.ensure_online_flag_catalog_loaded();
@@ -5762,7 +5788,20 @@ impl MainWindow {
         }
 
         // Synchronize process and active session state at adaptive intervals (minimized/idle saves CPU)
-        let refresh_interval = if self.cached_roblox_running || self.cached_studio_running {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pending_ping_resolution = self.cached_roblox_running
+            && self.cached_active_sessions.iter().any(|s| {
+                s.status == crate::config::ServerStatus::Connecting
+                    || (s.status == crate::config::ServerStatus::InGame
+                        && s.ping_ms.is_none()
+                        && now_unix.saturating_sub(s.updated_at) <= 20)
+            });
+        let refresh_interval = if pending_ping_resolution {
+            Duration::from_millis(500)
+        } else if self.cached_roblox_running || self.cached_studio_running {
             Duration::from_millis(1200)
         } else if is_minimized {
             Duration::from_millis(8000)
@@ -5851,6 +5890,8 @@ impl MainWindow {
             Duration::from_millis(200)
         } else if self.status_msg.as_ref().map_or(false, |(_, _, t)| t.elapsed() < Duration::from_secs(6)) {
             Duration::from_millis(500)
+        } else if pending_ping_resolution && !is_minimized {
+            Duration::from_millis(500)
         } else if self.cached_roblox_running || self.cached_studio_running {
             if !is_focused && !has_pointer && !is_minimized {
                 Duration::from_millis(4000)
@@ -5867,26 +5908,43 @@ impl MainWindow {
         if self.cached_roblox_running {
 
             // Periodic UI-side active server ping poller:
-            // Refreshes the server ping dynamically every 3 seconds for all active in-game sessions
-            // that do not already have an active background watcher monitoring them.
+            // Refreshes active server ping when no watcher is running OR while an active session
+            // is still waiting on its initial ping measurement, with an in-flight guard and IP match
+            // check so probes never overlap or stamp stale pings after a server hop.
             if !crate::launcher::gpu_driver::is_test_harness_active()
-                && self.last_ui_ping_poll.elapsed() >= Duration::from_millis(3000)
+                && self.last_ui_ping_poll.elapsed() >= Duration::from_millis(2500)
+                && !self.ui_ping_poll_active.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 self.last_ui_ping_poll = Instant::now();
-                for session in &self.cached_active_sessions {
-                    if session.status == crate::config::ServerStatus::InGame {
-                        if !crate::launcher::process::is_watcher_running(session.pid) {
-                            if let Some(ref ip) = session.server_ip {
-                                let target_ip = ip.clone();
-                                let target_pid = session.pid;
-                                std::thread::spawn(move || {
-                                    if let Some(rtt) = crate::launcher::server_tracker::ServerTracker::measure_ping(&target_ip) {
-                                        crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid(Some(target_pid), rtt);
-                                    }
-                                });
+                let targets: Vec<(u32, String)> = self
+                    .cached_active_sessions
+                    .iter()
+                    .filter(|s| {
+                        s.status == crate::config::ServerStatus::InGame
+                            && (s.ping_ms.is_none()
+                                || !crate::launcher::process::is_watcher_running(s.pid))
+                    })
+                    .filter_map(|s| s.server_ip.as_ref().map(|ip| (s.pid, ip.clone())))
+                    .collect();
+                if targets.is_empty() {
+                    self.ui_ping_poll_active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    let poll_flag = std::sync::Arc::clone(&self.ui_ping_poll_active);
+                    std::thread::spawn(move || {
+                        for (target_pid, target_ip) in targets {
+                            if let Some(rtt) =
+                                crate::launcher::server_tracker::ServerTracker::measure_ping(&target_ip)
+                            {
+                                let _ = crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid_if_ip(
+                                    Some(target_pid),
+                                    &target_ip,
+                                    rtt,
+                                );
                             }
                         }
-                    }
+                        poll_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
                 }
             }
         }
@@ -5931,6 +5989,39 @@ impl MainWindow {
                 .and_then(|mut guard| guard.take());
             if let Some(results) = completed_probe {
                 let removed = AppState::apply_server_history_probe_results(&results);
+                // If history probe resolved a live ping for an active session still showing "Measuring...",
+                // sync it straight into ActiveServerState AND refresh cached_active_sessions immediately.
+                let mut synced_active_ping = false;
+                for session in &self.cached_active_sessions {
+                    if session.status == crate::config::ServerStatus::InGame
+                        && session.ping_ms.is_none()
+                    {
+                        if let Some(ref ip) = session.server_ip {
+                            if let Some(rtt) = self.state.server_history.iter().find_map(|e| {
+                                if &e.server_ip == ip {
+                                    results
+                                        .iter()
+                                        .find(|(k, _, _, _)| k == &e.entry_key())
+                                        .and_then(|(_, p, _, _)| *p)
+                                } else {
+                                    None
+                                }
+                            }) {
+                                if crate::launcher::server_tracker::ActiveServerState::update_ping_for_pid_if_ip(
+                                    Some(session.pid),
+                                    ip,
+                                    rtt,
+                                ) {
+                                    synced_active_ping = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if synced_active_ping && self.cached_roblox_running {
+                    self.cached_active_sessions =
+                        crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
+                }
                 self.state_disk_cache = None;
                 self.state.refresh_in_place(&mut self.state_disk_cache);
                 self.push_auto_removed_notice_if_new();
@@ -6215,16 +6306,26 @@ impl MainWindow {
             ui.separator();
             ui.add_space(6.0);
 
-            // Tab bar
+            // Tab bar (localized via active display language / Windows auto-sync)
+            let ui_lang = crate::ui::i18n::effective_language(&self.config);
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.current_tab, ActiveTab::Dashboard, "Dashboard");
-                ui.selectable_value(&mut self.current_tab, ActiveTab::FastFlags, "Performance & FastFlags");
+                ui.selectable_value(
+                    &mut self.current_tab,
+                    ActiveTab::Dashboard,
+                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabDashboard),
+                );
+                ui.selectable_value(
+                    &mut self.current_tab,
+                    ActiveTab::FastFlags,
+                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabFastFlags),
+                );
                 let (dev_err_count, dev_warn_count) = self.log_mirror.error_and_warning_counts();
+                let dev_base = crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabDevConsole);
                 let dev_tab_label = match (dev_err_count, dev_warn_count) {
-                    (0, 0) => "Console & Crashes".to_string(),
-                    (e, 0) => format!("Console & Crashes [{}E]", e),
-                    (0, w) => format!("Console & Crashes [{}W]", w),
-                    (e, w) => format!("Console & Crashes [{}E {}W]", e, w),
+                    (0, 0) => dev_base.to_string(),
+                    (e, 0) => format!("{} [{}E]", dev_base, e),
+                    (0, w) => format!("{} [{}W]", dev_base, w),
+                    (e, w) => format!("{} [{}E {}W]", dev_base, e, w),
                 };
                 let dev_tab_rich = if dev_err_count > 0 && self.current_tab != ActiveTab::DeveloperConsole {
                     let err_color = if ui.visuals().dark_mode {
@@ -6244,11 +6345,31 @@ impl MainWindow {
                     egui::RichText::new(dev_tab_label)
                 };
                 ui.selectable_value(&mut self.current_tab, ActiveTab::DeveloperConsole, dev_tab_rich);
-                ui.selectable_value(&mut self.current_tab, ActiveTab::Mods, "Mods & Assets");
-                ui.selectable_value(&mut self.current_tab, ActiveTab::Themes, "Themes");
-                ui.selectable_value(&mut self.current_tab, ActiveTab::Integrations, "Social & Profiles");
-                ui.selectable_value(&mut self.current_tab, ActiveTab::Installation, "Setup & Maintenance");
-                ui.selectable_value(&mut self.current_tab, ActiveTab::AboutDonate, "Settings & About");
+                ui.selectable_value(
+                    &mut self.current_tab,
+                    ActiveTab::Mods,
+                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabModsAudio),
+                );
+                ui.selectable_value(
+                    &mut self.current_tab,
+                    ActiveTab::Themes,
+                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabThemes),
+                );
+                ui.selectable_value(
+                    &mut self.current_tab,
+                    ActiveTab::Integrations,
+                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSocialProfiles),
+                );
+                ui.selectable_value(
+                    &mut self.current_tab,
+                    ActiveTab::Installation,
+                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSetupMaintenance),
+                );
+                ui.selectable_value(
+                    &mut self.current_tab,
+                    ActiveTab::AboutDonate,
+                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSettingsAbout),
+                );
             });
 
             ui.add_space(6.0);
@@ -6824,18 +6945,28 @@ impl MainWindow {
         ui.add_space(10.0);
 
         // Primary Launch & Process Controls right at the top of Dashboard
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
         let action_btn_size = egui::vec2(236.0, 36.0);
         let action_font = 14.0_f32;
         ui.horizontal_wrapped(|ui| {
-            let launch_btn = egui::Button::new(egui::RichText::new("Launch Roblox Client").size(action_font));
+            let launch_btn = egui::Button::new(
+                egui::RichText::new(crate::ui::i18n::tr(
+                    ui_lang,
+                    crate::ui::i18n::UiKey::LaunchRobloxClient,
+                ))
+                .size(action_font),
+            );
             if ui.add_sized(action_btn_size, launch_btn).clicked() {
                 self.launch_roblox();
             }
 
             let safe_btn = egui::Button::new(
-                egui::RichText::new("Launch in Safe Mode")
-                    .size(action_font)
-                    .color(egui::Color32::from_rgb(255, 210, 100)),
+                egui::RichText::new(crate::ui::i18n::tr(
+                    ui_lang,
+                    crate::ui::i18n::UiKey::LaunchSafeMode,
+                ))
+                .size(action_font)
+                .color(egui::Color32::from_rgb(255, 210, 100)),
             );
             if ui
                 .add_sized(action_btn_size, safe_btn)
@@ -6847,7 +6978,13 @@ impl MainWindow {
                 self.launch_roblox_safe_mode();
             }
 
-            let studio_btn = egui::Button::new(egui::RichText::new("Launch Roblox Studio").size(action_font));
+            let studio_btn = egui::Button::new(
+                egui::RichText::new(crate::ui::i18n::tr(
+                    ui_lang,
+                    crate::ui::i18n::UiKey::LaunchRobloxStudio,
+                ))
+                .size(action_font),
+            );
             if ui
                 .add_sized(action_btn_size, studio_btn)
                 .on_hover_text("Launch Roblox Studio with pre-injected FastFlags")
@@ -11793,6 +11930,168 @@ impl MainWindow {
     }
 
     fn render_social_server_hud(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::{effective_language, tr, UiKey};
+        let lang = effective_language(&self.config);
+        const SAMPLE_SERVERS: &[(&str, &str, &str, u32)] = &[
+            (
+                "Los Angeles, US",
+                "United States, Los Angeles, California (Roblox)",
+                "128.116.63.1",
+                22,
+            ),
+            (
+                "Ashburn, VA",
+                "United States, Ashburn, Virginia (Roblox)",
+                "128.116.53.33",
+                18,
+            ),
+            (
+                "Manila, PH (High Ping)",
+                "Philippines, Manila, National Capital Region (Roblox)",
+                "128.116.33.33",
+                167,
+            ),
+            (
+                "Tokyo, JP",
+                "Server Location: Tokyo, Japan",
+                "128.116.120.33",
+                38,
+            ),
+            (
+                "Frankfurt, DE",
+                "Germany, Frankfurt am Main, Hesse (Roblox)",
+                "128.116.5.33",
+                44,
+            ),
+            (
+                "London, UK",
+                "United Kingdom, London, England (Roblox)",
+                "128.116.45.33",
+                29,
+            ),
+            (
+                "Zurich, CH",
+                "Switzerland, Zurich (Roblox)",
+                "128.116.88.12",
+                31,
+            ),
+            (
+                "Sao Paulo, BR",
+                "Brazil, Sao Paulo, Sao Paulo (Roblox)",
+                "128.116.95.20",
+                112,
+            ),
+            (
+                "Sydney, AU",
+                "Australia, Sydney, New South Wales (Roblox)",
+                "128.116.74.18",
+                145,
+            ),
+            (
+                "Singapore",
+                "Singapore, Singapore (Roblox)",
+                "128.116.54.33",
+                88,
+            ),
+        ];
+
+        let sample_idx = self.hud_preview_sample_idx.min(SAMPLE_SERVERS.len() - 1);
+        let (_, sample_loc, sample_raw_ip, sample_ping) = SAMPLE_SERVERS[sample_idx];
+        let sample_ip = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
+            sample_raw_ip,
+            self.config.hide_server_ip,
+        );
+        let preview_title = "OxideStrap - Connected to Server";
+        let preview_message = format!(
+            "{}\nServer IP: {} ({} ms)",
+            sample_loc, sample_ip, sample_ping
+        );
+
+        // 1. Real-Time Live Server HUD Preview Card (always visible, updates instantly as settings change)
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(13, 18, 28))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 74, 110)))
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, UiKey::HudLivePreviewTitle))
+                            .size(13.5)
+                            .strong()
+                            .color(egui::Color32::from_rgb(0, 215, 255)),
+                    );
+                    ui.label(
+                        egui::RichText::new(tr(lang, UiKey::HudLivePreviewSubtitle))
+                            .size(11.0)
+                            .weak(),
+                    );
+                });
+                ui.add_space(4.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(tr(lang, UiKey::HudSampleServerLabel)).size(11.0).weak());
+                    for (idx, (chip_label, _, _, _)) in SAMPLE_SERVERS.iter().enumerate() {
+                        if ui
+                            .selectable_label(sample_idx == idx, *chip_label)
+                            .clicked()
+                        {
+                            self.hud_preview_sample_idx = idx;
+                        }
+                    }
+                });
+
+                if !self.config.enable_server_notification
+                    || !self.config.server_notify_top_right_overlay
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(tr(lang, UiKey::HudOffPreviewHint))
+                            .size(10.8)
+                            .color(egui::Color32::from_rgb(240, 195, 90)),
+                    );
+                }
+
+                ui.add_space(6.0);
+                let live_opts =
+                    crate::ui::overlay_hud::OverlayOptions::from_config(&self.config);
+                let anim_secs = self.hud_preview_started_at.elapsed().as_secs_f32();
+                if let Some((tex_id, native_size)) = self.hud_live_preview.render_live_frame(
+                    ui.ctx(),
+                    preview_title,
+                    &preview_message,
+                    &live_opts,
+                    anim_secs,
+                ) {
+                    let avail_w = (ui.available_width() - 16.0).max(240.0);
+                    let scale = (avail_w / native_size.x).min(1.0);
+                    let draw_size = native_size * scale;
+
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(8, 11, 18))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(30, 44, 66),
+                        ))
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.vertical_centered(|ui| {
+                                ui.image((tex_id, draw_size));
+                            });
+                        });
+
+                    if self.config.overlay_show_map {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_millis(33));
+                    }
+                }
+            });
+
+        ui.add_space(8.0);
+
+        // 2. Full Plain-English Server HUD & Alerts Customization Controls
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(16, 22, 34))
             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 74, 110)))
@@ -11800,7 +12099,7 @@ impl MainWindow {
             .inner_margin(egui::Margin::same(10.0))
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new("Game Server Join Notifications")
+                    egui::RichText::new(tr(lang, UiKey::HudSettingsTitle))
                         .size(13.5)
                         .strong()
                         .color(egui::Color32::from_rgb(0, 215, 255)),
@@ -11811,91 +12110,396 @@ impl MainWindow {
                 if ui
                     .checkbox(
                         &mut self.config.enable_server_notification,
-                        egui::RichText::new("Enable Game Server Location & Ping Notifications").strong(),
+                        egui::RichText::new(tr(lang, UiKey::HudEnableAlerts)).strong(),
                     )
                     .changed()
                 {
                     notif_changed = true;
                 }
                 ui.label(
-                    egui::RichText::new(
-                        "Alerts you with Server Country, Region/City, IP, and live Ping (ms) whenever you join a game server.",
-                    )
-                    .size(11.0)
-                    .weak(),
+                    egui::RichText::new(tr(lang, UiKey::HudEnableAlertsDesc))
+                        .size(11.0)
+                        .weak(),
                 );
 
                 ui.add_space(6.0);
                 ui.add_enabled_ui(self.config.enable_server_notification, |ui| {
                     if ui
                         .checkbox(
-                            &mut self.config.server_notify_windows_toast,
-                            "Show Windows System Notification (Native OS Toast / Action Center)",
+                            &mut self.config.server_notify_top_right_overlay,
+                            tr(lang, UiKey::HudShowOnScreen),
                         )
                         .changed()
                     {
                         notif_changed = true;
                     }
                     ui.label(
-                        egui::RichText::new(
-                            "Sends a standard Windows 10/11 desktop notification with the OxideStrap icon.",
-                        )
-                        .size(10.5)
-                        .weak(),
+                        egui::RichText::new(tr(lang, UiKey::HudShowOnScreenDesc))
+                            .size(10.5)
+                            .weak(),
                     );
 
                     ui.add_space(4.0);
                     if ui
                         .checkbox(
-                            &mut self.config.server_notify_top_right_overlay,
-                            "Show Custom Top-Right Screen Notification (Fullscreen HUD Overlay)",
+                            &mut self.config.server_notify_windows_toast,
+                            tr(lang, UiKey::HudAlsoWindowsToast),
                         )
                         .changed()
                     {
                         notif_changed = true;
                     }
                     ui.label(
-                        egui::RichText::new(
-                            "Renders OxideStrap's click-to-dismiss, non-focus-stealing banner (hover to pause, click to fade out; works over Fullscreen Roblox & Focus Assist).",
-                        )
-                        .size(10.5)
-                        .weak(),
+                        egui::RichText::new(tr(lang, UiKey::HudAlsoWindowsToastDesc))
+                            .size(10.5)
+                            .weak(),
                     );
-                    if self.config.server_notify_top_right_overlay {
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // --- Map & Globe Customization ---
+                    ui.label(
+                        egui::RichText::new(tr(lang, UiKey::HudSectionMap))
+                            .size(12.2)
+                            .strong()
+                            .color(egui::Color32::from_rgb(130, 215, 255)),
+                    );
+                    ui.add_space(4.0);
+
+                    if ui
+                        .checkbox(
+                            &mut self.config.overlay_show_map,
+                            tr(lang, UiKey::HudShowGlobeCheck),
+                        )
+                        .changed()
+                    {
+                        notif_changed = true;
+                    }
+
+                    if self.config.overlay_show_map {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.add_space(16.0);
-                            ui.label(egui::RichText::new("HUD Corner:").size(11.0).weak());
-                            for pos in crate::config::OverlayPosition::all() {
+                            ui.label(
+                                egui::RichText::new(tr(lang, UiKey::HudMapStyleLabel))
+                                    .size(11.0)
+                                    .strong(),
+                            );
+                            for style in crate::config::OverlayGlobeStyle::all() {
+                                let style_lbl = match style {
+                                    crate::config::OverlayGlobeStyle::WorldGlobe => {
+                                        tr(lang, UiKey::MapStyleWorldGlobe)
+                                    }
+                                    crate::config::OverlayGlobeStyle::GlobeCloseUp => {
+                                        tr(lang, UiKey::MapStyleGlobeCloseUp)
+                                    }
+                                    crate::config::OverlayGlobeStyle::CountryOnly => {
+                                        tr(lang, UiKey::MapStyleCountryStates)
+                                    }
+                                };
                                 if ui
-                                    .selectable_label(self.config.overlay_position == *pos, pos.label())
+                                    .selectable_label(
+                                        self.config.overlay_globe_style == *style,
+                                        style_lbl,
+                                    )
+                                    .on_hover_text(style.description())
                                     .clicked()
                                 {
-                                    self.config.overlay_position = *pos;
+                                    self.config.overlay_globe_style = *style;
                                     notif_changed = true;
                                 }
                             }
                         });
+
+                        ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.add_space(16.0);
-                            ui.label(egui::RichText::new("HUD Duration:").size(11.0).weak());
+                            ui.label(
+                                egui::RichText::new(tr(lang, UiKey::HudMapZoomLabel))
+                                    .size(11.0)
+                                    .strong(),
+                            );
+                            let mut auto_zoom = self.config.overlay_map_custom_zoom.is_none();
+                            if ui
+                                .checkbox(&mut auto_zoom, tr(lang, UiKey::HudAutoFit))
+                                .on_hover_text(
+                                    "Automatically chooses the cleanest zoom level for the selected Map Style.",
+                                )
+                                .changed()
+                            {
+                                if auto_zoom {
+                                    self.config.overlay_map_custom_zoom = None;
+                                } else {
+                                    let default_z = match self.config.overlay_globe_style {
+                                        crate::config::OverlayGlobeStyle::WorldGlobe => 2.0,
+                                        crate::config::OverlayGlobeStyle::GlobeCloseUp => 3.0,
+                                        crate::config::OverlayGlobeStyle::CountryOnly => 2.5,
+                                    };
+                                    self.config.overlay_map_custom_zoom = Some(default_z);
+                                }
+                                notif_changed = true;
+                            }
+
+                            if let Some(ref mut zoom_val) = self.config.overlay_map_custom_zoom {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(zoom_val, 1.0..=12.0)
+                                            .step_by(0.1)
+                                            .suffix("x")
+                                            .fixed_decimals(1),
+                                    )
+                                    .on_hover_text(
+                                        "Set how far zoomed-in the globe is around your game server (1.0x = wide view, 12.0x = very close).",
+                                    )
+                                    .changed()
+                                {
+                                    notif_changed = true;
+                                }
+                            }
+
+                            for (lbl, z_val) in [
+                                ("1.5x", 1.5_f32),
+                                ("3.0x", 3.0_f32),
+                                ("5.0x", 5.0_f32),
+                                ("8.0x", 8.0_f32),
+                            ] {
+                                let selected = self
+                                    .config
+                                    .overlay_map_custom_zoom
+                                    .map_or(false, |v| (v - z_val).abs() < 0.05);
+                                if ui.selectable_label(selected, lbl).clicked() {
+                                    self.config.overlay_map_custom_zoom = Some(z_val);
+                                    notif_changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(16.0);
+                            if ui
+                                .checkbox(
+                                    &mut self.config.overlay_show_state_borders,
+                                    tr(lang, UiKey::HudShowStateBorders),
+                                )
+                                .on_hover_text(
+                                    "Draws state, province, and prefecture border lines inside countries.",
+                                )
+                                .changed()
+                            {
+                                notif_changed = true;
+                            }
+                            ui.add_space(8.0);
+                            if ui
+                                .checkbox(
+                                    &mut self.config.overlay_show_grid_lines,
+                                    tr(lang, UiKey::HudShowGridLines),
+                                )
+                                .on_hover_text(
+                                    "Draws subtle curved latitude and longitude lines across the globe.",
+                                )
+                                .changed()
+                            {
+                                notif_changed = true;
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new(tr(lang, UiKey::HudGlowPulseSpeed))
+                                    .size(11.0)
+                                    .weak(),
+                            );
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut self.config.overlay_duration_secs, 2.0..=12.0)
-                                        .step_by(0.5)
-                                        .suffix(" s")
-                                        .fixed_decimals(1),
+                                    egui::Slider::new(
+                                        &mut self.config.overlay_beacon_pulse_speed,
+                                        0.4..=2.5,
+                                    )
+                                    .step_by(0.1)
+                                    .suffix("x")
+                                    .fixed_decimals(1),
                                 )
-                                .on_hover_text("How long the server notification stays visible before fading smoothly (hover pauses countdown)")
+                                .on_hover_text(
+                                    "Controls how fast the glowing server dot pulses on the globe.",
+                                )
+                                .changed()
+                            {
+                                notif_changed = true;
+                            }
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(tr(lang, UiKey::HudGlowingDotSize))
+                                    .size(11.0)
+                                    .weak(),
+                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.config.overlay_beacon_scale,
+                                        0.7..=1.6,
+                                    )
+                                    .step_by(0.05)
+                                    .suffix("x")
+                                    .fixed_decimals(2),
+                                )
+                                .on_hover_text("Adjusts the size of the glowing location beacon.")
                                 .changed()
                             {
                                 notif_changed = true;
                             }
                         });
                     }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // --- Flags, Names & Privacy ---
+                    ui.label(
+                        egui::RichText::new(tr(lang, UiKey::HudSectionFlags))
+                            .size(12.2)
+                            .strong()
+                            .color(egui::Color32::from_rgb(130, 215, 255)),
+                    );
+                    ui.add_space(4.0);
+
+                    if ui
+                        .checkbox(
+                            &mut self.config.overlay_show_flags,
+                            tr(lang, UiKey::HudShowFlagsCheck),
+                        )
+                        .on_hover_text(
+                            "Shows the country flag and state/province flag (when available) at their true official aspect ratios without stretching.",
+                        )
+                        .changed()
+                    {
+                        notif_changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.overlay_show_formal_country_name,
+                            tr(lang, UiKey::HudUseOfficialCountryNames),
+                        )
+                        .on_hover_text(
+                            "Displays the formal national name next to the country flag instead of the shortened name.",
+                        )
+                        .changed()
+                    {
+                        notif_changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.overlay_show_formal_state_name,
+                            tr(lang, UiKey::HudUseOfficialStateNames),
+                        )
+                        .on_hover_text(
+                            "Displays the official state or province title (e.g. State of California, Commonwealth of Virginia, State of Hesse) instead of the short name.",
+                        )
+                        .changed()
+                    {
+                        notif_changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.overlay_show_coordinates,
+                            tr(lang, UiKey::HudShowCoordinatesCheck),
+                        )
+                        .changed()
+                    {
+                        notif_changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.hide_server_ip,
+                            tr(lang, UiKey::HudHideServerIpCheck),
+                        )
+                        .on_hover_text(
+                            "Replaces the server IPv4 address with [Hidden by Privacy Mode] in HUD popups, Windows notifications, Dashboard, and Server History.",
+                        )
+                        .changed()
+                    {
+                        notif_changed = true;
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // --- Screen Position, Duration & High-Ping Alert ---
+                    ui.label(
+                        egui::RichText::new(tr(lang, UiKey::HudSectionTiming))
+                            .size(12.2)
+                            .strong()
+                            .color(egui::Color32::from_rgb(130, 215, 255)),
+                    );
+                    ui.add_space(4.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(lang, UiKey::HudScreenCornerLabel))
+                                .size(11.0)
+                                .strong(),
+                        );
+                        for pos in crate::config::OverlayPosition::all() {
+                            let pos_lbl = match pos {
+                                crate::config::OverlayPosition::TopRight => {
+                                    tr(lang, UiKey::CornerTopRight)
+                                }
+                                crate::config::OverlayPosition::TopLeft => {
+                                    tr(lang, UiKey::CornerTopLeft)
+                                }
+                                crate::config::OverlayPosition::BottomRight => {
+                                    tr(lang, UiKey::CornerBottomRight)
+                                }
+                                crate::config::OverlayPosition::BottomLeft => {
+                                    tr(lang, UiKey::CornerBottomLeft)
+                                }
+                            };
+                            if ui
+                                .selectable_label(self.config.overlay_position == *pos, pos_lbl)
+                                .clicked()
+                            {
+                                self.config.overlay_position = *pos;
+                                notif_changed = true;
+                            }
+                        }
+                    });
+
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("High-Ping Alert Threshold (ms):").size(11.5).strong());
+                        ui.label(
+                            egui::RichText::new(tr(lang, UiKey::HudStayOnScreenLabel))
+                                .size(11.0)
+                                .strong(),
+                        );
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.config.overlay_duration_secs, 2.0..=12.0)
+                                    .step_by(0.5)
+                                    .suffix(" s")
+                                    .fixed_decimals(1),
+                            )
+                            .on_hover_text(
+                                "How many seconds the HUD stays on screen before fading out (hovering pauses the timer).",
+                            )
+                            .changed()
+                        {
+                            notif_changed = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(lang, UiKey::HudHighPingLabel))
+                                .size(11.0)
+                                .strong(),
+                        );
                         if ui
                             .add(
                                 egui::DragValue::new(&mut self.config.high_ping_alert_threshold_ms)
@@ -11903,13 +12507,15 @@ impl MainWindow {
                                     .speed(5.0)
                                     .suffix(" ms"),
                             )
-                            .on_hover_text("Highlight HUD overlay and ping badges in red when ping exceeds this threshold (0 = disabled)")
+                            .on_hover_text(
+                                "Turns the HUD border, globe glow, and ping badge crimson red when ping goes above this number (0 = off).",
+                            )
                             .changed()
                         {
                             notif_changed = true;
                         }
                         for (preset_lbl, preset_val) in [
-                            ("Off (0)", 0u32),
+                            (tr(lang, UiKey::HudOffLabel), 0u32),
                             ("100 ms", 100u32),
                             ("150 ms", 150u32),
                             ("200 ms", 200u32),
@@ -11926,19 +12532,6 @@ impl MainWindow {
                             }
                         }
                     });
-                    ui.add_space(4.0);
-                    if ui
-                        .checkbox(
-                            &mut self.config.hide_server_ip,
-                            "Streamer / Privacy Mode: Mask Public Server IP Address",
-                        )
-                        .on_hover_text(
-                            "Hides the public server IPv4 in Windows Toast alerts, Fullscreen HUD Overlays, Dashboard, and Recent Game Servers while keeping region and live ping visible.",
-                        )
-                        .changed()
-                    {
-                        notif_changed = true;
-                    }
                 });
 
                 if notif_changed {
@@ -11946,58 +12539,17 @@ impl MainWindow {
                     self.last_saved_config = self.config.clone();
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    let sample_ip = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
-                        "128.116.63.1",
-                        self.config.hide_server_ip,
-                    );
-                    let preview_message = format!(
-                        "United States, Los Angeles, California\nServer IP: {} (22 ms)",
-                        sample_ip
-                    );
-
                     if ui
-                        .button("[Preview] Test Selected Notification(s)")
-                        .on_hover_text("Fires a sample server notification using whichever option(s) are checked above")
+                        .button(tr(lang, UiKey::HudPopOutBtn))
+                        .on_hover_text(
+                            "Briefly shows this sample HUD in your chosen screen corner on your real monitor.",
+                        )
                         .clicked()
                     {
-                        if !self.config.enable_server_notification
-                            || (!self.config.server_notify_windows_toast
-                                && !self.config.server_notify_top_right_overlay)
-                        {
-                            self.status_msg = Some((
-                                "Enable at least one server notification style above to preview.".to_string(),
-                                true,
-                                Instant::now(),
-                            ));
-                        } else {
-                            crate::launcher::notification::OsNotifier::send_notification_with_options(
-                                "OxideStrap - Connected to Server",
-                                &preview_message,
-                                self.config.server_notify_windows_toast,
-                                self.config.server_notify_top_right_overlay,
-                            );
-                            self.status_msg = Some((
-                                "Dispatched server notification preview!".to_string(),
-                                false,
-                                Instant::now(),
-                            ));
-                        }
-                    }
-
-                    if ui.button("Test Windows Toast Only").clicked() {
                         crate::launcher::notification::OsNotifier::send_notification_with_options(
-                            "OxideStrap - Connected to Server",
-                            &preview_message,
-                            true,
-                            false,
-                        );
-                    }
-
-                    if ui.button("Test HUD Overlay Only").clicked() {
-                        crate::launcher::notification::OsNotifier::send_notification_with_options(
-                            "OxideStrap - Connected to Server",
+                            preview_title,
                             &preview_message,
                             false,
                             true,
@@ -12005,11 +12557,58 @@ impl MainWindow {
                     }
 
                     if ui
-                        .button("Show Active Server HUD")
-                        .on_hover_text("Re-show the active Roblox game server HUD overlay now (Ctrl+Shift+H)")
+                        .button(tr(lang, UiKey::HudTestWindowsBtn))
+                        .on_hover_text("Sends a sample standard Windows desktop notification.")
+                        .clicked()
+                    {
+                        crate::launcher::notification::OsNotifier::send_notification_with_options(
+                            preview_title,
+                            &preview_message,
+                            true,
+                            false,
+                        );
+                    }
+
+                    if ui
+                        .button(tr(lang, UiKey::HudShowActiveNowBtn))
+                        .on_hover_text(
+                            "Shows the HUD for your currently running Roblox game server.",
+                        )
                         .clicked()
                     {
                         self.show_active_server_hud();
+                    }
+
+                    if ui
+                        .button(tr(lang, UiKey::HudResetDefaultsBtn))
+                        .on_hover_text("Restores all Server HUD layout, zoom, flag, and timing settings to defaults.")
+                        .clicked()
+                    {
+                        self.config.enable_server_notification = true;
+                        self.config.server_notify_windows_toast = false;
+                        self.config.server_notify_top_right_overlay = true;
+                        self.config.overlay_duration_secs = 4.35;
+                        self.config.overlay_position = crate::config::OverlayPosition::TopRight;
+                        self.config.overlay_globe_style =
+                            crate::config::OverlayGlobeStyle::WorldGlobe;
+                        self.config.overlay_show_map = true;
+                        self.config.overlay_map_custom_zoom = None;
+                        self.config.overlay_show_state_borders = true;
+                        self.config.overlay_show_grid_lines = true;
+                        self.config.overlay_show_flags = true;
+                        self.config.overlay_show_formal_country_name = true;
+                        self.config.overlay_show_formal_state_name = true;
+                        self.config.overlay_show_coordinates = true;
+                        self.config.overlay_beacon_pulse_speed = 1.0;
+                        self.config.overlay_beacon_scale = 1.0;
+                        self.config.high_ping_alert_threshold_ms = 150;
+                        let _ = self.config.save();
+                        self.last_saved_config = self.config.clone();
+                        self.status_msg = Some((
+                            "Reset Server HUD settings to defaults.".to_string(),
+                            false,
+                            Instant::now(),
+                        ));
                     }
                 });
             });
@@ -13299,6 +13898,8 @@ impl MainWindow {
 
         match self.qol.settings_sub_tab {
             SettingsSubTab::AppSettingsTray => {
+                self.render_language_settings_card(ui);
+                ui.add_space(10.0);
                 self.render_window_ergonomics_card(ui);
                 ui.add_space(10.0);
                 ui.group(|ui| {
@@ -13327,6 +13928,83 @@ impl MainWindow {
                 self.render_settings_updates_and_about(ui);
             }
         }
+    }
+
+    fn render_language_settings_card(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::{
+            detect_windows_language, effective_language, tr, AppLanguage, UiKey,
+        };
+        let lang = effective_language(&self.config);
+        let (win_tag, win_lang) = detect_windows_language();
+
+        ui.group(|ui| {
+            ui.label(
+                egui::RichText::new(tr(lang, UiKey::LangSectionTitle))
+                    .strong()
+                    .size(13.0)
+                    .color(egui::Color32::from_rgb(0, 215, 255)),
+            );
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(tr(lang, UiKey::LangSectionDesc))
+                    .size(11.0)
+                    .weak(),
+            );
+            ui.add_space(6.0);
+
+            let mut lang_changed = false;
+            if ui
+                .checkbox(
+                    &mut self.config.auto_sync_windows_language,
+                    egui::RichText::new(tr(lang, UiKey::LangAutoSyncCheck)).strong(),
+                )
+                .on_hover_text(tr(lang, UiKey::LangAutoSyncDesc))
+                .changed()
+            {
+                lang_changed = true;
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {} ({})",
+                    tr(lang, UiKey::LangDetectedPrefix),
+                    win_tag,
+                    win_lang.display_label()
+                ))
+                .size(11.0)
+                .weak(),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(lang, UiKey::LangChooseLabel))
+                        .size(11.5)
+                        .strong(),
+                );
+                let shown_lang = effective_language(&self.config);
+                egui::ComboBox::from_id_salt("oxidestrap_ui_language_picker")
+                    .selected_text(shown_lang.display_label())
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for &opt in AppLanguage::all() {
+                            let selected = !self.config.auto_sync_windows_language
+                                && self.config.ui_language == opt;
+                            if ui.selectable_label(selected, opt.display_label()).clicked() {
+                                self.config.auto_sync_windows_language = false;
+                                self.config.ui_language = opt;
+                                lang_changed = true;
+                            }
+                        }
+                    });
+            });
+
+            if lang_changed {
+                let next_lang = effective_language(&self.config);
+                crate::ui::style::StyleManager::ensure_fonts_for_language(ui.ctx(), next_lang);
+                let _ = self.config.save();
+                self.last_saved_config = self.config.clone();
+            }
+        });
     }
 
     fn render_settings_updates_and_about(&mut self, ui: &mut egui::Ui) {
@@ -14720,7 +15398,11 @@ mod tests {
         win.qol.social_sub_tab = SocialProfilesSubTab::DiscordRpc;
         assert!(render(&mut win).contains("Enable Discord Rich Presence"));
         win.qol.social_sub_tab = SocialProfilesSubTab::ServerHud;
-        assert!(render(&mut win).contains("Game Server Join Notifications"));
+        let hud_txt = render(&mut win);
+        assert!(hud_txt.contains("Live Server HUD Preview"));
+        assert!(hud_txt.contains("Server HUD & Alert Settings"));
+        assert!(hud_txt.contains("Map Zoom:"));
+        assert!(hud_txt.contains("Show Country & State/Province Flags"));
         win.qol.social_sub_tab = SocialProfilesSubTab::ProfilesBackups;
         assert!(render(&mut win).contains("Export Full Backup (.zip)..."));
 

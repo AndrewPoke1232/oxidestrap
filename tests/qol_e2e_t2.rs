@@ -4139,8 +4139,12 @@ fn t2_f21_high_ping_threshold_zero_exact_and_plus_one_boundaries() {
             ..Default::default()
         },
     );
-    assert_eq!(img_alert.dimensions(), (432, 128));
-    assert_eq!(img_disabled.dimensions(), (432, 128));
+    let expected_dims = (
+        oxidestrap::ui::overlay_hud::OVERLAY_WIDTH as u32,
+        oxidestrap::ui::overlay_hud::OVERLAY_HEIGHT as u32,
+    );
+    assert_eq!(img_alert.dimensions(), expected_dims);
+    assert_eq!(img_disabled.dimensions(), expected_dims);
     assert_ne!(img_alert.as_raw(), img_disabled.as_raw());
 
     let mut lifecycle = OverlayLifecycle::new(AppConfig::default().overlay_duration_secs);

@@ -8,6 +8,7 @@ pub mod fps_optimizer;
 pub mod gpu_driver;
 pub mod installer;
 pub mod log_watcher;
+pub mod net_geo;
 pub mod notification;
 pub mod os_compat;
 pub mod perf_runtime;

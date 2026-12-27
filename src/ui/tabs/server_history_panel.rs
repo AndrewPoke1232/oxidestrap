@@ -836,9 +836,17 @@ impl MainWindow {
                                                 );
                                             }
                                         } else {
+                                            let probing = self
+                                                .history_probe_active
+                                                .load(std::sync::atomic::Ordering::Relaxed);
                                             ui.colored_label(
                                                 egui::Color32::from_rgb(140, 150, 170),
-                                                egui::RichText::new("Ping: Probing...").size(11.0),
+                                                egui::RichText::new(if probing {
+                                                    "Ping: Probing..."
+                                                } else {
+                                                    "Ping: N/A"
+                                                })
+                                                .size(11.0),
                                             );
                                         }
 

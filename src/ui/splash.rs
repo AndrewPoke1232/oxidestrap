@@ -1645,9 +1645,13 @@ impl SplashApp {
                         "Checking Roblox Updates..."
                     }
                 } else if self.is_studio {
-                    "Launching Roblox Studio..."
+                    let lang = crate::ui::i18n::effective_language(&crate::config::AppConfig::load());
+                    crate::ui::style::StyleManager::ensure_fonts_for_language(ctx, lang);
+                    crate::ui::i18n::tr(lang, crate::ui::i18n::UiKey::SplashLaunchingStudio)
                 } else {
-                    "Launching Roblox Client..."
+                    let lang = crate::ui::i18n::effective_language(&crate::config::AppConfig::load());
+                    crate::ui::style::StyleManager::ensure_fonts_for_language(ctx, lang);
+                    crate::ui::i18n::tr(lang, crate::ui::i18n::UiKey::SplashLaunchingRoblox)
                 };
 
                 ui.group(|ui| {

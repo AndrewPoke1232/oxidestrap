@@ -177,33 +177,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|| "OxideStrap - Connected to Server".to_string());
                 let message = args.get(3).cloned().unwrap_or_default();
                 let cfg = AppConfig::load();
-                let options = if args.len() > 4 {
-                    let duration_secs = args
-                        .get(4)
-                        .and_then(|s| s.parse::<f32>().ok())
-                        .unwrap_or(cfg.overlay_duration_secs);
-                    let position = args
-                        .get(5)
-                        .map(|s| crate::config::OverlayPosition::from_cli_arg(s))
-                        .unwrap_or(cfg.overlay_position);
-                    crate::ui::overlay_hud::OverlayOptions {
-                        duration_secs,
-                        position,
-                        ui_theme: cfg.ui_theme,
-                        custom_theme: cfg.active_custom_theme().cloned(),
-                        theme_ambient_effects: cfg.theme_ambient_effects,
-                        high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
+                let mut options = crate::ui::overlay_hud::OverlayOptions::from_config(&cfg);
+                if args.len() > 4 {
+                    if let Some(duration_secs) = args.get(4).and_then(|s| s.parse::<f32>().ok()) {
+                        options.duration_secs = duration_secs;
                     }
-                } else {
-                    crate::ui::overlay_hud::OverlayOptions {
-                        duration_secs: cfg.overlay_duration_secs,
-                        position: cfg.overlay_position,
-                        ui_theme: cfg.ui_theme,
-                        custom_theme: cfg.active_custom_theme().cloned(),
-                        theme_ambient_effects: cfg.theme_ambient_effects,
-                        high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
+                    if let Some(pos) = args.get(5) {
+                        options.position = crate::config::OverlayPosition::from_cli_arg(pos);
                     }
-                };
+                    if let Some(style) = args.get(6) {
+                        options.globe_style = crate::config::OverlayGlobeStyle::from_cli_arg(style);
+                    }
+                }
                 crate::ui::overlay_hud::ServerOverlayApp::run_with_options(title, message, options)?;
                 return Ok(());
             }

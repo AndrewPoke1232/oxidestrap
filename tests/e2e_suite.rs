@@ -700,7 +700,8 @@ fn test_tier1_f6_03_dashboard_bottom_bar_retains_launch_button() {
         let dashboard_body = &dashboard_slice[..end_pos];
 
         assert!(
-            dashboard_body.contains("\"Launch Roblox Client\""),
+            dashboard_body.contains("\"Launch Roblox Client\"")
+                || dashboard_body.contains("UiKey::LaunchRobloxClient"),
             "Dashboard bottom action bar must retain 'Launch Roblox Client' button"
         );
     }

@@ -233,6 +233,18 @@ impl PersistentPingWorker {
         self.last_published_ping.store(PING_UNSET, Ordering::Release);
     }
 
+    fn has_published_ping(&self) -> bool {
+        self.last_published_ping.load(Ordering::Acquire) != PING_UNSET
+    }
+
+    fn record_external_publish_handle(&self) -> (Arc<AtomicU64>, u64, Arc<AtomicU32>) {
+        (
+            Arc::clone(&self.session_gen),
+            self.session_gen.load(Ordering::Acquire),
+            Arc::clone(&self.last_published_ping),
+        )
+    }
+
     fn publish_ping_if_changed(&self, pid: Option<u32>, ping_ms: u32) -> bool {
         let mut prev_opt = match self.last_published_ping.load(Ordering::Acquire) {
             PING_UNSET => None,
@@ -800,8 +812,10 @@ impl DiscordRpc {
             let mut last_detected_place_id: Option<u64> = None;
             let mut last_join_job_id: Option<String> = None;
             let mut last_notified_server_ip: Option<String> = None;
+            let mut last_notified_job_id: Option<String> = None;
             let mut last_ping_poll = Instant::now();
             let mut ping_worker = PersistentPingWorker::new();
+            let mut pending_handshake: Vec<(String, f64)> = Vec::new();
             let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, child_pid);
             let mut last_fps_guard = Instant::now();
             let mut last_full_qos_discovery = Instant::now();
@@ -852,17 +866,33 @@ impl DiscordRpc {
 
                 // Check logs for place ID, server IP, ping, and menu transitions
                 let mut latest_ping_in_batch = None;
+                let mut latest_handshake_ping_in_batch = None;
                 let mut current_batch_ip = None;
                 let mut has_join_in_batch = false;
+                let mut has_explicit_new_join_in_batch = false;
                 let mut has_leave_in_batch = false;
                 let mut has_failed_join_in_batch = false;
                 let saw_log_lines = log_reader.for_each_new_line(|line, _verified| {
                     Self::observe_account_log_line(line, child_pid, &mut last_user_id, &mut last_username);
+                    if let Some(hs_rtt) =
+                        crate::launcher::server_tracker::ServerTracker::extract_handshake_rtt(
+                            line,
+                            &mut pending_handshake,
+                        )
+                    {
+                        latest_handshake_ping_in_batch = Some(hs_rtt);
+                    }
                     if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
                         current_batch_ip = None;
-                        last_join_job_id = None;
                         has_leave_in_batch = false;
                         has_join_in_batch = true;
+                        if line.contains("! Joining game")
+                            || line.contains("launchUGCGame")
+                            || line.contains("doTeleport")
+                        {
+                            last_join_job_id = None;
+                            has_explicit_new_join_in_batch = true;
+                        }
                     }
                     if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
                         last_join_job_id = Some(jid.clone());
@@ -883,6 +913,7 @@ impl DiscordRpc {
                     }
                     if crate::launcher::server_tracker::ServerTracker::is_leave_event(line) {
                         current_batch_ip = None;
+                        last_join_job_id = None;
                         has_join_in_batch = false;
                         has_leave_in_batch = true;
                     } else if let Some(server_ip) = crate::launcher::server_tracker::ServerTracker::extract_server_ip(line) {
@@ -905,7 +936,9 @@ impl DiscordRpc {
 
                     let current_batch_status = if current_batch_ip.is_some() {
                         Some(crate::config::ServerStatus::InGame)
-                    } else if has_join_in_batch {
+                    } else if has_join_in_batch
+                        && (last_notified_server_ip.is_none() || has_explicit_new_join_in_batch)
+                    {
                         Some(crate::config::ServerStatus::Connecting)
                     } else if has_leave_in_batch {
                         Some(crate::config::ServerStatus::InMenu)
@@ -916,8 +949,12 @@ impl DiscordRpc {
                     match current_batch_status {
                         Some(crate::config::ServerStatus::InGame) => {
                             if let Some(server_ip) = current_batch_ip {
-                                if Some(&server_ip) != last_notified_server_ip.as_ref() {
+                                let is_new_server = Some(&server_ip) != last_notified_server_ip.as_ref()
+                                    || (last_join_job_id.is_some()
+                                        && last_join_job_id != last_notified_job_id);
+                                if is_new_server {
                                     last_notified_server_ip = Some(server_ip.clone());
+                                    last_notified_job_id = last_join_job_id.clone();
                                     last_ping_poll = Instant::now();
                                     ping_worker.reset_session();
                                     let current_meta = Self::read_config_file_meta();
@@ -931,32 +968,46 @@ impl DiscordRpc {
                                         && (rpc_cfg.server_notify_windows_toast
                                             || rpc_cfg.server_notify_top_right_overlay);
                                     let notif_cfg = rpc_cfg.clone();
-                                    let ping = latest_ping_in_batch;
+                                    let ping = latest_ping_in_batch.or(latest_handshake_ping_in_batch);
                                     let pid = child_pid;
+                                    let (sgen_arc, sgen_val, last_pub_arc) =
+                                        ping_worker.record_external_publish_handle();
                                     thread::spawn(move || {
-                                        crate::launcher::server_tracker::ServerTracker::on_server_detected_with_config(
+                                        if let Some(resolved_ping) = crate::launcher::server_tracker::ServerTracker::on_server_detected_cancellable(
                                             &server_ip,
                                             enable_notif,
                                             ping,
                                             pid,
                                             Some(&notif_cfg),
-                                        );
+                                            Some((sgen_arc.as_ref(), sgen_val)),
+                                        ) {
+                                            if sgen_arc.load(Ordering::Acquire) == sgen_val {
+                                                last_pub_arc.store(resolved_ping, Ordering::Release);
+                                            }
+                                        }
                                     });
                                 } else if let Some(ping) = latest_ping_in_batch {
                                     last_ping_poll = Instant::now();
                                     ping_worker.publish_ping_if_changed(child_pid, ping);
+                                } else if let Some(hs_ping) = latest_handshake_ping_in_batch {
+                                    if !ping_worker.has_published_ping() {
+                                        ping_worker.publish_ping_if_changed(child_pid, hs_ping);
+                                    }
                                 }
                             }
                         }
                         Some(crate::config::ServerStatus::Connecting) => {
                             last_notified_server_ip = None;
+                            last_notified_job_id = None;
                             ping_worker.reset_session();
                             crate::launcher::server_tracker::ActiveServerState::set_connecting(child_pid);
                         }
                         Some(crate::config::ServerStatus::InMenu) => {
                             last_notified_server_ip = None;
+                            last_notified_job_id = None;
                             last_detected_place_id = None;
                             last_join_job_id = None;
+                            pending_handshake.clear();
                             ping_worker.reset_session();
                             crate::launcher::server_tracker::ActiveServerState::set_in_menu(child_pid);
                         }
@@ -964,6 +1015,10 @@ impl DiscordRpc {
                             if let Some(ping) = latest_ping_in_batch {
                                 last_ping_poll = Instant::now();
                                 ping_worker.publish_ping_if_changed(child_pid, ping);
+                            } else if let Some(hs_ping) = latest_handshake_ping_in_batch {
+                                if !ping_worker.has_published_ping() {
+                                    ping_worker.publish_ping_if_changed(child_pid, hs_ping);
+                                }
                             }
                         }
                     }
@@ -980,9 +1035,15 @@ impl DiscordRpc {
                     }
                 }
 
-                // Periodic live ping probe: Re-probe latency every 3.5s on persistent parked worker
+                // Periodic live ping probe: retry briskly (1.0s) while initial ping is still unresolved,
+                // then relax to 3.5s steady-state on the persistent parked worker.
                 if let Some(ref server_ip) = last_notified_server_ip {
-                    if last_ping_poll.elapsed() >= Duration::from_millis(3500) {
+                    let poll_interval = if ping_worker.has_published_ping() {
+                        Duration::from_millis(3500)
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+                    if last_ping_poll.elapsed() >= poll_interval {
                         last_ping_poll = Instant::now();
                         ping_worker.request_ping(child_pid, server_ip);
                     }
@@ -1222,8 +1283,10 @@ impl DiscordRpc {
         let mut last_detected_place_id: Option<u64> = None;
         let mut last_join_job_id: Option<String> = None;
         let mut last_notified_server_ip: Option<String> = None;
+        let mut last_notified_job_id: Option<String> = None;
         let mut last_ping_poll = Instant::now();
         let mut ping_worker = PersistentPingWorker::new();
+        let mut pending_handshake: Vec<(String, f64)> = Vec::new();
         let mut log_reader = LogTailer::new_for_session(min_log_time, session_start, Some(child_pid));
         let mut swapchain_tracker = SwapchainRecoveryTracker::default();
         let mut exit_tracker = ClientExitTracker::default();
@@ -1239,10 +1302,19 @@ impl DiscordRpc {
         // never get missed or lose their server join notification.
         let mut latest_ip = None;
         let mut latest_ping = None;
+        let mut latest_handshake_ping = None;
         let mut has_join_attempt = false;
         let mut has_leave_event = false;
         let mut has_failed_join = false;
         let saw_initial_lines = log_reader.for_each_new_line(|line, verified_for_pid| {
+            if let Some(hs_rtt) =
+                crate::launcher::server_tracker::ServerTracker::extract_handshake_rtt(
+                    line,
+                    &mut pending_handshake,
+                )
+            {
+                latest_handshake_ping = Some(hs_rtt);
+            }
             if line.contains("CrashReportLog") && line.contains("added file") {
                 crash_handler_handshake_seen = true;
             }
@@ -1253,9 +1325,14 @@ impl DiscordRpc {
             Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
             if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
                 latest_ip = None;
-                last_join_job_id = None;
                 has_leave_event = false;
                 has_join_attempt = true;
+                if line.contains("! Joining game")
+                    || line.contains("launchUGCGame")
+                    || line.contains("doTeleport")
+                {
+                    last_join_job_id = None;
+                }
             }
             if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
                 last_join_job_id = Some(jid.clone());
@@ -1318,16 +1395,25 @@ impl DiscordRpc {
                         let notif_cfg = config.clone();
 
                         last_notified_server_ip = Some(server_ip.clone());
+                        last_notified_job_id = last_join_job_id.clone();
                         last_ping_poll = Instant::now();
                         ping_worker.reset_session();
+                        let initial_ping = latest_ping.or(latest_handshake_ping);
+                        let (sgen_arc, sgen_val, last_pub_arc) =
+                            ping_worker.record_external_publish_handle();
                         thread::spawn(move || {
-                            crate::launcher::server_tracker::ServerTracker::on_server_detected_with_config(
+                            if let Some(resolved_ping) = crate::launcher::server_tracker::ServerTracker::on_server_detected_cancellable(
                                 &server_ip,
                                 enable_notif,
-                                latest_ping,
+                                initial_ping,
                                 Some(child_pid),
                                 Some(&notif_cfg),
-                            );
+                                Some((sgen_arc.as_ref(), sgen_val)),
+                            ) {
+                                if sgen_arc.load(Ordering::Acquire) == sgen_val {
+                                    last_pub_arc.store(resolved_ping, Ordering::Release);
+                                }
+                            }
                         });
                     }
                 }
@@ -1597,17 +1683,33 @@ impl DiscordRpc {
 
             // Check logs for place ID, server IP changes, and leave-to-menu events
             let mut latest_ping_in_batch = None;
+            let mut latest_handshake_ping_in_batch = None;
             let mut current_batch_ip = None;
             let mut has_join_in_batch = false;
+            let mut has_explicit_new_join_in_batch = false;
             let mut has_leave_in_batch = false;
             let mut has_failed_join_in_batch = false;
             let saw_batch_lines = log_reader.for_each_new_line(|line, verified_for_pid| {
                 Self::observe_account_log_line(line, Some(child_pid), &mut last_user_id, &mut last_username);
+                if let Some(hs_rtt) =
+                    crate::launcher::server_tracker::ServerTracker::extract_handshake_rtt(
+                        line,
+                        &mut pending_handshake,
+                    )
+                {
+                    latest_handshake_ping_in_batch = Some(hs_rtt);
+                }
                 if crate::launcher::server_tracker::ServerTracker::is_join_attempt_event(line) {
                     current_batch_ip = None;
-                    last_join_job_id = None;
                     has_leave_in_batch = false;
                     has_join_in_batch = true;
+                    if line.contains("! Joining game")
+                        || line.contains("launchUGCGame")
+                        || line.contains("doTeleport")
+                    {
+                        last_join_job_id = None;
+                        has_explicit_new_join_in_batch = true;
+                    }
                 }
                 if let Some(jid) = crate::launcher::server_tracker::ServerTracker::extract_job_id(line) {
                     last_join_job_id = Some(jid.clone());
@@ -1653,7 +1755,9 @@ impl DiscordRpc {
 
                 let current_batch_status = if current_batch_ip.is_some() {
                     Some(crate::config::ServerStatus::InGame)
-                } else if has_join_in_batch {
+                } else if has_join_in_batch
+                    && (last_notified_server_ip.is_none() || has_explicit_new_join_in_batch)
+                {
                     Some(crate::config::ServerStatus::Connecting)
                 } else if has_leave_in_batch {
                     Some(crate::config::ServerStatus::InMenu)
@@ -1664,8 +1768,12 @@ impl DiscordRpc {
                 match current_batch_status {
                     Some(crate::config::ServerStatus::InGame) => {
                         if let Some(server_ip) = current_batch_ip {
-                            if Some(&server_ip) != last_notified_server_ip.as_ref() {
+                            let is_new_server = Some(&server_ip) != last_notified_server_ip.as_ref()
+                                || (last_join_job_id.is_some()
+                                    && last_join_job_id != last_notified_job_id);
+                            if is_new_server {
                                 last_notified_server_ip = Some(server_ip.clone());
+                                last_notified_job_id = last_join_job_id.clone();
                                 last_ping_poll = Instant::now();
                                 ping_worker.reset_session();
                                 let current_meta = Self::read_config_file_meta();
@@ -1679,32 +1787,46 @@ impl DiscordRpc {
                                     && (rpc_cfg.server_notify_windows_toast
                                         || rpc_cfg.server_notify_top_right_overlay);
                                 let notif_cfg = rpc_cfg.clone();
-                                let ping = latest_ping_in_batch;
+                                let ping = latest_ping_in_batch.or(latest_handshake_ping_in_batch);
+                                let (sgen_arc, sgen_val, last_pub_arc) =
+                                    ping_worker.record_external_publish_handle();
                                 thread::spawn(move || {
-                                    crate::launcher::server_tracker::ServerTracker::on_server_detected_with_config(
+                                    if let Some(resolved_ping) = crate::launcher::server_tracker::ServerTracker::on_server_detected_cancellable(
                                         &server_ip,
                                         enable_notif,
                                         ping,
                                         Some(child_pid),
                                         Some(&notif_cfg),
-                                    );
+                                        Some((sgen_arc.as_ref(), sgen_val)),
+                                    ) {
+                                        if sgen_arc.load(Ordering::Acquire) == sgen_val {
+                                            last_pub_arc.store(resolved_ping, Ordering::Release);
+                                        }
+                                    }
                                 });
                             } else if let Some(ping) = latest_ping_in_batch {
                                 last_ping_poll = Instant::now();
                                 ping_worker.publish_ping_if_changed(Some(child_pid), ping);
+                            } else if let Some(hs_ping) = latest_handshake_ping_in_batch {
+                                if !ping_worker.has_published_ping() {
+                                    ping_worker.publish_ping_if_changed(Some(child_pid), hs_ping);
+                                }
                             }
                         }
                     }
                     Some(crate::config::ServerStatus::Connecting) => {
                         last_notified_server_ip = None;
+                        last_notified_job_id = None;
                         ping_worker.reset_session();
                         crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(child_pid));
                     }
                     Some(crate::config::ServerStatus::InMenu) => {
                         // Player left game back to Roblox menu
                         last_notified_server_ip = None;
+                        last_notified_job_id = None;
                         last_detected_place_id = None;
                         last_join_job_id = None;
+                        pending_handshake.clear();
                         ping_worker.reset_session();
                         crate::launcher::server_tracker::ActiveServerState::set_in_menu(Some(child_pid));
                     }
@@ -1712,6 +1834,10 @@ impl DiscordRpc {
                         if let Some(ping) = latest_ping_in_batch {
                             last_ping_poll = Instant::now();
                             ping_worker.publish_ping_if_changed(Some(child_pid), ping);
+                        } else if let Some(hs_ping) = latest_handshake_ping_in_batch {
+                            if !ping_worker.has_published_ping() {
+                                ping_worker.publish_ping_if_changed(Some(child_pid), hs_ping);
+                            }
                         }
                     }
                 }
@@ -1746,10 +1872,48 @@ impl DiscordRpc {
                 }
             }
 
-            // Periodic live ping probe: Re-probe latency every 3.5s on persistent parked worker
+            // Periodic live ping probe & active_server.json self-heal: retry briskly (1.0s) while
+            // initial ping is still unresolved, then relax to 3.5s steady-state on the persistent worker.
             if let Some(ref server_ip) = last_notified_server_ip {
-                if last_ping_poll.elapsed() >= Duration::from_millis(3500) {
+                let poll_interval = if ping_worker.has_published_ping() {
+                    Duration::from_millis(3500)
+                } else {
+                    Duration::from_millis(1000)
+                };
+                if last_ping_poll.elapsed() >= poll_interval {
                     last_ping_poll = Instant::now();
+                    if !crate::config::Paths::server_state_file().exists() {
+                        let healed_loc = crate::launcher::server_tracker::lookup_persistent_datacenter(
+                            server_ip,
+                        )
+                        .or_else(|| {
+                            crate::launcher::server_tracker::lookup_roblox_datacenter(server_ip)
+                        })
+                        .or_else(|| {
+                            crate::launcher::server_tracker::lookup_roblox_historical_soft_fallback(
+                                server_ip,
+                            )
+                        })
+                        .map(|l| l.formatted_string())
+                        .unwrap_or_else(|| "Roblox Global Network (Roblox)".to_string());
+                        crate::launcher::server_tracker::ActiveServerState::update_session_game_info(
+                            child_pid,
+                            last_join_job_id.as_deref(),
+                            last_detected_place_id,
+                        );
+                        if let Some(ref uname) = last_username {
+                            crate::launcher::server_tracker::ActiveServerState::update_session_username(
+                                child_pid,
+                                uname,
+                            );
+                        }
+                        crate::launcher::server_tracker::ActiveServerState::set_in_game(
+                            server_ip,
+                            &healed_loc,
+                            None,
+                            Some(child_pid),
+                        );
+                    }
                     ping_worker.request_ping(Some(child_pid), server_ip);
                 }
             }
@@ -2709,7 +2873,7 @@ impl DiscordRpc {
         Ok(())
     }
 
-    fn extract_place_id(line: &str) -> Option<u64> {
+    pub(crate) fn extract_place_id(line: &str) -> Option<u64> {
         if !line
             .as_bytes()
             .windows(5)
@@ -2738,7 +2902,7 @@ impl DiscordRpc {
     }
 }
 
-struct LogTailer {
+pub(crate) struct LogTailer {
     current_file_path: Option<PathBuf>,
     open_file: Option<(PathBuf, File)>,
     file_offset: u64,
@@ -2779,7 +2943,7 @@ impl LogTailer {
 
     /// Parses UTC creation time from standard Roblox log filename:
     /// e.g. "0.741.0.7411058_20261006T034100Z_Player_86AA1_last.log"
-    fn parse_roblox_log_filename_time(path: &Path) -> Option<SystemTime> {
+    pub(crate) fn parse_roblox_log_filename_time(path: &Path) -> Option<SystemTime> {
         let name = path.file_name()?.to_str()?;
         let idx = name.find('_')?;
         let rem = &name[idx + 1..];
@@ -2803,25 +2967,31 @@ impl LogTailer {
         }
     }
 
-    /// Helper to extract hexadecimal thread ID from early Roblox log header lines (e.g. line 2: <ts>,<uptime>,<hex_tid>,...)
-    fn extract_log_thread_id(path: &Path) -> Option<u32> {
-        let file = File::open(path).ok()?;
-        let mut buf = [0u8; 512];
-        let mut file = file;
-        let n = file.read(&mut buf).ok()?;
-        let text = std::str::from_utf8(&buf[..n]).ok()?;
-        for line in text.lines().take(4) {
-            let parts: Vec<&str> = line.split(',').collect();
-            if parts.len() >= 4 {
-                let hex_tid = parts[2].trim();
-                if let Ok(tid) = u32::from_str_radix(hex_tid, 16) {
-                    if tid > 0 {
-                        return Some(tid);
+    /// Extracts distinct hexadecimal thread IDs from the first 4 KB of a Roblox log (up to 40 lines)
+    /// so `--watch` matches live threads on the very first tick even if Roblox's early bootstrap TID exited.
+    fn extract_log_thread_ids(path: &Path) -> Vec<u32> {
+        let Ok(mut file) = File::open(path) else {
+            return Vec::new();
+        };
+        let mut buf = [0u8; 4096];
+        let Ok(n) = file.read(&mut buf) else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let mut tids = Vec::with_capacity(8);
+        for line in text.lines().take(40) {
+            let mut parts = line.split(',');
+            let _ts = parts.next();
+            let _up = parts.next();
+            if let Some(hex_tid) = parts.next() {
+                if let Ok(tid) = u32::from_str_radix(hex_tid.trim(), 16) {
+                    if tid > 0 && !tids.contains(&tid) {
+                        tids.push(tid);
                     }
                 }
             }
         }
-        None
+        tids
     }
 
     fn is_verified_for_pid(&self) -> bool {
@@ -2939,13 +3109,12 @@ impl LogTailer {
                     }
                 }
 
-                // Check exact thread ID match against target PID using pre-collected threads
+                // Check exact thread ID match against target PID across the log's active thread IDs
                 if !target_threads.is_empty() {
-                    if let Some(tid) = Self::extract_log_thread_id(&path) {
-                        if target_threads.contains(&tid) {
-                            exact_match = Some((path.clone(), file_name.to_string()));
-                            break;
-                        }
+                    let log_tids = Self::extract_log_thread_ids(&path);
+                    if log_tids.iter().any(|tid| target_threads.contains(tid)) {
+                        exact_match = Some((path.clone(), file_name.to_string()));
+                        break;
                     }
                 }
 

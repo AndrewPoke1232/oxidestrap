@@ -172,9 +172,10 @@ pub fn should_enable_directx_flip_vrr(is_studio: bool) -> bool {
     !is_studio
 }
 
-/// Pure policy guard: NVIDIA DRS per-application VSync Force-Off (`VSYNCMODE_ID`) and Vulkan-DXGI
-/// layered present (`OGL_CPL_PREFER_DXPRESENT_ID`) apply ONLY to Roblox Player profiles
-/// (`RobloxPlayerBeta.exe` / `Windows10Universal.exe`), never to `RobloxStudioBeta.exe`.
+/// Pure policy guard: NVIDIA DRS per-application VSync Force-Off (`VSYNCMODE_ID`), Vulkan-DXGI
+/// layered present (`OGL_CPL_PREFER_DXPRESENT_ID`), and 1-frame/Ultra Low Latency overrides apply
+/// ONLY to Roblox Player profiles (`RobloxPlayerBeta.exe` / `Windows10Universal.exe`) and are
+/// actively scrubbed from `RobloxStudioBeta.exe` to prevent Qt/Vulkan popover swapchain deadlocks.
 pub fn nvapi_allows_vsync_and_dxpresent_for_exe(exe_name: &str) -> bool {
     exe_name.eq_ignore_ascii_case("RobloxPlayerBeta.exe")
         || exe_name.eq_ignore_ascii_case("Windows10Universal.exe")
@@ -194,7 +195,7 @@ pub(crate) fn compute_gpu_sync_sig(
     max_hz: u32,
     policy: GpuTuningPolicy,
 ) -> String {
-    format!("gpu_v5|{}|{}|{}", target_fps, max_hz.max(60), policy.sig_tag())
+    format!("gpu_v6|{}|{}|{}", target_fps, max_hz.max(60), policy.sig_tag())
 }
 
 fn is_gpu_sync_cache_fresh(
@@ -1204,6 +1205,32 @@ pub(crate) mod nvapi_drs {
         }
     }
 
+    /// Pure deterministic NVAPI DRS DWORD override plan for a target executable.
+    /// Player profiles keep full Low Latency + Vulkan-DXGI layered present overrides;
+    /// Studio keeps only safe Max Performance P-State + Shader Disk Cache and explicitly
+    /// scrubs (`enable = false`) Pre-Render Limit, Ultra Low Latency, and Vulkan-DXPresent.
+    pub fn nvapi_dword_overrides_for_exe(
+        exe_name: &str,
+        policy: super::GpuTuningPolicy,
+    ) -> [(u32, bool, u32); 6] {
+        let allow_player = super::nvapi_allows_vsync_and_dxpresent_for_exe(exe_name);
+        let (ll_enable, ull_enabled_val, ull_cpl_val) =
+            nvapi_low_latency_dword_plan(policy.low_latency_mode);
+        let player_ll = allow_player && ll_enable;
+        [
+            (PREFERRED_PSTATE_ID, policy.max_perf, PREFERRED_PSTATE_PREFER_MAX),
+            (PS_SHADERDISKCACHE_ID, policy.max_perf, PS_SHADERDISKCACHE_ON),
+            (PRERENDERLIMIT_ID, player_ll, 1),
+            (ULTRA_LOW_LATENCY_ENABLED_ID, player_ll, ull_enabled_val),
+            (ULTRA_LOW_LATENCY_CPL_STATE_ID, player_ll, ull_cpl_val),
+            (
+                OGL_CPL_PREFER_DXPRESENT_ID,
+                allow_player && policy.vulkan_dxgi_layered_present,
+                OGL_CPL_PREFER_DXPRESENT_PREFER_ENABLED,
+            ),
+        ]
+    }
+
     pub const NVAPI_UNICODE_MAX: usize = 2048;
     pub const NVAPI_BINARY_MAX: usize = 4096;
 
@@ -1471,30 +1498,7 @@ pub(crate) mod nvapi_drs {
                         let allow_player_present =
                             super::nvapi_allows_vsync_and_dxpresent_for_exe(exe_name);
 
-                        // 1. Check & update VSYNCMODE_ID (0x00A879CF) on Player profiles only
-                        // (never bleed VSYNCMODE_FORCEOFF into RobloxStudioBeta.exe).
-                        if allow_player_present {
-                            *setting = std::mem::zeroed();
-                            setting.version = setting_ver;
-                            let get_rc =
-                                get_setting(h_session, h_profile, VSYNCMODE_ID, &mut *setting);
-                            let current_vsync_matches = get_rc == 0
-                                && setting.setting_location == NVDRS_CURRENT_PROFILE_LOCATION
-                                && setting.current_value.u32_value == desired_vsync;
-
-                            if !current_vsync_matches {
-                                *setting = std::mem::zeroed();
-                                setting.version = setting_ver;
-                                setting.setting_id = VSYNCMODE_ID;
-                                setting.setting_type = NVDRS_DWORD_TYPE;
-                                setting.current_value.u32_value = desired_vsync;
-                                if set_setting(h_session, h_profile, &mut *setting) == 0 {
-                                    profile_dirty = true;
-                                }
-                            }
-                        }
-
-                        // 2. Check & clear per-profile NVIDIA Frame Rate Limiter if it clamps below target_fps
+                        // 1. Check & clear per-profile NVIDIA Frame Rate Limiter if it clamps below target_fps
                         if bypass_vsync {
                             *setting = std::mem::zeroed();
                             setting.version = setting_ver;
@@ -1520,7 +1524,6 @@ pub(crate) mod nvapi_drs {
                             }
                         }
 
-                        // 3. Per-app lossless Max Performance P-State + Shader Disk Cache
                         let mut sync_dword_override = |setting_id: u32, enable: bool, desired_val: u32| {
                             *setting = std::mem::zeroed();
                             setting.version = setting_ver;
@@ -1538,7 +1541,7 @@ pub(crate) mod nvapi_drs {
                                         profile_dirty = true;
                                     }
                                 }
-                            } else if in_cur_prof {
+                            } else if in_cur_prof && setting.is_current_predefined == 0 {
                                 if let Some(del_fn) = del_setting {
                                     if del_fn(h_session, h_profile, setting_id) == 0 {
                                         profile_dirty = true;
@@ -1547,29 +1550,20 @@ pub(crate) mod nvapi_drs {
                             }
                         };
 
-                        sync_dword_override(
-                            PREFERRED_PSTATE_ID,
-                            policy.max_perf,
-                            PREFERRED_PSTATE_PREFER_MAX,
-                        );
-                        sync_dword_override(
-                            PS_SHADERDISKCACHE_ID,
-                            policy.max_perf,
-                            PS_SHADERDISKCACHE_ON,
-                        );
-                        let (ll_enable, ull_enabled_val, ull_cpl_val) =
-                            nvapi_low_latency_dword_plan(policy.low_latency_mode);
-                        sync_dword_override(PRERENDERLIMIT_ID, ll_enable, 1);
-                        sync_dword_override(ULTRA_LOW_LATENCY_ENABLED_ID, ll_enable, ull_enabled_val);
-                        sync_dword_override(ULTRA_LOW_LATENCY_CPL_STATE_ID, ll_enable, ull_cpl_val);
-                        // Route Vulkan through Windows DXGI Flip-Model / Independent Flip on Player profiles only;
-                        // never bleed Vulkan-DXPresent into RobloxStudioBeta.exe.
+                        // 2. VSYNCMODE_ID (0x00A879CF): enforce on Player profiles only, and actively
+                        // scrub any stale user override from RobloxStudioBeta.exe.
                         if allow_player_present {
-                            sync_dword_override(
-                                OGL_CPL_PREFER_DXPRESENT_ID,
-                                policy.vulkan_dxgi_layered_present,
-                                OGL_CPL_PREFER_DXPRESENT_PREFER_ENABLED,
-                            );
+                            sync_dword_override(VSYNCMODE_ID, true, desired_vsync);
+                        } else {
+                            sync_dword_override(VSYNCMODE_ID, false, 0);
+                        }
+
+                        // 3. Per-app P-State, Shader Disk Cache, and Player-only Low Latency / Vulkan-DXPresent
+                        // (on Studio, enable=false actively deletes any stale swapchain/ULL overrides).
+                        for (setting_id, enable, desired_val) in
+                            nvapi_dword_overrides_for_exe(exe_name, policy)
+                        {
+                            sync_dword_override(setting_id, enable, desired_val);
                         }
 
                         if profile_dirty {
@@ -3007,11 +3001,39 @@ mod tests {
         assert!(!studio_val.to_ascii_lowercase().contains("swapeffectupgradeenable"));
         assert!(!studio_val.to_ascii_lowercase().contains("vrroptimizeenable"));
 
-        // NVAPI VSync Force-Off & Vulkan-DXPresent are strictly Player/UWP only (never Studio)
+        // NVAPI VSync Force-Off, Low Latency & Vulkan-DXPresent are strictly Player/UWP only (actively scrubbed on Studio)
         assert!(nvapi_allows_vsync_and_dxpresent_for_exe("RobloxPlayerBeta.exe"));
         assert!(nvapi_allows_vsync_and_dxpresent_for_exe("Windows10Universal.exe"));
         assert!(!nvapi_allows_vsync_and_dxpresent_for_exe("RobloxStudioBeta.exe"));
         assert!(!nvapi_allows_vsync_and_dxpresent_for_exe("robloxstudiobeta.exe"));
+
+        #[cfg(windows)]
+        {
+            let full_policy = GpuTuningPolicy {
+                max_perf: true,
+                low_latency_mode: crate::config::GpuLowLatencyMode::Ultra,
+                enforce_dgpu: true,
+                clean_fso_compat: true,
+                vulkan_dxgi_layered_present: true,
+            };
+            let player_plan = nvapi_drs::nvapi_dword_overrides_for_exe("RobloxPlayerBeta.exe", full_policy);
+            assert!(player_plan.iter().all(|&(_, enable, _)| enable));
+
+            let studio_plan = nvapi_drs::nvapi_dword_overrides_for_exe("RobloxStudioBeta.exe", full_policy);
+            let enabled_for = |id: u32| {
+                studio_plan
+                    .iter()
+                    .find(|&&(sid, _, _)| sid == id)
+                    .map(|&(_, en, _)| en)
+                    .unwrap()
+            };
+            assert!(enabled_for(nvapi_drs::PREFERRED_PSTATE_ID));
+            assert!(enabled_for(nvapi_drs::PS_SHADERDISKCACHE_ID));
+            assert!(!enabled_for(nvapi_drs::PRERENDERLIMIT_ID));
+            assert!(!enabled_for(nvapi_drs::ULTRA_LOW_LATENCY_ENABLED_ID));
+            assert!(!enabled_for(nvapi_drs::ULTRA_LOW_LATENCY_CPL_STATE_ID));
+            assert!(!enabled_for(nvapi_drs::OGL_CPL_PREFER_DXPRESENT_ID));
+        }
     }
 
     #[test]
@@ -3029,7 +3051,7 @@ mod tests {
             st.cached_gpu_sync_sig.as_deref(),
             Some(compute_gpu_sync_sig(240, 180, policy).as_str())
         );
-        assert!(st.cached_gpu_sync_sig.as_deref().unwrap().starts_with("gpu_v5|240|180|"));
+        assert!(st.cached_gpu_sync_sig.as_deref().unwrap().starts_with("gpu_v6|240|180|"));
         assert_eq!(st.cached_gpu_sync_at, now);
 
         // Fresh within 12h TTL; misses on changed FPS, changed policy, or expired TTL

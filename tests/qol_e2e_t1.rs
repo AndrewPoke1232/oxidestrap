@@ -4367,9 +4367,9 @@ fn t1_f21_04_parsed_overlay_banner_respects_privacy_masked_ip_and_ping() {
     let out = click_pos_tall(&ctx, &mut win, hud_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
-        rendered.contains("High-Ping Alert Threshold (ms):")
-            && rendered.contains("Show Active Server HUD"),
-        "Social & Profiles -> Server HUD & Alerts must render high-ping threshold and Show Active Server HUD, got:\n{}",
+        rendered.contains("Turn Red for High Ping Above:")
+            && rendered.contains("Show Active Server Now (Ctrl+Shift+H)"),
+        "Social & Profiles -> Server HUD & Alerts must render high-ping threshold and Show Active Server Now, got:\n{}",
         rendered
     );
 }
@@ -4453,7 +4453,7 @@ fn t1_f21_05_overlay_lifecycle_and_hud_reshow_ping_alert_wired() {
     let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
     let hud_pos = find_text_center(&tab6, "[Server HUD & Alerts]").expect("[Server HUD & Alerts] sub-tab");
     let out_int = click_pos_tall(&ctx, &mut win, hud_pos);
-    assert!(extract_egui_texts(&out_int).contains("Show Active Server HUD"));
+    assert!(extract_egui_texts(&out_int).contains("Show Active Server Now (Ctrl+Shift+H)"));
 
     write_json_file(&Paths::server_state_file(), &in_game).expect("re-write InGame state");
     let mut mods = ctrl_modifiers();

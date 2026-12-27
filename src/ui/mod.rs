@@ -1,6 +1,9 @@
 pub mod app;
 pub mod cursor_overlay;
+pub mod flag_assets;
+pub mod globe_geo;
 pub mod highlighter;
+pub mod i18n;
 pub mod installer_wizard;
 pub mod multi_cursor;
 pub mod overlay_hud;

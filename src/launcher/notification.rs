@@ -154,8 +154,14 @@ impl OsNotifier {
         }
 
         if windows_toast {
+            let cfg = crate::config::AppConfig::load();
             let title_owned = title.to_string();
-            let message_owned = message.to_string();
+            let message_owned = format_alert_message_with_formal_options(
+                title,
+                message,
+                cfg.overlay_show_formal_country_name,
+                cfg.overlay_show_formal_state_name,
+            );
             std::thread::spawn(move || {
                 Self::ensure_icons_persisted();
                 #[cfg(windows)]
@@ -229,6 +235,7 @@ impl OsNotifier {
             let cfg = crate::config::AppConfig::load();
             let duration_arg = format!("{:.2}", cfg.overlay_duration_secs.clamp(1.5, 15.0));
             let pos_arg = cfg.overlay_position.as_cli_arg();
+            let globe_style_arg = cfg.overlay_globe_style.as_cli_arg();
 
             if let Some(exe_path) = Self::resolve_overlay_exe_path() {
                 let _ = Command::new(exe_path)
@@ -237,6 +244,7 @@ impl OsNotifier {
                     .arg(message)
                     .arg(duration_arg)
                     .arg(pos_arg)
+                    .arg(globe_style_arg)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -645,6 +653,81 @@ impl OsNotifier {
     }
 }
 
+/// Formats a Windows system notification message with the official formal national name
+/// and (optionally) official formal state/province name on Server Connected alerts.
+pub fn format_alert_message_with_formal_options(
+    title: &str,
+    message: &str,
+    show_formal_country_name: bool,
+    show_formal_state_name: bool,
+) -> String {
+    if !show_formal_country_name && !show_formal_state_name {
+        return message.to_string();
+    }
+    let parsed = crate::ui::overlay_hud::ParsedOverlayBanner::parse(title, message);
+    if parsed.kind != crate::ui::overlay_hud::OverlayBannerKind::ServerConnected {
+        return message.to_string();
+    }
+    let loc = &parsed.location_info;
+    let country_opt = if show_formal_country_name {
+        loc.country_formal_name
+            .as_deref()
+            .or(loc.country_short_name.as_deref())
+    } else {
+        loc.country_short_name
+            .as_deref()
+            .or(loc.country_formal_name.as_deref())
+    };
+    let Some(country_str) = country_opt else {
+        return message.to_string();
+    };
+    let sub_opt = if show_formal_state_name {
+        loc.subdivision_formal_name
+            .as_deref()
+            .or(loc.subdivision_name.as_deref())
+    } else {
+        loc.subdivision_name
+            .as_deref()
+            .or(loc.subdivision_formal_name.as_deref())
+    };
+    let mut loc_line = country_str.to_string();
+    match (sub_opt, loc.city_name.as_deref()) {
+        (Some(sub), Some(city)) => {
+            loc_line.push_str(" - ");
+            loc_line.push_str(sub);
+            loc_line.push_str(", ");
+            loc_line.push_str(city);
+        }
+        (Some(sub), None) => {
+            loc_line.push_str(" - ");
+            loc_line.push_str(sub);
+        }
+        (None, Some(city)) => {
+            loc_line.push_str(" - ");
+            loc_line.push_str(city);
+        }
+        (None, None) => {}
+    }
+
+    if let Some((_first, rest)) = message.split_once('\n') {
+        format!("{}\n{}", loc_line, rest)
+    } else if let Some((_first, rest)) = message.split_once(" | Server IP:") {
+        format!("{} | Server IP:{}", loc_line, rest)
+    } else {
+        loc_line
+    }
+}
+
+/// Convenience wrapper preserving official country-name formatting with short state names.
+#[allow(dead_code)]
+pub fn format_alert_message_with_formal_location(
+    title: &str,
+    message: &str,
+    show_formal_country_name: bool,
+) -> String {
+    format_alert_message_with_formal_options(title, message, show_formal_country_name, false)
+}
+
 /// Escapes special XML characters to prevent malformed WinRT Toast payloads.
 pub fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -833,5 +916,27 @@ mod tests {
         let resolved = OsNotifier::resolve_overlay_exe_path();
         assert!(resolved.is_some());
         assert!(resolved.unwrap().is_file());
+    }
+
+    #[test]
+    fn test_format_alert_message_with_formal_location() {
+        let raw = "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)";
+        let formal = format_alert_message_with_formal_location(
+            "OxideStrap - Connected to Server",
+            raw,
+            true,
+        );
+        assert_eq!(
+            formal,
+            "United States of America - California, Los Angeles\nServer IP: 128.116.63.1 (22 ms)"
+        );
+        assert_eq!(
+            format_alert_message_with_formal_location(
+                "OxideStrap - Connected to Server",
+                raw,
+                false
+            ),
+            raw
+        );
     }
 }

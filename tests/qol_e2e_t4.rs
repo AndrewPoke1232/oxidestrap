@@ -2038,8 +2038,8 @@ fn t4_s08_server_hopper_multi_session_analytics_export_and_high_ping_hud() {
         let tab6 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers(), sz);
         let hud_tab = click_text_sized(&ctx, &mut win, &tab6, "[Server HUD & Alerts]", sz);
         let tab6_txt = extract_egui_texts(&hud_tab);
-        assert!(tab6_txt.contains("High-Ping Alert Threshold (ms):"));
-        assert!(tab6_txt.contains("Show Active Server HUD"));
+        assert!(tab6_txt.contains("Turn Red for High Ping Above:"));
+        assert!(tab6_txt.contains("Show Active Server Now (Ctrl+Shift+H)"));
 
         let _ = send_key_frame(&ctx, &mut win, egui::Key::K, ctrl_modifiers());
         let _ = run_window_frame(

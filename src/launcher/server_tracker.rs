@@ -1,6 +1,7 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -10,6 +11,192 @@ use crate::launcher::notification::OsNotifier;
 static LOCATION_CACHE: OnceLock<Mutex<HashMap<String, ServerLocation>>> = OnceLock::new();
 const ICMP_WINNER_CACHE_CAP: usize = 64;
 const STATIC_LOOKUP_CACHE_CAP: usize = 256;
+const DATACENTER_CACHE_TTL_SECS: u64 = 7 * 24 * 3600;
+const DATACENTER_CACHE_MAX_ENTRIES: usize = 512;
+const CURRENT_DATACENTER_CACHE_SCHEMA: u8 = 2;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct CachedDatacenterEntry {
+    pub country: String,
+    pub region: String,
+    pub city: String,
+    #[serde(default)]
+    pub isp: Option<String>,
+    pub verified_at: u64,
+    #[serde(default)]
+    pub is_override: bool,
+    #[serde(default)]
+    pub cache_schema: u8,
+}
+
+impl CachedDatacenterEntry {
+    fn to_server_location(&self, ip: &str) -> ServerLocation {
+        ServerLocation {
+            ip: ip.to_string(),
+            country: self.country.clone(),
+            region: self.region.clone(),
+            city: self.city.clone(),
+            isp: self.isp.clone(),
+        }
+    }
+}
+
+struct PersistentDatacenterStore {
+    path: PathBuf,
+    entries: HashMap<String, CachedDatacenterEntry>,
+}
+
+static PERSISTENT_DC_CACHE: OnceLock<Mutex<Option<PersistentDatacenterStore>>> = OnceLock::new();
+static RELOC_VERIFY_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static SESSION_VERIFIED_PREFIXES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn persistent_dc_mutex() -> &'static Mutex<Option<PersistentDatacenterStore>> {
+    PERSISTENT_DC_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn reloc_in_flight_mutex() -> &'static Mutex<HashSet<String>> {
+    RELOC_VERIFY_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn session_verified_prefixes_mutex() -> &'static Mutex<HashSet<String>> {
+    SESSION_VERIFIED_PREFIXES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Canonical `/24` cache key for unicast IPv4 datacenters so learning or verifying any single
+/// game server IP automatically accelerates every other host in that same `/24` datacenter block.
+pub fn datacenter_cache_key(ip: &str) -> String {
+    if let Ok(addr) = Ipv4Addr::from_str(ip) {
+        let [o0, o1, o2, _] = addr.octets();
+        return format!("{}.{}.{}", o0, o1, o2);
+    }
+    ip.to_string()
+}
+
+fn load_persistent_dc_map_from_disk(path: &std::path::Path) -> HashMap<String, CachedDatacenterEntry> {
+    if let Ok(content) = std::fs::read_to_string(path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, CachedDatacenterEntry>>(&content) {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+fn ensure_persistent_dc_loaded<'a>(
+    guard: &'a mut Option<PersistentDatacenterStore>,
+) -> &'a mut PersistentDatacenterStore {
+    let target_path = crate::config::Paths::datacenter_cache_file();
+    let needs_reload = guard.as_ref().map_or(true, |s| s.path != target_path);
+    if needs_reload {
+        let entries = load_persistent_dc_map_from_disk(&target_path);
+        *guard = Some(PersistentDatacenterStore {
+            path: target_path,
+            entries,
+        });
+    }
+    guard.as_mut().expect("store initialized")
+}
+
+/// Looks up a fresh (< 7 days) learned or verified-relocation datacenter entry for `ip`.
+/// Skips global anycast prefixes because anycast PoP depends on the user's current network/VPN.
+pub fn lookup_persistent_datacenter(ip: &str) -> Option<ServerLocation> {
+    lookup_persistent_datacenter_at(ip, current_unix_secs())
+}
+
+fn lookup_persistent_datacenter_at(ip: &str, now_secs: u64) -> Option<ServerLocation> {
+    if is_roblox_global_anycast_ip(ip) {
+        return None;
+    }
+    let key = datacenter_cache_key(ip);
+    let mut guard = persistent_dc_mutex().lock().ok()?;
+    let store = ensure_persistent_dc_loaded(&mut guard);
+    let entry = store.entries.get(&key)?;
+    if now_secs.saturating_sub(entry.verified_at) >= DATACENTER_CACHE_TTL_SECS {
+        return None;
+    }
+    // Self-heal pre-v2 transit-hop-only cache entries for non-Roblox IPs (whose isp was None
+    // before destination-PTR cloud geolocation existed) while keeping Roblox entries fast.
+    if !is_roblox_ip(ip)
+        && entry.cache_schema < CURRENT_DATACENTER_CACHE_SCHEMA
+        && entry.isp.is_none()
+    {
+        return None;
+    }
+    Some(entry.to_server_location(ip))
+}
+
+fn has_fresh_persistent_datacenter_entry(ip: &str) -> bool {
+    lookup_persistent_datacenter(ip).is_some()
+}
+
+fn save_persistent_datacenter_at(
+    ip: &str,
+    loc: &ServerLocation,
+    is_override: bool,
+    now_secs: u64,
+) {
+    if is_roblox_global_anycast_ip(ip) || loc.city.trim().is_empty() || loc.country.trim().is_empty()
+    {
+        return;
+    }
+    let key = datacenter_cache_key(ip);
+    let entry = CachedDatacenterEntry {
+        country: loc.country.clone(),
+        region: loc.region.clone(),
+        city: loc.city.clone(),
+        isp: loc.isp.clone(),
+        verified_at: now_secs,
+        is_override,
+        cache_schema: CURRENT_DATACENTER_CACHE_SCHEMA,
+    };
+
+    let serialized_and_path = if let Ok(mut guard) = persistent_dc_mutex().lock() {
+        let store = ensure_persistent_dc_loaded(&mut guard);
+        store.entries.insert(key, entry);
+        if store.entries.len() > DATACENTER_CACHE_MAX_ENTRIES {
+            store
+                .entries
+                .retain(|_, v| now_secs.saturating_sub(v.verified_at) < DATACENTER_CACHE_TTL_SECS);
+            while store.entries.len() > DATACENTER_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = store
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.verified_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    store.entries.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        serde_json::to_string_pretty(&store.entries)
+            .ok()
+            .map(|json| (store.path.clone(), json))
+    } else {
+        None
+    };
+
+    if let Some((path, json)) = serialized_and_path {
+        let _ = crate::config::atomic_write_file_nosync(&path, &json);
+    }
+}
+
+fn save_persistent_datacenter(ip: &str, loc: &ServerLocation, is_override: bool) {
+    save_persistent_datacenter_at(ip, loc, is_override, current_unix_secs());
+}
+
+#[cfg(test)]
+fn reset_geo_caches_for_test() {
+    if let Ok(mut c) = get_cache().lock() {
+        c.clear();
+    }
+    if let Ok(mut g) = persistent_dc_mutex().lock() {
+        *g = None;
+    }
+    if let Ok(mut s) = session_verified_prefixes_mutex().lock() {
+        s.clear();
+    }
+}
 
 fn bounded_cache_insert<K, V>(map: &mut HashMap<K, V>, key: K, value: V, cap: usize)
 where
@@ -235,45 +422,8 @@ impl ServerLocation {
 
 pub struct ServerTracker;
 
-#[allow(dead_code)]
-#[derive(Debug, serde::Deserialize)]
-struct IpInfoResp {
-    pub ip: Option<String>,
-    pub country: Option<String>,
-    pub region: Option<String>,
-    pub city: Option<String>,
-    pub org: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct IpWhoIsResp {
-    pub success: Option<bool>,
-    pub country: Option<String>,
-    pub region: Option<String>,
-    pub city: Option<String>,
-    pub connection: Option<IpWhoIsConnection>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct IpWhoIsConnection {
-    pub isp: Option<String>,
-    pub org: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct IpApiResp {
-    pub status: Option<String>,
-    pub country: Option<String>,
-    #[serde(rename = "regionName")]
-    pub region_name: Option<String>,
-    pub city: Option<String>,
-    pub isp: Option<String>,
-    pub org: Option<String>,
-    #[serde(rename = "as")]
-    pub as_field: Option<String>,
-}
-
 /// Normalizes 2-letter ISO country codes into full English names for clean display
+#[allow(dead_code)]
 pub fn canonicalize_country(raw: &str) -> String {
     let trimmed = raw.trim();
     match trimmed.to_ascii_uppercase().as_str() {
@@ -287,6 +437,7 @@ pub fn canonicalize_country(raw: &str) -> String {
         "AU" => "Australia".to_string(),
         "BR" => "Brazil".to_string(),
         "SG" => "Singapore".to_string(),
+        "PH" => "Philippines".to_string(),
         "IN" => "India".to_string(),
         "HK" => "Hong Kong".to_string(),
         "KR" => "South Korea".to_string(),
@@ -311,6 +462,7 @@ pub fn canonicalize_country(raw: &str) -> String {
 }
 
 /// Cleans raw ASN prefixes like "AS22697 Roblox" into clean ISP names like "Roblox"
+#[allow(dead_code)]
 pub fn clean_isp_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with("AS") {
@@ -321,40 +473,67 @@ pub fn clean_isp_name(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Checks whether an IPv4 address belongs to Roblox Autonomous System blocks (AS22697, AS11281)
+/// Checks whether an IPv4 address belongs to Roblox Autonomous System blocks (AS22697, AS11281).
+/// Verified against live ARIN (`RC-376`), APNIC (`ROBLOX-AP`), and RIPEstat BGP announcements.
 pub fn is_roblox_ip(ip: &str) -> bool {
     let Ok(addr) = Ipv4Addr::from_str(ip) else {
         return false;
     };
     let [o0, o1, o2, _] = addr.octets();
-    // AS22697: 128.116.0.0/16
-    if o0 == 128 && o1 == 116 { return true; }
-    // AS22697: 103.140.28.0/23
-    if o0 == 103 && o1 == 140 && (o2 == 28 || o2 == 29) { return true; }
-    // AS22697: 205.201.62.0/23
-    if o0 == 205 && o1 == 201 && (o2 == 62 || o2 == 63) { return true; }
-    // AS22697: 141.193.32.0/23
-    if o0 == 141 && o1 == 193 && (o2 == 32 || o2 == 33) { return true; }
-    // AS11281 / AS11284 (Roblox Corporate): 204.13.168.0/21
-    if o0 == 204 && o1 == 13 && (168..=175).contains(&o2) { return true; }
-    // AS11281 / AS11284: 204.9.184.0/24
-    if o0 == 204 && o1 == 9 && o2 == 184 { return true; }
-    // AS11281 / AS11284: 23.173.192.0/24
-    if o0 == 23 && o1 == 173 && o2 == 192 { return true; }
+    // AS22697: 128.116.0.0/17
+    if o0 == 128 && o1 == 116 && o2 <= 127 {
+        return true;
+    }
+    // AS22697: 103.140.28.0/23 (global anycast)
+    if o0 == 103 && o1 == 140 && (o2 == 28 || o2 == 29) {
+        return true;
+    }
+    // AS22697: 141.193.3.0/24 (global anycast; note 141.193.32.0/23 is Mailgun, not Roblox)
+    if o0 == 141 && o1 == 193 && o2 == 3 {
+        return true;
+    }
+    // AS22697: 205.201.62.0/24 (global anycast; /24 only)
+    if o0 == 205 && o1 == 201 && o2 == 62 {
+        return true;
+    }
+    // AS11281 (Roblox Corporate): 204.13.168.0/21, 204.9.184.0/24, 23.173.192.0/24
+    if o0 == 204 && o1 == 13 && (168..=175).contains(&o2) {
+        return true;
+    }
+    if o0 == 204 && o1 == 9 && o2 == 184 {
+        return true;
+    }
+    if o0 == 23 && o1 == 173 && o2 == 192 {
+        return true;
+    }
     false
 }
 
-/// Authoritative mapping table for known Roblox datacenters and game server subnets.
-/// Sub-millisecond lookup, eliminates false provider mapping (e.g. Poland for Atlanta, Hong Kong for Dallas).
+/// Returns true for known Roblox AS22697 global anycast prefixes that are simultaneously announced
+/// across NA, EU, and APAC (must be localized via live traceroute PTR rather than a single city).
+pub fn is_roblox_global_anycast_ip(ip: &str) -> bool {
+    let Ok(addr) = Ipv4Addr::from_str(ip) else {
+        return false;
+    };
+    let [o0, o1, o2, _] = addr.octets();
+    (o0 == 128 && o1 == 116 && o2 == 64)
+        || (o0 == 103 && o1 == 140 && (o2 == 28 || o2 == 29))
+        || (o0 == 141 && o1 == 193 && o2 == 3)
+        || (o0 == 205 && o1 == 201 && o2 == 62)
+}
+
+/// Tier 1A: Authoritative mapping table for live BGP-verified Roblox unicast datacenters
+/// (verified via NTT AS2914, Arelion AS1299, SG.GS AS24482 BGP communities & PeeringDB AS22697).
+/// Sub-microsecond lookup, zero external APIs.
 pub fn lookup_roblox_datacenter(ip: &str) -> Option<ServerLocation> {
     let addr = Ipv4Addr::from_str(ip).ok()?;
     let [o0, o1, o2, _] = addr.octets();
 
-    // AS22697: 128.116.0.0/16
+    // AS22697: 128.116.0.0/17 live BGP-announced unicast /24 datacenters
     if o0 == 128 && o1 == 116 {
         let (city, region, country) = match o2 {
-            // US East / Southeast: Atlanta, GA (Fixes user-reported "Poland" false location)
-            2 | 22 | 99 => ("Atlanta", "Georgia", "United States"),
+            // US East / Southeast: Atlanta, GA
+            2 => ("Atlanta", "Georgia", "United States"),
 
             // US West: Los Angeles, CA
             1 | 63 | 116 => ("Los Angeles", "California", "United States"),
@@ -362,49 +541,47 @@ pub fn lookup_roblox_datacenter(ip: &str) -> Option<ServerLocation> {
             // US South / Central: Dallas, TX
             14 | 95 => ("Dallas", "Texas", "United States"),
 
-            // US Midwest: Chicago, IL
-            48 | 84 | 88 | 101 => ("Chicago", "Illinois", "United States"),
+            // US Midwest: Chicago / Elk Grove Village, IL
+            48 | 84 | 88 | 112 => ("Chicago", "Illinois", "United States"),
 
             // US Mid-Atlantic: Ashburn, VA
-            11 | 53 | 56 | 80 | 87 => ("Ashburn", "Virginia", "United States"),
+            0 | 11 | 53 | 56 | 80 | 87 | 92 => ("Ashburn", "Virginia", "United States"),
 
             // US Mid-Atlantic: Leesburg, VA
-            74 | 92 | 93 | 94 | 102 => ("Leesburg", "Virginia", "United States"),
+            74 | 93 | 94 | 102 => ("Leesburg", "Virginia", "United States"),
 
-            // US East: New York City / NJ
-            15 | 16 | 17 | 30 | 32 => ("New York City", "New York", "United States"),
+            // US East: New York City / Secaucus, NJ
+            30 | 32 => ("New York City", "New York", "United States"),
 
             // US Southeast: Miami, FL
             45 | 127 => ("Miami", "Florida", "United States"),
 
-            // US West: San Jose / Silicon Valley, CA
-            67 | 81 => ("San Jose", "California", "United States"),
+            // US West: San Jose / Santa Clara, CA
+            81 | 105 => ("San Jose", "California", "United States"),
 
             // US Northwest: Seattle, WA
             115 => ("Seattle", "Washington", "United States"),
-
-            // US West: San Mateo HQ, CA
-            0 | 20 | 24 | 40 | 57 | 60 | 64 | 70 | 100 | 105 | 117 => {
-                ("San Mateo", "California", "United States")
-            }
 
             // Europe: Frankfurt, Germany
             5 | 44 => ("Frankfurt am Main", "Hesse", "Germany"),
 
             // Europe: Paris, France
-            13 => ("Paris", "Île-de-France", "France"),
+            13 => ("Paris", "Ile-de-France", "France"),
 
             // Europe: Amsterdam, Netherlands
             21 => ("Amsterdam", "North Holland", "Netherlands"),
 
-            // Europe: London, United Kingdom
-            31 | 35 | 72 => ("London", "England", "United Kingdom"),
+            // Europe: London / Slough, United Kingdom
+            31 => ("London", "England", "United Kingdom"),
+
+            // Asia-Pacific: Manila / Makati, Philippines (VITRO Makati 2 / BBIX Manila)
+            33 => ("Manila", "National Capital Region", "Philippines"),
 
             // Asia-Pacific: Singapore
             46 | 50 | 54 | 97 => ("Singapore", "Singapore", "Singapore"),
 
             // Asia-Pacific: Mumbai, India
-            7 | 47 => ("Mumbai", "Maharashtra", "India"),
+            47 => ("Mumbai", "Maharashtra", "India"),
 
             // Asia-Pacific: Sydney, Australia
             51 => ("Sydney", "New South Wales", "Australia"),
@@ -412,8 +589,8 @@ pub fn lookup_roblox_datacenter(ip: &str) -> Option<ServerLocation> {
             // Asia-Pacific: Tokyo, Japan
             55 | 120 => ("Tokyo", "Tokyo", "Japan"),
 
-            // South America: São Paulo, Brazil
-            86 => ("São Paulo", "São Paulo", "Brazil"),
+            // South America: Sao Paulo / Barueri, Brazil
+            86 => ("Sao Paulo", "Sao Paulo", "Brazil"),
 
             _ => return None,
         };
@@ -427,48 +604,7 @@ pub fn lookup_roblox_datacenter(ip: &str) -> Option<ServerLocation> {
         });
     }
 
-    // Other AS22697 prefixes
-    if o0 == 103 && o1 == 140 {
-        if o2 == 28 {
-            return Some(ServerLocation {
-                ip: ip.to_string(),
-                country: "Singapore".to_string(),
-                region: "Singapore".to_string(),
-                city: "Singapore".to_string(),
-                isp: Some("Roblox".to_string()),
-            });
-        } else if o2 == 29 {
-            return Some(ServerLocation {
-                ip: ip.to_string(),
-                country: "Japan".to_string(),
-                region: "Tokyo".to_string(),
-                city: "Tokyo".to_string(),
-                isp: Some("Roblox".to_string()),
-            });
-        }
-    }
-
-    if o0 == 205 && o1 == 201 && (o2 == 62 || o2 == 63) {
-        return Some(ServerLocation {
-            ip: ip.to_string(),
-            country: "United States".to_string(),
-            region: "California".to_string(),
-            city: "San Jose".to_string(),
-            isp: Some("Roblox".to_string()),
-        });
-    }
-
-    if o0 == 141 && o1 == 193 && (o2 == 32 || o2 == 33) {
-        return Some(ServerLocation {
-            ip: ip.to_string(),
-            country: "United States".to_string(),
-            region: "Illinois".to_string(),
-            city: "Chicago".to_string(),
-            isp: Some("Roblox".to_string()),
-        });
-    }
-
-    // Corporate blocks default to San Mateo HQ
+    // AS11281 Corporate blocks -> San Mateo HQ
     if (o0 == 204 && o1 == 13 && (168..=175).contains(&o2))
         || (o0 == 204 && o1 == 9 && o2 == 184)
         || (o0 == 23 && o1 == 173 && o2 == 192)
@@ -483,6 +619,42 @@ pub fn lookup_roblox_datacenter(ip: &str) -> Option<ServerLocation> {
     }
 
     None
+}
+
+/// Tier 2B: Soft historical fallback for covered-by-/17 Roblox subnets (only consulted AFTER
+/// live native traceroute PTR yields no higher-confidence carrier hop, e.g. ICMP-blocked networks).
+pub fn lookup_roblox_historical_soft_fallback(ip: &str) -> Option<ServerLocation> {
+    let addr = Ipv4Addr::from_str(ip).ok()?;
+    let [o0, o1, o2, _] = addr.octets();
+    if o0 != 128 || o1 != 116 {
+        return None;
+    }
+    let (city, region, country) = match o2 {
+        22 | 24 | 25 | 99 => ("Atlanta", "Georgia", "United States"),
+        10 | 52 | 70 | 71 | 75 | 76 | 77 | 78 | 96 | 114 => ("Ashburn", "Virginia", "United States"),
+        15 | 16 | 17 | 23 | 65 | 66 => ("New York City", "New York", "United States"),
+        27 | 28 | 29 | 34 | 101 | 113 => ("Chicago", "Illinois", "United States"),
+        18 | 37 | 38 | 85 => ("Miami", "Florida", "United States"),
+        3 => ("Dallas", "Texas", "United States"),
+        49 => ("Los Angeles", "California", "United States"),
+        57 | 67 | 69 | 117 => ("San Jose", "California", "United States"),
+        62 => ("Seattle", "Washington", "United States"),
+        35 | 36 | 72 | 73 | 89 | 119 => ("London", "England", "United Kingdom"),
+        4 | 19 | 20 | 26 | 122 => ("Paris", "Ile-de-France", "France"),
+        8 | 39 | 40 | 41 | 42 | 43 | 123 => ("Frankfurt am Main", "Hesse", "Germany"),
+        6 | 58 | 59 | 60 | 82 | 83 => ("Tokyo", "Tokyo", "Japan"),
+        79 => ("Singapore", "Singapore", "Singapore"),
+        7 | 9 | 104 => ("Mumbai", "Maharashtra", "India"),
+        100 => ("Sao Paulo", "Sao Paulo", "Brazil"),
+        _ => return None,
+    };
+    Some(ServerLocation {
+        ip: ip.to_string(),
+        country: country.to_string(),
+        region: region.to_string(),
+        city: city.to_string(),
+        isp: Some("Roblox".to_string()),
+    })
 }
 
 impl ServerTracker {
@@ -572,57 +744,11 @@ impl ServerTracker {
         true
     }
 
-    /// Resolves an IP address to geographical location details (Country, City, Region, ISP).
-    /// Uses an authoritative Roblox datacenter table first, then Bloxstrap's primary provider (ipinfo.io),
-    /// followed by ipwho.is, and ip-api.com as fallback with anti-false-location validation.
-    fn query_ipinfo_location(agent: &ureq::Agent, ip: &str) -> Option<ServerLocation> {
-        let ipinfo_url = format!("https://ipinfo.io/{}/json", ip);
-        let resp = agent
-            .get(&ipinfo_url)
-            .set("User-Agent", "OxideStrap-Roblox-Launcher/0.1")
-            .timeout(Duration::from_millis(650))
-            .call()
-            .ok()?;
-        let parsed = resp.into_json::<IpInfoResp>().ok()?;
-        let country_raw = parsed.country.unwrap_or_default();
-        if country_raw.trim().is_empty() {
-            return None;
-        }
-        Some(ServerLocation {
-            ip: ip.to_string(),
-            country: canonicalize_country(&country_raw),
-            region: parsed.region.unwrap_or_default(),
-            city: parsed.city.unwrap_or_default(),
-            isp: parsed.org.map(|o| clean_isp_name(&o)),
-        })
-    }
-
-    fn query_ipwhois_location(agent: &ureq::Agent, ip: &str) -> Option<ServerLocation> {
-        let ipwhois_url = format!("https://ipwho.is/{}", ip);
-        let resp = agent
-            .get(&ipwhois_url)
-            .set("User-Agent", "OxideStrap-Roblox-Launcher/0.1")
-            .timeout(Duration::from_millis(650))
-            .call()
-            .ok()?;
-        let parsed = resp.into_json::<IpWhoIsResp>().ok()?;
-        if !parsed.success.unwrap_or(false) {
-            return None;
-        }
-        let country_raw = parsed.country.unwrap_or_default();
-        if country_raw.trim().is_empty() {
-            return None;
-        }
-        Some(ServerLocation {
-            ip: ip.to_string(),
-            country: canonicalize_country(&country_raw),
-            region: parsed.region.unwrap_or_default(),
-            city: parsed.city.unwrap_or_default(),
-            isp: parsed
-                .connection
-                .and_then(|c| c.isp.or(c.org))
-                .map(|i| clean_isp_name(&i)),
-        })
+    #[allow(dead_code)]
+    pub fn is_roblox_hq_fallback_loc(ip: &str, loc: &ServerLocation) -> bool {
+        ip.starts_with("128.116.")
+            && loc.city.eq_ignore_ascii_case("San Mateo")
+            && loc.region.eq_ignore_ascii_case("California")
     }
 
     fn cache_resolved_location(ip: &str, loc: &ServerLocation) {
@@ -636,8 +762,24 @@ impl ServerTracker {
         }
     }
 
-    /// Resolves geolocation metadata (Country, Region/State, City, ISP) for a Roblox game server IP
+    /// Resolves geolocation metadata (Country, Region/State, City, ISP) with ZERO external GeoIP APIs:
+    /// 1. In-memory cache (<1us)
+    /// 2. Persistent local datacenter cache (`datacenter_cache.json`, 7-day TTL, `/24` unicast)
+    ///    - Instantly returns newly learned servers AND high-confidence relocation overrides
+    /// 3. Tier 1A: Live BGP-verified Roblox unicast datacenter table (<1us)
+    /// 4. Tier 2: Native Win32 25-hop parallel TTL traceroute + `DnsQuery_W` carrier PTR + tail-RTT physics
+    ///    (auto-persists newly learned unicast `/24` servers to `datacenter_cache.json`)
+    /// 5. Tier 2B: Soft historical /17 fallback (for ICMP-blocked networks)
+    /// 6. Honest `"Roblox Global Network"` / `"Roblox Edge Anycast"` fallback (never fabricates San Mateo HQ)
+    #[allow(dead_code)]
     pub fn resolve_location(ip: &str) -> Option<ServerLocation> {
+        Self::resolve_location_with_rtt(ip, None)
+    }
+
+    pub fn resolve_location_with_rtt(
+        ip: &str,
+        measured_rtt_ms: Option<u32>,
+    ) -> Option<ServerLocation> {
         // 1. Check in-memory cache
         if let Ok(cache) = get_cache().lock() {
             if let Some(loc) = cache.get(ip) {
@@ -645,79 +787,61 @@ impl ServerTracker {
             }
         }
 
-        // 2. Authoritative Roblox datacenter routing table (sub-millisecond & 100% accurate)
-        if let Some(loc) = lookup_roblox_datacenter(ip) {
-            Self::cache_resolved_location(ip, &loc);
-            return Some(loc);
-        }
+        let is_anycast = is_roblox_global_anycast_ip(ip);
 
-        let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
-            .unwrap_or_else(|_| ureq::agent());
-
-        // 3 & 4. Race Primary (ipinfo.io) + Secondary (ipwho.is) in parallel (max 650ms total)
-        let (ipinfo_res, ipwhois_res) = std::thread::scope(|s| {
-            let a1 = agent.clone();
-            let a2 = agent.clone();
-            let h1 = s.spawn(move || Self::query_ipinfo_location(&a1, ip));
-            let h2 = s.spawn(move || Self::query_ipwhois_location(&a2, ip));
-            (h1.join().ok().flatten(), h2.join().ok().flatten())
-        });
-
-        if let Some(loc) = ipinfo_res.or(ipwhois_res) {
-            Self::cache_resolved_location(ip, &loc);
-            return Some(loc);
-        }
-
-        // 5. Fallback Provider: ip-api.com with ANTI-POISON / FALSE-LOCATION GUARD
-        let ipapi_url = format!("http://ip-api.com/json/{}?fields=status,country,regionName,city,isp,org,as", ip);
-        if let Ok(resp) = agent.get(&ipapi_url)
-            .timeout(Duration::from_millis(650))
-            .call()
-        {
-            if let Ok(parsed) = resp.into_json::<IpApiResp>() {
-                if parsed.status.as_deref() == Some("success") {
-                    let country_raw = parsed.country.unwrap_or_default();
-                    let region = parsed.region_name.unwrap_or_default();
-                    let city = parsed.city.unwrap_or_default();
-
-                    // CRITICAL VALIDATION GUARD:
-                    // ip-api.com is known to report "Poland" / "Warsaw" for US Roblox server IP blocks (e.g. 128.116.2.x Atlanta),
-                    // and "Hong Kong" for US Dallas blocks (128.116.14.x).
-                    // If an IP belongs to Roblox ASN blocks, reject these poisoned / impossible responses!
-                    let is_roblox = is_roblox_ip(ip)
-                        || parsed.isp.as_deref().map_or(false, |s| s.to_ascii_lowercase().contains("roblox"))
-                        || parsed.org.as_deref().map_or(false, |s| s.to_ascii_lowercase().contains("roblox"))
-                        || parsed.as_field.as_deref().map_or(false, |s| s.to_ascii_lowercase().contains("roblox"));
-
-                    let is_poisoned = is_roblox && (
-                        country_raw == "Poland"
-                        || city == "Warsaw"
-                        || (country_raw == "Hong Kong" && ip.starts_with("128.116."))
-                    );
-
-                    if !is_poisoned && !country_raw.trim().is_empty() {
-                        let isp = parsed.isp.or(parsed.org).map(|i| clean_isp_name(&i));
-                        let loc = ServerLocation {
-                            ip: ip.to_string(),
-                            country: canonicalize_country(&country_raw),
-                            region,
-                            city,
-                            isp,
-                        };
-                        Self::cache_resolved_location(ip, &loc);
-                        return Some(loc);
-                    }
-                }
+        // 2. Persistent local datacenter cache (learned brand-new servers + relocation overrides)
+        if !is_anycast {
+            if let Some(loc) = lookup_persistent_datacenter(ip) {
+                Self::cache_resolved_location(ip, &loc);
+                return Some(loc);
             }
         }
 
-        // 6. Ultimate Roblox ASN fallback (if network is completely offline for a Roblox server IP)
+        // 3. Tier 1A: Authoritative live BGP-verified unicast Roblox datacenter table (<1us)
+        if !is_anycast {
+            if let Some(loc) = lookup_roblox_datacenter(ip) {
+                Self::cache_resolved_location(ip, &loc);
+                return Some(loc);
+            }
+        }
+
+        // 4. Tier 2: Native zero-API destination PTR (cloud/datacenter) -> 25-hop parallel TTL traceroute + Windows DnsQuery_W PTR + tail-RTT guard
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let preferred_edge = get_cached_icmp_winner(ip);
+            if let Some((loc, _high_conf)) =
+                crate::launcher::net_geo::resolve_via_traceroute_ptr_detailed(
+                    ip,
+                    measured_rtt_ms,
+                    preferred_edge.as_deref(),
+                )
+            {
+                if !is_anycast {
+                    save_persistent_datacenter(ip, &loc, false);
+                }
+                Self::cache_resolved_location(ip, &loc);
+                return Some(loc);
+            }
+        }
+
+        // 5. Tier 2B: Soft historical /17 fallback when ICMP/PTR cannot resolve an unannounced subnet
+        if !is_anycast {
+            if let Some(loc) = lookup_roblox_historical_soft_fallback(ip) {
+                Self::cache_resolved_location(ip, &loc);
+                return Some(loc);
+            }
+        }
+
+        // 6. Honest Roblox fallback (never fabricate San Mateo HQ for unmapped/anycast game servers)
         if is_roblox_ip(ip) {
             let loc = ServerLocation {
                 ip: ip.to_string(),
-                country: "United States".to_string(),
-                region: "California".to_string(),
-                city: "San Mateo".to_string(),
+                country: if is_anycast {
+                    "Roblox Edge Anycast".to_string()
+                } else {
+                    "Roblox Global Network".to_string()
+                },
+                region: String::new(),
+                city: String::new(),
                 isp: Some("Roblox".to_string()),
             };
             Self::cache_resolved_location(ip, &loc);
@@ -725,6 +849,96 @@ impl ServerTracker {
         }
 
         None
+    }
+
+    /// Pure deterministic evaluator for silent background Tier 1A relocation self-healing.
+    /// Applies a relocation override ONLY when live traceroute reaches a recognized global transit
+    /// carrier within the strict tail-RTT budget (`high_confidence == true`) AND the traced city
+    /// is genuinely outside the Tier 1A metro (`> 250 km`). Returns `Some(new_loc)` on override.
+    fn apply_relocation_verification_result(
+        ip: &str,
+        tier1a_loc: &ServerLocation,
+        trace_result: Option<(ServerLocation, bool)>,
+        pid: Option<u32>,
+    ) -> Option<ServerLocation> {
+        match trace_result {
+            Some((traced_loc, true)) => {
+                if crate::launcher::net_geo::is_relocation_beyond_metro(tier1a_loc, &traced_loc) {
+                    save_persistent_datacenter(ip, &traced_loc, true);
+                    Self::cache_resolved_location(ip, &traced_loc);
+                    let formatted = traced_loc.formatted_string();
+                    let _ = ActiveServerState::update_location_for_pid_if_ip(pid, ip, &formatted);
+                    Some(traced_loc)
+                } else {
+                    // Verified still inside the same metro: stamp 7-day verification timestamp
+                    save_persistent_datacenter(ip, tier1a_loc, false);
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Spawns a single deduplicated EcoQoS background probe (at most once per `/24` per 7 days,
+    /// and never repeated within the same process if ICMP is blocked) to self-heal if Roblox
+    /// silently migrates a Tier 1A `/24` datacenter subnet to another region/country.
+    fn spawn_background_relocation_verify(
+        ip: &str,
+        tier1a_loc: ServerLocation,
+        measured_rtt_ms: Option<u32>,
+        pid: Option<u32>,
+    ) {
+        if crate::launcher::gpu_driver::is_test_harness_active() || is_roblox_global_anycast_ip(ip)
+        {
+            return;
+        }
+        let key = datacenter_cache_key(ip);
+        if let Ok(seen) = session_verified_prefixes_mutex().lock() {
+            if seen.contains(&key) {
+                return;
+            }
+        }
+        if let Ok(mut in_flight) = reloc_in_flight_mutex().lock() {
+            if !in_flight.insert(key.clone()) {
+                return;
+            }
+        } else {
+            return;
+        }
+
+        let ip_owned = ip.to_string();
+        std::thread::spawn(move || {
+            struct InFlightGuard(String);
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut set) = reloc_in_flight_mutex().lock() {
+                        set.remove(&self.0);
+                    }
+                }
+            }
+            let _guard = InFlightGuard(key.clone());
+            crate::launcher::process::set_current_thread_eco_qos(true);
+
+            let preferred_edge = get_cached_icmp_winner(&ip_owned);
+            let trace_result = crate::launcher::net_geo::resolve_via_traceroute_ptr_detailed(
+                &ip_owned,
+                measured_rtt_ms,
+                preferred_edge.as_deref(),
+            );
+            let _ = Self::apply_relocation_verification_result(
+                &ip_owned,
+                &tier1a_loc,
+                trace_result,
+                pid,
+            );
+
+            if let Ok(mut seen) = session_verified_prefixes_mutex().lock() {
+                if seen.len() >= STATIC_LOOKUP_CACHE_CAP {
+                    seen.clear();
+                }
+                seen.insert(key);
+            }
+        });
     }
 
     /// Checks whether a log line indicates that the player has left an active game back to the menu or disconnected.
@@ -772,8 +986,79 @@ impl ServerTracker {
             || line.contains("Connecting to ")
     }
 
+    /// Extracts initial round-trip ping (in ms) directly from Roblox's own transport handshake
+    /// timestamps (`Creating connection to IP:PORT` -> `IP:PORT. Handshake complete.` or
+    /// `Connected to server at IP:PORT`). Tracks up to 8 concurrent pending endpoints so an
+    /// interleaved VoiceChat/DummyClient connection never overwrites the game server timestamp.
+    pub fn extract_handshake_rtt(
+        line: &str,
+        pending_connects: &mut Vec<(String, f64)>,
+    ) -> Option<u32> {
+        // Roblox log prefix format: `2026-12-24T03:58:42.862Z,7420.862305,...`
+        let comma1 = line.find(',')?;
+        let rest = &line[comma1 + 1..];
+        let comma2 = rest.find(',')?;
+        let log_secs: f64 = rest[..comma2].trim().parse().ok()?;
+        if !log_secs.is_finite() {
+            return None;
+        }
+
+        if let Some(idx) = line.find("Creating connection to ") {
+            let endpoint: String = line[idx + "Creating connection to ".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
+                .collect();
+            if endpoint.contains(':') && endpoint.contains('.') {
+                if let Some(slot) = pending_connects.iter_mut().find(|(ep, _)| ep == &endpoint) {
+                    slot.1 = log_secs;
+                } else {
+                    if pending_connects.len() >= 8 {
+                        pending_connects.remove(0);
+                    }
+                    pending_connects.push((endpoint, log_secs));
+                }
+            }
+            return None;
+        }
+
+        let matched_ep: Option<String> = if let Some(hc_idx) = line.find(". Handshake complete.") {
+            let before = &line[..hc_idx];
+            pending_connects
+                .iter()
+                .rev()
+                .find(|(ep, _)| before.ends_with(ep.as_str()))
+                .map(|(ep, _)| ep.clone())
+        } else if let Some(conn_idx) = line.find("Connected to server at ") {
+            let ep: String = line[conn_idx + "Connected to server at ".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
+                .collect();
+            if pending_connects.iter().any(|(e, _)| e == &ep) {
+                Some(ep)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(ep) = matched_ep {
+            if let Some(pos) = pending_connects.iter().rposition(|(e, _)| e == &ep) {
+                let (_, start_secs) = pending_connects.remove(pos);
+                let delta_ms = (log_secs - start_secs) * 1000.0;
+                // QUIC/RbxTransport initial handshake completes in ~2 RTTs
+                let est_rtt = (delta_ms * 0.5).round() as i64;
+                if (1..=2000).contains(&est_rtt) {
+                    return Some(est_rtt as u32);
+                }
+            }
+        }
+        None
+    }
+
     /// Extracts ping / round-trip latency in milliseconds from Roblox client log lines if reported.
-    /// Handles engine outputs such as: "[Net] rtt 26 ms", "ping: 45 ms", etc.
+    /// Enforces a strict word boundary before `rtt`/`ping`/`latency` so English words like
+    /// `dropping 120`, `skipping 5`, `sleeping 16`, or `mapping 128` never produce false pings.
     pub fn extract_ping(line: &str) -> Option<u32> {
         if !contains_ascii_ci(line, b"rtt")
             && !contains_ascii_ci(line, b"ping")
@@ -782,16 +1067,23 @@ impl ServerTracker {
             return None;
         }
         let lower = line.to_lowercase();
+        let bytes = lower.as_bytes();
         let patterns = ["rtt ", "rtt: ", "ping: ", "ping ", "latency: ", "latency "];
         for pat in patterns {
-            if let Some(idx) = lower.find(pat) {
-                let slice = &lower[idx + pat.len()..];
-                let num_len = slice.bytes().take_while(|b| b.is_ascii_digit()).count();
-                if let Ok(ping) = slice[..num_len].parse::<u32>() {
-                    if (1..=2000).contains(&ping) {
-                        return Some(ping);
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find(pat) {
+                let idx = search_from + rel;
+                let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+                if boundary_ok {
+                    let slice = &lower[idx + pat.len()..];
+                    let num_len = slice.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    if let Ok(ping) = slice[..num_len].parse::<u32>() {
+                        if (1..=2000).contains(&ping) {
+                            return Some(ping);
+                        }
                     }
                 }
+                search_from = idx + pat.len();
             }
         }
         None
@@ -1041,7 +1333,7 @@ impl ServerTracker {
                 14 | 95 => Some("128.116.14.3"),
 
                 // US Midwest: Chicago, IL
-                48 | 84 | 88 | 101 => Some("128.116.48.3"),
+                48 | 84 | 88 | 101 | 112 => Some("128.116.48.3"),
 
                 // US East: New York City / NJ
                 15 | 16 | 17 | 30 | 32 => Some("128.116.30.3"),
@@ -1055,13 +1347,11 @@ impl ServerTracker {
                 // US West: Los Angeles, CA
                 1 | 63 | 116 => Some("128.116.116.3"),
 
-                // US Mid-Atlantic: Ashburn & Leesburg, VA (uses East Coast edge)
-                11 | 53 | 56 | 80 | 87 | 74 | 92 | 93 | 94 | 102 => Some("128.116.2.3"),
+                // US Mid-Atlantic: Ashburn & Leesburg, VA (verified responding edge)
+                0 | 11 | 53 | 56 | 80 | 87 | 74 | 92 | 93 | 94 | 102 => Some("128.116.56.3"),
 
-                // US West: San Jose & San Mateo HQ, CA
-                67 | 81 | 0 | 20 | 24 | 40 | 57 | 60 | 64 | 70 | 100 | 105 | 117 => {
-                    Some("128.116.116.3")
-                }
+                // US West: San Jose / Santa Clara, CA (verified .129 upper /25 gateway)
+                67 | 81 | 105 => Some("128.116.81.129"),
 
                 // Europe: London, United Kingdom
                 31 | 35 | 72 => Some("128.116.31.3"),
@@ -1069,8 +1359,12 @@ impl ServerTracker {
                 // Europe: Frankfurt, Germany
                 5 | 44 => Some("128.116.5.3"),
 
-                // Europe: Paris & Amsterdam (uses Europe regional hub)
-                13 | 21 => Some("128.116.31.3"),
+                // Europe: Paris & Amsterdam
+                13 => Some("128.116.13.3"),
+                21 => Some("128.116.21.3"),
+
+                // Asia-Pacific: Manila, Philippines (verified .3 edge router)
+                33 => Some("128.116.33.3"),
 
                 // Asia-Pacific: Singapore
                 46 | 50 | 54 | 97 => Some("128.116.50.3"),
@@ -1088,28 +1382,25 @@ impl ServerTracker {
             };
         }
 
-        // Other Roblox AS22697 prefixes
-        if o0 == 103 && o1 == 140 {
-            if o2 == 28 {
-                return Some("128.116.50.3"); // Singapore
-            } else if o2 == 29 {
-                return Some("128.116.120.3"); // Tokyo
-            }
-        }
-
-        if o0 == 205 && o1 == 201 && (o2 == 62 || o2 == 63) {
-            return Some("128.116.116.3"); // San Jose
-        }
-
-        if o0 == 141 && o1 == 193 && (o2 == 32 || o2 == 33) {
-            return Some("128.116.48.3"); // Chicago
-        }
-
+        // Global anycast blocks (103.140.28/23, 141.193.3/24, 205.201.62/24) must NOT force a
+        // fixed distant regional edge router (probe direct + local /24 gateways instead).
         None
     }
 
     #[cfg(windows)]
     fn icmp_ping_once_u32(target_ip_u32: u32, timeout_ms: u32) -> Option<u32> {
+        // Exact Windows SDK IPExport.h layout (16B on x64, 8B on x86)
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct IpOptionInformation {
+            Ttl: u8,
+            Tos: u8,
+            Flags: u8,
+            OptionsSize: u8,
+            OptionsData: *mut u8,
+        }
+
+        // Exact Windows SDK IPExport.h layout (40B on x64, 28B on x86)
         #[repr(C)]
         #[allow(non_snake_case)]
         struct IcmpEchoReply {
@@ -1119,14 +1410,15 @@ impl ServerTracker {
             DataSize: u16,
             Reserved: u16,
             Data: *mut u8,
-            Options: [u8; 8],
+            Options: IpOptionInformation,
         }
 
+        // Microsoft IcmpSendEcho requires >= sizeof(ICMP_ECHO_REPLY) + RequestSize + 8 bytes
         #[repr(C, align(8))]
-        struct AlignedReplyBuf([u8; std::mem::size_of::<IcmpEchoReply>() + 5 + 8]);
+        struct AlignedReplyBuf([u8; std::mem::size_of::<IcmpEchoReply>() + 5 + 24]);
 
         let send_data = [b'O', b'x', b'i', b'd', b'e'];
-        let mut reply_buf = AlignedReplyBuf([0u8; std::mem::size_of::<IcmpEchoReply>() + 5 + 8]);
+        let mut reply_buf = AlignedReplyBuf([0u8; std::mem::size_of::<IcmpEchoReply>() + 5 + 24]);
 
         let replies = icmp_native::send_echo_reused(
             target_ip_u32,
@@ -1153,59 +1445,95 @@ impl ServerTracker {
     }
 
     /// Measures live ICMP round-trip latency in milliseconds using Windows native iphlpapi.
+    /// Uses a 550ms timeout so high-latency overseas datacenters (Manila, Mumbai, Sydney, Brazil)
+    /// never drop out, and returns immediately on the FIRST valid reply without waiting for dead
+    /// hosts to time out.
     #[cfg(windows)]
     pub fn measure_ping(ip_str: &str) -> Option<u32> {
         let ipv4 = Ipv4Addr::from_str(ip_str).ok()?;
 
         // Fast path: reuse the previously discovered winning ICMP endpoint for this server IP
-        // with a single synchronous probe (zero 6-thread fanout on steady-state 3.5s polls).
+        // with a single synchronous probe (zero thread fanout on steady-state polls).
         if let Some(winning_ip) = get_cached_icmp_winner(ip_str) {
-            if let Some(rtt) = Self::icmp_ping_once(&winning_ip, 300) {
+            if let Some(rtt) = Self::icmp_ping_once(&winning_ip, 450) {
                 return Some(rtt);
             }
             evict_cached_icmp_winner(ip_str);
         }
 
         let ip_bytes = ipv4.octets();
-        let ip_u32 = u32::from_ne_bytes(ip_bytes);
 
-        // Build ordered priority probe list (direct IP -> /24 subnet edge nodes -> regional facility edge)
-        // and execute concurrently to cap worst-case timeout at ~300ms instead of 2.5s sequential wait.
-        let mut probe_targets: Vec<(Ipv4Addr, u32)> = Vec::with_capacity(6);
-        probe_targets.push((ipv4, ip_u32));
-        for host in [3, 4, 1, 2] {
-            if host != ip_bytes[3] {
-                let edge_octets = [ip_bytes[0], ip_bytes[1], ip_bytes[2], host];
-                let edge_v4 = Ipv4Addr::from(edge_octets);
-                probe_targets.push((edge_v4, u32::from_ne_bytes(edge_octets)));
+        // Build compact deduplicated target list tailored to Roblox vs generic hosts so we never
+        // spray non-responding .1/.2 routers (which only trigger /24 ICMP rate limiting).
+        let mut probe_targets: Vec<(Ipv4Addr, u32)> = Vec::with_capacity(5);
+        let push_unique = |list: &mut Vec<(Ipv4Addr, u32)>, addr: Ipv4Addr| {
+            let u = u32::from_ne_bytes(addr.octets());
+            if !list.iter().any(|&(_, existing)| existing == u) {
+                list.push((addr, u));
             }
-        }
-        if let Some(edge_ip_str) = Self::get_regional_edge_ip(ip_str) {
-            if let Ok(edge_v4) = Ipv4Addr::from_str(edge_ip_str) {
-                let edge_u32 = u32::from_ne_bytes(edge_v4.octets());
-                if !probe_targets.iter().any(|&(_, u)| u == edge_u32) {
-                    probe_targets.push((edge_v4, edge_u32));
+        };
+
+        if is_roblox_ip(ip_str) {
+            if let Some(edge_ip_str) = Self::get_regional_edge_ip(ip_str) {
+                if let Ok(edge_v4) = Ipv4Addr::from_str(edge_ip_str) {
+                    push_unique(&mut probe_targets, edge_v4);
+                }
+            }
+            // Roblox datacenter edge gateways: .3 (lower /25), .129 (upper /25), .4 (backup)
+            for host in [3u8, 129, 4] {
+                if host != ip_bytes[3] {
+                    push_unique(
+                        &mut probe_targets,
+                        Ipv4Addr::from([ip_bytes[0], ip_bytes[1], ip_bytes[2], host]),
+                    );
+                }
+            }
+            push_unique(&mut probe_targets, ipv4);
+        } else {
+            push_unique(&mut probe_targets, ipv4);
+            for host in [1u8, 3, 4] {
+                if host != ip_bytes[3] && ip_bytes[0] != 127 {
+                    push_unique(
+                        &mut probe_targets,
+                        Ipv4Addr::from([ip_bytes[0], ip_bytes[1], ip_bytes[2], host]),
+                    );
                 }
             }
         }
 
-        let results: Vec<(Ipv4Addr, Option<u32>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = probe_targets
-                .iter()
-                .map(|&(addr, target)| {
-                    s.spawn(move || (addr, Self::icmp_ping_once_u32(target, 300)))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
-        });
-
-        for (winner_addr, rtt_opt) in results {
-            if let Some(rtt) = rtt_opt {
-                store_cached_icmp_winner(ip_str, winner_addr.to_string());
+        if probe_targets.len() == 1 {
+            let (addr, target) = probe_targets[0];
+            if let Some(rtt) = Self::icmp_ping_once_u32(target, 550) {
+                store_cached_icmp_winner(ip_str, addr.to_string());
                 return Some(rtt);
+            }
+            return None;
+        }
+
+        // First-valid-reply-wins: returns in ~15-170ms as soon as the responsive gateway replies
+        // instead of blocking on all silent hosts to hit the full timeout.
+        let (tx, rx) = std::sync::mpsc::channel::<(Ipv4Addr, Option<u32>)>();
+        let total = probe_targets.len();
+        for (addr, target) in probe_targets {
+            let tx_c = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx_c.send((addr, Self::icmp_ping_once_u32(target, 550)));
+            });
+        }
+        drop(tx);
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        for _ in 0..total {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok((winner_addr, Some(rtt))) => {
+                    store_cached_icmp_winner(ip_str, winner_addr.to_string());
+                    return Some(rtt);
+                }
+                Ok((_, None)) => continue,
+                Err(_) => break,
             }
         }
         None
@@ -1261,7 +1589,11 @@ impl ServerTracker {
             "https://apis.roblox.com/universes/v1/places/{}/universe",
             place_id
         );
-        if let Ok(resp) = agent.get(&universe_url).call() {
+        if let Ok(resp) = agent
+            .get(&universe_url)
+            .timeout(Duration::from_millis(2500))
+            .call()
+        {
             if let Ok(text) = resp.into_string() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                     if let Some(univ_id) = val.get("universeId").and_then(|u| u.as_u64()) {
@@ -1270,7 +1602,11 @@ impl ServerTracker {
                                 "https://games.roblox.com/v1/games?universeIds={}",
                                 univ_id
                             );
-                            if let Ok(g_resp) = agent.get(&games_url).call() {
+                            if let Ok(g_resp) = agent
+                                .get(&games_url)
+                                .timeout(Duration::from_millis(2500))
+                                .call()
+                            {
                                 if let Ok(g_text) = g_resp.into_string() {
                                     if let Ok(g_val) = serde_json::from_str::<serde_json::Value>(&g_text) {
                                         if let Some(name) = g_val
@@ -1307,7 +1643,11 @@ impl ServerTracker {
             "https://www.roblox.com/places/api-get-details?assetId={}",
             place_id
         );
-        if let Ok(resp) = agent.get(&details_url).call() {
+        if let Ok(resp) = agent
+            .get(&details_url)
+            .timeout(Duration::from_millis(2500))
+            .call()
+        {
             if let Ok(text) = resp.into_string() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                     if let Some(name) = val.get("Name").and_then(|n| n.as_str()) {
@@ -1459,7 +1799,7 @@ impl ServerTracker {
             "https://games.roblox.com/v1/games/{}/servers/Public?limit=100",
             place_id
         );
-        if let Ok(resp) = agent.get(&url).call() {
+        if let Ok(resp) = agent.get(&url).timeout(Duration::from_millis(2200)).call() {
             if let Ok(text) = resp.into_string() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                     if let Some(data) = val.get("data").and_then(|d| d.as_array()) {
@@ -1625,7 +1965,11 @@ impl ServerTracker {
         }
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent().ok()?;
         let url = format!("https://users.roblox.com/v1/users/{}", user_id);
-        let resp = agent.get(&url).call().ok()?;
+        let resp = agent
+            .get(&url)
+            .timeout(Duration::from_millis(2500))
+            .call()
+            .ok()?;
         let text = resp.into_string().ok()?;
         let val: serde_json::Value = serde_json::from_str(&text).ok()?;
         let raw_name = val.get("name").and_then(|v| v.as_str())?;
@@ -1658,34 +2002,113 @@ impl ServerTracker {
         Self::on_server_detected_with_config(ip, enable_notification, initial_ping, pid, None);
     }
 
-    /// Handles detection of a newly joined server while reusing caller's already-loaded `AppConfig`
-    /// to avoid redundant disk reads and JSON parses on join.
+    /// Handles detection of a newly joined server while reusing caller's already-loaded `AppConfig`.
+    /// Publishes `InGame` immediately for instant Tier 1A datacenters (<1ms), resolves ping in parallel,
+    /// and honors optional session-generation cancellation so a stale thread can never overwrite `InMenu`
+    /// or fire a stale toast after a server hop.
     pub fn on_server_detected_with_config(
         ip: &str,
         enable_notification: bool,
         initial_ping: Option<u32>,
         pid: Option<u32>,
         live_cfg: Option<&crate::config::AppConfig>,
-    ) {
-        let (location_opt, ping) = std::thread::scope(|s| {
-            let loc_handle = s.spawn(|| Self::resolve_location(ip));
-            let ping_handle = s.spawn(|| initial_ping.or_else(|| Self::measure_ping(ip)));
-            (
-                loc_handle.join().ok().flatten(),
-                ping_handle.join().ok().flatten(),
-            )
-        });
+    ) -> Option<u32> {
+        Self::on_server_detected_cancellable(
+            ip,
+            enable_notification,
+            initial_ping,
+            pid,
+            live_cfg,
+            None,
+        )
+    }
 
-        let location = location_opt.unwrap_or_else(|| ServerLocation {
-            ip: ip.to_string(),
-            country: "Unknown Location".to_string(),
-            region: String::new(),
-            city: String::new(),
-            isp: if is_roblox_ip(ip) { Some("Roblox".to_string()) } else { None },
-        });
-        let summary = location.formatted_string();
+    pub fn on_server_detected_cancellable(
+        ip: &str,
+        enable_notification: bool,
+        initial_ping: Option<u32>,
+        pid: Option<u32>,
+        live_cfg: Option<&crate::config::AppConfig>,
+        cancel_guard: Option<(&std::sync::atomic::AtomicU64, u64)>,
+    ) -> Option<u32> {
+        let is_cancelled = || {
+            cancel_guard.map_or(false, |(gen_arc, expected)| {
+                gen_arc.load(std::sync::atomic::Ordering::Acquire) != expected
+            })
+        };
 
-        // Trigger configured server join notification channels first for minimal UI latency
+        if is_cancelled() {
+            return None;
+        }
+
+        // Fast-path: If RAM cache, persistent learned/verified cache, or Tier 1A knows the exact
+        // datacenter instantaneously (<1us), publish `InGame` BEFORE waiting on ICMP ping so the
+        // Dashboard shows the exact city in <1ms AND concurrent handshake/ICMP pings apply cleanly.
+        let is_anycast = is_roblox_global_anycast_ip(ip);
+        let tier1a_for_bg_verify = if !is_anycast && !has_fresh_persistent_datacenter_entry(ip) {
+            lookup_roblox_datacenter(ip)
+        } else {
+            None
+        };
+        let instant_loc = if !is_anycast {
+            get_cache()
+                .lock()
+                .ok()
+                .and_then(|c| c.get(ip).cloned())
+                .or_else(|| lookup_persistent_datacenter(ip))
+                .or_else(|| tier1a_for_bg_verify.clone())
+        } else {
+            get_cache().lock().ok().and_then(|c| c.get(ip).cloned())
+        };
+
+        let (summary, ping) = if let Some(loc) = instant_loc {
+            Self::cache_resolved_location(ip, &loc);
+            let sum = loc.formatted_string();
+            ActiveServerState::set_in_game(ip, &sum, initial_ping, pid);
+            let measured = initial_ping.or_else(|| Self::measure_ping(ip));
+            if is_cancelled() {
+                return None;
+            }
+            if let Some(rtt) = measured {
+                let _ = ActiveServerState::update_ping_for_pid_if_ip(pid, ip, rtt);
+            }
+            if let Some(t1_loc) = tier1a_for_bg_verify {
+                Self::spawn_background_relocation_verify(ip, t1_loc, measured, pid);
+            }
+            (sum, measured)
+        } else {
+            // Unmapped or global anycast IP: measure ping first (or concurrently), then run Tier 2
+            // native TTL traceroute + PTR using measured RTT for the tail-RTT physics guard.
+            let measured = initial_ping.or_else(|| Self::measure_ping(ip));
+            if is_cancelled() {
+                return None;
+            }
+            let location = Self::resolve_location_with_rtt(ip, measured).unwrap_or_else(|| {
+                ServerLocation {
+                    ip: ip.to_string(),
+                    country: "Unknown Location".to_string(),
+                    region: String::new(),
+                    city: String::new(),
+                    isp: if is_roblox_ip(ip) {
+                        Some("Roblox".to_string())
+                    } else {
+                        None
+                    },
+                }
+            });
+            if is_cancelled() {
+                return None;
+            }
+            let sum = location.formatted_string();
+            ActiveServerState::set_in_game(ip, &sum, measured, pid);
+            (sum, measured)
+        };
+
+        if is_cancelled() {
+            return None;
+        }
+
+        // Trigger configured server join notification channels with verified city + ping
         if enable_notification {
             let owned_cfg;
             let cfg = match live_cfg {
@@ -1711,8 +2134,7 @@ impl ServerTracker {
             }
         }
 
-        // Update persistent transient runtime state so the UI displays active server info, username & ping
-        ActiveServerState::set_in_game(ip, &summary, ping, pid);
+        ping
     }
 }
 
@@ -1965,7 +2387,249 @@ impl ActiveServerState {
     }
 
     pub fn load_hud_reshow_payload(cfg: &crate::config::AppConfig) -> Option<(String, String)> {
-        Self::load().and_then(|s| s.format_hud_reshow_payload(cfg))
+        if let Some(payload) = Self::load().and_then(|s| s.format_hud_reshow_payload(cfg)) {
+            return Some(payload);
+        }
+        Self::recover_active_session_from_live_logs()
+            .and_then(|s| s.format_hud_reshow_payload(cfg))
+    }
+
+    /// Scans a single live Roblox Player log file from start to end and reconstructs the current
+    /// `InGame` `RobloxSession` if the player is still connected to a game server.
+    pub fn parse_live_log_session(
+        log_path: &std::path::Path,
+        pid: u32,
+    ) -> Option<RobloxSession> {
+        use std::io::{BufRead, BufReader};
+
+        let file = std::fs::File::open(log_path).ok()?;
+        let mut reader = BufReader::with_capacity(16 * 1024, file);
+        let mut line = String::new();
+        let mut latest_ip: Option<String> = None;
+        let mut latest_ping: Option<u32> = None;
+        let mut latest_handshake_ping: Option<u32> = None;
+        let mut latest_job_id: Option<String> = None;
+        let mut latest_place_id: Option<u64> = None;
+        let mut latest_username: Option<String> = None;
+        let mut latest_user_id: Option<u64> = None;
+        let mut pending_handshake: Vec<(String, f64)> = Vec::new();
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).ok()?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(hs) = ServerTracker::extract_handshake_rtt(trimmed, &mut pending_handshake)
+            {
+                latest_handshake_ping = Some(hs);
+            }
+            if let Some(uname) = ServerTracker::extract_username(trimmed) {
+                latest_username = Some(uname);
+            }
+            if let Some(uid) = ServerTracker::extract_user_id(trimmed) {
+                latest_user_id = Some(uid);
+            }
+            if ServerTracker::is_join_attempt_event(trimmed) {
+                latest_ip = None;
+                latest_ping = None;
+                if trimmed.contains("! Joining game")
+                    || trimmed.contains("launchUGCGame")
+                    || trimmed.contains("doTeleport")
+                {
+                    latest_job_id = None;
+                }
+            }
+            if let Some(jid) = ServerTracker::extract_job_id(trimmed) {
+                latest_job_id = Some(jid);
+            }
+            if let Some(plid) = ServerTracker::extract_place_id(trimmed)
+                .or_else(|| crate::rpc::discord::DiscordRpc::extract_place_id(trimmed))
+            {
+                latest_place_id = Some(plid);
+            }
+            if let Some(p) = ServerTracker::extract_ping(trimmed) {
+                latest_ping = Some(p);
+            }
+            if ServerTracker::is_leave_event(trimmed) {
+                latest_ip = None;
+                latest_ping = None;
+                latest_handshake_ping = None;
+                latest_job_id = None;
+            } else if let Some(ip) = ServerTracker::extract_server_ip(trimmed) {
+                latest_ip = Some(ip);
+            }
+        }
+
+        let server_ip = latest_ip?;
+        let history = crate::config::AppState::load_raw().server_history;
+        let hist_match = history.iter().find(|h| {
+            h.server_ip == server_ip
+                && latest_job_id
+                    .as_deref()
+                    .map_or(true, |jid| h.job_id.as_deref() == Some(jid))
+        });
+
+        let ping_ms = if !crate::launcher::gpu_driver::is_test_harness_active() {
+            ServerTracker::measure_ping(&server_ip)
+                .or_else(|| hist_match.and_then(|h| h.ping_ms))
+                .or(latest_ping)
+                .or(latest_handshake_ping)
+        } else {
+            hist_match
+                .and_then(|h| h.ping_ms)
+                .or(latest_ping)
+                .or(latest_handshake_ping)
+        };
+
+        let location = if let Ok(cache) = get_cache().lock() {
+            cache.get(&server_ip).map(|l| l.formatted_string())
+        } else {
+            None
+        }
+        .or_else(|| {
+            if is_roblox_global_anycast_ip(&server_ip) {
+                None
+            } else {
+                lookup_persistent_datacenter(&server_ip).map(|l| l.formatted_string())
+            }
+        })
+        .or_else(|| {
+            if is_roblox_global_anycast_ip(&server_ip) {
+                None
+            } else {
+                lookup_roblox_datacenter(&server_ip).map(|l| l.formatted_string())
+            }
+        })
+        .or_else(|| {
+            hist_match
+                .map(|h| h.location.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            if is_roblox_global_anycast_ip(&server_ip) {
+                None
+            } else {
+                lookup_roblox_historical_soft_fallback(&server_ip).map(|l| l.formatted_string())
+            }
+        })
+        .or_else(|| {
+            ServerTracker::resolve_location_with_rtt(&server_ip, ping_ms)
+                .map(|l| l.formatted_string())
+        })
+        .unwrap_or_else(|| "Roblox Global Network (Roblox)".to_string());
+
+        let resolved_username = latest_username
+            .or_else(|| latest_user_id.and_then(ServerTracker::get_cached_username_by_user_id))
+            .or_else(|| hist_match.and_then(|h| h.username.clone()));
+
+        let log_file = log_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+
+        Some(RobloxSession {
+            pid,
+            username: resolved_username,
+            user_id: latest_user_id,
+            username_verified: latest_user_id.is_some(),
+            server_ip: Some(server_ip),
+            server_location: Some(location),
+            ping_ms,
+            job_id: latest_job_id,
+            place_id: latest_place_id,
+            status: crate::config::ServerStatus::InGame,
+            updated_at: current_unix_secs(),
+            log_file,
+        })
+    }
+
+    /// Live self-healing fallback: when `RobloxPlayerBeta.exe` is genuinely running in-game
+    /// but `active_server.json` is missing or empty (e.g. Roblox was launched directly without
+    /// OxideStrap, or transient state was cleared externally), reconstructs and persists the
+    /// active session straight from the live Player log file.
+    pub fn recover_active_session_from_live_logs() -> Option<Self> {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return None;
+        }
+        let live_pids: Vec<u32> = crate::launcher::process::find_roblox_pids()
+            .into_iter()
+            .filter(|&pid| !crate::launcher::process::is_tray_launch_process(pid))
+            .collect();
+        if live_pids.is_empty() {
+            return None;
+        }
+
+        let logs_dir = crate::config::Paths::roblox_logs_dir();
+        if !logs_dir.is_dir() {
+            return None;
+        }
+
+        let oldest_proc_start = live_pids
+            .iter()
+            .filter_map(|&pid| crate::rpc::discord::DiscordRpc::get_process_creation_time(pid))
+            .min();
+        let min_log_time = oldest_proc_start.and_then(|t| t.checked_sub(Duration::from_secs(45)));
+
+        let mut candidates: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !fname.ends_with(".log")
+                    || fname.contains("CrashHandler")
+                    || !fname.contains("Player")
+                {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                let origin_time =
+                    crate::rpc::discord::LogTailer::parse_roblox_log_filename_time(&path)
+                        .or_else(|| meta.created().ok())
+                        .unwrap_or(modified);
+                if let Some(min_t) = min_log_time {
+                    if origin_time < min_t {
+                        continue;
+                    }
+                }
+                candidates.push((modified, path));
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let primary_pid = live_pids[0];
+        for (_, log_path) in candidates.into_iter().take(4) {
+            if let Some(session) = Self::parse_live_log_session(&log_path, primary_pid) {
+                if let (Some(ref ip), Some(ref loc)) =
+                    (&session.server_ip, &session.server_location)
+                {
+                    Self::update_session_game_info(
+                        session.pid,
+                        session.job_id.as_deref(),
+                        session.place_id,
+                    );
+                    if let Some(ref uname) = session.username {
+                        Self::update_session_username(session.pid, uname);
+                    }
+                    if let Some(ref lf) = session.log_file {
+                        Self::claim_log_file(session.pid, lf);
+                    }
+                    Self::set_in_game(ip, loc, session.ping_ms, Some(session.pid));
+                    return Self::load();
+                }
+            }
+        }
+        None
     }
 
     pub fn load() -> Option<Self> {
@@ -2022,6 +2686,9 @@ impl ActiveServerState {
         let _ = crate::config::Paths::ensure_directories();
         let json = serde_json::to_string(self)?;
         let target_path = crate::config::Paths::server_state_file();
+        if let Some(parent) = target_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
 
         static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let count = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2067,7 +2734,21 @@ impl ActiveServerState {
     }
 
     pub fn get_active_sessions() -> Vec<RobloxSession> {
-        if let Some(state) = Self::load() {
+        let loaded = Self::load().or_else(|| {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST_RECOVERY_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+            if crate::launcher::gpu_driver::is_test_harness_active() {
+                return None;
+            }
+            let now = current_unix_secs();
+            let prev = LAST_RECOVERY_ATTEMPT.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) < 4 {
+                return None;
+            }
+            LAST_RECOVERY_ATTEMPT.store(now, Ordering::Relaxed);
+            Self::recover_active_session_from_live_logs()
+        });
+        if let Some(state) = loaded {
             if !state.sessions.is_empty() {
                 let mut list: Vec<RobloxSession> = state.sessions.into_values().collect();
                 list.sort_by_key(|s| s.pid);
@@ -2337,19 +3018,23 @@ impl ActiveServerState {
     }
 
     pub fn set_in_game(ip: &str, location: &str, ping_ms: Option<u32>, pid: Option<u32>) {
-        let (recorded_place, recorded_job, recorded_user) = {
+        let (recorded_place, recorded_job, recorded_user, recorded_ping) = {
             let _lock = ActiveStateFileLock::acquire();
             let mut state = Self::load_raw_or_default();
             let now = current_unix_secs();
             let local_account = ServerTracker::detect_local_roblox_account();
-            let (sess_place, sess_job, sess_user) = if let Some(p) = pid {
+            let (sess_place, sess_job, sess_user, eff_ping) = if let Some(p) = pid {
                 let session = state.sessions.entry(p).or_insert_with(|| RobloxSession {
                     pid: p,
                     ..Default::default()
                 });
+                let same_server = session.server_ip.as_deref() == Some(ip);
                 session.server_ip = Some(ip.to_string());
                 session.server_location = Some(location.to_string());
-                session.ping_ms = ping_ms.or(session.ping_ms);
+                // Only preserve prior ping if staying on the EXACT same server IP (never bleed
+                // Server A's 22ms ping onto Server B on a server hop!)
+                let next_ping = ping_ms.or_else(|| if same_server { session.ping_ms } else { None });
+                session.ping_ms = next_ping;
                 if let Some(uid) = session.user_id {
                     if !session.username_verified {
                         if let Some(resolved) = ServerTracker::get_cached_username_by_user_id(uid) {
@@ -2372,6 +3057,7 @@ impl ActiveServerState {
                     session.place_id.or(state.place_id),
                     session.job_id.clone().or_else(|| state.job_id.clone()),
                     session.username.clone(),
+                    next_ping,
                 )
             } else {
                 state.pid = None;
@@ -2380,23 +3066,24 @@ impl ActiveServerState {
                     state.place_id,
                     state.job_id.clone(),
                     local_account.map(|(_, u)| u).or_else(|| state.username.clone()),
+                    ping_ms,
                 )
             };
             state.ip = Some(ip.to_string());
             state.location = Some(location.to_string());
-            state.ping_ms = ping_ms;
+            state.ping_ms = eff_ping;
             state.username = sess_user.clone();
             state.status = crate::config::ServerStatus::InGame;
             state.updated_at = now;
             state.sync_primary();
             let _ = state.save_unlocked();
-            (sess_place, sess_job, sess_user)
+            (sess_place, sess_job, sess_user, eff_ping)
         };
 
         crate::config::AppState::record_server_history_with_user(
             ip,
             location,
-            ping_ms,
+            recorded_ping,
             recorded_place,
             recorded_job,
             recorded_user,
@@ -2405,12 +3092,13 @@ impl ActiveServerState {
 
     #[allow(dead_code)]
     pub fn update_ping(ping_ms: u32) {
-        Self::update_ping_for_pid(None, ping_ms);
+        let _ = Self::update_ping_for_pid(None, ping_ms);
     }
 
     /// Fast-path watcher ping publisher: skips mutex locking and `active_server.json`
     /// read/write completely when `ping_ms` matches `last_published_ping_ms`, while
-    /// keeping the first publish (`None`) and any changed value instant.
+    /// ONLY caching `last_published_ping_ms` when the ping was actually applied to an active
+    /// `InGame` session (prevents permanent "Measuring..." deadlock if called during `Connecting`).
     pub fn update_ping_if_changed(
         pid: Option<u32>,
         ping_ms: u32,
@@ -2419,22 +3107,124 @@ impl ActiveServerState {
         if *last_published_ping_ms == Some(ping_ms) {
             return false;
         }
-        Self::update_ping_for_pid(pid, ping_ms);
-        *last_published_ping_ms = Some(ping_ms);
-        true
+        if Self::update_ping_for_pid(pid, ping_ms) {
+            *last_published_ping_ms = Some(ping_ms);
+            true
+        } else {
+            false
+        }
     }
 
-    pub fn update_ping_for_pid(pid: Option<u32>, ping_ms: u32) {
+    /// Updates ping for `pid` only if the active session is `InGame` AND still connected to
+    /// `expected_ip` (prevents delayed probes from stamping an old server's ping after a hop).
+    pub fn update_ping_for_pid_if_ip(
+        pid: Option<u32>,
+        expected_ip: &str,
+        ping_ms: u32,
+    ) -> bool {
+        Self::update_ping_for_pid_inner(pid, Some(expected_ip), ping_ms)
+    }
+
+    /// Updates live location for `pid` only if the active session is `InGame` AND still connected
+    /// to `expected_ip`, and heals matching entries in persistent `server_history`.
+    pub fn update_location_for_pid_if_ip(
+        pid: Option<u32>,
+        expected_ip: &str,
+        new_location: &str,
+    ) -> bool {
+        let clean_loc = new_location.trim();
+        if expected_ip.trim().is_empty() || clean_loc.is_empty() {
+            return false;
+        }
+        let updated_live = {
+            let _lock = ActiveStateFileLock::acquire();
+            let mut state = Self::load_raw_or_default();
+            let now = current_unix_secs();
+            let mut matched = false;
+            let mut changed = false;
+
+            if let Some(p) = pid {
+                if let Some(session) = state.sessions.get_mut(&p) {
+                    if session.status == crate::config::ServerStatus::InGame
+                        && session.server_ip.as_deref() == Some(expected_ip)
+                    {
+                        matched = true;
+                        if session.server_location.as_deref() != Some(clean_loc) {
+                            session.server_location = Some(clean_loc.to_string());
+                            session.updated_at = now;
+                            changed = true;
+                        }
+                    }
+                } else if state.sessions.is_empty()
+                    && state.status == crate::config::ServerStatus::InGame
+                    && state.ip.as_deref() == Some(expected_ip)
+                {
+                    matched = true;
+                    if state.location.as_deref() != Some(clean_loc) {
+                        state.location = Some(clean_loc.to_string());
+                        state.updated_at = now;
+                        changed = true;
+                    }
+                }
+            } else if !state.sessions.is_empty() {
+                for session in state.sessions.values_mut() {
+                    if session.status == crate::config::ServerStatus::InGame
+                        && session.server_ip.as_deref() == Some(expected_ip)
+                    {
+                        matched = true;
+                        if session.server_location.as_deref() != Some(clean_loc) {
+                            session.server_location = Some(clean_loc.to_string());
+                            session.updated_at = now;
+                            changed = true;
+                        }
+                    }
+                }
+            } else if state.status == crate::config::ServerStatus::InGame
+                && state.ip.as_deref() == Some(expected_ip)
+            {
+                matched = true;
+                if state.location.as_deref() != Some(clean_loc) {
+                    state.location = Some(clean_loc.to_string());
+                    state.updated_at = now;
+                    changed = true;
+                }
+            }
+
+            if changed {
+                state.sync_primary();
+                let _ = state.save_unlocked();
+            }
+            matched
+        };
+
+        crate::config::AppState::update_server_history_location(expected_ip, clean_loc);
+        updated_live
+    }
+
+    /// Returns `true` if an active `InGame` session existed (either updated or already matching
+    /// `ping_ms`), or `false` if dropped because the session was not `InGame` yet.
+    pub fn update_ping_for_pid(pid: Option<u32>, ping_ms: u32) -> bool {
+        Self::update_ping_for_pid_inner(pid, None, ping_ms)
+    }
+
+    fn update_ping_for_pid_inner(
+        pid: Option<u32>,
+        expected_ip: Option<&str>,
+        ping_ms: u32,
+    ) -> bool {
         let _lock = ActiveStateFileLock::acquire();
         let mut state = Self::load_raw_or_default();
         let now = current_unix_secs();
+        let mut matched_in_game = false;
         let mut changed = false;
 
         if let Some(p) = pid {
             if let Some(session) = state.sessions.get_mut(&p) {
-                if session.status == crate::config::ServerStatus::InGame {
+                let ip_ok = expected_ip.map_or(true, |exp| session.server_ip.as_deref() == Some(exp));
+                if session.status == crate::config::ServerStatus::InGame && ip_ok {
+                    matched_in_game = true;
                     if session.ping_ms == Some(ping_ms) {
-                        return;
+                        return true;
                     }
                     session.ping_ms = Some(ping_ms);
                     session.updated_at = now;
@@ -2442,9 +3232,11 @@ impl ActiveServerState {
                 }
             } else if state.sessions.is_empty()
                 && state.status == crate::config::ServerStatus::InGame
+                && expected_ip.map_or(true, |exp| state.ip.as_deref() == Some(exp))
             {
+                matched_in_game = true;
                 if state.ping_ms == Some(ping_ms) {
-                    return;
+                    return true;
                 }
                 state.ping_ms = Some(ping_ms);
                 state.updated_at = now;
@@ -2452,25 +3244,33 @@ impl ActiveServerState {
             }
         } else if !state.sessions.is_empty() {
             for session in state.sessions.values_mut() {
-                if session.status == crate::config::ServerStatus::InGame
-                    && session.ping_ms != Some(ping_ms)
-                {
-                    session.ping_ms = Some(ping_ms);
-                    session.updated_at = now;
-                    changed = true;
+                let ip_ok = expected_ip.map_or(true, |exp| session.server_ip.as_deref() == Some(exp));
+                if session.status == crate::config::ServerStatus::InGame && ip_ok {
+                    matched_in_game = true;
+                    if session.ping_ms != Some(ping_ms) {
+                        session.ping_ms = Some(ping_ms);
+                        session.updated_at = now;
+                        changed = true;
+                    }
                 }
             }
-        } else if state.status == crate::config::ServerStatus::InGame {
+        } else if state.status == crate::config::ServerStatus::InGame
+            && expected_ip.map_or(true, |exp| state.ip.as_deref() == Some(exp))
+        {
+            matched_in_game = true;
             if state.ping_ms == Some(ping_ms) {
-                return;
+                return true;
             }
             state.ping_ms = Some(ping_ms);
             state.updated_at = now;
             changed = true;
         }
 
+        if !matched_in_game {
+            return false;
+        }
         if !changed {
-            return;
+            return true;
         }
         if state.sessions.is_empty() && state.status == crate::config::ServerStatus::InGame {
             state.ping_ms = Some(ping_ms);
@@ -2478,6 +3278,7 @@ impl ActiveServerState {
         }
         state.sync_primary();
         let _ = state.save_unlocked();
+        true
     }
 
     pub fn remove_session(pid: u32) {
@@ -2717,25 +3518,20 @@ mod tests {
 
     #[test]
     fn test_additional_subnets_and_corporate() {
-        // Chicago AS22697
-        let loc = ServerTracker::resolve_location("141.193.32.1").unwrap();
-        assert_eq!(loc.city, "Chicago");
-        let loc = ServerTracker::resolve_location("141.193.33.1").unwrap();
-        assert_eq!(loc.city, "Chicago");
+        // Real BGP-verified Roblox AS22697 global anycast prefixes (must not be hardcoded to wrong cities;
+        // 141.193.32.0/23 belongs to Mailgun per ARIN RDAP, NOT Roblox)
+        assert!(!is_roblox_ip("141.193.32.1"));
+        assert!(is_roblox_ip("141.193.3.1"));
+        assert!(is_roblox_global_anycast_ip("141.193.3.1"));
+        assert!(is_roblox_global_anycast_ip("205.201.62.1"));
+        assert!(is_roblox_global_anycast_ip("103.140.28.1"));
+        assert!(is_roblox_global_anycast_ip("128.116.64.1"));
 
-        // San Jose AS22697
-        let loc = ServerTracker::resolve_location("205.201.62.1").unwrap();
-        assert_eq!(loc.city, "San Jose");
-        let loc = ServerTracker::resolve_location("205.201.63.1").unwrap();
-        assert_eq!(loc.city, "San Jose");
+        // Live BGP-verified Chicago (112) & Santa Clara/San Jose (105)
+        assert_eq!(ServerTracker::resolve_location("128.116.112.33").unwrap().city, "Chicago");
+        assert_eq!(ServerTracker::resolve_location("128.116.105.33").unwrap().city, "San Jose");
 
-        // Singapore & Tokyo AS22697
-        let loc = ServerTracker::resolve_location("103.140.28.1").unwrap();
-        assert_eq!(loc.city, "Singapore");
-        let loc = ServerTracker::resolve_location("103.140.29.1").unwrap();
-        assert_eq!(loc.city, "Tokyo");
-
-        // Corporate San Mateo
+        // Corporate AS11281 San Mateo HQ
         let loc = ServerTracker::resolve_location("204.13.168.1").unwrap();
         assert_eq!(loc.city, "San Mateo");
         let loc = ServerTracker::resolve_location("204.9.184.1").unwrap();
@@ -3249,6 +4045,187 @@ mod tests {
     }
 
     #[test]
+    fn test_manila_and_ashburn_datacenter_accuracy_and_handshake_rtt() {
+        // User-reported bug: 128.116.33.33 was falsely labeled San Mateo, CA instead of Manila, PH
+        let manila = ServerTracker::resolve_location("128.116.33.33")
+            .expect("Must resolve 128.116.33.33");
+        assert_eq!(manila.country, "Philippines");
+        assert_eq!(manila.city, "Manila");
+        assert_eq!(manila.region, "National Capital Region");
+        assert_eq!(
+            manila.formatted_string(),
+            "Philippines, Manila, National Capital Region (Roblox)"
+        );
+        assert_eq!(
+            ServerTracker::get_regional_edge_ip("128.116.33.33"),
+            Some("128.116.33.3")
+        );
+
+        // 128.116.0.x is Ashburn, VA (not San Mateo HQ), and 128.116.81.x uses verified .129 edge
+        let ashburn = ServerTracker::resolve_location("128.116.0.33")
+            .expect("Must resolve 128.116.0.33");
+        assert_eq!(ashburn.city, "Ashburn");
+        assert_eq!(ashburn.region, "Virginia");
+        assert_eq!(
+            ServerTracker::get_regional_edge_ip("128.116.81.33"),
+            Some("128.116.81.129")
+        );
+
+        // Anti-San-Mateo-HQ-poison guard helper
+        let bogus_hq = ServerLocation {
+            ip: "128.116.33.33".to_string(),
+            country: "United States".to_string(),
+            region: "California".to_string(),
+            city: "San Mateo".to_string(),
+            isp: Some("Roblox".to_string()),
+        };
+        assert!(ServerTracker::is_roblox_hq_fallback_loc("128.116.33.33", &bogus_hq));
+        assert!(!ServerTracker::is_roblox_hq_fallback_loc("128.116.33.33", &manila));
+
+        // Real Roblox RbxTransport handshake RTT extraction (Manila ~180ms, LA ~26ms),
+        // even with interleaved VoiceChat/DummyClient connection attempts!
+        let mut pending = Vec::new();
+        assert_eq!(
+            ServerTracker::extract_handshake_rtt(
+                "2026-12-24T03:58:42.862Z,7420.862305,86e4,6,Info [DFLog::RbxTransportRnaExp] Creating connection to 128.116.33.33:57419",
+                &mut pending
+            ),
+            None
+        );
+        // Interleaved second endpoint must NOT overwrite 128.116.33.33:57419
+        assert_eq!(
+            ServerTracker::extract_handshake_rtt(
+                "2026-12-24T03:58:42.900Z,7420.900000,86e4,6,Info [DFLog::Voice] Creating connection to 10.0.0.5:40000",
+                &mut pending
+            ),
+            None
+        );
+        assert_eq!(
+            ServerTracker::extract_handshake_rtt(
+                "2026-12-24T03:58:43.223Z,7421.223145,7988,6,Info [DFLog::RbxTransportRnaExpConnection] 128.116.33.33:57419. Handshake complete. scid=abc",
+                &mut pending
+            ),
+            Some(180)
+        );
+        assert_eq!(
+            ServerTracker::extract_handshake_rtt(
+                "2026-12-24T01:14:45.114Z,265.114258,8734,6,Info [DFLog::RbxTransportRnaExp] Creating connection to 128.116.63.33:57000",
+                &mut pending
+            ),
+            None
+        );
+        assert_eq!(
+            ServerTracker::extract_handshake_rtt(
+                "2026-12-24T01:14:45.166Z,265.166260,644c,6,Info [DFLog::RbxTransportRnaExpConnection] 128.116.63.33:57000. Handshake complete. scid=def",
+                &mut pending
+            ),
+            Some(26)
+        );
+
+        // Word-boundary check on extract_ping: English words ending in -ping must NEVER match
+        assert_eq!(ServerTracker::extract_ping("dropping 120 stale packets"), None);
+        assert_eq!(ServerTracker::extract_ping("skipping 5 frames during load"), None);
+        assert_eq!(ServerTracker::extract_ping("sleeping 16 ms in worker"), None);
+        assert_eq!(ServerTracker::extract_ping("clamping 60 fps"), None);
+        assert_eq!(ServerTracker::extract_ping("mapping 128 bytes"), None);
+    }
+
+    #[test]
+    fn test_update_ping_if_changed_does_not_cache_dropped_connecting_ping_and_hop_clears_stale_ping() {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ActiveServerState::clear();
+                crate::config::Paths::set_test_server_state_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_ping_race_fix_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        crate::config::Paths::set_test_server_state_path(Some(temp_dir.join("active_server.json")));
+
+        let pid = std::process::id();
+        // 1. Session is Connecting: update_ping_if_changed must return false and NOT poison cache
+        ActiveServerState::set_connecting(Some(pid));
+        let mut last_pub = None;
+        assert!(!ActiveServerState::update_ping_if_changed(
+            Some(pid),
+            160,
+            &mut last_pub
+        ));
+        assert_eq!(
+            last_pub, None,
+            "Dropped ping during Connecting must never poison last_published_ping_ms"
+        );
+
+        // 2. Once InGame with ping=None, the exact same 160ms MUST now publish cleanly!
+        ActiveServerState::set_in_game(
+            "128.116.33.33",
+            "Philippines, Manila, National Capital Region (Roblox)",
+            None,
+            Some(pid),
+        );
+        assert!(ActiveServerState::update_ping_if_changed(
+            Some(pid),
+            160,
+            &mut last_pub
+        ));
+        assert_eq!(last_pub, Some(160));
+        assert_eq!(
+            ActiveServerState::load_raw_or_default()
+                .sessions
+                .get(&pid)
+                .unwrap()
+                .ping_ms,
+            Some(160)
+        );
+
+        // 3. Server hop to Los Angeles with ping=None must NOT bleed Manila's 160ms!
+        ActiveServerState::set_in_game(
+            "128.116.63.33",
+            "United States, Los Angeles, California (Roblox)",
+            None,
+            Some(pid),
+        );
+        assert_eq!(
+            ActiveServerState::load_raw_or_default()
+                .sessions
+                .get(&pid)
+                .unwrap()
+                .ping_ms,
+            None,
+            "Hopping to a different server IP must clear prior server's ping"
+        );
+
+        // 4. Delayed stale probe for old IP (128.116.33.33) must be rejected by update_ping_for_pid_if_ip
+        assert!(!ActiveServerState::update_ping_for_pid_if_ip(
+            Some(pid),
+            "128.116.33.33",
+            160
+        ));
+        assert!(ActiveServerState::update_ping_for_pid_if_ip(
+            Some(pid),
+            "128.116.63.33",
+            21
+        ));
+        assert_eq!(
+            ActiveServerState::load_raw_or_default()
+                .sessions
+                .get(&pid)
+                .unwrap()
+                .ping_ms,
+            Some(21)
+        );
+    }
+
+    #[test]
     fn test_user_id_extraction_and_account_switch_overrides_stale_fallback() {
         let log_line = "2026-11-15T01:26:51.285Z,1.285949,5d00,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:10449761463, join_time:0.65, universeid:3808081382, referral_page:RequestGameJob, sid:124e539e, clienttime:1794706012.0, userid:2827905923,";
         assert_eq!(ServerTracker::extract_user_id(log_line), Some(2827905923));
@@ -3522,5 +4499,334 @@ mod tests {
                 .ping_ms,
             Some(41)
         );
+    }
+
+    #[test]
+    fn test_persistent_datacenter_cache_roundtrip_relocation_self_heal_and_ttl() {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ActiveServerState::clear();
+                reset_geo_caches_for_test();
+                crate::config::Paths::set_test_server_state_path(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_dc_cache_universal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
+        let state_file = temp_dir.join("active_server.json");
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        crate::config::Paths::set_test_server_state_path(Some(state_file));
+        reset_geo_caches_for_test();
+
+        let pid = std::process::id();
+        // 1. Newly learned brand-new Roblox /24 (not in Tier 1A): persists to disk & serves whole /24
+        let new_dubai = ServerLocation {
+            ip: "128.116.124.33".to_string(),
+            country: "United Arab Emirates".to_string(),
+            region: "Dubai".to_string(),
+            city: "Dubai".to_string(),
+            isp: Some("Roblox".to_string()),
+        };
+        save_persistent_datacenter("128.116.124.33", &new_dubai, false);
+        assert!(crate::config::Paths::datacenter_cache_file().is_file());
+
+        // Clear RAM caches to simulate full app restart and resolve a sibling IP in the same /24
+        reset_geo_caches_for_test();
+        let resolved_sibling = ServerTracker::resolve_location_with_rtt("128.116.124.91", Some(45))
+            .expect("Must resolve sibling IP from persisted /24 datacenter cache");
+        assert_eq!(resolved_sibling.city, "Dubai");
+        assert_eq!(resolved_sibling.country, "United Arab Emirates");
+
+        // 2. Global anycast prefix must NEVER persist to disk (depends on user's current ISP/VPN)
+        let anycast_loc = ServerLocation {
+            ip: "128.116.64.10".to_string(),
+            country: "Germany".to_string(),
+            region: "Hesse".to_string(),
+            city: "Frankfurt am Main".to_string(),
+            isp: Some("Roblox".to_string()),
+        };
+        save_persistent_datacenter("128.116.64.10", &anycast_loc, false);
+        assert!(lookup_persistent_datacenter("128.116.64.10").is_none());
+
+        // 3. Background relocation self-healing on a Tier 1A /24:
+        //    - Same-metro hub (<250km, e.g. Ashburn vs Leesburg) must NOT trigger override
+        let tier1a_ashburn = lookup_roblox_datacenter("128.116.56.33").unwrap();
+        let leesburg = ServerLocation {
+            ip: "128.116.56.33".to_string(),
+            country: "United States".to_string(),
+            region: "Virginia".to_string(),
+            city: "Leesburg".to_string(),
+            isp: Some("Roblox".to_string()),
+        };
+        assert!(ServerTracker::apply_relocation_verification_result(
+            "128.116.56.33",
+            &tier1a_ashburn,
+            Some((leesburg, true)),
+            Some(pid),
+        )
+        .is_none());
+        assert_eq!(
+            lookup_persistent_datacenter("128.116.56.33").unwrap().city,
+            "Ashburn"
+        );
+
+        //    - Genuine cross-region relocation (>250km, high_confidence = true) MUST override Tier 1A,
+        //      update live ActiveServerState, heal server_history, and survive restart!
+        let tier1a_london = lookup_roblox_datacenter("128.116.31.33").unwrap();
+        ActiveServerState::set_in_game(
+            "128.116.31.33",
+            &tier1a_london.formatted_string(),
+            Some(150),
+            Some(pid),
+        );
+        let relocated_dublin = ServerLocation {
+            ip: "128.116.31.33".to_string(),
+            country: "Ireland".to_string(),
+            region: "Leinster".to_string(),
+            city: "Dublin".to_string(),
+            isp: Some("Roblox".to_string()),
+        };
+        // Low-confidence trace must NOT override Tier 1A
+        assert!(ServerTracker::apply_relocation_verification_result(
+            "128.116.31.33",
+            &tier1a_london,
+            Some((relocated_dublin.clone(), false)),
+            Some(pid),
+        )
+        .is_none());
+
+        // High-confidence trace overrides Tier 1A and updates live session + history
+        let applied = ServerTracker::apply_relocation_verification_result(
+            "128.116.31.33",
+            &tier1a_london,
+            Some((relocated_dublin.clone(), true)),
+            Some(pid),
+        );
+        assert!(applied.is_some());
+        let expected_fmt = relocated_dublin.formatted_string();
+        assert_eq!(
+            ActiveServerState::load_raw_or_default()
+                .sessions
+                .get(&pid)
+                .unwrap()
+                .server_location
+                .as_deref(),
+            Some(expected_fmt.as_str())
+        );
+        let history = crate::config::AppState::load_raw().server_history;
+        assert_eq!(
+            history
+                .iter()
+                .find(|e| e.server_ip == "128.116.31.33")
+                .map(|e| e.location.as_str()),
+            Some(expected_fmt.as_str())
+        );
+
+        // Wrong IP must be rejected by update_location_for_pid_if_ip (protects against hop race)
+        assert!(!ActiveServerState::update_location_for_pid_if_ip(
+            Some(pid),
+            "128.116.50.33",
+            "Singapore"
+        ));
+
+        // Override beats Tier 1A even after full cache reload
+        reset_geo_caches_for_test();
+        let after_restart = ServerTracker::resolve_location_with_rtt("128.116.31.88", Some(150))
+            .expect("Must resolve relocated /24 from persisted override");
+        assert_eq!(after_restart.city, "Dublin");
+        assert_eq!(after_restart.country, "Ireland");
+
+        // 4. Entries older than 7-day TTL expire cleanly
+        let past_ts = 1_000_000u64;
+        save_persistent_datacenter_at("128.116.125.10", &new_dubai, false, past_ts);
+        assert!(
+            lookup_persistent_datacenter_at("128.116.125.10", past_ts + DATACENTER_CACHE_TTL_SECS - 1)
+                .is_some()
+        );
+        assert!(
+            lookup_persistent_datacenter_at("128.116.125.10", past_ts + DATACENTER_CACHE_TTL_SECS)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_parse_live_log_session_recovers_ingame_and_ignores_left_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_live_log_recover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ingame_log = dir.join("0.751.0_20261227T024454Z_Player_TEST1_last.log");
+        std::fs::write(
+            &ingame_log,
+            concat!(
+                "2026-12-27T02:44:55.786Z,1.786666,4020,6 [DFLog::SignalRCoreError] ID: 1 Disconnected - stop() called\n",
+                "2026-12-27T02:44:57.821Z,3.821004,5530,6 [FLog::Output] ! Joining game 'f7749eb2-16f3-4530-aad3-72aa234836bd' place 101225787418195 at 10.26.9.138\n",
+                "2026-12-27T02:44:57.826Z,3.826011,7978,7 [FLog::Network] UDMUX Address = 128.116.63.33, Port = 62740 | RCC Server Address = 10.26.9.138, Port = 62740\n",
+                "2026-12-27T02:44:57.826Z,3.826011,7978,6,Info [DFLog::RbxTransportRnaExp] Creating connection to 128.116.63.33:62740\n",
+                "2026-12-27T02:44:57.852Z,3.852011,5a58,6,Info [DFLog::RbxTransportRnaExpConnection] 128.116.63.33:62740. Handshake complete. scid=abc\n",
+            ),
+        )
+        .unwrap();
+
+        let sess = ActiveServerState::parse_live_log_session(&ingame_log, 34320)
+            .expect("Must recover active InGame session from live log");
+        assert_eq!(sess.pid, 34320);
+        assert_eq!(sess.status, crate::config::ServerStatus::InGame);
+        assert_eq!(sess.server_ip.as_deref(), Some("128.116.63.33"));
+        assert_eq!(
+            sess.server_location.as_deref(),
+            Some("United States, Los Angeles, California (Roblox)")
+        );
+        assert_eq!(sess.place_id, Some(101225787418195));
+        assert_eq!(
+            sess.job_id.as_deref(),
+            Some("f7749eb2-16f3-4530-aad3-72aa234836bd")
+        );
+        assert!(sess.ping_ms.is_some());
+
+        // Appending a leave event must cause recovery to return None (player back in menu)
+        let left_log = dir.join("0.751.0_20261227T024454Z_Player_TEST2_last.log");
+        let mut left_text = std::fs::read_to_string(&ingame_log).unwrap();
+        left_text.push_str("2026-12-27T02:50:00.000Z,305.0,5530,6 [FLog::Output] leaveUGCGameInternal\n");
+        std::fs::write(&left_log, left_text).unwrap();
+        assert!(ActiveServerState::parse_live_log_session(&left_log, 34320).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_non_roblox_datacenter_cache_self_heal_and_schema_v2() {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                reset_geo_caches_for_test();
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_dc_cache_schema_v2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let _guard = Guard(temp_dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+        reset_geo_caches_for_test();
+
+        let now = current_unix_secs();
+        let legacy_json = format!(
+            r#"{{
+  "35.156.247": {{
+    "country": "United Kingdom",
+    "region": "England",
+    "city": "London",
+    "isp": null,
+    "verified_at": {now},
+    "is_override": false
+  }},
+  "52.192.10": {{
+    "country": "United Kingdom",
+    "region": "England",
+    "city": "London",
+    "isp": null,
+    "verified_at": {now},
+    "is_override": false,
+    "cache_schema": 1
+  }},
+  "128.116.122": {{
+    "country": "France",
+    "region": "Ile-de-France",
+    "city": "Paris",
+    "isp": "Roblox",
+    "verified_at": {now},
+    "is_override": false
+  }},
+  "128.116.126": {{
+    "country": "Japan",
+    "region": "Tokyo",
+    "city": "Tokyo",
+    "isp": null,
+    "verified_at": {now},
+    "is_override": false
+  }}
+}}"#
+        );
+        let cache_file = crate::config::Paths::datacenter_cache_file();
+        if let Some(parent) = cache_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&cache_file, legacy_json).unwrap();
+
+        // 1. Legacy schema-0 and schema-1 non-Roblox transit-hop entries (isp: null) must miss
+        //    so the next lookup re-resolves via Step 0 destination PTR and self-heals.
+        assert!(lookup_persistent_datacenter_at("35.156.247.212", now).is_none());
+        assert!(lookup_persistent_datacenter_at("52.192.10.5", now).is_none());
+
+        // 2. Legacy Roblox 128.116.x.x entries stay unaffected (<1us fast path).
+        let rbx_paris = lookup_persistent_datacenter_at("128.116.122.33", now)
+            .expect("Legacy Roblox entry must remain valid");
+        assert_eq!(rbx_paris.city, "Paris");
+        assert_eq!(rbx_paris.isp.as_deref(), Some("Roblox"));
+        let rbx_tokyo = lookup_persistent_datacenter_at("128.116.126.33", now)
+            .expect("Legacy Roblox entry must remain valid even without isp");
+        assert_eq!(rbx_tokyo.city, "Tokyo");
+
+        // 3. Self-healed save stamps cache_schema == 2 and immediately resolves Frankfurt (Amazon AWS)
+        //    even across a full cache reload.
+        let frankfurt_aws = ServerLocation {
+            ip: "35.156.247.212".to_string(),
+            country: "Germany".to_string(),
+            region: "Hesse".to_string(),
+            city: "Frankfurt am Main".to_string(),
+            isp: Some("Amazon AWS".to_string()),
+        };
+        save_persistent_datacenter_at("35.156.247.212", &frankfurt_aws, false, now);
+        reset_geo_caches_for_test();
+
+        let saved_raw = std::fs::read_to_string(&cache_file).unwrap();
+        let saved_map: HashMap<String, CachedDatacenterEntry> =
+            serde_json::from_str(&saved_raw).unwrap();
+        assert_eq!(
+            saved_map.get("35.156.247").map(|e| e.cache_schema),
+            Some(CURRENT_DATACENTER_CACHE_SCHEMA)
+        );
+
+        let healed = lookup_persistent_datacenter_at("35.156.247.212", now)
+            .expect("Schema-2 AWS entry must hit cache immediately");
+        assert_eq!(healed.city, "Frankfurt am Main");
+        assert_eq!(healed.region, "Hesse");
+        assert_eq!(healed.country, "Germany");
+        assert_eq!(healed.isp.as_deref(), Some("Amazon AWS"));
+
+        let resolved = ServerTracker::resolve_location_with_rtt("35.156.247.212", None)
+            .expect("resolve_location_with_rtt must serve schema-2 AWS entry");
+        assert_eq!(resolved.city, "Frankfurt am Main");
+        assert_eq!(resolved.isp.as_deref(), Some("Amazon AWS"));
+
+        // 4. Schema-2 non-Roblox entry with isp: None (no cloud PTR) must NOT endlessly miss.
+        let third_party = ServerLocation {
+            ip: "198.51.100.42".to_string(),
+            country: "Netherlands".to_string(),
+            region: "North Holland".to_string(),
+            city: "Amsterdam".to_string(),
+            isp: None,
+        };
+        save_persistent_datacenter_at("198.51.100.42", &third_party, false, now);
+        reset_geo_caches_for_test();
+        let cached_third_party = lookup_persistent_datacenter_at("198.51.100.42", now)
+            .expect("Schema-2 non-Roblox entry with isp: None must stay cached");
+        assert_eq!(cached_third_party.city, "Amsterdam");
+        assert_eq!(cached_third_party.isp, None);
     }
 }

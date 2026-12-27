@@ -592,7 +592,7 @@ impl UiTheme {
             UiTheme::SunsetVapor => ThemeEffectStyle::SunsetDusk,
             UiTheme::ObsidianGold => ThemeEffectStyle::GoldFiligree,
             UiTheme::AbyssalOcean => ThemeEffectStyle::OceanCurrents,
-            UiTheme::AmethystVelvet => ThemeEffectStyle::StarGazer,
+            UiTheme::AmethystVelvet => ThemeEffectStyle::AmethystMist,
             UiTheme::SolarSystem => ThemeEffectStyle::SolarSystem,
             UiTheme::StarGazer => ThemeEffectStyle::StarGazer,
             UiTheme::GlacierFrost => ThemeEffectStyle::ArcticSnowfall,
@@ -654,6 +654,7 @@ pub enum ThemeEffectStyle {
     EclipseCorona,
     OutrunHorizon,
     MidnightRain,
+    AmethystMist,
 }
 
 impl Default for ThemeEffectStyle {
@@ -663,7 +664,7 @@ impl Default for ThemeEffectStyle {
 }
 
 impl ThemeEffectStyle {
-    pub const ALL: [ThemeEffectStyle; 20] = [
+    pub const ALL: [ThemeEffectStyle; 21] = [
         ThemeEffectStyle::None,
         ThemeEffectStyle::StarGazer,
         ThemeEffectStyle::SolarSystem,
@@ -684,6 +685,7 @@ impl ThemeEffectStyle {
         ThemeEffectStyle::EclipseCorona,
         ThemeEffectStyle::OutrunHorizon,
         ThemeEffectStyle::MidnightRain,
+        ThemeEffectStyle::AmethystMist,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -708,6 +710,7 @@ impl ThemeEffectStyle {
             ThemeEffectStyle::EclipseCorona => "Total Solar Eclipse Corona",
             ThemeEffectStyle::OutrunHorizon => "Retro Synth Sun & Laser Grid",
             ThemeEffectStyle::MidnightRain => "Midnight Rain & Warm Bokeh",
+            ThemeEffectStyle::AmethystMist => "Amethyst Silk & Crystal Glow",
         }
     }
 }
@@ -962,6 +965,7 @@ impl OverlayPosition {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             OverlayPosition::TopRight => "Top-Right",
@@ -977,6 +981,68 @@ impl OverlayPosition {
             OverlayPosition::TopLeft,
             OverlayPosition::BottomRight,
             OverlayPosition::BottomLeft,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OverlayGlobeStyle {
+    WorldGlobe,
+    GlobeCloseUp,
+    CountryOnly,
+}
+
+impl Default for OverlayGlobeStyle {
+    fn default() -> Self {
+        OverlayGlobeStyle::WorldGlobe
+    }
+}
+
+impl OverlayGlobeStyle {
+    pub fn as_cli_arg(&self) -> &'static str {
+        match self {
+            OverlayGlobeStyle::WorldGlobe => "world-globe",
+            OverlayGlobeStyle::GlobeCloseUp => "globe-closeup",
+            OverlayGlobeStyle::CountryOnly => "country-only",
+        }
+    }
+
+    pub fn from_cli_arg(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "globe-closeup" | "closeup" | "close-up" => OverlayGlobeStyle::GlobeCloseUp,
+            "country-only" | "country" | "country-borders" => OverlayGlobeStyle::CountryOnly,
+            _ => OverlayGlobeStyle::WorldGlobe,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(&self) -> &'static str {
+        match self {
+            OverlayGlobeStyle::WorldGlobe => "World Globe",
+            OverlayGlobeStyle::GlobeCloseUp => "Globe Close-Up",
+            OverlayGlobeStyle::CountryOnly => "Country & States",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            OverlayGlobeStyle::WorldGlobe => {
+                "Full solid-color themed Earth globe showing the connected hemisphere"
+            }
+            OverlayGlobeStyle::GlobeCloseUp => {
+                "Zoomed-in globe close-up showing crisp coastlines, national borders, and state/province lines"
+            }
+            OverlayGlobeStyle::CountryOnly => {
+                "Curved 3D globe focused strictly on the connected country, showing internal state/province borders"
+            }
+        }
+    }
+
+    pub fn all() -> &'static [OverlayGlobeStyle] {
+        &[
+            OverlayGlobeStyle::WorldGlobe,
+            OverlayGlobeStyle::GlobeCloseUp,
+            OverlayGlobeStyle::CountryOnly,
         ]
     }
 }
@@ -1205,6 +1271,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 fn default_log_retention_days() -> u32 {
     1
 }
@@ -1228,8 +1298,11 @@ pub struct AppConfig {
     pub multi_instance_enabled: bool,
     pub fast_launch_cache_enabled: bool,
     pub autosave_enabled: bool,
+    #[serde(default = "default_true")]
     pub enable_server_notification: bool,
+    #[serde(default)]
     pub server_notify_windows_toast: bool,
+    #[serde(default = "default_true")]
     pub server_notify_top_right_overlay: bool,
     pub custom_flags: HashMap<String, serde_json::Value>,
     pub donation_url: String,
@@ -1314,10 +1387,38 @@ pub struct AppConfig {
     pub apply_mods_to_studio: bool,
     pub active_profile_name: Option<String>,
 
-    // Notification HUD Timing & Corner + Tray Window Close Behavior
+    // Notification HUD Timing, Corner, Map/Flag Customization + Tray Window Close Behavior
     pub overlay_duration_secs: f32,
     pub overlay_position: OverlayPosition,
+    #[serde(default)]
+    pub overlay_globe_style: OverlayGlobeStyle,
+    #[serde(default = "default_true")]
+    pub overlay_show_map: bool,
+    #[serde(default)]
+    pub overlay_map_custom_zoom: Option<f32>,
+    #[serde(default = "default_true")]
+    pub overlay_show_state_borders: bool,
+    #[serde(default = "default_true")]
+    pub overlay_show_grid_lines: bool,
+    #[serde(default = "default_true")]
+    pub overlay_show_flags: bool,
+    #[serde(default = "default_true")]
+    pub overlay_show_formal_country_name: bool,
+    #[serde(default = "default_true")]
+    pub overlay_show_formal_state_name: bool,
+    #[serde(default = "default_true")]
+    pub overlay_show_coordinates: bool,
+    #[serde(default = "default_one_f32")]
+    pub overlay_beacon_pulse_speed: f32,
+    #[serde(default = "default_one_f32")]
+    pub overlay_beacon_scale: f32,
     pub close_to_tray: bool,
+
+    // Display Language & Automatic Windows Display Language Sync
+    #[serde(default = "default_true")]
+    pub auto_sync_windows_language: bool,
+    #[serde(default)]
+    pub ui_language: crate::ui::i18n::AppLanguage,
 
     // UI Visual Theme, Custom Themes (GIF/Image + Deterministic Effects) & Ambient Artwork
     pub ui_theme: UiTheme,
@@ -1420,7 +1521,7 @@ impl Default for AppConfig {
             fast_launch_cache_enabled: true,
             autosave_enabled: true,
             enable_server_notification: true,
-            server_notify_windows_toast: true,
+            server_notify_windows_toast: false,
             server_notify_top_right_overlay: true,
             custom_flags: HashMap::new(),
             donation_url: "https://ko-fi.com/oxidestrap".to_string(),
@@ -1493,10 +1594,25 @@ impl Default for AppConfig {
             apply_mods_to_studio: false,
             active_profile_name: None,
 
-            // Notification HUD Timing & Corner + Tray Window Close Behavior
+            // Notification HUD Timing, Corner, Map/Flag Customization + Tray Window Close Behavior
             overlay_duration_secs: 4.5,
             overlay_position: OverlayPosition::TopRight,
+            overlay_globe_style: OverlayGlobeStyle::WorldGlobe,
+            overlay_show_map: true,
+            overlay_map_custom_zoom: None,
+            overlay_show_state_borders: true,
+            overlay_show_grid_lines: true,
+            overlay_show_flags: true,
+            overlay_show_formal_country_name: true,
+            overlay_show_formal_state_name: true,
+            overlay_show_coordinates: true,
+            overlay_beacon_pulse_speed: 1.0,
+            overlay_beacon_scale: 1.0,
             close_to_tray: false,
+
+            // Display Language & Automatic Windows Language Sync (on by default)
+            auto_sync_windows_language: true,
+            ui_language: crate::ui::i18n::AppLanguage::English,
 
             // UI Visual Theme & Ambient Artwork Effects
             ui_theme: UiTheme::OxideMidnight,
@@ -2026,8 +2142,27 @@ impl Paths {
             if let Some(path) = TEST_SERVER_STATE_PATH.with(|p| p.borrow().clone()) {
                 return path;
             }
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("active_server.json");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Self::test_harness_sandbox_dir().join("active_server.json");
         }
         Self::oxidestrap_dir().join("active_server.json")
+    }
+
+    pub fn datacenter_cache_file() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("datacenter_cache.json");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Self::test_harness_sandbox_dir().join("datacenter_cache.json");
+        }
+        Self::oxidestrap_dir().join("datacenter_cache.json")
     }
 
     pub fn mods_dir() -> PathBuf {
@@ -2252,7 +2387,8 @@ impl Paths {
                     && (name.starts_with("state.tmp.")
                         || name.starts_with("config.tmp.")
                         || name.starts_with("studio_flags.tmp.")
-                        || name.starts_with("active_server.tmp."));
+                        || name.starts_with("active_server.tmp.")
+                        || name.starts_with("datacenter_cache.tmp."));
                 if !is_old_bin && !is_temp_state {
                     continue;
                 }
@@ -2571,7 +2707,39 @@ impl AppState {
                             state.last_server_location = None;
                             state.last_server_ping = None;
                             state.server_status = ServerStatus::NotRunning;
-                            if had_stale_disk_keys {
+                            // Auto-heal stale/poisoned locations (San Mateo HQ, Poland/HK poison, or generic placeholders)
+                            // once an authoritative BGP-verified datacenter subnet is known.
+                            let mut healed_stale_loc = false;
+                            for entry in &mut state.server_history {
+                                let looks_stale = entry.location.trim().is_empty()
+                                    || entry.location.contains("San Mateo")
+                                    || entry.location == "Unknown Location"
+                                    || entry.location.starts_with("Roblox Global Network")
+                                    || entry.location.starts_with("Roblox Edge Anycast")
+                                    || entry.location.starts_with("Poland,")
+                                    || entry.location.starts_with("Hong Kong,");
+                                if looks_stale {
+                                    if let Some(auth) =
+                                        crate::launcher::server_tracker::lookup_persistent_datacenter(
+                                            &entry.server_ip,
+                                        )
+                                        .or_else(|| {
+                                            crate::launcher::server_tracker::lookup_roblox_datacenter(
+                                                &entry.server_ip,
+                                            )
+                                        })
+                                    {
+                                        if !auth.city.eq_ignore_ascii_case("San Mateo") {
+                                            let fixed = auth.formatted_string();
+                                            if entry.location != fixed {
+                                                entry.location = fixed;
+                                                healed_stale_loc = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if had_stale_disk_keys || healed_stale_loc {
                                 let _ = state.save();
                             }
                             return state;
@@ -2699,8 +2867,20 @@ impl AppState {
                 .unwrap_or_default()
                 .as_secs();
 
-            let resolved_place = place_id.or(state.last_place_id);
-            let resolved_job = job_id.or_else(|| state.last_job_id.clone());
+            // Only inherit last_place_id/last_job_id when joining the same server IP or no conflicting entry exists
+            // (prevents a new server IP from being merged into a prior game's JobId when UDMUX logs first).
+            let safe_to_inherit_last = state
+                .server_history
+                .first()
+                .map_or(true, |first| first.server_ip == server_ip);
+            let resolved_place = place_id.or_else(|| if safe_to_inherit_last { state.last_place_id } else { None });
+            let resolved_job = job_id.or_else(|| {
+                if safe_to_inherit_last {
+                    state.last_job_id.clone()
+                } else {
+                    None
+                }
+            });
             let clean_user = username.and_then(|u| {
                 let t = u.trim().to_string();
                 if t.is_empty() { None } else { Some(t) }
@@ -2732,11 +2912,15 @@ impl AppState {
                     } else if existing.best_ping_ms.is_none() {
                         existing.best_ping_ms = prev_best;
                     }
-                    if !location.trim().is_empty()
-                        && location != "Unknown Location"
-                        && (existing.location.trim().is_empty()
-                            || existing.location == "Unknown Location")
-                    {
+                    let existing_is_placeholder = existing.location.trim().is_empty()
+                        || existing.location == "Unknown Location"
+                        || existing.location.starts_with("Roblox Global Network")
+                        || existing.location.starts_with("Roblox Edge Anycast")
+                        || existing.location.contains("San Mateo");
+                    let new_is_placeholder = location.trim().is_empty()
+                        || location == "Unknown Location"
+                        || location.starts_with("Roblox Global Network");
+                    if !new_is_placeholder && existing_is_placeholder {
                         existing.location = location.to_string();
                     }
                     if existing.game_name.is_none() {
@@ -2894,6 +3078,28 @@ impl AppState {
         }
     }
 
+    /// Updates the resolved location string for server history entries matching `server_ip`
+    /// (used when background relocation verification proves a datacenter subnet moved).
+    pub fn update_server_history_location(server_ip: &str, new_location: &str) {
+        let clean_ip = server_ip.trim();
+        let clean_loc = new_location.trim();
+        if clean_ip.is_empty() || clean_loc.is_empty() {
+            return;
+        }
+        let _lock = ConfigFileLock::acquire();
+        let mut state = Self::load_raw();
+        let mut changed = false;
+        for entry in &mut state.server_history {
+            if entry.server_ip == clean_ip && entry.location != clean_loc {
+                entry.location = clean_loc.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = state.save();
+        }
+    }
+
     /// Removes a single server history entry matching `entry_key()`
     pub fn remove_server_history_by_key(&mut self, key: &str) -> Option<ServerHistoryEntry> {
         let _lock = ConfigFileLock::acquire();
@@ -2994,7 +3200,7 @@ impl AppState {
         let mut removed_notices = Vec::new();
 
         for (key, new_ping, new_game_name, is_closed) in results {
-            if *is_closed {
+            if *is_closed && !state.favorite_servers.iter().any(|f| f == key) {
                 if let Some(pos) = state.server_history.iter().position(|e| &e.entry_key() == key) {
                     let entry = state.server_history.remove(pos);
                     let title = entry.display_game_name();
@@ -3399,6 +3605,10 @@ mod tests {
         ] {
             assert_eq!(OverlayPosition::from_cli_arg(pos.as_cli_arg()), pos);
         }
+        for style in OverlayGlobeStyle::all() {
+            assert_eq!(OverlayGlobeStyle::from_cli_arg(style.as_cli_arg()), *style);
+        }
+        assert_eq!(OverlayGlobeStyle::default(), OverlayGlobeStyle::WorldGlobe);
 
         let temp_dir = std::env::temp_dir().join(format!(
             "oxidestrap_fav_notes_test_{}",
@@ -3807,5 +4017,18 @@ mod tests {
         assert!(Paths::config_backup_file().is_file());
         let bak_text = fs::read_to_string(Paths::config_backup_file()).unwrap();
         assert!(bak_text.contains("\"target_fps\": 240"));
+    }
+
+    #[test]
+    fn test_default_server_notification_prefers_hud_over_windows_toast() {
+        let def = AppConfig::default();
+        assert!(def.enable_server_notification);
+        assert!(!def.server_notify_windows_toast);
+        assert!(def.server_notify_top_right_overlay);
+
+        let from_empty: AppConfig = serde_json::from_str("{}").expect("empty JSON deserializes");
+        assert!(from_empty.enable_server_notification);
+        assert!(!from_empty.server_notify_windows_toast);
+        assert!(from_empty.server_notify_top_right_overlay);
     }
 }

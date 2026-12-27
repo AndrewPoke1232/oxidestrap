@@ -5,6 +5,12 @@ use eframe::egui::{self, Color32, FontFamily, FontId, Rounding, Stroke, Visuals}
 
 static WINDOWS_EMOJI_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
 static WINDOWS_SYMBOL_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+static WINDOWS_SEGOE_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+static WINDOWS_CJK_SC_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+static WINDOWS_CJK_JP_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+static WINDOWS_CJK_KR_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+static WINDOWS_INDIC_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+static WINDOWS_THAI_FONT_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
 static FONT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 const CONTEXT_FONT_STATE_ID: &str = "oxidestrap_context_font_state";
@@ -145,12 +151,35 @@ fn cached_symbol_font_bytes() -> Option<&'static [u8]> {
     *WINDOWS_SYMBOL_FONT_BYTES.get_or_init(|| load_windows_system_font("seguisym.ttf"))
 }
 
-fn append_emoji_fallbacks(family_list: &mut Vec<String>, has_emoji: bool, has_symbol: bool) {
-    if has_emoji && !family_list.iter().any(|name| name == "SegoeUIEmoji") {
-        family_list.push("SegoeUIEmoji".to_owned());
-    }
-    if has_symbol && !family_list.iter().any(|name| name == "SegoeUISymbol") {
-        family_list.push("SegoeUISymbol".to_owned());
+fn cached_segoe_font_bytes() -> Option<&'static [u8]> {
+    *WINDOWS_SEGOE_FONT_BYTES.get_or_init(|| load_windows_system_font("segoeui.ttf"))
+}
+
+fn cached_cjk_sc_font_bytes() -> Option<&'static [u8]> {
+    *WINDOWS_CJK_SC_FONT_BYTES.get_or_init(|| load_windows_system_font("msyh.ttc"))
+}
+
+fn cached_cjk_jp_font_bytes() -> Option<&'static [u8]> {
+    *WINDOWS_CJK_JP_FONT_BYTES.get_or_init(|| load_windows_system_font("YuGothM.ttc"))
+}
+
+fn cached_cjk_kr_font_bytes() -> Option<&'static [u8]> {
+    *WINDOWS_CJK_KR_FONT_BYTES.get_or_init(|| load_windows_system_font("malgun.ttf"))
+}
+
+fn cached_indic_font_bytes() -> Option<&'static [u8]> {
+    *WINDOWS_INDIC_FONT_BYTES.get_or_init(|| load_windows_system_font("Nirmala.ttc"))
+}
+
+fn cached_thai_font_bytes() -> Option<&'static [u8]> {
+    *WINDOWS_THAI_FONT_BYTES.get_or_init(|| load_windows_system_font("LeelawUI.ttf"))
+}
+
+fn append_unicode_fallbacks(family_list: &mut Vec<String>, extra_names: &[&'static str]) {
+    for &name in extra_names {
+        if !family_list.iter().any(|existing| existing == name) {
+            family_list.push(name.to_owned());
+        }
     }
 }
 
@@ -395,40 +424,33 @@ impl StyleManager {
             );
         }
 
-        let has_emoji = if include_unicode_fonts {
-            if let Some(bytes) = cached_emoji_font_bytes() {
-                fonts.font_data.insert(
-                    "SegoeUIEmoji".to_owned(),
-                    egui::FontData::from_static(bytes),
-                );
-                true
-            } else {
-                false
+        let mut unicode_fallback_names: Vec<&'static str> = Vec::new();
+        if include_unicode_fonts {
+            for (name, bytes_opt) in [
+                ("SegoeUI", cached_segoe_font_bytes()),
+                ("YuGothicUI", cached_cjk_jp_font_bytes()),
+                ("MicrosoftYaHei", cached_cjk_sc_font_bytes()),
+                ("MalgunGothic", cached_cjk_kr_font_bytes()),
+                ("NirmalaUI", cached_indic_font_bytes()),
+                ("LeelawadeeUI", cached_thai_font_bytes()),
+                ("SegoeUIEmoji", cached_emoji_font_bytes()),
+                ("SegoeUISymbol", cached_symbol_font_bytes()),
+            ] {
+                if let Some(bytes) = bytes_opt {
+                    fonts
+                        .font_data
+                        .insert(name.to_owned(), egui::FontData::from_static(bytes));
+                    unicode_fallback_names.push(name);
+                }
             }
-        } else {
-            false
-        };
-
-        let has_symbol = if include_unicode_fonts {
-            if let Some(bytes) = cached_symbol_font_bytes() {
-                fonts.font_data.insert(
-                    "SegoeUISymbol".to_owned(),
-                    egui::FontData::from_static(bytes),
-                );
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        }
 
         let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
         proportional.insert(0, "NotoSans".to_owned());
-        append_emoji_fallbacks(proportional, has_emoji, has_symbol);
+        append_unicode_fallbacks(proportional, &unicode_fallback_names);
 
         let mut title_family = vec!["Ubuntu-Light".to_owned(), "NotoSans".to_owned()];
-        append_emoji_fallbacks(&mut title_family, has_emoji, has_symbol);
+        append_unicode_fallbacks(&mut title_family, &unicode_fallback_names);
         fonts.families.insert(FontFamily::Name("TitleFont".into()), title_family);
 
         if include_preview_fonts {
@@ -454,13 +476,13 @@ impl StyleManager {
                     }
                 }
             };
-            append_emoji_fallbacks(&mut preview_family, has_emoji, has_symbol);
+            append_unicode_fallbacks(&mut preview_family, &unicode_fallback_names);
             fonts
                 .families
                 .insert(FontFamily::Name(Self::PREVIEW_FONT_NAME.into()), preview_family);
         } else {
             let mut fallback_preview = vec!["NotoSans".to_owned()];
-            append_emoji_fallbacks(&mut fallback_preview, has_emoji, has_symbol);
+            append_unicode_fallbacks(&mut fallback_preview, &unicode_fallback_names);
             fonts
                 .families
                 .insert(FontFamily::Name(Self::PREVIEW_FONT_NAME.into()), fallback_preview);
@@ -480,6 +502,14 @@ impl StyleManager {
     /// emoji/symbol fonts until the Fonts preview sub-tab or non-ASCII text requires them.
     pub fn setup_fonts_lazy_boot(ctx: &egui::Context, _config: &crate::config::AppConfig) {
         Self::setup_minimal_ascii_fonts(ctx);
+    }
+
+    /// Lazily maps and attaches Windows script/Unicode fallback fonts whenever the active
+    /// display language requires non-ASCII glyphs (0 KB private RAM via read-only file mapping).
+    pub fn ensure_fonts_for_language(ctx: &egui::Context, lang: crate::ui::i18n::AppLanguage) {
+        if lang.needs_unicode_fonts() {
+            Self::ensure_unicode_fonts_if_needed(ctx, lang.native_name());
+        }
     }
 
     /// Lazily maps and attaches Windows emoji/symbol fallback fonts to `ctx` on first non-ASCII

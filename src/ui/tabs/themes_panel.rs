@@ -194,50 +194,79 @@ fn paint_mini_banner_chrome(
     is_active: bool,
     badge_label: &str,
 ) {
-    // Mini simulated OxideStrap titlebar inside the preview banner (left-aligned so right artwork shines)
-    let mini_dot = Pos2::new(banner_rect.left() + 12.0, banner_rect.top() + 14.0);
-    painter.circle_filled(mini_dot, 3.6, p.accent_primary);
+    // Sleek translucent miniature OxideStrap window sidebar on the far-left (~26% width)
+    // so the entire right & horizon backdrop artwork displays 1:1 WYSIWYG without obstruction.
+    let sidebar_w = (banner_rect.width() * 0.25).clamp(76.0, 96.0);
+    let sidebar_rect = Rect::from_min_max(
+        Pos2::new(banner_rect.left() + 6.0, banner_rect.top() + 6.0),
+        Pos2::new(banner_rect.left() + sidebar_w, banner_rect.bottom() - 6.0),
+    );
+    let glass_sidebar = Color32::from_rgba_unmultiplied(
+        p.card_bg.r(),
+        p.card_bg.g(),
+        p.card_bg.b(),
+        148,
+    );
+    painter.rect_filled(sidebar_rect, Rounding::same(5.0), glass_sidebar);
+    painter.rect_stroke(
+        sidebar_rect,
+        Rounding::same(5.0),
+        Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(p.card_border.r(), p.card_border.g(), p.card_border.b(), 150)),
+    );
+
+    let mini_dot = Pos2::new(sidebar_rect.left() + 9.0, sidebar_rect.top() + 10.0);
+    painter.circle_filled(mini_dot, 3.0, p.accent_primary);
     painter.text(
-        Pos2::new(banner_rect.left() + 21.0, banner_rect.top() + 14.0),
+        Pos2::new(sidebar_rect.left() + 16.0, sidebar_rect.top() + 10.0),
         egui::Align2::LEFT_CENTER,
-        "OXIDESTRAP",
-        egui::FontId::proportional(9.5),
+        "OXIDE",
+        egui::FontId::proportional(8.5),
         p.title_color,
     );
 
-    // Mini accent pill bar & mock active tab pill inside the preview strip
+    // Mini active nav pill + 2 quiet ghost nav pills inside the miniature sidebar
+    let item_w = (sidebar_rect.width() - 12.0).max(20.0);
     let tab_rect = Rect::from_min_size(
-        Pos2::new(banner_rect.left() + 10.0, banner_rect.top() + 28.0),
-        Vec2::new(56.0, 12.0),
+        Pos2::new(sidebar_rect.left() + 6.0, sidebar_rect.top() + 22.0),
+        Vec2::new(item_w, 10.0),
     );
     painter.rect_filled(tab_rect, Rounding::same(3.0), p.selection_fill);
     painter.rect_stroke(
         tab_rect,
         Rounding::same(3.0),
-        Stroke::new(0.8_f32, p.selection_stroke),
+        Stroke::new(0.7_f32, p.selection_stroke),
     );
 
-    let ghost_tab = Rect::from_min_size(
-        Pos2::new(tab_rect.right() + 5.0, tab_rect.top()),
-        Vec2::new(40.0, 12.0),
-    );
-    painter.rect_filled(ghost_tab, Rounding::same(3.0), p.button_fill);
+    for row in 0..2 {
+        let gy = tab_rect.bottom() + 4.0 + (row as f32) * 12.0;
+        if gy + 8.0 < sidebar_rect.bottom() - 12.0 {
+            let ghost = Rect::from_min_size(
+                Pos2::new(sidebar_rect.left() + 6.0, gy),
+                Vec2::new(item_w * (if row == 0 { 0.82 } else { 0.66 }), 8.0),
+            );
+            painter.rect_filled(
+                ghost,
+                Rounding::same(2.5),
+                Color32::from_rgba_unmultiplied(p.button_fill.r(), p.button_fill.g(), p.button_fill.b(), 155),
+            );
+        }
+    }
 
-    // Subtle mini progress/accent bar at bottom of preview strip
+    // Subtle accent bar at bottom of mini sidebar
     let mini_bar = Rect::from_min_size(
-        Pos2::new(banner_rect.left() + 10.0, banner_rect.bottom() - 10.0),
-        Vec2::new(82.0, 3.0),
+        Pos2::new(sidebar_rect.left() + 6.0, sidebar_rect.bottom() - 8.0),
+        Vec2::new(item_w * 0.72, 2.5),
     );
-    painter.rect_filled(mini_bar, Rounding::same(1.5), p.accent_primary);
+    painter.rect_filled(mini_bar, Rounding::same(1.2), p.accent_primary);
 
-    // Edition badge pill in top-right corner of preview strip
+    // Edition badge pill in bottom-left or top-right corner of preview strip
     let badge_text = if is_active { "ACTIVE" } else { badge_label };
     let badge_galley = painter.layout_no_wrap(
         badge_text.to_string(),
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(8.5),
         if is_active { p.window_bg } else { p.pill_text },
     );
-    let badge_size = badge_galley.size() + Vec2::new(10.0, 4.0);
+    let badge_size = badge_galley.size() + Vec2::new(9.0, 4.0);
     let badge_rect = Rect::from_min_size(
         Pos2::new(banner_rect.right() - badge_size.x - 7.0, banner_rect.top() + 6.0),
         badge_size,
@@ -245,7 +274,7 @@ fn paint_mini_banner_chrome(
     if is_active {
         painter.rect_filled(badge_rect, Rounding::same(4.0), p.accent_primary);
         painter.galley(
-            badge_rect.min + Vec2::new(5.0, 2.0),
+            badge_rect.min + Vec2::new(4.5, 2.0),
             badge_galley,
             Color32::from_rgb(16, 16, 22),
         );
@@ -254,9 +283,9 @@ fn paint_mini_banner_chrome(
         painter.rect_stroke(
             badge_rect,
             Rounding::same(4.0),
-            Stroke::new(0.9_f32, p.pill_border),
+            Stroke::new(0.85_f32, p.pill_border),
         );
-        painter.galley(badge_rect.min + Vec2::new(5.0, 2.0), badge_galley, p.pill_text);
+        painter.galley(badge_rect.min + Vec2::new(4.5, 2.0), badge_galley, p.pill_text);
     }
 }
 
@@ -269,7 +298,9 @@ fn render_theme_card(
     time_secs: f64,
 ) -> bool {
     let p = ThemePalette::for_theme(theme);
-    let card_h = 138.0_f32;
+    // Proportioned WYSIWYG preview viewport (~1.85:1, matching the isotropic SceneFrame composition)
+    let banner_h = (card_w / 1.95).clamp(124.0, 174.0).round();
+    let card_h = banner_h + 76.0;
     let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if !ui.is_rect_visible(card_rect) {
         return false;
@@ -291,7 +322,6 @@ fn render_theme_card(
         1.0_f32
     };
 
-    let banner_h = 62.0_f32;
     let banner_rect = Rect::from_min_size(
         card_rect.min + Vec2::new(1.0, 1.0),
         Vec2::new((card_w - 2.0).max(10.0), banner_h),
@@ -388,7 +418,8 @@ fn render_custom_theme_card(
     time_secs: f64,
 ) -> CustomCardAction {
     let p = ThemePalette::from_custom(custom);
-    let card_h = 154.0_f32;
+    let banner_h = (card_w / 1.95).clamp(124.0, 174.0).round();
+    let card_h = banner_h + 92.0;
     let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if !ui.is_rect_visible(card_rect) {
         return CustomCardAction::None;
@@ -410,7 +441,6 @@ fn render_custom_theme_card(
         1.0_f32
     };
 
-    let banner_h = 62.0_f32;
     let banner_rect = Rect::from_min_size(
         card_rect.min + Vec2::new(1.0, 1.0),
         Vec2::new((card_w - 2.0).max(10.0), banner_h),
@@ -713,7 +743,7 @@ impl MainWindow {
             // Live rounded-clipped preview of the draft theme (including animated GIF + seeded effects!)
             let preview_p = ThemePalette::from_custom(&draft);
             let prev_w = ui.available_width().max(260.0);
-            let prev_h = 84.0_f32;
+            let prev_h = (prev_w / 4.2).clamp(118.0, 152.0).round();
             let (prev_rect, _) =
                 ui.allocate_exact_size(Vec2::new(prev_w, prev_h), Sense::hover());
             if ui.is_rect_visible(prev_rect) {
@@ -984,7 +1014,7 @@ impl MainWindow {
 
         // --- Active Theme Showcase Hero Banner ---
         let avail_w = ui.available_width().max(320.0);
-        let hero_h = 104.0_f32;
+        let hero_h = (avail_w / 5.2).clamp(124.0, 156.0).round();
         let (hero_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, hero_h), Sense::hover());
         if ui.is_rect_visible(hero_rect) {
             let painter = ui.painter();
@@ -1633,6 +1663,91 @@ mod tests {
                 true,
             );
             let _ = hud_img.save(dir.join("preview_aurora_hud_v2.png"));
+        }
+
+        if let Ok(dump_dir) = std::env::var("OXIDESTRAP_DUMP_ALL20_WYSIWYG") {
+            let dir = std::path::PathBuf::from(dump_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            // Render all 20 themes into 4 clean high-res contact sheets (5 themes per sheet:
+            // Left = clean WindowAmbient 520x386 (exact 780x580 aspect), Right = exact PreviewCard 348x178)
+            let themes = UiTheme::all();
+            let render_panel = |theme: UiTheme, mode: BackdropMode, w: usize, h: usize| -> image::RgbaImage {
+                let ctx = egui::Context::default();
+                StyleManager::setup_fonts(&ctx);
+                let p = ThemePalette::for_theme(theme);
+                let mut soft = EguiSoftwareRenderer::new();
+                let mut bgra = Vec::with_capacity(w * h * 4);
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32))),
+                    time: Some(3.25),
+                    ..Default::default()
+                };
+                let out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| {
+                            let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
+                            let painter = ui.painter();
+                            let bg_solid = Color32::from_rgb(p.swatch[0].r(), p.swatch[0].g(), p.swatch[0].b());
+                            painter.rect_filled(r, Rounding::same(8.0), bg_solid);
+                            paint_theme_backdrop(painter, r, Rounding::same(8.0), theme, mode, 3.25);
+                            if matches!(mode, BackdropMode::PreviewCard) {
+                                paint_mini_banner_chrome(painter, r, &p, false, theme.badge());
+                            } else {
+                                painter.text(
+                                    Pos2::new(14.0, 14.0),
+                                    egui::Align2::LEFT_TOP,
+                                    format!("{} (Window 780x580 ratio)", theme.label()),
+                                    egui::FontId::proportional(13.0),
+                                    p.title_color,
+                                );
+                            }
+                            painter.rect_stroke(r, Rounding::same(8.0), Stroke::new(1.2_f32, p.window_border));
+                        });
+                });
+                soft.render_output_to_bgra(&ctx, out, w, h, &mut bgra);
+                let mut rgba = vec![0u8; w * h * 4];
+                for i in 0..(w * h) {
+                    let b_i = i * 4;
+                    let b = bgra[b_i] as f32;
+                    let g = bgra[b_i + 1] as f32;
+                    let r = bgra[b_i + 2] as f32;
+                    let a = (bgra[b_i + 3] as f32) / 255.0;
+                    let inv = 1.0 - a;
+                    rgba[b_i] = (r + 10.0 * inv).round().clamp(0.0, 255.0) as u8;
+                    rgba[b_i + 1] = (g + 12.0 * inv).round().clamp(0.0, 255.0) as u8;
+                    rgba[b_i + 2] = (b + 18.0 * inv).round().clamp(0.0, 255.0) as u8;
+                    rgba[b_i + 3] = 255;
+                }
+                image::RgbaImage::from_raw(w as u32, h as u32, rgba).unwrap()
+            };
+
+            let (win_w, win_h) = (468usize, 348usize); // exact 780:580 (1.345:1)
+            let (card_w, card_h) = (350usize, 179usize); // exact PreviewCard 1.95:1
+            let pad = 14usize;
+            let row_h = win_h + pad;
+            let sheet_w = pad + win_w + pad + card_w + pad;
+            for (sheet_idx, chunk) in themes.chunks(5).enumerate() {
+                let sheet_h = pad + chunk.len() * row_h;
+                let mut sheet = image::RgbaImage::from_pixel(
+                    sheet_w as u32,
+                    sheet_h as u32,
+                    image::Rgba([10, 12, 18, 255]),
+                );
+                for (r_i, &theme) in chunk.iter().enumerate() {
+                    let y0 = pad + r_i * row_h;
+                    let w_img = render_panel(theme, BackdropMode::WindowAmbient, win_w, win_h);
+                    let c_img = render_panel(theme, BackdropMode::PreviewCard, card_w, card_h);
+                    image::imageops::overlay(&mut sheet, &w_img, pad as i64, y0 as i64);
+                    image::imageops::overlay(
+                        &mut sheet,
+                        &c_img,
+                        (pad + win_w + pad) as i64,
+                        (y0 + (win_h - card_h) / 2) as i64,
+                    );
+                }
+                let _ = sheet.save(dir.join(format!("all20_wysiwyg_sheet_{}.png", sheet_idx + 1)));
+            }
         }
     }
 

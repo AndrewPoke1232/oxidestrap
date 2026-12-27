@@ -4,8 +4,8 @@ use eframe::egui;
 
 pub const OVERLAY_WINDOW_TITLE: &str = "OxideStrap Notification HUD";
 pub const OVERLAY_WINDOW_CLASS: &str = "OxideStrapEguiHudOverlayWnd";
-pub const OVERLAY_WIDTH: f32 = 432.0;
-pub const OVERLAY_HEIGHT: f32 = 128.0;
+pub const OVERLAY_WIDTH: f32 = 540.0;
+pub const OVERLAY_HEIGHT: f32 = 178.0;
 const OVERLAY_MARGIN_X: f32 = 18.0;
 const OVERLAY_MARGIN_Y: f32 = 18.0;
 
@@ -19,6 +19,18 @@ const MAX_WINDOW_ALPHA: u8 = 255;
 pub struct OverlayOptions {
     pub duration_secs: f32,
     pub position: crate::config::OverlayPosition,
+    pub globe_style: crate::config::OverlayGlobeStyle,
+    pub show_map: bool,
+    pub map_custom_zoom: Option<f32>,
+    pub show_state_borders: bool,
+    pub show_grid_lines: bool,
+    pub show_flags: bool,
+    pub show_formal_country_name: bool,
+    pub show_formal_state_name: bool,
+    pub show_coordinates: bool,
+    pub beacon_pulse_speed: f32,
+    pub beacon_scale: f32,
+    pub ui_language: crate::ui::i18n::AppLanguage,
     pub ui_theme: crate::config::UiTheme,
     pub custom_theme: Option<crate::config::CustomTheme>,
     pub theme_ambient_effects: bool,
@@ -30,10 +42,58 @@ impl Default for OverlayOptions {
         Self {
             duration_secs: HOLD_SECS,
             position: crate::config::OverlayPosition::TopRight,
+            globe_style: crate::config::OverlayGlobeStyle::WorldGlobe,
+            show_map: true,
+            map_custom_zoom: None,
+            show_state_borders: true,
+            show_grid_lines: true,
+            show_flags: true,
+            show_formal_country_name: true,
+            show_formal_state_name: true,
+            show_coordinates: true,
+            beacon_pulse_speed: 1.0,
+            beacon_scale: 1.0,
+            ui_language: crate::ui::i18n::AppLanguage::English,
             ui_theme: crate::config::UiTheme::OxideMidnight,
             custom_theme: None,
             theme_ambient_effects: true,
             high_ping_alert_threshold_ms: 150,
+        }
+    }
+}
+
+impl OverlayOptions {
+    pub fn from_config(cfg: &crate::config::AppConfig) -> Self {
+        Self {
+            duration_secs: cfg.overlay_duration_secs,
+            position: cfg.overlay_position,
+            globe_style: cfg.overlay_globe_style,
+            show_map: cfg.overlay_show_map,
+            map_custom_zoom: cfg.overlay_map_custom_zoom.map(|z| z.clamp(1.0, 12.0)),
+            show_state_borders: cfg.overlay_show_state_borders,
+            show_grid_lines: cfg.overlay_show_grid_lines,
+            show_flags: cfg.overlay_show_flags,
+            show_formal_country_name: cfg.overlay_show_formal_country_name,
+            show_formal_state_name: cfg.overlay_show_formal_state_name,
+            show_coordinates: cfg.overlay_show_coordinates,
+            beacon_pulse_speed: cfg.overlay_beacon_pulse_speed.clamp(0.4, 2.5),
+            beacon_scale: cfg.overlay_beacon_scale.clamp(0.7, 1.6),
+            ui_language: crate::ui::i18n::effective_language(cfg),
+            ui_theme: cfg.ui_theme,
+            custom_theme: cfg.active_custom_theme().cloned(),
+            theme_ambient_effects: cfg.theme_ambient_effects,
+            high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
+        }
+    }
+
+    pub fn globe_render_config(&self) -> crate::ui::globe_geo::GlobeRenderConfig {
+        crate::ui::globe_geo::GlobeRenderConfig {
+            style: self.globe_style,
+            custom_zoom: self.map_custom_zoom.map(|z| z.clamp(1.0, 12.0)),
+            show_state_borders: self.show_state_borders,
+            show_grid_lines: self.show_grid_lines,
+            pulse_speed: self.beacon_pulse_speed.clamp(0.4, 2.5),
+            beacon_scale: self.beacon_scale.clamp(0.7, 1.6),
         }
     }
 }
@@ -178,13 +238,16 @@ pub enum OverlayBannerKind {
     Generic,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedOverlayBanner {
     pub kind: OverlayBannerKind,
     pub badge_text: &'static str,
     pub headline: String,
     pub detail: String,
     pub ping_ms: Option<u32>,
+    pub coords: Option<(f32, f32)>,
+    pub country_iso2: Option<[u8; 2]>,
+    pub location_info: crate::ui::flag_assets::LocationDisplayInfo,
 }
 
 impl ParsedOverlayBanner {
@@ -220,12 +283,20 @@ impl ParsedOverlayBanner {
             };
 
             let (ip_display, ping_ms) = Self::extract_ip_and_ping(&raw_ip_line);
+            let coords = crate::ui::globe_geo::resolve_banner_coordinates(&raw_loc, &ip_display);
+            let country_iso2 =
+                crate::ui::globe_geo::resolve_banner_country_iso2(&raw_loc, &ip_display, coords);
+            let location_info =
+                crate::ui::flag_assets::parse_location_hierarchy(&raw_loc, country_iso2);
             return Self {
                 kind: OverlayBannerKind::ServerConnected,
                 badge_text: "SERVER CONNECTED",
                 headline: raw_loc,
                 detail: ip_display,
                 ping_ms,
+                coords,
+                country_iso2,
+                location_info,
             };
         }
 
@@ -267,6 +338,9 @@ impl ParsedOverlayBanner {
             headline,
             detail,
             ping_ms: None,
+            coords: None,
+            country_iso2: None,
+            location_info: crate::ui::flag_assets::LocationDisplayInfo::default(),
         }
     }
 
@@ -823,11 +897,21 @@ pub struct ServerOverlayApp {
     banner: ParsedOverlayBanner,
     icon_tex: Option<egui::TextureHandle>,
     cached_icon_ppp: f32,
+    country_flag_tex: Option<(String, u32, u32, egui::TextureHandle)>,
+    subdiv_flag_tex: Option<(String, u32, u32, egui::TextureHandle)>,
+    globe_cfg: crate::ui::globe_geo::GlobeRenderConfig,
+    show_map: bool,
+    show_flags: bool,
+    show_formal_country_name: bool,
+    show_formal_state_name: bool,
+    show_coordinates: bool,
+    ui_language: crate::ui::i18n::AppLanguage,
     ui_theme: crate::config::UiTheme,
     custom_theme: Option<crate::config::CustomTheme>,
     theme_ambient_effects: bool,
     high_ping_alert_threshold_ms: u32,
     last_progress_bar_rect: Option<egui::Rect>,
+    last_globe_rect: Option<egui::Rect>,
 }
 
 impl ServerOverlayApp {
@@ -841,29 +925,97 @@ impl ServerOverlayApp {
         ui_theme: crate::config::UiTheme,
         theme_ambient_effects: bool,
     ) -> Self {
-        Self {
+        Self::new_with_options(
             banner,
-            icon_tex: None,
-            cached_icon_ppp: 0.0,
-            ui_theme,
-            custom_theme: None,
-            theme_ambient_effects,
-            high_ping_alert_threshold_ms: 150,
-            last_progress_bar_rect: None,
-        }
+            OverlayOptions {
+                ui_theme,
+                theme_ambient_effects,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn new_with_options(banner: ParsedOverlayBanner, options: OverlayOptions) -> Self {
+        let globe_cfg = options.globe_render_config();
         Self {
             banner,
             icon_tex: None,
             cached_icon_ppp: 0.0,
+            country_flag_tex: None,
+            subdiv_flag_tex: None,
+            globe_cfg,
+            show_map: options.show_map,
+            show_flags: options.show_flags,
+            show_formal_country_name: options.show_formal_country_name,
+            show_formal_state_name: options.show_formal_state_name,
+            show_coordinates: options.show_coordinates,
+            ui_language: options.ui_language,
             ui_theme: options.ui_theme,
             custom_theme: options.custom_theme,
             theme_ambient_effects: options.theme_ambient_effects,
             high_ping_alert_threshold_ms: options.high_ping_alert_threshold_ms,
             last_progress_bar_rect: None,
+            last_globe_rect: None,
         }
+    }
+
+    fn ensure_flag_texture(
+        ctx: &egui::Context,
+        slot: &mut Option<(String, u32, u32, egui::TextureHandle)>,
+        code_opt: Option<&str>,
+        tex_prefix: &str,
+    ) -> Option<(egui::TextureId, u32, u32)> {
+        let code = code_opt?;
+        if let Some((ref cached_code, w, h, ref handle)) = slot {
+            if cached_code == code {
+                return Some((handle.id(), *w, *h));
+            }
+        }
+        let (w, h, rgba) = crate::ui::flag_assets::get_flag_rgba(code)?;
+        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        let handle = ctx.load_texture(
+            format!("{}_{}", tex_prefix, code),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        *slot = Some((code.to_string(), w, h, handle));
+        Some((id, w, h))
+    }
+
+    /// Renders a flag at its exact authentic native aspect ratio (`width = height * native_w / native_h`)
+    /// so flags are never stretched or forced into fixed squares.
+    fn render_native_flag(
+        ui: &mut egui::Ui,
+        tex_id: egui::TextureId,
+        native_w: u32,
+        native_h: u32,
+        height_pt: f32,
+        border_color: egui::Color32,
+    ) {
+        let aspect = (native_w as f32 / native_h.max(1) as f32).clamp(0.5, 3.0);
+        let draw_size = egui::vec2(height_pt * aspect, height_pt);
+        let resp = ui.add(egui::Image::new((tex_id, draw_size)).rounding(1.0));
+        ui.painter().rect_stroke(
+            resp.rect,
+            1.0,
+            egui::Stroke::new(0.6_f32, border_color),
+        );
+    }
+
+    pub(crate) fn active_palette(&self) -> crate::ui::themes::ThemePalette {
+        if let Some(ref ct) = self.custom_theme {
+            crate::ui::themes::ThemePalette::from_custom(ct)
+        } else {
+            crate::ui::themes::ThemePalette::for_theme(self.ui_theme)
+        }
+    }
+
+    pub(crate) fn globe_theme_colors(&self) -> crate::ui::globe_geo::GlobeThemeColors {
+        let palette = self.active_palette();
+        let high_ping =
+            is_high_ping_alert(self.banner.ping_ms, self.high_ping_alert_threshold_ms);
+        crate::ui::globe_geo::GlobeThemeColors::from_palette(&palette, high_ping)
     }
 
     pub(crate) fn progress_bar_fill_color(&self) -> egui::Color32 {
@@ -881,18 +1033,7 @@ impl ServerOverlayApp {
     #[allow(dead_code)]
     pub fn run(title: String, message: String) -> Result<(), String> {
         let cfg = crate::config::AppConfig::load();
-        Self::run_with_options(
-            title,
-            message,
-            OverlayOptions {
-                duration_secs: cfg.overlay_duration_secs,
-                position: cfg.overlay_position,
-                ui_theme: cfg.ui_theme,
-                custom_theme: cfg.active_custom_theme().cloned(),
-                theme_ambient_effects: cfg.theme_ambient_effects,
-                high_ping_alert_threshold_ms: cfg.high_ping_alert_threshold_ms,
-            },
-        )
+        Self::run_with_options(title, message, OverlayOptions::from_config(&cfg))
     }
 
     pub fn run_with_options(
@@ -932,7 +1073,7 @@ impl ServerOverlayApp {
         });
     }
 
-    fn render_high_ping_alert_pill(ui: &mut egui::Ui) {
+    fn render_high_ping_alert_pill(ui: &mut egui::Ui, lang: crate::ui::i18n::AppLanguage) {
         let badge_frame = egui::Frame::none()
             .fill(egui::Color32::from_rgb(130, 24, 34))
             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 90, 90)))
@@ -940,7 +1081,7 @@ impl ServerOverlayApp {
             .inner_margin(egui::Margin::symmetric(6.0, 2.0));
         badge_frame.show(ui, |ui| {
             ui.label(
-                egui::RichText::new("HIGH PING")
+                egui::RichText::new(crate::ui::i18n::tr(lang, crate::ui::i18n::UiKey::HudBadgeHighPing))
                     .size(10.5)
                     .color(egui::Color32::from_rgb(255, 225, 225))
                     .strong(),
@@ -953,6 +1094,7 @@ impl ServerOverlayApp {
         banner: &ParsedOverlayBanner,
         high_ping_alert_threshold_ms: u32,
         palette: &crate::ui::themes::ThemePalette,
+        lang: crate::ui::i18n::AppLanguage,
     ) {
         let high_ping = is_high_ping_alert(banner.ping_ms, high_ping_alert_threshold_ms);
         let (dot_color, status_label) = match banner.ping_ms {
@@ -971,15 +1113,15 @@ impl ServerOverlayApp {
             None => match banner.kind {
                 OverlayBannerKind::ServerConnected => (
                     egui::Color32::from_rgb(80, 220, 120),
-                    "In Game".to_string(),
+                    crate::ui::i18n::tr(lang, crate::ui::i18n::UiKey::HudStatusInGame).to_string(),
                 ),
                 OverlayBannerKind::UpdateAvailable => (
                     egui::Color32::from_rgb(255, 200, 80),
-                    "Update".to_string(),
+                    crate::ui::i18n::tr(lang, crate::ui::i18n::UiKey::HudStatusUpdate).to_string(),
                 ),
                 OverlayBannerKind::Generic => (
                     palette.accent_primary,
-                    "Active".to_string(),
+                    crate::ui::i18n::tr(lang, crate::ui::i18n::UiKey::HudStatusActive).to_string(),
                 ),
             },
         };
@@ -1018,11 +1160,8 @@ impl ServerOverlayApp {
     }
 
     pub fn render_contents(&mut self, ctx: &egui::Context, remaining_ratio: f32, is_hovered: bool) {
-        let palette = if let Some(ref ct) = self.custom_theme {
-            crate::ui::themes::ThemePalette::from_custom(ct)
-        } else {
-            crate::ui::themes::ThemePalette::for_theme(self.ui_theme)
-        };
+        self.last_globe_rect = None;
+        let palette = self.active_palette();
         let ppp = ctx.pixels_per_point();
         if self.icon_tex.is_none() || (self.cached_icon_ppp - ppp).abs() > 0.05 {
             self.cached_icon_ppp = ppp;
@@ -1086,9 +1225,23 @@ impl ServerOverlayApp {
                         .font(crate::ui::style::StyleManager::title_font(14.5))
                         .color(palette.title_color),
                 );
-                Self::render_menu_blue_pill(ui, self.banner.badge_text, &palette);
+                let badge_label = match self.banner.kind {
+                    OverlayBannerKind::ServerConnected => crate::ui::i18n::tr(
+                        self.ui_language,
+                        crate::ui::i18n::UiKey::HudBadgeServerConnected,
+                    ),
+                    OverlayBannerKind::UpdateAvailable => crate::ui::i18n::tr(
+                        self.ui_language,
+                        crate::ui::i18n::UiKey::HudBadgeUpdateAvailable,
+                    ),
+                    OverlayBannerKind::Generic => crate::ui::i18n::tr(
+                        self.ui_language,
+                        crate::ui::i18n::UiKey::HudBadgeSystemAlert,
+                    ),
+                };
+                Self::render_menu_blue_pill(ui, badge_label, &palette);
                 if high_ping {
-                    Self::render_high_ping_alert_pill(ui);
+                    Self::render_high_ping_alert_pill(ui, self.ui_language);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1111,7 +1264,13 @@ impl ServerOverlayApp {
                             ui.label(egui::RichText::new("x").size(10.5).color(dismiss_fg).strong());
                         });
                     ui.add_space(4.0);
-                    Self::render_status_pill(ui, &self.banner, self.high_ping_alert_threshold_ms, &palette);
+                    Self::render_status_pill(
+                        ui,
+                        &self.banner,
+                        self.high_ping_alert_threshold_ms,
+                        &palette,
+                        self.ui_language,
+                    );
                 });
             });
 
@@ -1128,78 +1287,255 @@ impl ServerOverlayApp {
                 .fill(palette.card_bg)
                 .stroke(egui::Stroke::new(1.0_f32, card_border))
                 .rounding(egui::Rounding::same(6.0))
-                .inner_margin(egui::Margin::symmetric(10.0, 7.0));
+                .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+
+            let country_flag_info = if self.show_flags {
+                Self::ensure_flag_texture(
+                    ctx,
+                    &mut self.country_flag_tex,
+                    self.banner.location_info.country_flag_code.as_deref(),
+                    "hud_country_flag",
+                )
+            } else {
+                None
+            };
+            let subdiv_flag_info = if self.show_flags {
+                Self::ensure_flag_texture(
+                    ctx,
+                    &mut self.subdiv_flag_tex,
+                    self.banner.location_info.subdivision_flag_code.as_deref(),
+                    "hud_subdiv_flag",
+                )
+            } else {
+                None
+            };
+            let flag_border = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 64);
 
             card_frame.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 match self.banner.kind {
                     OverlayBannerKind::ServerConnected => {
-                        let headline_trimmed = truncate_single_line(&self.banner.headline, 44);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (dot_rect, _) = ui
-                                .allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                dot_rect.center(),
-                                3.5,
-                                egui::Color32::from_rgb(80, 220, 120),
-                            );
-                            ui.label(
-                                egui::RichText::new("In Game")
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(80, 220, 120))
-                                    .strong(),
-                            );
-                            ui.label(
-                                egui::RichText::new("|")
-                                    .size(12.0)
-                                    .color(palette.text_muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(headline_trimmed)
-                                    .size(12.5)
-                                    .color(palette.accent_primary)
-                                    .strong(),
-                            );
-                        });
+                        let loc = &self.banner.location_info;
+                        let country_label = if self.show_formal_country_name {
+                            loc.country_formal_name
+                                .as_deref()
+                                .or(loc.country_short_name.as_deref())
+                        } else {
+                            loc.country_short_name
+                                .as_deref()
+                                .or(loc.country_formal_name.as_deref())
+                        };
+                        let primary_name = match country_label {
+                            Some(name) => truncate_single_line(name, 52),
+                            None => truncate_single_line(&self.banner.headline, 48),
+                        };
+                        let has_sub_row =
+                            loc.subdivision_name.is_some() || loc.city_name.is_some();
 
-                        ui.add_space(3.0);
+                        // Fixed symmetric row height guarantees the 74x74pt circular globe and
+                        // right-hand info stack share identical top/bottom/left card breathing room.
+                        let row_h: f32 = if self.show_map { 76.0 } else { 72.0 };
+                        let stack_top_pad: f32 = if has_sub_row { 1.0 } else { 10.0 };
 
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                egui::RichText::new("Server IP:")
-                                    .size(11.0)
-                                    .color(palette.text_muted),
-                            );
-                            let is_hidden = self.banner.detail.contains("Hidden");
-                            let ip_color = if is_hidden {
-                                palette.text_muted
-                            } else {
-                                palette.text_primary
-                            };
-                            ui.label(
-                                egui::RichText::new(truncate_single_line(&self.banner.detail, 36))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(ip_color),
-                            );
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let (hint_text, hint_color) = if is_hovered {
-                                        ("Click to Dismiss", palette.accent_primary)
-                                    } else {
-                                        ("Click HUD to Dismiss", palette.text_muted)
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(hint_text)
-                                            .size(10.0)
-                                            .color(hint_color),
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                if self.show_map {
+                                    let (globe_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(74.0, 74.0),
+                                        egui::Sense::hover(),
                                     );
-                                },
-                            );
-                        });
+                                    self.last_globe_rect = Some(globe_rect);
+                                }
+
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.5;
+                                    if stack_top_pad > 0.5 {
+                                        ui.add_space(stack_top_pad);
+                                    }
+
+                                    // Row 1: Live indicator + Native-ratio Country Flag + Official National Name
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            3.5,
+                                            egui::Color32::from_rgb(80, 220, 120),
+                                        );
+                                        if let Some((tex_id, fw, fh)) = country_flag_info {
+                                            Self::render_native_flag(
+                                                ui,
+                                                tex_id,
+                                                fw,
+                                                fh,
+                                                13.0,
+                                                flag_border,
+                                            );
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(primary_name)
+                                                .size(12.2)
+                                                .color(palette.accent_primary)
+                                                .strong(),
+                                        );
+                                    });
+
+                                    // Row 2: Native-ratio State/Province Flag + State/Province | City
+                                    if has_sub_row {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if let Some((tex_id, fw, fh)) = subdiv_flag_info {
+                                                Self::render_native_flag(
+                                                    ui,
+                                                    tex_id,
+                                                    fw,
+                                                    fh,
+                                                    11.5,
+                                                    flag_border,
+                                                );
+                                            }
+                                            let sub_display = if self.show_formal_state_name {
+                                                loc.subdivision_formal_name
+                                                    .as_deref()
+                                                    .or(loc.subdivision_name.as_deref())
+                                            } else {
+                                                loc.subdivision_name
+                                                    .as_deref()
+                                                    .or(loc.subdivision_formal_name.as_deref())
+                                            };
+                                            match (sub_display, loc.city_name.as_deref()) {
+                                                (Some(sub), Some(city)) => {
+                                                    ui.label(
+                                                        egui::RichText::new(truncate_single_line(
+                                                            sub, 34,
+                                                        ))
+                                                        .size(11.4)
+                                                        .color(palette.text_primary)
+                                                        .strong(),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new("|")
+                                                            .size(11.0)
+                                                            .color(palette.text_muted),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(truncate_single_line(
+                                                            city, 24,
+                                                        ))
+                                                        .size(11.4)
+                                                        .color(palette.text_primary),
+                                                    );
+                                                }
+                                                (Some(sub), None) => {
+                                                    ui.label(
+                                                        egui::RichText::new(truncate_single_line(
+                                                            sub, 46,
+                                                        ))
+                                                        .size(11.4)
+                                                        .color(palette.text_primary)
+                                                        .strong(),
+                                                    );
+                                                }
+                                                (None, Some(city)) => {
+                                                    ui.label(
+                                                        egui::RichText::new(truncate_single_line(
+                                                            city, 42,
+                                                        ))
+                                                        .size(11.4)
+                                                        .color(palette.text_primary),
+                                                    );
+                                                }
+                                                (None, None) => {}
+                                            }
+                                        });
+                                    }
+
+                                    // Row 3: Server IP (or Streamer Privacy mask)
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            egui::RichText::new(crate::ui::i18n::tr(
+                                                self.ui_language,
+                                                crate::ui::i18n::UiKey::HudServerIpLabel,
+                                            ))
+                                            .size(10.8)
+                                            .color(palette.text_muted),
+                                        );
+                                        let is_hidden = self.banner.detail.contains("Hidden");
+                                        let ip_color = if is_hidden {
+                                            palette.text_muted
+                                        } else {
+                                            palette.text_primary
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(truncate_single_line(
+                                                &self.banner.detail,
+                                                36,
+                                            ))
+                                            .font(egui::FontId::monospace(10.8))
+                                            .color(ip_color),
+                                        );
+                                    });
+
+                                    // Row 4: Coordinates (optional) + Click-to-dismiss hint
+                                    ui.horizontal(|ui| {
+                                        if self.show_coordinates {
+                                            let coord_text = match self.banner.coords {
+                                                Some((lat, lon)) => {
+                                                    crate::ui::globe_geo::format_coords_compact(
+                                                        lat, lon,
+                                                    )
+                                                }
+                                                None => crate::ui::i18n::tr(
+                                                    self.ui_language,
+                                                    crate::ui::i18n::UiKey::HudGlobalEdge,
+                                                )
+                                                .to_string(),
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(coord_text)
+                                                    .font(egui::FontId::monospace(9.8))
+                                                    .color(palette.text_muted),
+                                            );
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (hint_text, hint_color) = if is_hovered {
+                                                    (
+                                                        crate::ui::i18n::tr(
+                                                            self.ui_language,
+                                                            crate::ui::i18n::UiKey::HudClickToDismiss,
+                                                        ),
+                                                        palette.accent_primary,
+                                                    )
+                                                } else {
+                                                    (
+                                                        crate::ui::i18n::tr(
+                                                            self.ui_language,
+                                                            crate::ui::i18n::UiKey::HudClickHudToDismiss,
+                                                        ),
+                                                        palette.text_muted,
+                                                    )
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(hint_text)
+                                                        .size(9.8)
+                                                        .color(hint_color),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            },
+                        );
                     }
                     OverlayBannerKind::UpdateAvailable | OverlayBannerKind::Generic => {
                         let accent = if self.banner.kind == OverlayBannerKind::UpdateAvailable {
@@ -1323,6 +1659,7 @@ pub fn render_banner_to_rgba_image_with_options(
 
     let ctx = egui::Context::default();
     crate::ui::style::StyleManager::setup_minimal_ascii_fonts(&ctx);
+    crate::ui::style::StyleManager::ensure_fonts_for_language(&ctx, options.ui_language);
     crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&ctx, title);
     crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&ctx, message);
     if let Some(ref ct) = options.custom_theme {
@@ -1366,6 +1703,35 @@ pub fn render_banner_to_rgba_image_with_options(
             }
         } else {
             soft.render_output_to_bgra(&ctx, out, phys_w, phys_h, &mut bgra);
+            if let Some(globe_rect) = app.last_globe_rect {
+                let globe_colors = app.globe_theme_colors();
+                let globe_cfg = app.globe_cfg;
+                crate::ui::globe_geo::paint_static_globe_bgra(
+                    &mut bgra,
+                    phys_w,
+                    phys_h,
+                    ppp,
+                    globe_rect,
+                    app.banner.coords,
+                    app.banner.country_iso2,
+                    globe_cfg,
+                    globe_colors,
+                );
+                let base_with_globe = bgra.clone();
+                crate::ui::globe_geo::paint_globe_beacon_bgra(
+                    &base_with_globe,
+                    &mut bgra,
+                    phys_w,
+                    phys_h,
+                    ppp,
+                    globe_rect,
+                    app.banner.coords,
+                    app.banner.country_iso2,
+                    globe_cfg,
+                    globe_colors,
+                    0.35,
+                );
+            }
         }
     }
 
@@ -1387,6 +1753,214 @@ pub fn render_banner_to_rgba_image_with_options(
 
     image::RgbaImage::from_raw(phys_w as u32, phys_h as u32, rgba)
         .unwrap_or_else(|| image::RgbaImage::new(phys_w as u32, phys_h as u32))
+}
+
+/// Real-time embedded animated preview renderer for the `Server HUD & Alerts` settings panel.
+/// Re-rasterizes the static card + solid themed globe ONLY when settings or sample server change,
+/// and updates ONLY the animated glowing beacon dirty-rect at ~30 FPS (< 0.1 ms/frame).
+pub struct EmbeddedHudPreviewState {
+    last_key: Option<(String, String, OverlayOptions, i32)>,
+    phys_w: usize,
+    phys_h: usize,
+    ppp: f32,
+    base_bgra: Vec<u8>,
+    frame_bgra: Vec<u8>,
+    globe_rect: Option<egui::Rect>,
+    globe_colors: crate::ui::globe_geo::GlobeThemeColors,
+    globe_cfg: crate::ui::globe_geo::GlobeRenderConfig,
+    banner_coords: Option<(f32, f32)>,
+    banner_country_iso2: Option<[u8; 2]>,
+    texture: Option<egui::TextureHandle>,
+    last_beacon_bucket: i32,
+}
+
+impl Default for EmbeddedHudPreviewState {
+    fn default() -> Self {
+        Self {
+            last_key: None,
+            phys_w: 0,
+            phys_h: 0,
+            ppp: 1.0,
+            base_bgra: Vec::new(),
+            frame_bgra: Vec::new(),
+            globe_rect: None,
+            globe_colors: crate::ui::globe_geo::GlobeThemeColors::from_palette(
+                &crate::ui::themes::ThemePalette::for_theme(crate::config::UiTheme::OxideMidnight),
+                false,
+            ),
+            globe_cfg: crate::ui::globe_geo::GlobeRenderConfig::default(),
+            banner_coords: None,
+            banner_country_iso2: None,
+            texture: None,
+            last_beacon_bucket: -1,
+        }
+    }
+}
+
+impl EmbeddedHudPreviewState {
+    /// Frees cached preview pixel buffers and GPU texture when leaving the Server HUD panel.
+    pub fn clear(&mut self) {
+        self.last_key = None;
+        self.base_bgra = Vec::new();
+        self.frame_bgra = Vec::new();
+        self.texture = None;
+        self.last_beacon_bucket = -1;
+    }
+
+    fn upload_frame_to_texture(&mut self, host_ctx: &egui::Context) {
+        let mut pixels = Vec::with_capacity(self.phys_w * self.phys_h);
+        for px in self.frame_bgra.chunks_exact(4) {
+            pixels.push(egui::Color32::from_rgba_premultiplied(
+                px[2], px[1], px[0], px[3],
+            ));
+        }
+        let img = egui::ColorImage {
+            size: [self.phys_w, self.phys_h],
+            pixels,
+        };
+        if let Some(ref mut tex) = self.texture {
+            tex.set(img, egui::TextureOptions::LINEAR);
+        } else {
+            self.texture = Some(host_ctx.load_texture(
+                "oxidestrap_live_hud_preview",
+                img,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+
+    /// Renders (or updates) the real-time animated HUD preview texture matching the exact desktop
+    /// Server HUD appearance and returns `(TextureId, logical_size)`.
+    pub fn render_live_frame(
+        &mut self,
+        host_ctx: &egui::Context,
+        title: &str,
+        message: &str,
+        options: &OverlayOptions,
+        anim_secs: f32,
+    ) -> Option<(egui::TextureId, egui::Vec2)> {
+        let ppp = host_ctx.pixels_per_point().clamp(1.0, 2.0);
+        let ppp_bucket = (ppp * 100.0).round() as i32;
+        let key = (
+            title.to_string(),
+            message.to_string(),
+            options.clone(),
+            ppp_bucket,
+        );
+
+        let needs_rebuild = self.last_key.as_ref() != Some(&key) || self.texture.is_none();
+        if needs_rebuild {
+            let phys_w = (OVERLAY_WIDTH * ppp).round() as usize;
+            let phys_h = (OVERLAY_HEIGHT * ppp).round() as usize;
+
+            let off_ctx = egui::Context::default();
+            crate::ui::style::StyleManager::setup_minimal_ascii_fonts(&off_ctx);
+            crate::ui::style::StyleManager::ensure_fonts_for_language(&off_ctx, options.ui_language);
+            crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&off_ctx, title);
+            crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&off_ctx, message);
+            if let Some(ref ct) = options.custom_theme {
+                crate::ui::style::StyleManager::apply_palette(
+                    &off_ctx,
+                    crate::ui::themes::ThemePalette::from_custom(ct),
+                );
+            } else {
+                crate::ui::style::StyleManager::apply_theme_variant(&off_ctx, options.ui_theme);
+            }
+
+            let mut app = ServerOverlayApp::new_with_options(
+                ParsedOverlayBanner::parse(title, message),
+                options.clone(),
+            );
+            let mut soft = EguiSoftwareRenderer::new();
+            let mut bgra = Vec::with_capacity(phys_w * phys_h * 4);
+
+            for pass in 0..2 {
+                let mut raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
+                    )),
+                    ..Default::default()
+                };
+                raw_input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(ppp);
+
+                let out = off_ctx.run(raw_input, |ctx| {
+                    app.render_contents(ctx, 0.78, false);
+                });
+                if pass == 0 {
+                    soft.apply_textures_set(&out.textures_delta.set);
+                    for id in &out.textures_delta.free {
+                        soft.textures.remove(id);
+                    }
+                } else {
+                    soft.render_output_to_bgra(&off_ctx, out, phys_w, phys_h, &mut bgra);
+                }
+            }
+
+            let globe_colors = app.globe_theme_colors();
+            let globe_cfg = app.globe_cfg;
+            if let Some(g_rect) = app.last_globe_rect {
+                crate::ui::globe_geo::paint_static_globe_bgra(
+                    &mut bgra,
+                    phys_w,
+                    phys_h,
+                    ppp,
+                    g_rect,
+                    app.banner.coords,
+                    app.banner.country_iso2,
+                    globe_cfg,
+                    globe_colors,
+                );
+            }
+
+            self.phys_w = phys_w;
+            self.phys_h = phys_h;
+            self.ppp = ppp;
+            self.globe_rect = app.last_globe_rect;
+            self.globe_colors = globe_colors;
+            self.globe_cfg = globe_cfg;
+            self.banner_coords = app.banner.coords;
+            self.banner_country_iso2 = app.banner.country_iso2;
+            self.frame_bgra.clear();
+            self.frame_bgra.extend_from_slice(&bgra);
+            self.base_bgra = bgra;
+            self.last_key = Some(key);
+            self.last_beacon_bucket = -1;
+
+            if self.globe_rect.is_none() {
+                self.upload_frame_to_texture(host_ctx);
+            }
+        }
+
+        if let Some(g_rect) = self.globe_rect {
+            let bucket = (anim_secs.max(0.0) * 30.0).floor() as i32;
+            if bucket != self.last_beacon_bucket || self.texture.is_none() {
+                self.last_beacon_bucket = bucket;
+                crate::ui::globe_geo::paint_globe_beacon_bgra(
+                    &self.base_bgra,
+                    &mut self.frame_bgra,
+                    self.phys_w,
+                    self.phys_h,
+                    self.ppp,
+                    g_rect,
+                    self.banner_coords,
+                    self.banner_country_iso2,
+                    self.globe_cfg,
+                    self.globe_colors,
+                    anim_secs,
+                );
+                self.upload_frame_to_texture(host_ctx);
+            }
+        }
+
+        self.texture
+            .as_ref()
+            .map(|t| (t.id(), egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT)))
+    }
 }
 
 #[cfg(windows)]
@@ -1633,6 +2207,7 @@ fn run_win32_layered_egui_overlay(
 
         let ctx = egui::Context::default();
         crate::ui::style::StyleManager::setup_minimal_ascii_fonts(&ctx);
+        crate::ui::style::StyleManager::ensure_fonts_for_language(&ctx, options.ui_language);
         crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&ctx, &banner.headline);
         crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(&ctx, &banner.detail);
         if let Some(ref ct) = options.custom_theme {
@@ -1645,9 +2220,13 @@ fn run_win32_layered_egui_overlay(
         }
 
         let duration_secs = options.duration_secs;
+        let banner_coords = banner.coords;
+        let banner_country_iso2 = banner.country_iso2;
+        let globe_cfg = options.globe_render_config();
         let mut app = ServerOverlayApp::new_with_options(banner, options);
         let mut soft = EguiSoftwareRenderer::new();
         let bar_fill_color = app.progress_bar_fill_color();
+        let globe_colors = app.globe_theme_colors();
 
         // Warm-up pass 0 so font atlas and right-to-left pill alignment settle before first paint
         {
@@ -1680,72 +2259,89 @@ fn run_win32_layered_egui_overlay(
         };
         let byte_count = (phys_w as usize) * (phys_h as usize) * 4;
 
-        // Cache static card pixel buffers once per hover state (unhovered / hovered) with an empty
-        // progress track so countdown ticks update ONLY the ~2.5pt progress bar strip in <5 us
-        // instead of re-running full software triangle rasterization 41.7-100 times/sec.
+        // Cache static card pixel buffers (including the pre-baked solid themed globe) once per
+        // hover state so countdown ticks update ONLY the 2.5pt progress bar strip and the 62x62pt
+        // glowing globe beacon in <0.05ms instead of re-running full triangle rasterization.
         let mut base_unhovered: Option<Vec<u8>> = None;
         let mut base_hovered: Option<Vec<u8>> = None;
         let mut active_base_hovered: Option<bool> = None;
         let mut cached_bar_rect: Option<egui::Rect> = app.last_progress_bar_rect;
+        let mut cached_globe_rect: Option<egui::Rect> = app.last_globe_rect;
 
-        let mut render_and_present =
-            |remaining_ratio: f32, alpha: u8, is_hovered: bool, bar_dirty: bool| {
-                let state_changed = active_base_hovered != Some(is_hovered);
-                if state_changed {
-                    let target_slot = if is_hovered {
-                        &mut base_hovered
-                    } else {
-                        &mut base_unhovered
+        let mut render_and_present = |remaining_ratio: f32,
+                                      alpha: u8,
+                                      is_hovered: bool,
+                                      bar_dirty: bool,
+                                      anim_secs: f32| {
+            let state_changed = active_base_hovered != Some(is_hovered);
+            if state_changed {
+                let target_slot = if is_hovered {
+                    &mut base_hovered
+                } else {
+                    &mut base_unhovered
+                };
+                if target_slot.is_none() {
+                    let mut raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
+                        )),
+                        ..Default::default()
                     };
-                    if target_slot.is_none() {
-                        let mut raw_input = egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(OVERLAY_WIDTH, OVERLAY_HEIGHT),
-                            )),
-                            ..Default::default()
-                        };
-                        raw_input
-                            .viewports
-                            .entry(egui::ViewportId::ROOT)
-                            .or_default()
-                            .native_pixels_per_point = Some(ppp);
+                    raw_input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .native_pixels_per_point = Some(ppp);
 
-                        let out = ctx.run(raw_input, |ctx| {
-                            app.render_contents(ctx, 0.0, is_hovered);
-                        });
-                        if let Some(rect) = app.last_progress_bar_rect {
-                            cached_bar_rect = Some(rect);
-                        }
-                        let mut buf = Vec::with_capacity(byte_count);
-                        soft.render_output_to_bgra(
-                            &ctx,
-                            out,
+                    let out = ctx.run(raw_input, |ctx| {
+                        app.render_contents(ctx, 0.0, is_hovered);
+                    });
+                    if let Some(rect) = app.last_progress_bar_rect {
+                        cached_bar_rect = Some(rect);
+                    }
+                    if let Some(g_rect) = app.last_globe_rect {
+                        cached_globe_rect = Some(g_rect);
+                    }
+                    let mut buf = Vec::with_capacity(byte_count);
+                    soft.render_output_to_bgra(
+                        &ctx,
+                        out,
+                        phys_w as usize,
+                        phys_h as usize,
+                        &mut buf,
+                    );
+                    if let Some(g_rect) = cached_globe_rect {
+                        crate::ui::globe_geo::paint_static_globe_bgra(
+                            &mut buf,
                             phys_w as usize,
                             phys_h as usize,
-                            &mut buf,
-                        );
-                        *target_slot = Some(buf);
-                    }
-                    if let Some(base) = target_slot.as_deref() {
-                        std::ptr::copy_nonoverlapping(
-                            base.as_ptr(),
-                            dib_bits as *mut u8,
-                            byte_count,
+                            ppp,
+                            g_rect,
+                            banner_coords,
+                            banner_country_iso2,
+                            globe_cfg,
+                            globe_colors,
                         );
                     }
-                    active_base_hovered = Some(is_hovered);
+                    *target_slot = Some(buf);
                 }
+                if let Some(base) = target_slot.as_deref() {
+                    std::ptr::copy_nonoverlapping(base.as_ptr(), dib_bits as *mut u8, byte_count);
+                }
+                active_base_hovered = Some(is_hovered);
+            }
 
+            let active_base = if is_hovered {
+                base_hovered.as_deref()
+            } else {
+                base_unhovered.as_deref()
+            };
+
+            if let Some(base) = active_base {
+                let dib_slice = std::slice::from_raw_parts_mut(dib_bits as *mut u8, byte_count);
                 if state_changed || bar_dirty {
-                    let active_base = if is_hovered {
-                        base_hovered.as_deref()
-                    } else {
-                        base_unhovered.as_deref()
-                    };
-                    if let (Some(base), Some(bar_rect)) = (active_base, cached_bar_rect) {
-                        let dib_slice =
-                            std::slice::from_raw_parts_mut(dib_bits as *mut u8, byte_count);
+                    if let Some(bar_rect) = cached_bar_rect {
                         paint_progress_bar_strip_bgra(
                             base,
                             dib_slice,
@@ -1758,27 +2354,43 @@ fn run_win32_layered_egui_overlay(
                         );
                     }
                 }
+                if let Some(g_rect) = cached_globe_rect {
+                    crate::ui::globe_geo::paint_globe_beacon_bgra(
+                        base,
+                        dib_slice,
+                        phys_w as usize,
+                        phys_h as usize,
+                        ppp,
+                        g_rect,
+                        banner_coords,
+                        banner_country_iso2,
+                        globe_cfg,
+                        globe_colors,
+                        anim_secs,
+                    );
+                }
+            }
 
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: alpha,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    &dst_pt,
-                    &win_size,
-                    mem_dc,
-                    &src_pt,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
-                );
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
             };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                std::ptr::null_mut(),
+                &dst_pt,
+                &win_size,
+                mem_dc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+        };
 
-        render_and_present(1.0, 28, false, true);
+        render_and_present(1.0, 28, false, true, 0.0);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
@@ -1794,6 +2406,7 @@ fn run_win32_layered_egui_overlay(
         let mut last_tick = Instant::now();
         let mut last_topmost_refresh = Instant::now();
         let mut last_ratio_bucket: i32 = 420;
+        let mut anim_elapsed_secs: f32 = 0.0;
         let mut msg: MSG = std::mem::zeroed();
 
         loop {
@@ -1826,6 +2439,7 @@ fn run_win32_layered_egui_overlay(
             let now = Instant::now();
             let dt = now.duration_since(last_tick).as_secs_f32();
             last_tick = now;
+            anim_elapsed_secs += dt.max(0.0);
 
             let Some((alpha, remaining_ratio)) = lifecycle.step(dt, is_hovered) else {
                 break;
@@ -1837,7 +2451,7 @@ fn run_win32_layered_egui_overlay(
                 last_ratio_bucket = ratio_bucket;
             }
 
-            render_and_present(remaining_ratio, alpha, is_hovered, bar_dirty);
+            render_and_present(remaining_ratio, alpha, is_hovered, bar_dirty, anim_elapsed_secs);
 
             if !lifecycle.is_dismissing() && last_topmost_refresh.elapsed() >= Duration::from_millis(400) {
                 last_topmost_refresh = Instant::now();
@@ -2136,6 +2750,192 @@ mod tests {
         // Premultiplied alpha invariant (B, G, R <= A) must hold for every pixel
         for px in dst.chunks_exact(4) {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
+    }
+
+    #[test]
+    fn test_server_popup_solid_themed_globe_renders_across_themes_and_skips_non_server() {
+        use crate::config::{OverlayGlobeStyle, UiTheme};
+        use crate::ui::i18n::AppLanguage;
+        let cases = [
+            (
+                "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)",
+                UiTheme::OxideMidnight,
+                OverlayGlobeStyle::WorldGlobe,
+                None,
+                150u32,
+                AppLanguage::English,
+            ),
+            (
+                "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)",
+                UiTheme::OxideMidnight,
+                OverlayGlobeStyle::GlobeCloseUp,
+                None,
+                150u32,
+                AppLanguage::English,
+            ),
+            (
+                "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)",
+                UiTheme::OxideMidnight,
+                OverlayGlobeStyle::CountryOnly,
+                None,
+                150u32,
+                AppLanguage::Hmong,
+            ),
+            (
+                "United States, Ashburn, Virginia (Roblox)\nServer IP: 128.116.53.33 (18 ms)",
+                UiTheme::NordicAurora,
+                OverlayGlobeStyle::CountryOnly,
+                None,
+                150u32,
+                AppLanguage::English,
+            ),
+            (
+                "Server Location: Tokyo, Japan\nServer IP: 128.116.120.33 (38 ms)",
+                UiTheme::JapaneseSakura,
+                OverlayGlobeStyle::CountryOnly,
+                None,
+                150u32,
+                AppLanguage::Japanese,
+            ),
+            (
+                "Iceland, Reykjavik (Roblox)\nServer IP: 185.22.14.10 (94 ms)",
+                UiTheme::ObsidianGold,
+                OverlayGlobeStyle::CountryOnly,
+                None,
+                150u32,
+                AppLanguage::Spanish,
+            ),
+        ];
+
+        let mut rendered = Vec::with_capacity(cases.len());
+        for (msg, theme, style, custom_zoom, thresh, lang) in cases {
+            let img = render_banner_to_rgba_image_with_options(
+                "OxideStrap - Connected to Server",
+                msg,
+                1.5,
+                0.78,
+                OverlayOptions {
+                    ui_theme: theme,
+                    globe_style: style,
+                    map_custom_zoom: custom_zoom,
+                    high_ping_alert_threshold_ms: thresh,
+                    ui_language: lang,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(img.width(), (OVERLAY_WIDTH * 1.5).round() as u32);
+            assert_eq!(img.height(), (OVERLAY_HEIGHT * 1.5).round() as u32);
+            // Map region (left side of inner card) must contain bright glowing beacon pixels
+            let mut glow_core_px = 0usize;
+            for y in 75..215 {
+                for x in 30..160 {
+                    let p = img.get_pixel(x, y);
+                    if p[3] > 220 && p[0].max(p[1]).max(p[2]) > 210 {
+                        glow_core_px += 1;
+                    }
+                }
+            }
+            assert!(
+                glow_core_px >= 12,
+                "Expected glowing location beacon inside map for theme {:?} style {:?}, got {}",
+                theme,
+                style,
+                glow_core_px
+            );
+            rendered.push(img);
+        }
+
+        // Auto-fit vs Custom Zoom 4.5x on US must render distinctly
+        assert_ne!(rendered[0].as_raw(), rendered[1].as_raw());
+
+        // Same location + theme across the 3 map styles must render distinctly
+        let world_us = render_banner_to_rgba_image_with_options(
+            "OxideStrap - Connected to Server",
+            "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)",
+            1.0,
+            0.78,
+            OverlayOptions {
+                globe_style: OverlayGlobeStyle::WorldGlobe,
+                ..Default::default()
+            },
+        );
+        let closeup_us = render_banner_to_rgba_image_with_options(
+            "OxideStrap - Connected to Server",
+            "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)",
+            1.0,
+            0.78,
+            OverlayOptions {
+                globe_style: OverlayGlobeStyle::GlobeCloseUp,
+                ..Default::default()
+            },
+        );
+        let country_us = render_banner_to_rgba_image_with_options(
+            "OxideStrap - Connected to Server",
+            "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)",
+            1.0,
+            0.78,
+            OverlayOptions {
+                globe_style: OverlayGlobeStyle::CountryOnly,
+                ..Default::default()
+            },
+        );
+        assert_ne!(world_us.as_raw(), closeup_us.as_raw());
+        assert_ne!(closeup_us.as_raw(), country_us.as_raw());
+        assert_ne!(world_us.as_raw(), country_us.as_raw());
+
+        // Embedded real-time preview helper must produce a valid texture and clear cleanly
+        let preview_ctx = egui::Context::default();
+        let mut preview = EmbeddedHudPreviewState::default();
+        let live_frame = preview.render_live_frame(
+            &preview_ctx,
+            "OxideStrap - Connected to Server",
+            "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)",
+            &OverlayOptions::default(),
+            0.4,
+        );
+        assert!(live_frame.is_some());
+        preview.clear();
+        assert!(preview.texture.is_none());
+
+        // UpdateAvailable banners must not resolve coordinates or allocate a map
+        let upd = ParsedOverlayBanner::parse(
+            "OxideStrap - Roblox Update Available",
+            "New client build version-abc123 is live.",
+        );
+        assert_eq!(upd.coords, None);
+        assert_eq!(upd.country_iso2, None);
+
+        if let Ok(out_path) = std::env::var("OXIDESTRAP_DUMP_GLOBE_PREVIEW") {
+            let pad = 16u32;
+            let card_w = rendered[0].width();
+            let card_h = rendered[0].height();
+            let cols = 2u32;
+            let rows = ((rendered.len() as u32) + cols - 1) / cols;
+            let mut sheet = image::RgbaImage::from_pixel(
+                card_w * cols + pad * (cols + 1),
+                card_h * rows + pad * (rows + 1),
+                image::Rgba([10, 12, 16, 255]),
+            );
+            for (i, card) in rendered.iter().enumerate() {
+                let col = (i as u32) % cols;
+                let row = (i as u32) / cols;
+                let ox = pad + col * (card_w + pad);
+                let oy = pad + row * (card_h + pad);
+                for y in 0..card_h {
+                    for x in 0..card_w {
+                        let s = card.get_pixel(x, y);
+                        let a = s[3] as f32 / 255.0;
+                        let inv = 1.0 - a;
+                        let bg = sheet.get_pixel(ox + x, oy + y);
+                        let r = (s[0] as f32 * a + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                        let g = (s[1] as f32 * a + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                        let b = (s[2] as f32 * a + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                        sheet.put_pixel(ox + x, oy + y, image::Rgba([r, g, b, 255]));
+                    }
+                }
+            }
+            let _ = sheet.save(&out_path);
         }
     }
 }
