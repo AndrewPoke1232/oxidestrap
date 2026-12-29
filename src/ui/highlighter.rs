@@ -52,8 +52,8 @@ pub fn highlight_json(
     let font_epoch = crate::ui::style::StyleManager::current_font_epoch();
     let atlas_size = ui.fonts(|f| f.font_image_size());
 
-    let galley_cache_id = egui::Id::new("oxidestrap_json_galley_cache");
-    let job_cache_id = egui::Id::new("oxidestrap_json_layout_job_cache");
+    let galley_cache_id = ui.id().with("oxidestrap_json_galley_cache");
+    let job_cache_id = ui.id().with("oxidestrap_json_layout_job_cache");
 
     // Fast path: reuse baked Arc<Galley> when text, wrap width, selection, DPI, font epoch,
     // and font atlas dimensions are all unchanged (skips layout_job & LayoutJob cloning).
@@ -226,11 +226,15 @@ pub fn highlight_json(
             continue;
         }
 
-        // 5. Brackets (coalesced run when adjacent or single byte slice)
+        // 5. Brackets (coalesce contiguous bracket runs on the same line)
         if matches!(b, b'{' | b'}' | b'[' | b']') {
+            let start = i;
             let token_line = current_line;
-            job.append(&text[i..i + 1], 0.0, make_format(OneDarkPro::BRACKET, token_line));
             i += 1;
+            while i < len && matches!(bytes[i], b'{' | b'}' | b'[' | b']') {
+                i += 1;
+            }
+            job.append(&text[start..i], 0.0, make_format(OneDarkPro::BRACKET, token_line));
             continue;
         }
 
@@ -263,12 +267,18 @@ pub fn highlight_json(
             continue;
         }
 
-        // 7. Multi-byte UTF-8 character
+        // 7. Coalesce contiguous multi-byte UTF-8 runs on the same line
+        let start = i;
         let token_line = current_line;
-        if let Some(ch) = text[i..].chars().next() {
-            let end = i + ch.len_utf8();
-            job.append(&text[i..end], 0.0, make_format(OneDarkPro::PUNCTUATION, token_line));
-            i = end;
+        while i < len && bytes[i] >= 0x80 {
+            if let Some(ch) = text[i..].chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if i > start {
+            job.append(&text[start..i], 0.0, make_format(OneDarkPro::PUNCTUATION, token_line));
         } else {
             break;
         }
@@ -377,5 +387,50 @@ mod tests {
             !std::sync::Arc::ptr_eq(&g2, &g3),
             "Changing wrap width must re-bake galley with new wrap width"
         );
+    }
+
+    #[test]
+    fn test_highlighter_isolates_cache_per_ui_id_and_coalesces_brackets_and_utf8() {
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_minimal_ascii_fonts(&ctx);
+        let text_a = "{{[[]]}} 日本語テスト";
+        let text_b = "{\"b\": 2}";
+
+        let mut ga1 = None;
+        let mut gb1 = None;
+        let mut ga2 = None;
+        let mut gb2 = None;
+
+        for frame in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let ga = ui.push_id("editor_a", |ui| highlight_json(ui, text_a, 500.0, None)).inner;
+                    let gb = ui.push_id("editor_b", |ui| highlight_json(ui, text_b, 500.0, None)).inner;
+                    if frame == 0 {
+                        ga1 = Some(ga);
+                        gb1 = Some(gb);
+                    } else {
+                        ga2 = Some(ga);
+                        gb2 = Some(gb);
+                    }
+                });
+            });
+        }
+
+        let ga1 = ga1.unwrap();
+        let ga2 = ga2.unwrap();
+        let gb1 = gb1.unwrap();
+        let gb2 = gb2.unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&ga1, &ga2),
+            "Distinct ui.id() editors must not evict each other's cached galley (editor_a)"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&gb1, &gb2),
+            "Distinct ui.id() editors must not evict each other's cached galley (editor_b)"
+        );
+        // Coalesced sections: "{{[[]]}}" (1) + " " (1) + "日本語テスト" (1) == 3 sections total
+        assert_eq!(ga1.job.sections.len(), 3);
+        assert_eq!(ga1.text(), text_a);
     }
 }

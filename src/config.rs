@@ -255,6 +255,25 @@ impl Default for CursorSlotConfig {
     }
 }
 
+fn is_safe_relative_subpath(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains(':')
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+    {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in std::path::Path::new(raw).components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
 impl CursorSlotConfig {
     pub fn has_path(&self) -> bool {
         self.path
@@ -263,18 +282,18 @@ impl CursorSlotConfig {
             .unwrap_or(false)
     }
 
-    /// Resolves a stored cursor slot path safely against `Paths::cursors_dir()` (blocking `..`)
-    /// or returns an existing absolute file path.
+    /// Resolves a stored cursor slot path safely against `Paths::cursors_dir()` (blocking traversal,
+    /// drive-relative, rooted-relative, and UNC paths) or returns an existing local absolute file path.
     pub fn resolve_path(&self) -> Option<PathBuf> {
         let raw = self.path.as_deref()?.trim();
-        if raw.is_empty() {
+        if raw.is_empty() || raw.contains('\0') || raw.starts_with("\\\\") || raw.starts_with("//") {
             return None;
         }
         let p = PathBuf::from(raw);
         if p.is_absolute() {
             return if p.is_file() { Some(p) } else { None };
         }
-        if raw.contains("..") || raw.starts_with('/') || raw.starts_with('\\') {
+        if !is_safe_relative_subpath(raw) {
             return None;
         }
         let candidate = Paths::cursors_dir().join(&p);
@@ -357,8 +376,25 @@ impl CustomCursorTheme {
 /// Copies a browsed cursor file into `Paths::cursors_dir()` so saved cursor themes stay
 /// portable and resilient to deleting files from Downloads. Returns the relative filename.
 pub fn import_cursor_file_for_theme(src: &std::path::Path) -> Result<String, String> {
+    static CURSOR_IMPORT_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    const ALLOWED_CURSOR_EXTS: &[&str] = &[
+        "png", "cur", "ani", "ico", "gif", "webp", "jpg", "jpeg", "bmp",
+    ];
+
     if !src.is_file() {
         return Err("Selected cursor file does not exist.".to_string());
+    }
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ALLOWED_CURSOR_EXTS.contains(&ext.as_str()) {
+        return Err(format!(
+            "Unsupported cursor file extension '.{}'. Allowed: png, cur, ani, ico, gif, webp, jpg, jpeg, bmp.",
+            ext
+        ));
     }
     let meta = fs::metadata(src).map_err(|e| format!("Cannot read cursor file: {}", e))?;
     if meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
@@ -370,8 +406,9 @@ pub fn import_cursor_file_for_theme(src: &std::path::Path) -> Result<String, Str
     if let (Ok(c_src), Ok(c_dir)) = (src.canonicalize(), dir.canonicalize()) {
         if let Ok(rel) = c_src.strip_prefix(&c_dir) {
             if let Some(name) = rel.to_str() {
-                if !name.contains("..") {
-                    return Ok(name.replace('\\', "/"));
+                let norm = name.replace('\\', "/");
+                if is_safe_relative_subpath(&norm) {
+                    return Ok(norm);
                 }
             }
         }
@@ -384,24 +421,17 @@ pub fn import_cursor_file_for_theme(src: &std::path::Path) -> Result<String, Str
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .take(40)
         .collect::<String>();
-    let ext = src
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("png")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect::<String>()
-        .to_ascii_lowercase();
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    let seq = CURSOR_IMPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let fname = format!(
-        "{}_{}.{}",
+        "{}_{}_{}.{}",
         if stem.is_empty() { "cursor" } else { &stem },
         ts % 10_000_000,
-        if ext.is_empty() { "png" } else { &ext }
+        seq,
+        ext
     );
     let dst = dir.join(&fname);
     fs::copy(src, &dst).map_err(|e| format!("Failed to copy cursor file: {}", e))?;
@@ -902,7 +932,7 @@ impl CustomTheme {
 
     pub fn resolve_media_path(&self) -> Option<PathBuf> {
         let raw = self.background_media.as_deref()?.trim();
-        if raw.is_empty() {
+        if raw.is_empty() || raw.contains('\0') || raw.starts_with("\\\\") || raw.starts_with("//") {
             return None;
         }
         let p = PathBuf::from(raw);
@@ -910,16 +940,18 @@ impl CustomTheme {
             if p.is_file() {
                 return Some(p);
             }
-            if let Some(name) = p.file_name() {
-                let fallback = Paths::themes_dir().join(name);
-                if fallback.is_file() {
-                    return Some(fallback);
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if is_safe_relative_subpath(name) {
+                    let fallback = Paths::themes_dir().join(name);
+                    if fallback.is_file() {
+                        return Some(fallback);
+                    }
                 }
             }
             None
         } else {
-            // Prevent path traversal outside themes_dir
-            if raw.contains("..") {
+            // Prevent path traversal, drive-relative (C:foo), or rooted (\foo) escapes outside themes_dir
+            if !is_safe_relative_subpath(raw) {
                 return None;
             }
             let joined = Paths::themes_dir().join(raw);
@@ -1097,7 +1129,8 @@ fn default_gpu_low_latency_mode() -> GpuLowLatencyMode {
     GpuLowLatencyMode::Ultra
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct SmartFpsBackup {
     pub target_fps: u32,
     pub rendering_api: RenderingApi,
@@ -1143,6 +1176,43 @@ pub struct SmartFpsBackup {
     pub auto_windows_game_mode: bool,
     #[serde(default = "default_true")]
     pub vulkan_dxgi_layered_present: bool,
+    #[serde(default)]
+    pub custom_flags: Option<HashMap<String, serde_json::Value>>,
+}
+
+impl Default for SmartFpsBackup {
+    fn default() -> Self {
+        Self {
+            target_fps: 240,
+            rendering_api: RenderingApi::Direct3D11,
+            lighting_technology: LightingTech::Default,
+            texture_quality: TextureQuality::Default,
+            msaa_antialiasing: MsaaLevel::Default,
+            disable_post_fx: false,
+            disable_terrain_grass: false,
+            high_priority_process: true,
+            high_res_timer_enabled: true,
+            active_network_boost: None,
+            pin_p_cores_enabled: true,
+            sub_ms_timer_enabled: true,
+            protect_memory_priority: true,
+            auto_best_performance_power: true,
+            gpu_driver_max_perf_enabled: true,
+            gpu_low_latency_enabled: true,
+            gpu_low_latency_mode: GpuLowLatencyMode::Ultra,
+            enforce_dedicated_gpu: true,
+            disable_mouse_accel_while_playing: false,
+            vrr_low_latency_cap_enabled: false,
+            clean_conflicting_fullscreen_compat: true,
+            network_prediction_mode: NetworkPredictionMode::Default,
+            physics_send_rate: PhysicsSendRate::Default,
+            disable_crash_handler: false,
+            high_throughput_packets: false,
+            auto_windows_game_mode: true,
+            vulkan_dxgi_layered_present: true,
+            custom_flags: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -1267,6 +1337,28 @@ where
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowLayout {
+    TopTabs,
+    #[default]
+    LeftSidebar,
+    SlimIconDock,
+}
+
+impl WindowLayout {
+    pub const fn all() -> &'static [Self] {
+        &[Self::LeftSidebar, Self::TopTabs, Self::SlimIconDock]
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::LeftSidebar => "Left Sidebar Rail (Default)",
+            Self::TopTabs => "Classic Top Tabs",
+            Self::SlimIconDock => "Slim Icon Dock",
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1357,8 +1449,18 @@ pub struct AppConfig {
     pub auto_scroll_on_engine_boost: bool,
     pub highlight_updated_flags: bool,
 
-    // OxideStrap Self-Update Preferences (always asks the user before installing)
+    // OxideStrap Self-Update & Protocol Registration Preferences
     pub auto_check_launcher_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_oxidestrap: bool,
+    #[serde(default = "default_true")]
+    pub splash_auto_launch_after_update: bool,
+    #[serde(default)]
+    pub skip_splash_when_up_to_date: bool,
+    #[serde(default = "default_true")]
+    pub register_player_protocol: bool,
+    #[serde(default = "default_true")]
+    pub register_studio_protocol: bool,
     pub skipped_launcher_version: Option<String>,
 
     // Deployment Channel, Privacy Mode, Cursor Theme, Mod Packs & Named Profiles
@@ -1443,6 +1545,10 @@ pub struct AppConfig {
     #[serde(default = "default_ui_scale", deserialize_with = "deserialize_ui_scale")]
     pub ui_scale: f32,
     pub compact_density: bool,
+    #[serde(default)]
+    pub window_layout: WindowLayout,
+    #[serde(default = "default_true")]
+    pub subtle_bg_pattern: bool,
 
     // M5: Selective & Automatic Cache/Log Maintenance + High-Ping Alert Threshold
     #[serde(default = "default_true")]
@@ -1572,8 +1678,13 @@ impl Default for AppConfig {
             auto_scroll_on_engine_boost: true,
             highlight_updated_flags: true,
 
-            // OxideStrap Self-Update Preferences
+            // OxideStrap Self-Update & Protocol Registration Preferences
             auto_check_launcher_updates: true,
+            auto_update_oxidestrap: true,
+            splash_auto_launch_after_update: true,
+            skip_splash_when_up_to_date: false,
+            register_player_protocol: true,
+            register_studio_protocol: true,
             skipped_launcher_version: None,
 
             // Deployment Channel, Privacy Mode, Cursor Theme, Mod Packs & Named Profiles
@@ -1633,6 +1744,8 @@ impl Default for AppConfig {
             last_active_tab: None,
             ui_scale: 1.0,
             compact_density: false,
+            window_layout: WindowLayout::LeftSidebar,
+            subtle_bg_pattern: true,
 
             // M5: Selective & Automatic Cache/Log Maintenance + High-Ping Alert Threshold
             clean_logs: true,
@@ -1827,6 +1940,8 @@ pub struct AppState {
     pub cached_studio_exe: Option<PathBuf>,
     pub cached_studio_version: Option<String>,
     #[serde(default)]
+    pub last_studio_version_check: u64,
+    #[serde(default)]
     pub cached_versions_dir_mtime_ms: Option<u64>,
     #[serde(default)]
     pub cached_studio_versions_dir_mtime_ms: Option<u64>,
@@ -1859,11 +1974,19 @@ pub struct AppState {
     #[serde(default)]
     pub previous_mouse_params: Option<[u32; 3]>,
     #[serde(default)]
-    pub previous_game_mode_enabled: Option<Option<u32>>,
+    pub previous_game_mode_enabled: Option<u32>,
+    #[serde(default)]
+    pub game_mode_managed_by_oxidestrap: bool,
+    #[serde(default)]
+    pub cached_version_channel: Option<String>,
     #[serde(default)]
     pub last_unread_crash_report_id: Option<String>,
     #[serde(default)]
     pub vc_runtime_prompt_dismissed: bool,
+    #[serde(default)]
+    pub first_install_prompt_completed: bool,
+    #[serde(default)]
+    pub last_oxidestrap_update_check: u64,
     #[serde(skip)]
     pub last_server_ip: Option<String>,
     #[serde(skip)]
@@ -1888,18 +2011,42 @@ thread_local! {
 
 static INTRA_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Named Win32 mutex and intra-process lock for coordinating concurrent config access
-/// across OxideStrap GUI, splash screen, and watcher processes without sharing violations.
+thread_local! {
+    static CONFIG_LOCK_REENTRANT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONFIG_LOCK_REENTRANT_LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Named Win32 mutex and intra-process lock for coordinating concurrent config/state access
+/// across OxideStrap GUI, splash screen, tray, and watcher processes without sharing violations.
+/// Thread-local re-entrant so nested acquisitions on the same thread never deadlock.
 pub struct ConfigFileLock {
-    _intra_guard: std::sync::MutexGuard<'static, ()>,
+    _intra_guard: Option<std::sync::MutexGuard<'static, ()>>,
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(windows)]
     acquired: bool,
+    #[allow(dead_code)]
+    locked: bool,
 }
 
 impl ConfigFileLock {
+    const DEFAULT_WAIT_MS: u32 = 15_000;
+
     pub fn acquire() -> Self {
+        let depth = CONFIG_LOCK_REENTRANT_DEPTH.with(|d| d.get());
+        if depth > 0 {
+            CONFIG_LOCK_REENTRANT_DEPTH.with(|d| d.set(depth + 1));
+            let locked = CONFIG_LOCK_REENTRANT_LOCKED.with(|l| l.get());
+            return ConfigFileLock {
+                _intra_guard: None,
+                #[cfg(windows)]
+                handle: std::ptr::null_mut(),
+                #[cfg(windows)]
+                acquired: false,
+                locked,
+            };
+        }
+
         let guard = INTRA_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(windows)]
         {
@@ -1909,32 +2056,130 @@ impl ConfigFileLock {
                 let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
                 let mut acquired = false;
                 if !handle.is_null() {
-                    let res = WaitForSingleObject(handle, 2000);
+                    let res = WaitForSingleObject(handle, Self::DEFAULT_WAIT_MS);
                     // 0 = WAIT_OBJECT_0, 0x80 = WAIT_ABANDONED
                     if res == 0 || res == 0x80 {
                         acquired = true;
                     }
                 }
+                CONFIG_LOCK_REENTRANT_DEPTH.with(|d| d.set(1));
+                CONFIG_LOCK_REENTRANT_LOCKED.with(|l| l.set(acquired));
                 ConfigFileLock {
-                    _intra_guard: guard,
+                    _intra_guard: Some(guard),
                     handle,
                     acquired,
+                    locked: acquired,
                 }
             }
         }
         #[cfg(not(windows))]
         {
-            ConfigFileLock { _intra_guard: guard }
+            CONFIG_LOCK_REENTRANT_DEPTH.with(|d| d.set(1));
+            CONFIG_LOCK_REENTRANT_LOCKED.with(|l| l.set(true));
+            ConfigFileLock {
+                _intra_guard: Some(guard),
+                locked: true,
+            }
         }
+    }
+
+    /// Attempts to acquire both intra-process and cross-process config locks within `timeout_ms`.
+    /// Returns `None` if the lock could not be acquired in time rather than proceeding unlocked.
+    #[allow(dead_code)]
+    pub fn try_acquire(timeout_ms: u32) -> Option<Self> {
+        let depth = CONFIG_LOCK_REENTRANT_DEPTH.with(|d| d.get());
+        if depth > 0 {
+            if !CONFIG_LOCK_REENTRANT_LOCKED.with(|l| l.get()) {
+                return None;
+            }
+            CONFIG_LOCK_REENTRANT_DEPTH.with(|d| d.set(depth + 1));
+            return Some(ConfigFileLock {
+                _intra_guard: None,
+                #[cfg(windows)]
+                handle: std::ptr::null_mut(),
+                #[cfg(windows)]
+                acquired: false,
+                locked: true,
+            });
+        }
+
+        let start = std::time::Instant::now();
+        let budget = std::time::Duration::from_millis(timeout_ms as u64);
+        let guard = loop {
+            match INTRA_CONFIG_LOCK.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= budget {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        };
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+            let remaining_ms = budget
+                .saturating_sub(start.elapsed())
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            let name: Vec<u16> = "Local\\OxideStrap_ConfigFile_Lock\0".encode_utf16().collect();
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+                if handle.is_null() {
+                    return None;
+                }
+                let res = WaitForSingleObject(handle, remaining_ms);
+                if res == 0 || res == 0x80 {
+                    CONFIG_LOCK_REENTRANT_DEPTH.with(|d| d.set(1));
+                    CONFIG_LOCK_REENTRANT_LOCKED.with(|l| l.set(true));
+                    Some(ConfigFileLock {
+                        _intra_guard: Some(guard),
+                        handle,
+                        acquired: true,
+                        locked: true,
+                    })
+                } else {
+                    CloseHandle(handle);
+                    None
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            CONFIG_LOCK_REENTRANT_DEPTH.with(|d| d.set(1));
+            CONFIG_LOCK_REENTRANT_LOCKED.with(|l| l.set(true));
+            Some(ConfigFileLock {
+                _intra_guard: Some(guard),
+                locked: true,
+            })
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_locked(&self) -> bool {
+        self.locked
     }
 }
 
 impl Drop for ConfigFileLock {
     fn drop(&mut self) {
+        let next_depth = CONFIG_LOCK_REENTRANT_DEPTH.with(|d| {
+            let cur = d.get();
+            let next = cur.saturating_sub(1);
+            d.set(next);
+            next
+        });
+        if next_depth == 0 {
+            CONFIG_LOCK_REENTRANT_LOCKED.with(|l| l.set(false));
+        }
         #[cfg(windows)]
         {
-            use windows_sys::Win32::System::Threading::ReleaseMutex;
             use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
             unsafe {
                 if !self.handle.is_null() {
                     if self.acquired {
@@ -1947,50 +2192,140 @@ impl Drop for ConfigFileLock {
     }
 }
 
-fn atomic_write_file_inner(
+fn make_atomic_temp_path(target_path: &std::path::Path, counter: u64) -> PathBuf {
+    let orig_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("oxidestrap");
+    let tmp_name = format!("{}.tmp.{}.{}", orig_name, std::process::id(), counter);
+    match target_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+struct TempFileCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn replace_file_atomic_once(tmp_path: &std::path::Path, target_path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = target_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, target_path)
+    }
+}
+
+fn atomic_write_bytes_inner(
     target_path: &std::path::Path,
-    content: &str,
+    content: &[u8],
     fsync: bool,
 ) -> std::io::Result<()> {
     if let Some(parent) = target_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
 
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = target_path.with_extension(format!("tmp.{}.{}", std::process::id(), count));
+    let tmp_path = make_atomic_temp_path(target_path, count);
+    let mut cleanup = TempFileCleanupGuard::new(tmp_path.clone());
 
-    // Write content (and flush to physical disk when fsync is enabled)
     {
         use std::io::Write;
         let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(content)?;
         if fsync {
-            let _ = file.sync_all();
+            file.sync_all()?;
         }
     }
 
-    // Atomically replace target path with retry loop for Windows file locks
-    let mut replaced = false;
-    for _ in 0..10 {
-        if fs::rename(&tmp_path, target_path).is_ok() {
-            replaced = true;
-            break;
+    // Exponential backoff (~12 attempts totaling ~600ms) for transient Windows AV/handle locks.
+    // Never falls back to destructive in-place `fs::write` truncation.
+    const BACKOFF_MS: [u64; 12] = [5, 10, 15, 25, 40, 55, 70, 80, 90, 100, 110, 0];
+    let mut last_err: Option<std::io::Error> = None;
+    for (idx, &sleep_ms) in BACKOFF_MS.iter().enumerate() {
+        match replace_file_atomic_once(&tmp_path, target_path) {
+            Ok(()) => {
+                cleanup.disarm();
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if idx + 1 < BACKOFF_MS.len() && sleep_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                }
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
-    if !replaced {
-        let _ = fs::write(target_path, content);
-        let _ = fs::remove_file(&tmp_path);
-    }
-    Ok(())
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("Failed to atomically replace {:?}", target_path),
+        )
+    }))
+}
+
+/// Atomically writes raw bytes to a target file using a unique sibling temp file,
+/// physical disk sync (`sync_all`), and atomic `MoveFileExW` replacement.
+pub fn atomic_write_bytes(target_path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    atomic_write_bytes_inner(target_path, content, true)
 }
 
 /// Atomically writes content to a target file using a unique process-isolated temp file,
 /// physical disk sync (`sync_all`), and atomic rename.
 pub fn atomic_write_file(target_path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    atomic_write_file_inner(target_path, content, true)
+    atomic_write_bytes_inner(target_path, content.as_bytes(), true)
 }
 
 /// Atomically writes content using a temp file and atomic rename without calling `sync_all`.
@@ -2000,52 +2335,13 @@ pub fn atomic_write_file_nosync(
     target_path: &std::path::Path,
     content: &str,
 ) -> std::io::Result<()> {
-    atomic_write_file_inner(target_path, content, false)
+    atomic_write_bytes_inner(target_path, content.as_bytes(), false)
 }
 
 /// Strictly atomically writes content to a target file, propagating any write/rename failure.
 pub fn atomic_write_file_strict(target_path: &std::path::Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent directory for {:?}: {}", target_path, e))?;
-    }
-
-    static STRICT_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let count = STRICT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = target_path.with_extension(format!("tmp.{}.{}", std::process::id(), count));
-
-    {
-        use std::io::Write;
-        let mut file = fs::File::create(&tmp_path)
-            .map_err(|e| format!("Failed to create temp file {:?}: {}", tmp_path, e))?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| format!("Failed to write temp file {:?}: {}", tmp_path, e))?;
-        let _ = file.sync_all();
-    }
-
-    let mut last_rename_err: Option<std::io::Error> = None;
-    for _ in 0..10 {
-        match fs::rename(&tmp_path, target_path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_rename_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-    }
-
-    let write_res = fs::write(target_path, content);
-    let _ = fs::remove_file(&tmp_path);
-    write_res.map_err(|write_err| {
-        if let Some(rename_err) = last_rename_err {
-            format!(
-                "Failed to replace {:?} (rename: {}; write: {})",
-                target_path, rename_err, write_err
-            )
-        } else {
-            format!("Failed to write {:?}: {}", target_path, write_err)
-        }
-    })
+    atomic_write_bytes_inner(target_path, content.as_bytes(), true)
+        .map_err(|e| format!("Failed to atomically replace {:?}: {}", target_path, e))
 }
 
 impl Paths {
@@ -2129,6 +2425,19 @@ impl Paths {
             return Self::test_harness_sandbox_dir().join("state.json");
         }
         Self::oxidestrap_dir().join("state.json")
+    }
+
+    pub fn state_backup_file() -> PathBuf {
+        #[cfg(test)]
+        {
+            if let Some(dir) = TEST_OXIDESTRAP_DIR.with(|d| d.borrow().clone()) {
+                return dir.join("state.json.bak");
+            }
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Self::test_harness_sandbox_dir().join("state.json.bak");
+        }
+        Self::oxidestrap_dir().join("state.json.bak")
     }
 
     #[cfg(test)]
@@ -2380,25 +2689,42 @@ impl Paths {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
-                let is_old_bin = name.starts_with("OxideStrap.old_")
+                let is_old_bin = (name.starts_with("OxideStrap.old_")
+                    || name.starts_with("OxideStrap.old.")
                     || name.starts_with("OxideStrap.exe.old.")
-                    || name.ends_with(".old");
-                let is_temp_state = name.contains(".tmp.")
-                    && (name.starts_with("state.tmp.")
-                        || name.starts_with("config.tmp.")
-                        || name.starts_with("studio_flags.tmp.")
-                        || name.starts_with("active_server.tmp.")
-                        || name.starts_with("datacenter_cache.tmp."));
+                    || name.ends_with(".old"))
+                    && !name.ends_with(".tmp");
+                let is_temp_state = (name.starts_with("OxideStrap.old_") && name.ends_with(".tmp"))
+                    || (name.starts_with("OxideStrap.new.") && name.ends_with(".tmp"))
+                    || (name.contains(".tmp.")
+                        && (name.starts_with("state.tmp.")
+                            || name.starts_with("state.json.tmp.")
+                            || name.starts_with("state.json.bak.tmp.")
+                            || name.starts_with("config.tmp.")
+                            || name.starts_with("config.json.tmp.")
+                            || name.starts_with("config.json.bak.tmp.")
+                            || name.starts_with("studio_flags.tmp.")
+                            || name.starts_with("studio_flags.json.tmp.")
+                            || name.starts_with("active_server.tmp.")
+                            || name.starts_with("active_server.json.tmp.")
+                            || name.starts_with("datacenter_cache.tmp.")
+                            || name.starts_with("datacenter_cache.json.tmp.")
+                            || name.starts_with("icon.png.tmp.")
+                            || name.starts_with("icon.ico.tmp.")));
                 if !is_old_bin && !is_temp_state {
                     continue;
                 }
-                let old_enough = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|m| now.duration_since(m).ok())
-                    .map_or(false, |age| age >= min_tmp_age);
-                if (is_old_bin || old_enough) && fs::remove_file(&path).is_ok() {
+                let old_enough = if min_tmp_age.is_zero() {
+                    true
+                } else {
+                    entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|m| now.duration_since(m).ok())
+                        .map_or(false, |age| age >= min_tmp_age)
+                };
+                if old_enough && fs::remove_file(&path).is_ok() {
                     cleaned += 1;
                 }
             }
@@ -2408,7 +2734,7 @@ impl Paths {
 
     fn sync_embedded_asset(path: &std::path::Path, expected: &[u8]) {
         if fs::read(path).map_or(true, |b| b.as_slice() != expected) {
-            let _ = fs::write(path, expected);
+            let _ = atomic_write_bytes(path, expected);
         }
     }
 
@@ -2451,6 +2777,138 @@ impl Paths {
         let mut guard = ENSURED_DIR.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(root_dir);
         Ok(())
+    }
+}
+
+enum ReadFileOutcome {
+    Missing,
+    Ok(String),
+    Empty,
+    IoTransient(std::io::Error),
+}
+
+fn read_text_with_retry(path: &std::path::Path) -> ReadFileOutcome {
+    const RETRY_MS: [u64; 10] = [5, 10, 15, 25, 40, 50, 60, 75, 90, 0];
+    let mut saw_empty = false;
+    let mut last_err: Option<std::io::Error> = None;
+
+    for (idx, &sleep_ms) in RETRY_MS.iter().enumerate() {
+        match fs::read_to_string(path) {
+            Ok(content) if !content.trim().is_empty() => return ReadFileOutcome::Ok(content),
+            Ok(_) => {
+                saw_empty = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return ReadFileOutcome::Missing;
+            }
+            Err(e) => {
+                let raw = e.raw_os_error();
+                let is_retryable = matches!(raw, Some(32) | Some(33) | Some(5))
+                    || e.kind() == std::io::ErrorKind::PermissionDenied;
+                last_err = Some(e);
+                if !is_retryable {
+                    break;
+                }
+            }
+        }
+        if idx + 1 < RETRY_MS.len() && sleep_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        }
+    }
+
+    if saw_empty && last_err.is_none() {
+        ReadFileOutcome::Empty
+    } else if let Some(err) = last_err {
+        ReadFileOutcome::IoTransient(err)
+    } else {
+        ReadFileOutcome::Missing
+    }
+}
+
+fn normalize_loaded_config(config: &mut AppConfig) {
+    if config.github_repo.trim().is_empty()
+        || config.github_repo.trim().eq_ignore_ascii_case("oxidestrap/oxidestrap")
+    {
+        config.github_repo = "AndrewPoke1232/oxidestrap".to_string();
+    }
+    if !config.gpu_low_latency_enabled {
+        config.gpu_low_latency_mode = GpuLowLatencyMode::Off;
+    } else if config.gpu_low_latency_mode == GpuLowLatencyMode::Off {
+        config.gpu_low_latency_enabled = false;
+    }
+}
+
+/// Parses `AppConfig` strictly first; if strict deserialization fails on a syntactically valid JSON
+/// object (e.g., an unrecognized future enum variant or single invalid field), merges every valid
+/// field cleanly onto `AppConfig::default()` without quarantining or wiping `config.json`.
+/// Returns `Ok((config, was_lenient_merge))` or `Err(reason)` on genuine JSON syntax corruption.
+fn parse_config_lenient(raw: &str) -> Result<(AppConfig, bool), String> {
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    if let Ok(mut config) = serde_json::from_str::<AppConfig>(clean) {
+        normalize_loaded_config(&mut config);
+        return Ok((config, false));
+    }
+
+    let parsed_val = serde_json::from_str::<serde_json::Value>(clean)
+        .map_err(|e| format!("JSON syntax error: {}", e))?;
+    let serde_json::Value::Object(raw_map) = parsed_val else {
+        return Err("Config JSON root is not an object".to_string());
+    };
+
+    let serde_json::Value::Object(mut merged) = serde_json::to_value(AppConfig::default())
+        .map_err(|e| format!("Failed to serialize default AppConfig: {}", e))?
+    else {
+        return Err("Default AppConfig did not serialize to JSON object".to_string());
+    };
+
+    let mut fallback_fields: Vec<String> = Vec::new();
+    for (k, v) in raw_map {
+        if !merged.contains_key(&k) {
+            continue;
+        }
+        let mut probe = serde_json::Map::with_capacity(1);
+        probe.insert(k.clone(), v.clone());
+        if serde_json::from_value::<AppConfig>(serde_json::Value::Object(probe)).is_ok() {
+            merged.insert(k, v);
+        } else {
+            fallback_fields.push(k);
+        }
+    }
+
+    let mut config = serde_json::from_value::<AppConfig>(serde_json::Value::Object(merged))
+        .map_err(|e| format!("Lenient merge deserialization failed: {}", e))?;
+    normalize_loaded_config(&mut config);
+    if !fallback_fields.is_empty() {
+        eprintln!(
+            "[OxideStrap] Preserved config.json via lenient field merge; defaulted incompatible field(s): {}",
+            fallback_fields.join(", ")
+        );
+    }
+    Ok((config, true))
+}
+
+fn quarantine_corrupted_config(path: &std::path::Path, content: &str) {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(content.as_bytes());
+    let mut hash16 = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hash16, "{:02x}", b);
+    }
+    let quarantine = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(format!("config.corrupted.{}", hash16))
+        }
+        _ => PathBuf::from(format!("config.corrupted.{}", hash16)),
+    };
+    if quarantine.is_file() {
+        return;
+    }
+    if fs::copy(path, &quarantine).is_ok() {
+        eprintln!(
+            "[OxideStrap] Quarantined corrupted configuration file to {:?}",
+            quarantine
+        );
     }
 }
 
@@ -2511,97 +2969,119 @@ impl AppConfig {
         }
     }
 
+    /// Fallible configuration loader that returns `Err` on transient I/O errors or unrecoverable
+    /// syntax corruption so background mutators can refuse destructive read-modify-write saves.
+    pub fn try_load() -> Result<Self, String> {
+        let _lock = ConfigFileLock::acquire();
+        Self::try_load_unlocked()
+    }
+
+    pub fn try_load_unlocked() -> Result<Self, String> {
+        let res = Self::try_load_unlocked_inner();
+        if let Ok(ref cfg) = res {
+            crate::launcher::crash_reports::set_crash_reports_enabled_cache(
+                cfg.enable_crash_reports,
+            );
+        }
+        res
+    }
+
+    fn try_load_unlocked_inner() -> Result<Self, String> {
+        let path = Paths::config_file();
+        let backup_path = Paths::config_backup_file();
+
+        match read_text_with_retry(&path) {
+            ReadFileOutcome::Ok(content) => match parse_config_lenient(&content) {
+                Ok((config, was_lenient)) => {
+                    if !was_lenient && !backup_path.is_file() {
+                        let _ = atomic_write_file_nosync(&backup_path, &content);
+                    }
+                    Ok(config)
+                }
+                Err(syntax_err) => {
+                    eprintln!(
+                        "[OxideStrap] Warning: Corrupted config.json encountered ({}). Attempting recovery from backup...",
+                        syntax_err
+                    );
+                    if let ReadFileOutcome::Ok(backup_content) = read_text_with_retry(&backup_path) {
+                        if let Ok((config, was_lenient)) = parse_config_lenient(&backup_content) {
+                            eprintln!("[OxideStrap] Successfully restored configuration from verified backup!");
+                            if !was_lenient {
+                                let _ = atomic_write_file(&path, &backup_content);
+                            }
+                            return Ok(config);
+                        }
+                    }
+                    quarantine_corrupted_config(&path, &content);
+                    Err(format!(
+                        "Corrupted config.json with no valid backup available ({})",
+                        syntax_err
+                    ))
+                }
+            },
+            ReadFileOutcome::IoTransient(err) => {
+                // Never quarantine or overwrite on transient sharing/access I/O errors.
+                if let ReadFileOutcome::Ok(backup_content) = read_text_with_retry(&backup_path) {
+                    if let Ok((config, _)) = parse_config_lenient(&backup_content) {
+                        return Ok(config);
+                    }
+                }
+                Err(format!("Transient I/O error reading config.json: {}", err))
+            }
+            ReadFileOutcome::Empty => {
+                if let ReadFileOutcome::Ok(backup_content) = read_text_with_retry(&backup_path) {
+                    if let Ok((config, was_lenient)) = parse_config_lenient(&backup_content) {
+                        if !was_lenient {
+                            let _ = atomic_write_file(&path, &backup_content);
+                        }
+                        return Ok(config);
+                    }
+                }
+                Err("config.json was empty and no valid backup is available".to_string())
+            }
+            ReadFileOutcome::Missing => match read_text_with_retry(&backup_path) {
+                ReadFileOutcome::Ok(backup_content) => {
+                    if let Ok((config, was_lenient)) = parse_config_lenient(&backup_content) {
+                        if !was_lenient {
+                            let _ = atomic_write_file(&path, &backup_content);
+                        }
+                        Ok(config)
+                    } else {
+                        Err("config.json missing and config.json.bak is unreadable".to_string())
+                    }
+                }
+                ReadFileOutcome::Missing => {
+                    // Clean first launch: neither primary nor backup exists
+                    let config = AppConfig::default();
+                    if let Ok(json) = serde_json::to_string_pretty(&config) {
+                        let _ = Paths::ensure_directories();
+                        let _ = atomic_write_file(&path, &json);
+                        let _ = atomic_write_file_nosync(&backup_path, &json);
+                    }
+                    Ok(config)
+                }
+                ReadFileOutcome::Empty => {
+                    Err("config.json missing and config.json.bak is empty".to_string())
+                }
+                ReadFileOutcome::IoTransient(err) => {
+                    Err(format!("Transient I/O error reading config.json.bak: {}", err))
+                }
+            },
+        }
+    }
+
     pub fn load() -> Self {
         let _lock = ConfigFileLock::acquire();
         Self::load_unlocked()
     }
 
-    pub(crate) fn load_unlocked() -> Self {
-        let path = Paths::config_file();
-        let backup_path = Paths::config_backup_file();
-
-        let try_read = |p: &std::path::Path| -> Option<String> {
-            if !p.is_file() {
-                return None;
-            }
-            for attempt in 0..5 {
-                match fs::read_to_string(p) {
-                    Ok(content) if !content.trim().is_empty() => return Some(content),
-                    Ok(_) => {} // Empty file
-                    Err(e) if e.raw_os_error() == Some(32) => {
-                        // ERROR_SHARING_VIOLATION = 32
-                        std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
-                    }
-                    Err(_) => break,
-                }
-            }
-            None
-        };
-
-        // 1. Try reading primary config.json
-        if let Some(content) = try_read(&path) {
-            if let Ok(mut config) = serde_json::from_str::<AppConfig>(&content) {
-                if config.github_repo.trim().is_empty()
-                    || config.github_repo.trim().eq_ignore_ascii_case("oxidestrap/oxidestrap")
-                {
-                    config.github_repo = "AndrewPoke1232/oxidestrap".to_string();
-                }
-                if !config.gpu_low_latency_enabled {
-                    config.gpu_low_latency_mode = GpuLowLatencyMode::Off;
-                } else if config.gpu_low_latency_mode == GpuLowLatencyMode::Off {
-                    config.gpu_low_latency_enabled = false;
-                }
-                if !backup_path.is_file() {
-                    let _ = atomic_write_file_nosync(&backup_path, &content);
-                }
-                return config;
-            } else {
-                eprintln!("[OxideStrap] Warning: Corrupted config.json encountered. Attempting recovery from backup...");
-            }
-        }
-
-        // 2. Try recovering from verified backup config.json.bak
-        if let Some(backup_content) = try_read(&backup_path) {
-            if let Ok(mut config) = serde_json::from_str::<AppConfig>(&backup_content) {
-                if !config.gpu_low_latency_enabled {
-                    config.gpu_low_latency_mode = GpuLowLatencyMode::Off;
-                } else if config.gpu_low_latency_mode == GpuLowLatencyMode::Off {
-                    config.gpu_low_latency_enabled = false;
-                }
-                eprintln!("[OxideStrap] Successfully restored configuration from verified backup!");
-                let _ = atomic_write_file(&path, &backup_content);
-                return config;
-            }
-        }
-
-        // 3. Clean first launch: neither primary nor backup exists
-        if !path.exists() && !backup_path.exists() {
-            let config = AppConfig::default();
-            if let Ok(json) = serde_json::to_string_pretty(&config) {
-                let _ = Paths::ensure_directories();
-                let _ = atomic_write_file(&path, &json);
-                let _ = atomic_write_file_nosync(&backup_path, &json);
-            }
-            return config;
-        }
-
-        // 4. File existed but failed parsing and backup also unavailable:
-        // Quarantine to prevent data destruction; NEVER overwrite with defaults!
-        if path.exists() {
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let quarantine = path.with_extension(format!("corrupted.{}", now_secs));
-            let _ = fs::copy(&path, &quarantine);
-            eprintln!("[OxideStrap] Quarantined corrupted configuration file to {:?}", quarantine);
-        }
-
-        AppConfig::default()
+    pub fn load_unlocked() -> Self {
+        Self::try_load_unlocked().unwrap_or_else(|_| AppConfig::default())
     }
 
     /// Fast metadata-guarded loader for polling loops: only locks and re-parses `config.json`
-    /// when its `(modified_time, byte_len)` actually changes on disk.
+    /// when its `(modified_time, byte_len)` actually changes on disk. Never caches a default
+    /// fallback if `try_load()` fails transiently.
     #[allow(dead_code)]
     pub fn load_if_changed(
         cache: &mut Option<(std::time::SystemTime, u64, AppConfig)>,
@@ -2615,12 +3095,26 @@ impl AppConfig {
                         return cfg.clone();
                     }
                 }
-                let loaded = Self::load();
-                *cache = Some((modified, len, loaded.clone()));
-                return loaded;
+                match Self::try_load() {
+                    Ok(loaded) => {
+                        *cache = Some((modified, len, loaded.clone()));
+                        return loaded;
+                    }
+                    Err(_) => {
+                        if let Some((_, _, ref prev)) = cache {
+                            return prev.clone();
+                        }
+                        return AppConfig::default();
+                    }
+                }
             }
         }
-        Self::load()
+        Self::try_load().unwrap_or_else(|_| {
+            cache
+                .as_ref()
+                .map(|(_, _, prev)| prev.clone())
+                .unwrap_or_else(AppConfig::default)
+        })
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -2628,11 +3122,14 @@ impl AppConfig {
         self.save_unlocked()
     }
 
-    pub(crate) fn save_unlocked(&self) -> std::io::Result<()> {
+    pub fn save_unlocked(&self) -> std::io::Result<()> {
         let _ = Paths::ensure_directories();
         let json = serde_json::to_string_pretty(self)?;
         let path = Paths::config_file();
         atomic_write_file(&path, &json)?;
+        crate::launcher::crash_reports::set_crash_reports_enabled_cache(
+            self.enable_crash_reports,
+        );
 
         let backup_path = Paths::config_backup_file();
         let _ = atomic_write_file_nosync(&backup_path, &json);
@@ -2691,67 +3188,88 @@ impl AppState {
         }
     }
 
-    pub fn load_raw() -> Self {
-        let path = Paths::state_file();
-        if path.is_file() {
-            for attempt in 0..5 {
-                match fs::read_to_string(&path) {
-                    Ok(content) if !content.trim().is_empty() => {
-                        let had_stale_disk_keys = content.contains("last_server_ip")
-                            || content.contains("last_server_location")
-                            || content.contains("last_server_ping")
-                            || content.contains("server_status");
+    fn finalize_loaded_state(content: &str, mut state: AppState) -> (AppState, bool) {
+        let had_stale_disk_keys = content.contains("last_server_ip")
+            || content.contains("last_server_location")
+            || content.contains("last_server_ping")
+            || content.contains("server_status");
 
-                        if let Ok(mut state) = serde_json::from_str::<AppState>(&content) {
-                            state.last_server_ip = None;
-                            state.last_server_location = None;
-                            state.last_server_ping = None;
-                            state.server_status = ServerStatus::NotRunning;
-                            // Auto-heal stale/poisoned locations (San Mateo HQ, Poland/HK poison, or generic placeholders)
-                            // once an authoritative BGP-verified datacenter subnet is known.
-                            let mut healed_stale_loc = false;
-                            for entry in &mut state.server_history {
-                                let looks_stale = entry.location.trim().is_empty()
-                                    || entry.location.contains("San Mateo")
-                                    || entry.location == "Unknown Location"
-                                    || entry.location.starts_with("Roblox Global Network")
-                                    || entry.location.starts_with("Roblox Edge Anycast")
-                                    || entry.location.starts_with("Poland,")
-                                    || entry.location.starts_with("Hong Kong,");
-                                if looks_stale {
-                                    if let Some(auth) =
-                                        crate::launcher::server_tracker::lookup_persistent_datacenter(
-                                            &entry.server_ip,
-                                        )
-                                        .or_else(|| {
-                                            crate::launcher::server_tracker::lookup_roblox_datacenter(
-                                                &entry.server_ip,
-                                            )
-                                        })
-                                    {
-                                        if !auth.city.eq_ignore_ascii_case("San Mateo") {
-                                            let fixed = auth.formatted_string();
-                                            if entry.location != fixed {
-                                                entry.location = fixed;
-                                                healed_stale_loc = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if had_stale_disk_keys || healed_stale_loc {
-                                let _ = state.save();
-                            }
-                            return state;
+        state.last_server_ip = None;
+        state.last_server_location = None;
+        state.last_server_ping = None;
+        state.server_status = ServerStatus::NotRunning;
+
+        let mut healed_stale_loc = false;
+        for entry in &mut state.server_history {
+            let looks_stale = entry.location.trim().is_empty()
+                || entry.location.contains("San Mateo")
+                || entry.location == "Unknown Location"
+                || entry.location.starts_with("Roblox Global Network")
+                || entry.location.starts_with("Roblox Edge Anycast")
+                || entry.location.starts_with("Poland,")
+                || entry.location.starts_with("Hong Kong,");
+            if looks_stale {
+                if let Some(auth) =
+                    crate::launcher::server_tracker::lookup_persistent_datacenter(&entry.server_ip)
+                        .or_else(|| {
+                            crate::launcher::server_tracker::lookup_roblox_datacenter(
+                                &entry.server_ip,
+                            )
+                        })
+                {
+                    if !auth.city.eq_ignore_ascii_case("San Mateo") {
+                        let fixed = auth.formatted_string();
+                        if entry.location != fixed {
+                            entry.location = fixed;
+                            healed_stale_loc = true;
                         }
                     }
-                    Err(e) if e.raw_os_error() == Some(32) => {
-                        std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
-                    }
-                    _ => break,
                 }
             }
         }
+        (state, had_stale_disk_keys || healed_stale_loc)
+    }
+
+    pub fn load_raw() -> Self {
+        let _lock = ConfigFileLock::acquire();
+        Self::load_raw_unlocked()
+    }
+
+    pub fn load_raw_unlocked() -> Self {
+        let path = Paths::state_file();
+        let backup_path = Paths::state_backup_file();
+
+        let primary_outcome = read_text_with_retry(&path);
+        let primary_transient = matches!(primary_outcome, ReadFileOutcome::IoTransient(_));
+        if let ReadFileOutcome::Ok(content) = primary_outcome {
+            let clean = content.trim_start_matches('\u{FEFF}');
+            if let Ok(parsed) = serde_json::from_str::<AppState>(clean) {
+                let (state, needs_resave) = Self::finalize_loaded_state(clean, parsed);
+                if needs_resave {
+                    let _ = state.save_unlocked();
+                } else if !backup_path.is_file() {
+                    let _ = atomic_write_file_nosync(&backup_path, &content);
+                }
+                return state;
+            }
+        }
+
+        // Recover from state.json.bak on missing, empty, corrupt, or transiently unreadable primary
+        if let ReadFileOutcome::Ok(bak_content) = read_text_with_retry(&backup_path) {
+            let clean_bak = bak_content.trim_start_matches('\u{FEFF}');
+            if let Ok(parsed) = serde_json::from_str::<AppState>(clean_bak) {
+                let (state, needs_resave) = Self::finalize_loaded_state(clean_bak, parsed);
+                if !primary_transient {
+                    if needs_resave {
+                        let _ = state.save_unlocked();
+                    } else {
+                        let _ = atomic_write_file(&path, &bak_content);
+                    }
+                }
+                return state;
+            }
+        }
+
         AppState::default()
     }
 
@@ -2810,21 +3328,77 @@ impl AppState {
                     *disk_meta = Some((modified, len));
                 }
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self = AppState::default();
                 *disk_meta = None;
+            }
+            Err(_) => {
+                // Transient metadata error: retain existing in-memory state instead of resetting
             }
         }
         self.apply_live_server_state(is_roblox_running);
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        let _lock = ConfigFileLock::acquire();
+        self.save_unlocked()
+    }
+
+    pub fn save_unlocked(&self) -> std::io::Result<()> {
         let _ = Paths::ensure_directories();
         // Live server details and ping are marked #[serde(skip)] on AppState,
         // so serializing `self` directly never persists them and avoids cloning
         // the full server history on every save.
         let json = serde_json::to_string_pretty(self)?;
-        atomic_write_file(&Paths::state_file(), &json)
+        atomic_write_file(&Paths::state_file(), &json)?;
+        let _ = atomic_write_file_nosync(&Paths::state_backup_file(), &json);
+        Ok(())
+    }
+
+    /// Fast atomic persist for pure cache/TTL fields (`last_version_check`, `cached_gpu_sync_at`,
+    /// etc.) without blocking on physical `FlushFileBuffers` (`sync_all`) during launch hot paths.
+    #[allow(dead_code)]
+    pub fn save_cache_fast(&self) -> std::io::Result<()> {
+        let _lock = ConfigFileLock::acquire();
+        let _ = Paths::ensure_directories();
+        let json = serde_json::to_string_pretty(self)?;
+        atomic_write_file_nosync(&Paths::state_file(), &json)?;
+        let _ = atomic_write_file_nosync(&Paths::state_backup_file(), &json);
+        Ok(())
+    }
+
+    /// Atomically reloads `state.json`, applies mutation `f`, and persists both primary and backup
+    /// under `ConfigFileLock`.
+    pub fn update_atomic<F, R>(f: F) -> std::io::Result<R>
+    where
+        F: FnOnce(&mut AppState) -> R,
+    {
+        let _lock = ConfigFileLock::acquire();
+        let mut state = Self::load_raw_unlocked();
+        let out = f(&mut state);
+        state.save_unlocked()?;
+        Ok(out)
+    }
+
+    /// Fast lock-free pre-check for whether `state.json` may contain a non-null `auto_profile_restore`
+    /// snapshot so launches with empty `place_profile_rules` skip `ConfigFileLock` + full JSON parse.
+    pub fn state_file_may_have_auto_profile_restore() -> bool {
+        let state_path = Paths::state_file();
+        match fs::read_to_string(&state_path) {
+            Ok(raw) => {
+                let Some(idx) = raw.find("\"auto_profile_restore\"") else {
+                    return false;
+                };
+                let after_key = &raw[idx + "\"auto_profile_restore\"".len()..];
+                let Some(colon) = after_key.find(':') else {
+                    return true;
+                };
+                let after_colon = after_key[colon + 1..].trim_start();
+                !after_colon.starts_with("null")
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
     }
 
     pub const MAX_SERVER_HISTORY: usize = 500;
@@ -2886,7 +3460,7 @@ impl AppState {
                 if t.is_empty() { None } else { Some(t) }
             });
 
-            if let Some(existing_idx) = state.server_history.iter().position(|e| {
+            if let Some(mut existing_idx) = state.server_history.iter().position(|e| {
                 e.server_identity_matches(server_ip, resolved_place, resolved_job.as_deref())
             }) {
                 // Rejoining the same server: preserve its state and position in-place; enrich fields & track visit stats.
@@ -2948,6 +3522,9 @@ impl AppState {
                         )
                     {
                         state.server_history.remove(i);
+                        if i < existing_idx {
+                            existing_idx -= 1;
+                        }
                     } else {
                         i += 1;
                     }
@@ -3195,13 +3772,13 @@ impl AppState {
         results: &[(String, Option<u32>, Option<String>, bool)],
     ) -> Vec<String> {
         let _lock = ConfigFileLock::acquire();
-        let mut state = Self::load_raw();
+        let mut state = Self::load_raw_unlocked();
         let mut changed = false;
         let mut removed_notices = Vec::new();
 
         for (key, new_ping, new_game_name, is_closed) in results {
-            if *is_closed && !state.favorite_servers.iter().any(|f| f == key) {
-                if let Some(pos) = state.server_history.iter().position(|e| &e.entry_key() == key) {
+            if let Some(pos) = state.server_history.iter().position(|e| &e.entry_key() == key) {
+                if *is_closed && !state.is_server_favorite(&state.server_history[pos]) {
                     let entry = state.server_history.remove(pos);
                     let title = entry.display_game_name();
                     let desc = format!(
@@ -3215,39 +3792,43 @@ impl AppState {
                     state.last_auto_removed_server_notice = Some((desc.clone(), now_secs));
                     removed_notices.push(desc);
                     changed = true;
-                }
-            } else if let Some(entry) = state.server_history.iter_mut().find(|e| &e.entry_key() == key) {
-                if let Some(p) = new_ping {
-                    let prev_best = entry.best_ping_ms.or(entry.ping_ms);
-                    if entry.ping_ms != Some(*p) {
-                        entry.ping_ms = Some(*p);
-                        changed = true;
+                } else {
+                    let entry = &mut state.server_history[pos];
+                    if let Some(p) = new_ping {
+                        let prev_best = entry.best_ping_ms.or(entry.ping_ms);
+                        if entry.ping_ms != Some(*p) {
+                            entry.ping_ms = Some(*p);
+                            changed = true;
+                        }
+                        let new_best = Some(prev_best.map_or(*p, |b| b.min(*p)));
+                        if entry.best_ping_ms != new_best {
+                            entry.best_ping_ms = new_best;
+                            changed = true;
+                        }
                     }
-                    let new_best = Some(prev_best.map_or(*p, |b| b.min(*p)));
-                    if entry.best_ping_ms != new_best {
-                        entry.best_ping_ms = new_best;
-                        changed = true;
-                    }
-                }
-                if let Some(ref gname) = new_game_name {
-                    if entry.game_name.as_deref() != Some(gname.as_str()) {
-                        entry.game_name = Some(gname.clone());
-                        changed = true;
+                    if let Some(ref gname) = new_game_name {
+                        if entry.game_name.as_deref() != Some(gname.as_str()) {
+                            entry.game_name = Some(gname.clone());
+                            changed = true;
+                        }
                     }
                 }
             }
         }
 
         if changed {
-            let _ = state.save();
+            let _ = state.save_unlocked();
         }
         removed_notices
     }
 
-    /// Clears all saved game server history entries
+    /// Clears all saved game server history entries atomically under `ConfigFileLock`.
     pub fn clear_server_history(&mut self) {
         self.server_history.clear();
-        let _ = self.save();
+        let _lock = ConfigFileLock::acquire();
+        let mut disk = Self::load_raw_unlocked();
+        disk.server_history.clear();
+        let _ = disk.save_unlocked();
     }
 }
 
@@ -4030,5 +4611,343 @@ mod tests {
         assert!(from_empty.enable_server_notification);
         assert!(!from_empty.server_notify_windows_toast);
         assert!(from_empty.server_notify_top_right_overlay);
+    }
+
+    #[test]
+    fn test_window_layout_and_subtle_pattern_defaults_and_roundtrip() {
+        assert_eq!(WindowLayout::default(), WindowLayout::LeftSidebar);
+        assert_eq!(
+            WindowLayout::all(),
+            &[
+                WindowLayout::LeftSidebar,
+                WindowLayout::TopTabs,
+                WindowLayout::SlimIconDock,
+            ]
+        );
+        for &layout in WindowLayout::all() {
+            assert!(!layout.display_name().is_empty());
+        }
+
+        let def = AppConfig::default();
+        assert_eq!(def.window_layout, WindowLayout::LeftSidebar);
+        assert!(def.subtle_bg_pattern);
+
+        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy JSON deserializes");
+        assert_eq!(legacy.window_layout, WindowLayout::LeftSidebar);
+        assert!(legacy.subtle_bg_pattern);
+
+        for &layout in WindowLayout::all() {
+            for subtle in [false, true] {
+                let mut cfg = AppConfig::default();
+                cfg.window_layout = layout;
+                cfg.subtle_bg_pattern = subtle;
+                let json = serde_json::to_string(&cfg).unwrap();
+                let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+                assert_eq!(parsed.window_layout, layout);
+                assert_eq!(parsed.subtle_bg_pattern, subtle);
+            }
+        }
+    }
+
+    #[test]
+    fn test_atomic_write_file_failure_returns_err_without_truncating_existing() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_atomic_fail_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let target = temp_dir.join("protected.json");
+        let original = r#"{"target_fps":165,"keep":"yes"}"#;
+        fs::write(&target, original).unwrap();
+
+        struct RoGuard(PathBuf, PathBuf);
+        impl Drop for RoGuard {
+            fn drop(&mut self) {
+                if let Ok(m) = fs::metadata(&self.0) {
+                    let mut p = m.permissions();
+                    p.set_readonly(false);
+                    let _ = fs::set_permissions(&self.0, p);
+                }
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _guard = RoGuard(target.clone(), temp_dir.clone());
+
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).unwrap();
+
+        let res = atomic_write_file(&target, r#"{"target_fps":60}"#);
+        assert!(res.is_err(), "atomic_write_file must return Err on failed replace");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            original,
+            "Existing target file must never be truncated or modified when atomic replace fails"
+        );
+        // No orphaned temp files left behind
+        let tmp_count = fs::read_dir(&temp_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(tmp_count, 0, "Temp file must be cleaned up on atomic write failure");
+    }
+
+    #[test]
+    fn test_config_load_lenient_merge_on_unknown_enum_variant_no_quarantine() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_lenient_cfg_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let cfg_path = temp_dir.join("config.json");
+
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_config_path(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(temp_dir.clone());
+        Paths::set_test_config_path(Some(cfg_path.clone()));
+
+        let future_json = r#"{
+            "target_fps": 360,
+            "hide_server_ip": true,
+            "ui_theme": "FutureUnknownTheme999",
+            "future_unrecognized_field": 42
+        }"#;
+        fs::write(&cfg_path, future_json).unwrap();
+
+        let loaded = AppConfig::try_load().expect("Lenient load must succeed on unknown enum");
+        assert_eq!(loaded.target_fps, 360);
+        assert!(loaded.hide_server_ip);
+        assert_eq!(loaded.ui_theme, UiTheme::OxideMidnight);
+
+        // Zero quarantine files created and disk file preserved intact
+        let quarantined = fs::read_dir(&temp_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupted"))
+            .count();
+        assert_eq!(quarantined, 0, "Unknown enum variant must never trigger quarantine");
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), future_json);
+    }
+
+    #[test]
+    fn test_server_history_probe_preserves_favorites_and_record_index_shift() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_hist_probe_shift_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(temp_dir.clone());
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+
+        let fav = ServerHistoryEntry {
+            place_id: Some(1818),
+            job_id: Some("job-fav-keep".to_string()),
+            game_name: Some("FavGame".to_string()),
+            username: None,
+            server_ip: "128.116.10.10".to_string(),
+            location: "Tokyo, JP".to_string(),
+            ping_ms: Some(25),
+            timestamp: 100,
+            visit_count: 1,
+            best_ping_ms: Some(25),
+        };
+        let non_fav = ServerHistoryEntry {
+            place_id: Some(1818),
+            job_id: Some("job-drop-me".to_string()),
+            game_name: Some("DropGame".to_string()),
+            username: None,
+            server_ip: "128.116.10.11".to_string(),
+            location: "Dallas, US".to_string(),
+            ping_ms: Some(40),
+            timestamp: 101,
+            visit_count: 1,
+            best_ping_ms: Some(40),
+        };
+        let mut st = AppState::default();
+        st.favorite_servers.insert(fav.stable_id());
+        st.server_history = vec![fav.clone(), non_fav.clone()];
+        st.save().unwrap();
+
+        let removed = AppState::apply_server_history_probe_results(&[
+            (fav.entry_key(), None, None, true),
+            (non_fav.entry_key(), None, None, true),
+        ]);
+        assert_eq!(removed.len(), 1);
+        let after_probe = AppState::load_raw();
+        assert_eq!(after_probe.server_history.len(), 1);
+        assert_eq!(after_probe.server_history[0].job_id.as_deref(), Some("job-fav-keep"));
+
+        // Index-shift regression: earlier entry matches kept IP (no job_id), later entry matches job_id
+        let mut shift_state = AppState::default();
+        shift_state.server_history = vec![
+            ServerHistoryEntry {
+                place_id: Some(555),
+                job_id: None,
+                game_name: None,
+                username: None,
+                server_ip: "128.116.20.20".to_string(),
+                location: "Unknown Location".to_string(),
+                ping_ms: Some(50),
+                timestamp: 10,
+                visit_count: 1,
+                best_ping_ms: Some(50),
+            },
+            ServerHistoryEntry {
+                place_id: Some(555),
+                job_id: Some("job-shift-keep".to_string()),
+                game_name: Some("ShiftGame".to_string()),
+                username: None,
+                server_ip: "128.116.20.20".to_string(),
+                location: "Los Angeles, US".to_string(),
+                ping_ms: Some(20),
+                timestamp: 20,
+                visit_count: 1,
+                best_ping_ms: Some(20),
+            },
+        ];
+        shift_state.save().unwrap();
+
+        // Matching by different relay IP + same job_id picks existing_idx == 1,
+        // while index 0 matches kept_ip ("128.116.20.20") and is removed at i == 0 < existing_idx!
+        AppState::record_server_history_with_user(
+            "128.116.20.99",
+            "Los Angeles, US",
+            Some(19),
+            Some(555),
+            Some("job-shift-keep".to_string()),
+            None,
+        );
+        let after_shift = AppState::load_raw();
+        assert_eq!(
+            after_shift.server_history.len(),
+            1,
+            "Earlier duplicate must be removed without also deleting the shifted kept entry"
+        );
+        assert_eq!(
+            after_shift.server_history[0].job_id.as_deref(),
+            Some("job-shift-keep")
+        );
+    }
+
+    #[test]
+    fn test_config_file_lock_same_thread_reentrancy_no_deadlock() {
+        let outer = ConfigFileLock::acquire();
+        assert!(outer.is_locked());
+        let inner = ConfigFileLock::acquire();
+        assert!(inner.is_locked());
+        let tried = ConfigFileLock::try_acquire(100);
+        assert!(tried.is_some());
+        assert!(tried.as_ref().unwrap().is_locked());
+        drop(tried);
+        drop(inner);
+        drop(outer);
+
+        let after = ConfigFileLock::try_acquire(5_000);
+        assert!(after.is_some());
+    }
+
+    #[test]
+    fn test_cursor_and_theme_resolve_path_blocks_drive_relative_and_rooted_paths() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_resolve_path_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(temp_dir.join("cursors")).unwrap();
+        fs::create_dir_all(temp_dir.join("themes")).unwrap();
+        fs::write(temp_dir.join("cursors").join("ok.png"), b"png").unwrap();
+        fs::write(temp_dir.join("themes").join("ok.gif"), b"gif").unwrap();
+
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(temp_dir.clone());
+        Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+
+        for bad in [
+            "C:foo.png",
+            "\\foo.png",
+            "/foo.png",
+            "../secret.png",
+            "..\\secret.png",
+            "\\\\server\\share\\a.png",
+            "ok.png:ads",
+        ] {
+            let slot = CursorSlotConfig {
+                path: Some(bad.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                slot.resolve_path().is_none(),
+                "CursorSlotConfig must reject unsafe path {:?}",
+                bad
+            );
+            let mut ct = CustomTheme::default();
+            ct.background_media = Some(bad.to_string());
+            assert!(
+                ct.resolve_media_path().is_none(),
+                "CustomTheme must reject unsafe path {:?}",
+                bad
+            );
+        }
+
+        let good_slot = CursorSlotConfig {
+            path: Some("ok.png".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(good_slot.resolve_path(), Some(temp_dir.join("cursors").join("ok.png")));
+
+        let mut good_ct = CustomTheme::default();
+        good_ct.background_media = Some("ok.gif".to_string());
+        assert_eq!(good_ct.resolve_media_path(), Some(temp_dir.join("themes").join("ok.gif")));
+    }
+
+    #[test]
+    fn test_app_state_game_mode_and_smart_fps_backup_contracts() {
+        let def_state = AppState::default();
+        assert_eq!(def_state.previous_game_mode_enabled, None);
+        assert!(!def_state.game_mode_managed_by_oxidestrap);
+        assert_eq!(def_state.cached_version_channel, None);
+
+        // Legacy state.json compatibility (previous_game_mode_enabled null or number)
+        let st_null: AppState =
+            serde_json::from_str(r#"{"previous_game_mode_enabled": null}"#).unwrap();
+        assert_eq!(st_null.previous_game_mode_enabled, None);
+        assert!(!st_null.game_mode_managed_by_oxidestrap);
+
+        let st_val: AppState = serde_json::from_str(
+            r#"{"previous_game_mode_enabled": 1, "game_mode_managed_by_oxidestrap": true, "cached_version_channel": "LIVE"}"#,
+        )
+        .unwrap();
+        assert_eq!(st_val.previous_game_mode_enabled, Some(1));
+        assert!(st_val.game_mode_managed_by_oxidestrap);
+        assert_eq!(st_val.cached_version_channel.as_deref(), Some("LIVE"));
+
+        // SmartFpsBackup partial JSON deserializes cleanly with #[serde(default)] + custom_flags
+        let partial_backup: SmartFpsBackup =
+            serde_json::from_str(r#"{"target_fps": 144}"#).unwrap();
+        assert_eq!(partial_backup.target_fps, 144);
+        assert_eq!(partial_backup.custom_flags, None);
     }
 }

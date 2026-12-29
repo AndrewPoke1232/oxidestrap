@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use eframe::egui;
@@ -146,9 +146,22 @@ pub fn load_and_validate_audio_bytes(
                     path.display()
                 ));
             }
-            fs::read(path).map_err(|e| {
-                format!("Failed to read custom sound file '{}': {}", path.display(), e)
-            })?
+            let file = fs::File::open(path).map_err(|e| {
+                format!("Failed to open custom sound file '{}': {}", path.display(), e)
+            })?;
+            let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+            file.take(MAX_PREVIEW_AUDIO_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
+                    format!("Failed to read custom sound file '{}': {}", path.display(), e)
+                })?;
+            if buf.len() as u64 > MAX_PREVIEW_AUDIO_BYTES {
+                return Err(format!(
+                    "Custom sound file '{}' exceeds the 32 MB preview limit.",
+                    path.display()
+                ));
+            }
+            buf
         }
     };
 
@@ -190,12 +203,26 @@ pub fn load_and_validate_audio_bytes(
     Ok((bytes, info))
 }
 
+struct AudioPreviewJob {
+    source: AudioPreviewSource,
+    my_gen: u64,
+    repaint_ctx: Option<egui::Context>,
+}
+
+#[derive(Default)]
+struct AudioWorkerQueue {
+    pending: Option<AudioPreviewJob>,
+    shutdown: bool,
+    worker_spawned: bool,
+}
+
 /// Non-blocking, generation-guarded audio preview player.
-/// Initializes WASAPI audio hardware lazily on a background thread only when playback starts,
-/// making `Default` construction safe for headless UI tests and systems without audio devices.
+/// Initializes WASAPI audio hardware lazily on a single persistent background worker only when
+/// playback starts, replacing queued requests instead of spawning unbounded concurrent threads.
 pub struct AudioPreviewPlayer {
     generation: Arc<AtomicU64>,
     state: Arc<Mutex<AudioPreviewStatus>>,
+    queue: Arc<(Mutex<AudioWorkerQueue>, Condvar)>,
 }
 
 impl Default for AudioPreviewPlayer {
@@ -203,6 +230,7 @@ impl Default for AudioPreviewPlayer {
         Self {
             generation: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(AudioPreviewStatus::default())),
+            queue: Arc::new((Mutex::new(AudioWorkerQueue::default()), Condvar::new())),
         }
     }
 }
@@ -230,6 +258,12 @@ impl AudioPreviewPlayer {
 
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.pending = None;
+            cvar.notify_one();
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.is_playing = false;
             guard.active_label = None;
@@ -263,72 +297,112 @@ impl AudioPreviewPlayer {
             guard.last_error = None;
         }
 
-        let gen_arc = Arc::clone(&self.generation);
-        let state_arc = Arc::clone(&self.state);
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending = Some(AudioPreviewJob {
+            source,
+            my_gen,
+            repaint_ctx,
+        });
 
-        let spawn_res = std::thread::Builder::new()
-            .name("oxidestrap-audio-preview".to_string())
-            .spawn(move || {
-                let outcome: Result<AudioSampleInfo, String> = (|| {
-                    let (bytes, info) = load_and_validate_audio_bytes(&source)?;
-                    if gen_arc.load(Ordering::SeqCst) != my_gen {
-                        return Ok(info);
-                    }
+        if !q.worker_spawned {
+            let gen_arc = Arc::clone(&self.generation);
+            let state_arc = Arc::clone(&self.state);
+            let queue_arc = Arc::clone(&self.queue);
 
-                    let decoder = Decoder::new(Cursor::new(bytes)).map_err(|e| {
-                        format!("Failed to create audio decoder for '{}': {}", info.label, e)
-                    })?;
-
-                    let (_stream, stream_handle) = OutputStream::try_default().map_err(|e| {
-                        format!("Audio output device unavailable: {}", e)
-                    })?;
-                    let sink = Sink::try_new(&stream_handle).map_err(|e| {
-                        format!("Failed to initialize audio playback sink: {}", e)
-                    })?;
-
-                    sink.append(decoder);
-                    while !sink.empty() {
-                        if gen_arc.load(Ordering::SeqCst) != my_gen {
-                            sink.stop();
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    Ok(info)
-                })();
-
-                if gen_arc.load(Ordering::SeqCst) == my_gen {
-                    if let Ok(mut guard) = state_arc.lock() {
-                        guard.is_playing = false;
-                        guard.active_label = None;
-                        match outcome {
-                            Ok(info) => {
-                                guard.last_info = Some(info);
-                                guard.last_error = None;
+            let spawn_res = std::thread::Builder::new()
+                .name("oxidestrap-audio-preview".to_string())
+                .spawn(move || {
+                    let (qlock, qcvar) = &*queue_arc;
+                    loop {
+                        let job = {
+                            let mut guard = qlock.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.pending.is_none() && !guard.shutdown {
+                                guard = qcvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
-                            Err(err) => {
-                                guard.last_error = Some(err);
+                            if guard.shutdown {
+                                break;
+                            }
+                            match guard.pending.take() {
+                                Some(j) => j,
+                                None => continue,
+                            }
+                        };
+
+                        if gen_arc.load(Ordering::SeqCst) != job.my_gen {
+                            continue;
+                        }
+
+                        let outcome: Result<AudioSampleInfo, String> = (|| {
+                            let (bytes, info) = load_and_validate_audio_bytes(&job.source)?;
+                            if gen_arc.load(Ordering::SeqCst) != job.my_gen {
+                                return Ok(info);
+                            }
+
+                            let decoder = Decoder::new(Cursor::new(bytes)).map_err(|e| {
+                                format!("Failed to create audio decoder for '{}': {}", info.label, e)
+                            })?;
+
+                            let (_stream, stream_handle) = OutputStream::try_default().map_err(|e| {
+                                format!("Audio output device unavailable: {}", e)
+                            })?;
+                            let sink = Sink::try_new(&stream_handle).map_err(|e| {
+                                format!("Failed to initialize audio playback sink: {}", e)
+                            })?;
+
+                            sink.append(decoder);
+                            while !sink.empty() {
+                                if gen_arc.load(Ordering::SeqCst) != job.my_gen {
+                                    sink.stop();
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            Ok(info)
+                        })();
+
+                        if gen_arc.load(Ordering::SeqCst) == job.my_gen {
+                            if let Ok(mut guard) = state_arc.lock() {
+                                guard.is_playing = false;
+                                guard.active_label = None;
+                                match outcome {
+                                    Ok(info) => {
+                                        guard.last_info = Some(info);
+                                        guard.last_error = None;
+                                    }
+                                    Err(err) => {
+                                        guard.last_error = Some(err);
+                                    }
+                                }
+                            }
+                            if let Some(ctx) = job.repaint_ctx {
+                                ctx.request_repaint();
                             }
                         }
                     }
-                    if let Some(ctx) = repaint_ctx {
-                        ctx.request_repaint();
-                    }
+                });
+
+            match spawn_res {
+                Ok(_) => {
+                    q.worker_spawned = true;
                 }
-            });
-
-        if let Err(e) = spawn_res {
-            let msg = format!("Failed to start audio preview thread: {}", e);
-            if self.generation.load(Ordering::SeqCst) == my_gen {
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.is_playing = false;
-                    guard.active_label = None;
-                    guard.last_error = Some(msg.clone());
+                Err(e) => {
+                    q.pending = None;
+                    drop(q);
+                    let msg = format!("Failed to start audio preview thread: {}", e);
+                    if self.generation.load(Ordering::SeqCst) == my_gen {
+                        if let Ok(mut guard) = self.state.lock() {
+                            guard.is_playing = false;
+                            guard.active_label = None;
+                            guard.last_error = Some(msg.clone());
+                        }
+                    }
+                    return Err(msg);
                 }
             }
-            return Err(msg);
         }
 
+        cvar.notify_one();
         Ok(())
     }
 }
@@ -336,6 +410,11 @@ impl AudioPreviewPlayer {
 impl Drop for AudioPreviewPlayer {
     fn drop(&mut self) {
         self.stop();
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.shutdown = true;
+        q.pending = None;
+        cvar.notify_all();
     }
 }
 

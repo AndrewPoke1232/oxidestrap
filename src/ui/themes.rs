@@ -99,12 +99,12 @@ impl ThemePalette {
             },
             UiTheme::JapaneseSakura => Self {
                 window_bg: Color32::from_rgba_unmultiplied(24, 17, 30, 235),
-                window_border: Color32::from_rgb(154, 88, 124),
+                window_border: Color32::from_rgb(64, 44, 58),
                 card_bg: Color32::from_rgba_unmultiplied(34, 24, 42, 204),
-                card_border: Color32::from_rgb(98, 60, 88),
+                card_border: Color32::from_rgb(58, 42, 64),
                 input_bg: Color32::from_rgba_unmultiplied(18, 12, 23, 236),
                 button_fill: Color32::from_rgba_unmultiplied(46, 31, 56, 222),
-                button_stroke: Color32::from_rgb(112, 66, 98),
+                button_stroke: Color32::from_rgb(66, 46, 72),
                 button_hover_fill: Color32::from_rgba_unmultiplied(70, 44, 82, 240),
                 button_hover_stroke: Color32::from_rgb(244, 146, 188),
                 button_active_fill: Color32::from_rgb(142, 54, 98),
@@ -117,10 +117,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 158, 198),
                 accent_secondary: Color32::from_rgb(255, 210, 226),
                 pill_bg: Color32::from_rgba_unmultiplied(54, 34, 62, 224),
-                pill_border: Color32::from_rgb(158, 90, 128),
+                pill_border: Color32::from_rgb(86, 54, 78),
                 pill_text: Color32::from_rgb(255, 184, 214),
                 hero_card_bg: Color32::from_rgba_unmultiplied(42, 25, 48, 202),
-                hero_card_border: Color32::from_rgb(235, 134, 178),
+                hero_card_border: Color32::from_rgb(142, 84, 116),
                 swatch: [
                     Color32::from_rgb(26, 18, 33),
                     Color32::from_rgb(76, 44, 72),
@@ -130,12 +130,12 @@ impl ThemePalette {
             },
             UiTheme::KyotoMatcha => Self {
                 window_bg: Color32::from_rgba_unmultiplied(16, 24, 20, 236),
-                window_border: Color32::from_rgb(66, 102, 82),
+                window_border: Color32::from_rgb(44, 62, 52),
                 card_bg: Color32::from_rgba_unmultiplied(23, 34, 28, 210),
-                card_border: Color32::from_rgb(52, 82, 66),
+                card_border: Color32::from_rgb(40, 56, 47),
                 input_bg: Color32::from_rgba_unmultiplied(12, 18, 15, 238),
                 button_fill: Color32::from_rgba_unmultiplied(29, 44, 36, 224),
-                button_stroke: Color32::from_rgb(62, 96, 76),
+                button_stroke: Color32::from_rgb(46, 66, 54),
                 button_hover_fill: Color32::from_rgba_unmultiplied(42, 66, 52, 240),
                 button_hover_stroke: Color32::from_rgb(144, 224, 158),
                 button_active_fill: Color32::from_rgb(46, 110, 74),
@@ -148,10 +148,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(144, 224, 158),
                 accent_secondary: Color32::from_rgb(228, 206, 134),
                 pill_bg: Color32::from_rgba_unmultiplied(30, 48, 38, 224),
-                pill_border: Color32::from_rgb(76, 120, 92),
+                pill_border: Color32::from_rgb(56, 82, 66),
                 pill_text: Color32::from_rgb(166, 236, 176),
                 hero_card_bg: Color32::from_rgba_unmultiplied(24, 38, 30, 206),
-                hero_card_border: Color32::from_rgb(132, 210, 148),
+                hero_card_border: Color32::from_rgb(82, 132, 94),
                 swatch: [
                     Color32::from_rgb(16, 24, 20),
                     Color32::from_rgb(44, 72, 56),
@@ -161,12 +161,12 @@ impl ThemePalette {
             },
             UiTheme::CrimsonTorii => Self {
                 window_bg: Color32::from_rgba_unmultiplied(22, 15, 17, 238),
-                window_border: Color32::from_rgb(138, 54, 62),
+                window_border: Color32::from_rgb(62, 38, 42),
                 card_bg: Color32::from_rgba_unmultiplied(32, 22, 25, 212),
-                card_border: Color32::from_rgb(92, 42, 48),
+                card_border: Color32::from_rgb(56, 36, 40),
                 input_bg: Color32::from_rgba_unmultiplied(15, 10, 12, 242),
                 button_fill: Color32::from_rgba_unmultiplied(44, 28, 32, 224),
-                button_stroke: Color32::from_rgb(104, 46, 54),
+                button_stroke: Color32::from_rgb(66, 40, 45),
                 button_hover_fill: Color32::from_rgba_unmultiplied(68, 36, 42, 242),
                 button_hover_stroke: Color32::from_rgb(255, 104, 96),
                 button_active_fill: Color32::from_rgb(154, 38, 46),
@@ -179,10 +179,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 108, 98),
                 accent_secondary: Color32::from_rgb(245, 198, 138),
                 pill_bg: Color32::from_rgba_unmultiplied(52, 26, 30, 226),
-                pill_border: Color32::from_rgb(156, 62, 68),
+                pill_border: Color32::from_rgb(84, 46, 50),
                 pill_text: Color32::from_rgb(255, 146, 136),
                 hero_card_bg: Color32::from_rgba_unmultiplied(38, 22, 25, 206),
-                hero_card_border: Color32::from_rgb(232, 88, 82),
+                hero_card_border: Color32::from_rgb(142, 62, 60),
                 swatch: [
                     Color32::from_rgb(22, 15, 17),
                     Color32::from_rgb(86, 34, 40),
@@ -192,12 +192,12 @@ impl ThemePalette {
             },
             UiTheme::NeoTokyoNeon => Self {
                 window_bg: Color32::from_rgba_unmultiplied(15, 13, 30, 236),
-                window_border: Color32::from_rgb(112, 64, 176),
+                window_border: Color32::from_rgb(52, 42, 74),
                 card_bg: Color32::from_rgba_unmultiplied(24, 20, 46, 212),
-                card_border: Color32::from_rgb(76, 48, 122),
+                card_border: Color32::from_rgb(48, 38, 72),
                 input_bg: Color32::from_rgba_unmultiplied(10, 9, 22, 242),
                 button_fill: Color32::from_rgba_unmultiplied(33, 27, 62, 224),
-                button_stroke: Color32::from_rgb(88, 54, 142),
+                button_stroke: Color32::from_rgb(56, 44, 86),
                 button_hover_fill: Color32::from_rgba_unmultiplied(52, 38, 92, 242),
                 button_hover_stroke: Color32::from_rgb(255, 88, 212),
                 button_active_fill: Color32::from_rgb(116, 40, 168),
@@ -210,10 +210,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(64, 240, 255),
                 accent_secondary: Color32::from_rgb(255, 92, 212),
                 pill_bg: Color32::from_rgba_unmultiplied(40, 28, 72, 226),
-                pill_border: Color32::from_rgb(138, 68, 198),
+                pill_border: Color32::from_rgb(74, 50, 108),
                 pill_text: Color32::from_rgb(255, 132, 224),
                 hero_card_bg: Color32::from_rgba_unmultiplied(25, 20, 50, 206),
-                hero_card_border: Color32::from_rgb(225, 86, 206),
+                hero_card_border: Color32::from_rgb(132, 64, 136),
                 swatch: [
                     Color32::from_rgb(15, 13, 30),
                     Color32::from_rgb(66, 36, 114),
@@ -223,12 +223,12 @@ impl ThemePalette {
             },
             UiTheme::NordicAurora => Self {
                 window_bg: Color32::from_rgba_unmultiplied(12, 20, 29, 236),
-                window_border: Color32::from_rgb(56, 118, 132),
+                window_border: Color32::from_rgb(36, 60, 68),
                 card_bg: Color32::from_rgba_unmultiplied(18, 30, 42, 206),
-                card_border: Color32::from_rgb(44, 88, 102),
+                card_border: Color32::from_rgb(34, 54, 64),
                 input_bg: Color32::from_rgba_unmultiplied(9, 15, 22, 240),
                 button_fill: Color32::from_rgba_unmultiplied(25, 42, 56, 224),
-                button_stroke: Color32::from_rgb(52, 98, 112),
+                button_stroke: Color32::from_rgb(40, 64, 74),
                 button_hover_fill: Color32::from_rgba_unmultiplied(34, 64, 80, 242),
                 button_hover_stroke: Color32::from_rgb(82, 248, 196),
                 button_active_fill: Color32::from_rgb(24, 112, 116),
@@ -241,10 +241,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(82, 248, 196),
                 accent_secondary: Color32::from_rgb(122, 216, 255),
                 pill_bg: Color32::from_rgba_unmultiplied(22, 46, 56, 224),
-                pill_border: Color32::from_rgb(64, 138, 142),
+                pill_border: Color32::from_rgb(48, 82, 88),
                 pill_text: Color32::from_rgb(116, 246, 210),
                 hero_card_bg: Color32::from_rgba_unmultiplied(18, 35, 45, 202),
-                hero_card_border: Color32::from_rgb(76, 228, 186),
+                hero_card_border: Color32::from_rgb(52, 138, 118),
                 swatch: [
                     Color32::from_rgb(12, 20, 29),
                     Color32::from_rgb(28, 66, 82),
@@ -254,12 +254,12 @@ impl ThemePalette {
             },
             UiTheme::SunsetVapor => Self {
                 window_bg: Color32::from_rgba_unmultiplied(26, 17, 34, 236),
-                window_border: Color32::from_rgb(146, 78, 104),
+                window_border: Color32::from_rgb(66, 44, 62),
                 card_bg: Color32::from_rgba_unmultiplied(38, 25, 48, 210),
-                card_border: Color32::from_rgb(104, 58, 86),
+                card_border: Color32::from_rgb(62, 42, 68),
                 input_bg: Color32::from_rgba_unmultiplied(18, 12, 25, 240),
                 button_fill: Color32::from_rgba_unmultiplied(48, 31, 60, 224),
-                button_stroke: Color32::from_rgb(116, 64, 94),
+                button_stroke: Color32::from_rgb(72, 48, 76),
                 button_hover_fill: Color32::from_rgba_unmultiplied(74, 44, 82, 242),
                 button_hover_stroke: Color32::from_rgb(255, 152, 114),
                 button_active_fill: Color32::from_rgb(166, 66, 86),
@@ -272,10 +272,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 154, 114),
                 accent_secondary: Color32::from_rgb(255, 208, 122),
                 pill_bg: Color32::from_rgba_unmultiplied(58, 34, 62, 224),
-                pill_border: Color32::from_rgb(166, 86, 102),
+                pill_border: Color32::from_rgb(92, 54, 76),
                 pill_text: Color32::from_rgb(255, 186, 136),
                 hero_card_bg: Color32::from_rgba_unmultiplied(44, 26, 48, 206),
-                hero_card_border: Color32::from_rgb(245, 140, 108),
+                hero_card_border: Color32::from_rgb(148, 86, 78),
                 swatch: [
                     Color32::from_rgb(26, 17, 34),
                     Color32::from_rgb(92, 44, 76),
@@ -285,12 +285,12 @@ impl ThemePalette {
             },
             UiTheme::ObsidianGold => Self {
                 window_bg: Color32::from_rgba_unmultiplied(15, 15, 17, 240),
-                window_border: Color32::from_rgb(134, 110, 58),
+                window_border: Color32::from_rgb(56, 49, 36),
                 card_bg: Color32::from_rgba_unmultiplied(23, 22, 25, 218),
-                card_border: Color32::from_rgb(86, 72, 42),
+                card_border: Color32::from_rgb(48, 43, 34),
                 input_bg: Color32::from_rgba_unmultiplied(10, 10, 12, 244),
                 button_fill: Color32::from_rgba_unmultiplied(31, 29, 32, 228),
-                button_stroke: Color32::from_rgb(96, 80, 46),
+                button_stroke: Color32::from_rgb(56, 50, 38),
                 button_hover_fill: Color32::from_rgba_unmultiplied(48, 43, 36, 244),
                 button_hover_stroke: Color32::from_rgb(242, 202, 108),
                 button_active_fill: Color32::from_rgb(126, 96, 34),
@@ -303,10 +303,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(242, 202, 108),
                 accent_secondary: Color32::from_rgb(246, 232, 186),
                 pill_bg: Color32::from_rgba_unmultiplied(38, 34, 24, 230),
-                pill_border: Color32::from_rgb(142, 114, 54),
+                pill_border: Color32::from_rgb(76, 64, 40),
                 pill_text: Color32::from_rgb(246, 212, 126),
                 hero_card_bg: Color32::from_rgba_unmultiplied(28, 25, 20, 212),
-                hero_card_border: Color32::from_rgb(218, 178, 86),
+                hero_card_border: Color32::from_rgb(136, 112, 60),
                 swatch: [
                     Color32::from_rgb(15, 15, 17),
                     Color32::from_rgb(54, 46, 32),
@@ -316,12 +316,12 @@ impl ThemePalette {
             },
             UiTheme::AbyssalOcean => Self {
                 window_bg: Color32::from_rgba_unmultiplied(11, 22, 31, 236),
-                window_border: Color32::from_rgb(44, 104, 126),
+                window_border: Color32::from_rgb(32, 58, 72),
                 card_bg: Color32::from_rgba_unmultiplied(17, 33, 46, 212),
-                card_border: Color32::from_rgb(36, 82, 102),
+                card_border: Color32::from_rgb(32, 56, 70),
                 input_bg: Color32::from_rgba_unmultiplied(8, 16, 24, 242),
                 button_fill: Color32::from_rgba_unmultiplied(22, 43, 58, 224),
-                button_stroke: Color32::from_rgb(44, 96, 118),
+                button_stroke: Color32::from_rgb(38, 66, 82),
                 button_hover_fill: Color32::from_rgba_unmultiplied(30, 64, 86, 242),
                 button_hover_stroke: Color32::from_rgb(64, 232, 248),
                 button_active_fill: Color32::from_rgb(18, 100, 128),
@@ -334,10 +334,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(64, 232, 248),
                 accent_secondary: Color32::from_rgb(138, 244, 226),
                 pill_bg: Color32::from_rgba_unmultiplied(18, 44, 60, 226),
-                pill_border: Color32::from_rgb(54, 126, 148),
+                pill_border: Color32::from_rgb(42, 78, 94),
                 pill_text: Color32::from_rgb(114, 236, 250),
                 hero_card_bg: Color32::from_rgba_unmultiplied(16, 36, 48, 208),
-                hero_card_border: Color32::from_rgb(56, 214, 232),
+                hero_card_border: Color32::from_rgb(42, 126, 142),
                 swatch: [
                     Color32::from_rgb(11, 22, 31),
                     Color32::from_rgb(26, 66, 86),
@@ -347,12 +347,12 @@ impl ThemePalette {
             },
             UiTheme::AmethystVelvet => Self {
                 window_bg: Color32::from_rgba_unmultiplied(21, 16, 32, 236),
-                window_border: Color32::from_rgb(112, 84, 164),
+                window_border: Color32::from_rgb(56, 46, 74),
                 card_bg: Color32::from_rgba_unmultiplied(31, 24, 46, 212),
-                card_border: Color32::from_rgb(78, 60, 118),
+                card_border: Color32::from_rgb(52, 42, 70),
                 input_bg: Color32::from_rgba_unmultiplied(14, 11, 23, 240),
                 button_fill: Color32::from_rgba_unmultiplied(40, 31, 60, 224),
-                button_stroke: Color32::from_rgb(90, 68, 136),
+                button_stroke: Color32::from_rgb(62, 50, 84),
                 button_hover_fill: Color32::from_rgba_unmultiplied(58, 44, 88, 242),
                 button_hover_stroke: Color32::from_rgb(198, 156, 255),
                 button_active_fill: Color32::from_rgb(104, 64, 170),
@@ -365,10 +365,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(198, 156, 255),
                 accent_secondary: Color32::from_rgb(156, 198, 255),
                 pill_bg: Color32::from_rgba_unmultiplied(44, 32, 68, 226),
-                pill_border: Color32::from_rgb(124, 92, 178),
+                pill_border: Color32::from_rgb(76, 58, 104),
                 pill_text: Color32::from_rgb(212, 178, 255),
                 hero_card_bg: Color32::from_rgba_unmultiplied(34, 26, 52, 206),
-                hero_card_border: Color32::from_rgb(176, 134, 242),
+                hero_card_border: Color32::from_rgb(114, 88, 154),
                 swatch: [
                     Color32::from_rgb(21, 16, 32),
                     Color32::from_rgb(64, 46, 102),
@@ -378,12 +378,12 @@ impl ThemePalette {
             },
             UiTheme::SolarSystem => Self {
                 window_bg: Color32::from_rgba_unmultiplied(11, 14, 26, 238),
-                window_border: Color32::from_rgb(122, 96, 56),
+                window_border: Color32::from_rgb(52, 48, 46),
                 card_bg: Color32::from_rgba_unmultiplied(18, 22, 38, 214),
-                card_border: Color32::from_rgb(72, 62, 54),
+                card_border: Color32::from_rgb(42, 42, 54),
                 input_bg: Color32::from_rgba_unmultiplied(8, 10, 19, 242),
                 button_fill: Color32::from_rgba_unmultiplied(24, 30, 50, 226),
-                button_stroke: Color32::from_rgb(84, 72, 62),
+                button_stroke: Color32::from_rgb(50, 50, 64),
                 button_hover_fill: Color32::from_rgba_unmultiplied(38, 42, 68, 242),
                 button_hover_stroke: Color32::from_rgb(255, 196, 78),
                 button_active_fill: Color32::from_rgb(142, 92, 24),
@@ -396,10 +396,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 196, 78),
                 accent_secondary: Color32::from_rgb(110, 184, 255),
                 pill_bg: Color32::from_rgba_unmultiplied(34, 30, 36, 228),
-                pill_border: Color32::from_rgb(146, 112, 54),
+                pill_border: Color32::from_rgb(74, 62, 48),
                 pill_text: Color32::from_rgb(255, 212, 118),
                 hero_card_bg: Color32::from_rgba_unmultiplied(20, 24, 42, 208),
-                hero_card_border: Color32::from_rgb(236, 174, 66),
+                hero_card_border: Color32::from_rgb(142, 110, 56),
                 swatch: [
                     Color32::from_rgb(11, 14, 26),
                     Color32::from_rgb(38, 46, 78),
@@ -409,12 +409,12 @@ impl ThemePalette {
             },
             UiTheme::StarGazer => Self {
                 window_bg: Color32::from_rgba_unmultiplied(9, 13, 27, 238),
-                window_border: Color32::from_rgb(70, 96, 148),
+                window_border: Color32::from_rgb(38, 48, 70),
                 card_bg: Color32::from_rgba_unmultiplied(15, 21, 42, 212),
-                card_border: Color32::from_rgb(52, 72, 114),
+                card_border: Color32::from_rgb(36, 46, 68),
                 input_bg: Color32::from_rgba_unmultiplied(7, 10, 21, 242),
                 button_fill: Color32::from_rgba_unmultiplied(20, 29, 56, 226),
-                button_stroke: Color32::from_rgb(60, 84, 132),
+                button_stroke: Color32::from_rgb(42, 54, 80),
                 button_hover_fill: Color32::from_rgba_unmultiplied(30, 44, 82, 242),
                 button_hover_stroke: Color32::from_rgb(132, 212, 255),
                 button_active_fill: Color32::from_rgb(36, 78, 148),
@@ -427,10 +427,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(132, 212, 255),
                 accent_secondary: Color32::from_rgb(255, 218, 136),
                 pill_bg: Color32::from_rgba_unmultiplied(22, 33, 62, 228),
-                pill_border: Color32::from_rgb(82, 118, 178),
+                pill_border: Color32::from_rgb(52, 68, 98),
                 pill_text: Color32::from_rgb(164, 226, 255),
                 hero_card_bg: Color32::from_rgba_unmultiplied(15, 23, 46, 208),
-                hero_card_border: Color32::from_rgb(112, 194, 248),
+                hero_card_border: Color32::from_rgb(74, 116, 154),
                 swatch: [
                     Color32::from_rgb(9, 13, 27),
                     Color32::from_rgb(32, 48, 88),
@@ -440,12 +440,12 @@ impl ThemePalette {
             },
             UiTheme::GlacierFrost => Self {
                 window_bg: Color32::from_rgba_unmultiplied(14, 22, 34, 236),
-                window_border: Color32::from_rgb(82, 138, 178),
+                window_border: Color32::from_rgb(44, 62, 80),
                 card_bg: Color32::from_rgba_unmultiplied(21, 33, 50, 210),
-                card_border: Color32::from_rgb(62, 108, 144),
+                card_border: Color32::from_rgb(42, 58, 76),
                 input_bg: Color32::from_rgba_unmultiplied(10, 16, 26, 240),
                 button_fill: Color32::from_rgba_unmultiplied(28, 46, 68, 224),
-                button_stroke: Color32::from_rgb(72, 122, 160),
+                button_stroke: Color32::from_rgb(48, 70, 92),
                 button_hover_fill: Color32::from_rgba_unmultiplied(40, 68, 98, 242),
                 button_hover_stroke: Color32::from_rgb(132, 218, 255),
                 button_active_fill: Color32::from_rgb(34, 96, 146),
@@ -458,10 +458,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(132, 218, 255),
                 accent_secondary: Color32::from_rgb(222, 240, 255),
                 pill_bg: Color32::from_rgba_unmultiplied(26, 48, 72, 226),
-                pill_border: Color32::from_rgb(92, 152, 196),
+                pill_border: Color32::from_rgb(56, 84, 108),
                 pill_text: Color32::from_rgb(198, 236, 255),
                 hero_card_bg: Color32::from_rgba_unmultiplied(19, 34, 52, 206),
-                hero_card_border: Color32::from_rgb(122, 206, 248),
+                hero_card_border: Color32::from_rgb(78, 128, 158),
                 swatch: [
                     Color32::from_rgb(14, 22, 34),
                     Color32::from_rgb(42, 74, 108),
@@ -471,12 +471,12 @@ impl ThemePalette {
             },
             UiTheme::VolcanicMagma => Self {
                 window_bg: Color32::from_rgba_unmultiplied(23, 16, 15, 238),
-                window_border: Color32::from_rgb(164, 78, 36),
+                window_border: Color32::from_rgb(66, 42, 32),
                 card_bg: Color32::from_rgba_unmultiplied(35, 24, 21, 212),
-                card_border: Color32::from_rgb(112, 54, 28),
+                card_border: Color32::from_rgb(60, 40, 32),
                 input_bg: Color32::from_rgba_unmultiplied(16, 11, 10, 242),
                 button_fill: Color32::from_rgba_unmultiplied(48, 31, 25, 226),
-                button_stroke: Color32::from_rgb(128, 62, 32),
+                button_stroke: Color32::from_rgb(70, 46, 36),
                 button_hover_fill: Color32::from_rgba_unmultiplied(74, 44, 30, 242),
                 button_hover_stroke: Color32::from_rgb(255, 138, 56),
                 button_active_fill: Color32::from_rgb(168, 66, 24),
@@ -489,10 +489,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 138, 56),
                 accent_secondary: Color32::from_rgb(255, 214, 108),
                 pill_bg: Color32::from_rgba_unmultiplied(58, 32, 22, 226),
-                pill_border: Color32::from_rgb(178, 86, 40),
+                pill_border: Color32::from_rgb(90, 54, 36),
                 pill_text: Color32::from_rgb(255, 178, 104),
                 hero_card_bg: Color32::from_rgba_unmultiplied(40, 24, 20, 206),
-                hero_card_border: Color32::from_rgb(242, 122, 48),
+                hero_card_border: Color32::from_rgb(148, 80, 42),
                 swatch: [
                     Color32::from_rgb(23, 16, 15),
                     Color32::from_rgb(96, 42, 24),
@@ -502,12 +502,12 @@ impl ThemePalette {
             },
             UiTheme::EmeraldMatrix => Self {
                 window_bg: Color32::from_rgba_unmultiplied(10, 19, 14, 238),
-                window_border: Color32::from_rgb(44, 134, 78),
+                window_border: Color32::from_rgb(32, 62, 44),
                 card_bg: Color32::from_rgba_unmultiplied(15, 29, 21, 212),
-                card_border: Color32::from_rgb(34, 96, 58),
+                card_border: Color32::from_rgb(30, 54, 40),
                 input_bg: Color32::from_rgba_unmultiplied(7, 14, 10, 244),
                 button_fill: Color32::from_rgba_unmultiplied(20, 39, 28, 226),
-                button_stroke: Color32::from_rgb(42, 114, 68),
+                button_stroke: Color32::from_rgb(36, 64, 46),
                 button_hover_fill: Color32::from_rgba_unmultiplied(28, 60, 40, 242),
                 button_hover_stroke: Color32::from_rgb(64, 242, 132),
                 button_active_fill: Color32::from_rgb(22, 112, 58),
@@ -520,10 +520,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(64, 242, 132),
                 accent_secondary: Color32::from_rgb(166, 255, 194),
                 pill_bg: Color32::from_rgba_unmultiplied(18, 46, 30, 228),
-                pill_border: Color32::from_rgb(56, 156, 94),
+                pill_border: Color32::from_rgb(42, 82, 56),
                 pill_text: Color32::from_rgb(112, 250, 164),
                 hero_card_bg: Color32::from_rgba_unmultiplied(14, 33, 22, 208),
-                hero_card_border: Color32::from_rgb(56, 224, 122),
+                hero_card_border: Color32::from_rgb(44, 136, 78),
                 swatch: [
                     Color32::from_rgb(10, 19, 14),
                     Color32::from_rgb(26, 76, 46),
@@ -533,12 +533,12 @@ impl ThemePalette {
             },
             UiTheme::StormfrontLightning => Self {
                 window_bg: Color32::from_rgba_unmultiplied(17, 21, 31, 236),
-                window_border: Color32::from_rgb(92, 114, 166),
+                window_border: Color32::from_rgb(48, 58, 78),
                 card_bg: Color32::from_rgba_unmultiplied(25, 31, 46, 212),
-                card_border: Color32::from_rgb(68, 84, 126),
+                card_border: Color32::from_rgb(45, 54, 74),
                 input_bg: Color32::from_rgba_unmultiplied(12, 15, 23, 242),
                 button_fill: Color32::from_rgba_unmultiplied(33, 41, 60, 226),
-                button_stroke: Color32::from_rgb(78, 98, 144),
+                button_stroke: Color32::from_rgb(52, 64, 86),
                 button_hover_fill: Color32::from_rgba_unmultiplied(48, 60, 88, 242),
                 button_hover_stroke: Color32::from_rgb(156, 206, 255),
                 button_active_fill: Color32::from_rgb(54, 78, 142),
@@ -551,10 +551,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(156, 206, 255),
                 accent_secondary: Color32::from_rgb(192, 176, 255),
                 pill_bg: Color32::from_rgba_unmultiplied(34, 44, 70, 226),
-                pill_border: Color32::from_rgb(104, 130, 188),
+                pill_border: Color32::from_rgb(64, 78, 108),
                 pill_text: Color32::from_rgb(192, 222, 255),
                 hero_card_bg: Color32::from_rgba_unmultiplied(24, 32, 50, 208),
-                hero_card_border: Color32::from_rgb(144, 192, 248),
+                hero_card_border: Color32::from_rgb(90, 118, 158),
                 swatch: [
                     Color32::from_rgb(17, 21, 31),
                     Color32::from_rgb(48, 60, 94),
@@ -564,12 +564,12 @@ impl ThemePalette {
             },
             UiTheme::AutumnMaple => Self {
                 window_bg: Color32::from_rgba_unmultiplied(28, 19, 16, 238),
-                window_border: Color32::from_rgb(158, 86, 52),
+                window_border: Color32::from_rgb(68, 46, 36),
                 card_bg: Color32::from_rgba_unmultiplied(40, 28, 23, 212),
-                card_border: Color32::from_rgb(112, 64, 42),
+                card_border: Color32::from_rgb(64, 46, 36),
                 input_bg: Color32::from_rgba_unmultiplied(19, 13, 11, 242),
                 button_fill: Color32::from_rgba_unmultiplied(54, 36, 29, 226),
-                button_stroke: Color32::from_rgb(126, 72, 46),
+                button_stroke: Color32::from_rgb(76, 52, 40),
                 button_hover_fill: Color32::from_rgba_unmultiplied(80, 50, 36, 242),
                 button_hover_stroke: Color32::from_rgb(255, 152, 76),
                 button_active_fill: Color32::from_rgb(156, 74, 32),
@@ -582,10 +582,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 152, 76),
                 accent_secondary: Color32::from_rgb(246, 206, 112),
                 pill_bg: Color32::from_rgba_unmultiplied(60, 38, 28, 226),
-                pill_border: Color32::from_rgb(174, 98, 56),
+                pill_border: Color32::from_rgb(94, 60, 42),
                 pill_text: Color32::from_rgb(255, 188, 124),
                 hero_card_bg: Color32::from_rgba_unmultiplied(44, 29, 23, 206),
-                hero_card_border: Color32::from_rgb(240, 140, 68),
+                hero_card_border: Color32::from_rgb(148, 90, 52),
                 swatch: [
                     Color32::from_rgb(28, 19, 16),
                     Color32::from_rgb(102, 52, 32),
@@ -595,12 +595,12 @@ impl ThemePalette {
             },
             UiTheme::SolarEclipse => Self {
                 window_bg: Color32::from_rgba_unmultiplied(13, 13, 20, 238),
-                window_border: Color32::from_rgb(144, 124, 74),
+                window_border: Color32::from_rgb(54, 50, 44),
                 card_bg: Color32::from_rgba_unmultiplied(21, 21, 31, 212),
-                card_border: Color32::from_rgb(98, 86, 56),
+                card_border: Color32::from_rgb(46, 44, 46),
                 input_bg: Color32::from_rgba_unmultiplied(9, 9, 15, 244),
                 button_fill: Color32::from_rgba_unmultiplied(30, 30, 44, 226),
-                button_stroke: Color32::from_rgb(112, 98, 64),
+                button_stroke: Color32::from_rgb(56, 52, 52),
                 button_hover_fill: Color32::from_rgba_unmultiplied(46, 44, 62, 242),
                 button_hover_stroke: Color32::from_rgb(255, 224, 136),
                 button_active_fill: Color32::from_rgb(122, 96, 36),
@@ -613,10 +613,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 224, 136),
                 accent_secondary: Color32::from_rgb(212, 232, 255),
                 pill_bg: Color32::from_rgba_unmultiplied(38, 35, 48, 228),
-                pill_border: Color32::from_rgb(164, 140, 82),
+                pill_border: Color32::from_rgb(78, 70, 58),
                 pill_text: Color32::from_rgb(255, 232, 166),
                 hero_card_bg: Color32::from_rgba_unmultiplied(22, 22, 34, 208),
-                hero_card_border: Color32::from_rgb(240, 206, 118),
+                hero_card_border: Color32::from_rgb(142, 124, 78),
                 swatch: [
                     Color32::from_rgb(13, 13, 20),
                     Color32::from_rgb(66, 58, 42),
@@ -626,12 +626,12 @@ impl ThemePalette {
             },
             UiTheme::RetroSynth => Self {
                 window_bg: Color32::from_rgba_unmultiplied(20, 14, 34, 238),
-                window_border: Color32::from_rgb(168, 58, 128),
+                window_border: Color32::from_rgb(64, 40, 68),
                 card_bg: Color32::from_rgba_unmultiplied(31, 21, 50, 212),
-                card_border: Color32::from_rgb(116, 46, 98),
+                card_border: Color32::from_rgb(56, 38, 70),
                 input_bg: Color32::from_rgba_unmultiplied(14, 9, 24, 242),
                 button_fill: Color32::from_rgba_unmultiplied(44, 28, 68, 226),
-                button_stroke: Color32::from_rgb(132, 50, 110),
+                button_stroke: Color32::from_rgb(68, 44, 82),
                 button_hover_fill: Color32::from_rgba_unmultiplied(68, 38, 96, 242),
                 button_hover_stroke: Color32::from_rgb(255, 108, 184),
                 button_active_fill: Color32::from_rgb(156, 36, 104),
@@ -644,10 +644,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 108, 184),
                 accent_secondary: Color32::from_rgb(255, 192, 86),
                 pill_bg: Color32::from_rgba_unmultiplied(54, 28, 76, 226),
-                pill_border: Color32::from_rgb(184, 68, 142),
+                pill_border: Color32::from_rgb(90, 50, 94),
                 pill_text: Color32::from_rgb(255, 152, 208),
                 hero_card_bg: Color32::from_rgba_unmultiplied(34, 22, 56, 208),
-                hero_card_border: Color32::from_rgb(245, 98, 174),
+                hero_card_border: Color32::from_rgb(146, 66, 116),
                 swatch: [
                     Color32::from_rgb(20, 14, 34),
                     Color32::from_rgb(92, 34, 86),
@@ -657,12 +657,12 @@ impl ThemePalette {
             },
             UiTheme::MidnightRain => Self {
                 window_bg: Color32::from_rgba_unmultiplied(16, 22, 33, 236),
-                window_border: Color32::from_rgb(86, 112, 142),
+                window_border: Color32::from_rgb(46, 58, 72),
                 card_bg: Color32::from_rgba_unmultiplied(24, 32, 46, 212),
-                card_border: Color32::from_rgb(64, 84, 108),
+                card_border: Color32::from_rgb(44, 54, 68),
                 input_bg: Color32::from_rgba_unmultiplied(11, 16, 24, 240),
                 button_fill: Color32::from_rgba_unmultiplied(32, 43, 60, 226),
-                button_stroke: Color32::from_rgb(74, 98, 126),
+                button_stroke: Color32::from_rgb(52, 64, 80),
                 button_hover_fill: Color32::from_rgba_unmultiplied(46, 62, 84, 242),
                 button_hover_stroke: Color32::from_rgb(255, 194, 114),
                 button_active_fill: Color32::from_rgb(112, 84, 48),
@@ -675,10 +675,10 @@ impl ThemePalette {
                 accent_primary: Color32::from_rgb(255, 194, 114),
                 accent_secondary: Color32::from_rgb(136, 194, 236),
                 pill_bg: Color32::from_rgba_unmultiplied(34, 46, 64, 226),
-                pill_border: Color32::from_rgb(106, 134, 164),
+                pill_border: Color32::from_rgb(64, 78, 96),
                 pill_text: Color32::from_rgb(255, 214, 152),
                 hero_card_bg: Color32::from_rgba_unmultiplied(23, 33, 48, 206),
-                hero_card_border: Color32::from_rgb(232, 178, 106),
+                hero_card_border: Color32::from_rgb(138, 110, 74),
                 swatch: [
                     Color32::from_rgb(16, 22, 33),
                     Color32::from_rgb(46, 66, 92),
@@ -702,6 +702,7 @@ impl ThemePalette {
                 (a[2] as f32 * inv + b[2] as f32 * t).round().clamp(0.0, 255.0) as u8,
             )
         };
+        let to_arr = |col: Color32| -> [u8; 3] { [col.r(), col.g(), col.b()] };
         let with_a = |col: Color32, a: u8| -> Color32 {
             Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a)
         };
@@ -727,13 +728,20 @@ impl ThemePalette {
         let btn_rgb = mix(bg, white, 0.11);
         let btn_hover_rgb = mix(bg, accent, 0.22);
         let sel_rgb = mix(bg, accent, 0.44);
-        let border_rgb = mix(bg, accent, 0.36);
-        let card_border_rgb = mix(bg, accent, 0.24);
+        let border_base = mix(bg, white, 0.08);
+        let border_rgb = mix(to_arr(border_base), accent, 0.12);
+        let card_border_base = mix(to_arr(card_rgb), white, 0.06);
+        let card_border_rgb = mix(to_arr(card_border_base), accent, 0.09);
+        let btn_stroke_base = mix(to_arr(btn_rgb), white, 0.06);
+        let btn_stroke_rgb = mix(to_arr(btn_stroke_base), accent, 0.10);
         let muted_rgb = mix(text, bg, 0.32);
         let title_rgb = mix(text, white, 0.20);
         let pill_rgb = mix(bg, sec, 0.16);
-        let pill_border_rgb = mix(bg, accent, 0.42);
+        let pill_border_base = mix(to_arr(pill_rgb), white, 0.08);
+        let pill_border_rgb = mix(to_arr(pill_border_base), accent, 0.14);
         let pill_text_rgb = mix(accent, white, 0.28);
+        let hero_tint = mix(accent, sec, 0.20);
+        let hero_border_rgb = mix(bg, to_arr(hero_tint), 0.52);
 
         Self {
             window_bg: with_a(base_c, glass_a),
@@ -742,7 +750,7 @@ impl ThemePalette {
             card_border: card_border_rgb,
             input_bg: with_a(input_rgb, glass_a.saturating_add(8)),
             button_fill: with_a(btn_rgb, btn_a),
-            button_stroke: mix(bg, accent, 0.28),
+            button_stroke: btn_stroke_rgb,
             button_hover_fill: with_a(btn_hover_rgb, 240),
             button_hover_stroke: accent_c,
             button_active_fill: sel_rgb,
@@ -758,7 +766,7 @@ impl ThemePalette {
             pill_border: pill_border_rgb,
             pill_text: pill_text_rgb,
             hero_card_bg: with_a(mix(bg, sec, 0.08), card_a),
-            hero_card_border: mix(accent, sec, 0.20),
+            hero_card_border: hero_border_rgb,
             swatch: [base_c, mix(bg, accent, 0.28), accent_c, sec_c],
         }
     }
@@ -773,6 +781,39 @@ impl ThemePalette {
 
     pub fn is_animated(_theme: UiTheme) -> bool {
         true
+    }
+
+    /// Returns `true` for slow-drift ambient themes that stay smooth at ~20 FPS while
+    /// saving ~33% CPU, and `false` for brisk-motion themes that stay at 24-30 FPS.
+    pub fn prefers_calm_fps(theme: UiTheme) -> bool {
+        prefers_calm_fps(theme)
+    }
+}
+
+/// Returns `true` for slow-drift ambient themes that stay smooth at ~20 FPS while
+/// saving ~33% CPU, and `false` for brisk-motion themes that stay at 24-30 FPS.
+pub fn prefers_calm_fps(theme: UiTheme) -> bool {
+    match theme {
+        UiTheme::OxideMidnight
+        | UiTheme::KyotoMatcha
+        | UiTheme::CrimsonTorii
+        | UiTheme::ObsidianGold
+        | UiTheme::AbyssalOcean
+        | UiTheme::AmethystVelvet
+        | UiTheme::SunsetVapor
+        | UiTheme::SolarEclipse
+        | UiTheme::StarGazer
+        | UiTheme::GlacierFrost
+        | UiTheme::RetroSynth
+        | UiTheme::AutumnMaple
+        | UiTheme::NordicAurora => true,
+        UiTheme::EmeraldMatrix
+        | UiTheme::JapaneseSakura
+        | UiTheme::NeoTokyoNeon
+        | UiTheme::SolarSystem
+        | UiTheme::VolcanicMagma
+        | UiTheme::StormfrontLightning
+        | UiTheme::MidnightRain => false,
     }
 }
 
@@ -898,7 +939,7 @@ fn quad_bezier_tangent(p0: Pos2, p1: Pos2, p2: Pos2, t: f32) -> Vec2 {
 /// Uniform isotropic coordinate frame anchored to the canonical `780 x 580` OxideStrap canvas.
 /// Ensures circles, branches, trees, constellations, skylines, mountains, and rain angles NEVER
 /// stretch or distort between `WindowAmbient` (780x580), `PreviewCard` (~360x174), Hero Banner,
-/// Custom Studio Preview, or the 178pt Server HUD — delivering true WYSIWYG parity.
+/// Custom Studio Preview, or the 178pt Server HUD -- delivering true WYSIWYG parity.
 #[derive(Clone, Copy)]
 struct SceneFrame {
     rect: Rect,
@@ -1202,6 +1243,72 @@ impl RoundedClipCanvas {
         }
     }
 
+    fn emit_scratch_a(&mut self) {
+        let count = self.scratch_a.len();
+        if count < 3 {
+            return;
+        }
+        let base = self.mesh.vertices.len() as u32;
+        for &(pos, color) in &self.scratch_a {
+            self.mesh.vertices.push(Vertex {
+                pos,
+                uv: WHITE_UV,
+                color,
+            });
+        }
+        for i in 1..(count - 1) {
+            self.mesh.indices.push(base);
+            self.mesh.indices.push(base + i as u32);
+            self.mesh.indices.push(base + i as u32 + 1);
+        }
+    }
+
+    #[inline]
+    fn clip_scratch_axis(&mut self, signed_in: impl Fn(Pos2) -> f32) {
+        let len = self.scratch_a.len();
+        if len < 3 {
+            return;
+        }
+        self.scratch_b.clear();
+        let mut prev = self.scratch_a[len - 1];
+        let mut prev_dist = signed_in(prev.0);
+        for i in 0..len {
+            let curr = self.scratch_a[i];
+            let curr_dist = signed_in(curr.0);
+            let prev_in = prev_dist >= 0.0;
+            let curr_in = curr_dist >= 0.0;
+            if curr_in {
+                if !prev_in {
+                    let denom = prev_dist - curr_dist;
+                    if denom.abs() > 1e-6 {
+                        let t = (prev_dist / denom).clamp(0.0, 1.0);
+                        let ip = Pos2::new(
+                            prev.0.x + (curr.0.x - prev.0.x) * t,
+                            prev.0.y + (curr.0.y - prev.0.y) * t,
+                        );
+                        let ic = lerp_color32(prev.1, curr.1, t);
+                        self.scratch_b.push((ip, ic));
+                    }
+                }
+                self.scratch_b.push(curr);
+            } else if prev_in {
+                let denom = prev_dist - curr_dist;
+                if denom.abs() > 1e-6 {
+                    let t = (prev_dist / denom).clamp(0.0, 1.0);
+                    let ip = Pos2::new(
+                        prev.0.x + (curr.0.x - prev.0.x) * t,
+                        prev.0.y + (curr.0.y - prev.0.y) * t,
+                    );
+                    let ic = lerp_color32(prev.1, curr.1, t);
+                    self.scratch_b.push((ip, ic));
+                }
+            }
+            prev = curr;
+            prev_dist = curr_dist;
+        }
+        std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
+    }
+
     /// Clips a convex colored polygon against the rounded-rect convex hull via Sutherland-Hodgman
     /// and emits it directly into the batched mesh.
     fn push_convex_poly_colored(&mut self, poly: &[(Pos2, Color32)]) {
@@ -1231,15 +1338,44 @@ impl RoundedClipCanvas {
             return;
         }
 
-        // Fast path: completely inside the safe non-corner interior skips polygon clipping altogether
-        if self.safe_inner.is_positive()
-            && min_x >= self.safe_inner.left()
-            && max_x <= self.safe_inner.right()
-            && min_y >= self.safe_inner.top()
-            && max_y <= self.safe_inner.bottom()
-        {
-            self.emit_convex_fan(poly);
-            return;
+        // Fast paths when the polygon's AABB does not intersect any of the 4 rounded corner boxes:
+        // (1) fully inside `bounds` skips clipping altogether; (2) crossing straight edges only
+        // clips against the 1-4 violated axis-aligned bounds instead of all 28 rounded hull edges.
+        if self.safe_inner.is_positive() {
+            let touches_corner = (min_x < self.safe_inner.left() && min_y < self.safe_inner.top())
+                || (max_x > self.safe_inner.right() && min_y < self.safe_inner.top())
+                || (max_x > self.safe_inner.right() && max_y > self.safe_inner.bottom())
+                || (min_x < self.safe_inner.left() && max_y > self.safe_inner.bottom());
+            if !touches_corner {
+                let clip_left = min_x < self.bounds.left();
+                let clip_right = max_x > self.bounds.right();
+                let clip_top = min_y < self.bounds.top();
+                let clip_bottom = max_y > self.bounds.bottom();
+                if !clip_left && !clip_right && !clip_top && !clip_bottom {
+                    self.emit_convex_fan(poly);
+                    return;
+                }
+                self.scratch_a.clear();
+                self.scratch_a.extend_from_slice(poly);
+                if clip_left {
+                    let bx = self.bounds.left();
+                    self.clip_scratch_axis(|p| p.x - bx);
+                }
+                if clip_right && self.scratch_a.len() >= 3 {
+                    let bx = self.bounds.right();
+                    self.clip_scratch_axis(|p| bx - p.x);
+                }
+                if clip_top && self.scratch_a.len() >= 3 {
+                    let by = self.bounds.top();
+                    self.clip_scratch_axis(|p| p.y - by);
+                }
+                if clip_bottom && self.scratch_a.len() >= 3 {
+                    let by = self.bounds.bottom();
+                    self.clip_scratch_axis(|p| by - p.y);
+                }
+                self.emit_scratch_a();
+                return;
+            }
         }
 
         self.scratch_a.clear();
@@ -1298,22 +1434,7 @@ impl RoundedClipCanvas {
             std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
         }
 
-        if self.scratch_a.len() >= 3 {
-            let base = self.mesh.vertices.len() as u32;
-            for &(pos, color) in &self.scratch_a {
-                self.mesh.vertices.push(Vertex {
-                    pos,
-                    uv: WHITE_UV,
-                    color,
-                });
-            }
-            let count = self.scratch_a.len();
-            for i in 1..(count - 1) {
-                self.mesh.indices.push(base);
-                self.mesh.indices.push(base + i as u32);
-                self.mesh.indices.push(base + i as u32 + 1);
-            }
-        }
+        self.emit_scratch_a();
     }
 
     fn push_convex_poly_solid(&mut self, pts: &[Pos2], color: Color32) {
@@ -1585,7 +1706,7 @@ impl RoundedClipCanvas {
     }
 
     /// True centered symmetric optical diffraction star flare (4 tapered rays fading cleanly
-    /// from bright `core_col` at center to `TRANSPARENT` at all 4 tips — zero L-bracket bugs).
+    /// from bright `core_col` at center to `TRANSPARENT` at all 4 tips -- zero L-bracket bugs).
     fn push_star_flare(
         &mut self,
         center: Pos2,
@@ -1633,7 +1754,7 @@ impl RoundedClipCanvas {
     }
 
     /// Renders a single curved horizontal slice of a circle (`y_top..y_bot`) using exact circular
-    /// chord geometry `sqrt(r^2 - dy^2)` — produces crisp Outrun/Vaporwave sliced suns with
+    /// chord geometry `sqrt(r^2 - dy^2)` -- produces crisp Outrun/Vaporwave sliced suns with
     /// ZERO opaque dark-bar overpaint so background gradients/GIFs shine through cleanly.
     fn push_sliced_circle_band(
         &mut self,
@@ -2113,8 +2234,77 @@ fn art_a_amethyst_crystal(
     );
 }
 
+/// Renders a smooth `/--\` plateau-feathered Gaussian silk wave (`-hw_outer` transparent ->
+/// `-hw_plateau` color -> `+hw_plateau` color -> `+hw_outer` transparent) with ZERO central
+/// C0 tent-crease line!
+fn art_a_plateau_ribbon(
+    canvas: &mut RoundedClipCanvas,
+    pts: &[(Pos2, f32, f32, Color32)],
+) {
+    let n = pts.len();
+    if n < 2 {
+        return;
+    }
+    let mut normals = [Vec2::ZERO; 40];
+    let use_len = n.min(40);
+    for i in 0..use_len {
+        let dir = if i == 0 {
+            pts[1].0 - pts[0].0
+        } else if i + 1 == use_len {
+            pts[i].0 - pts[i - 1].0
+        } else {
+            pts[i + 1].0 - pts[i - 1].0
+        };
+        let len = dir.length();
+        normals[i] = if len > 1e-4 {
+            Vec2::new(-dir.y / len, dir.x / len)
+        } else {
+            Vec2::new(0.0, 1.0)
+        };
+    }
+    let zero = Color32::TRANSPARENT;
+    let cull_left = canvas.bounds.left() - 8.0;
+    let cull_right = canvas.bounds.right() + 8.0;
+    let cull_top = canvas.bounds.top() - 8.0;
+    let cull_bottom = canvas.bounds.bottom() + 8.0;
+    for i in 0..(use_len - 1) {
+        let (p0, hp0, ho0, c0) = pts[i];
+        let (p1, hp1, ho1, c1) = pts[i + 1];
+        if c0.a() == 0 && c1.a() == 0 {
+            continue;
+        }
+        let n0 = normals[i];
+        let n1 = normals[i + 1];
+        let u0 = p0 + n0 * ho0;
+        let u1 = p1 + n1 * ho1;
+        let l0 = p0 - n0 * ho0;
+        let l1 = p1 - n1 * ho1;
+        // Skip ribbon segments completely outside the viewport bounds before emitting 3 quads
+        let seg_min_x = u0.x.min(u1.x).min(l0.x).min(l1.x);
+        let seg_max_x = u0.x.max(u1.x).max(l0.x).max(l1.x);
+        if seg_max_x < cull_left || seg_min_x > cull_right {
+            continue;
+        }
+        let seg_min_y = u0.y.min(u1.y).min(l0.y).min(l1.y);
+        let seg_max_y = u0.y.max(u1.y).max(l0.y).max(l1.y);
+        if seg_max_y < cull_top || seg_min_y > cull_bottom {
+            continue;
+        }
+        let pu0 = p0 + n0 * hp0;
+        let pu1 = p1 + n1 * hp1;
+        let pl0 = p0 - n0 * hp0;
+        let pl1 = p1 - n1 * hp1;
+        // Upper feather skirt
+        canvas.push_quad(u0, zero, u1, zero, pu1, c1, pu0, c0);
+        // Smooth flat-plateau core (eliminates C0 Mach-band centerline!)
+        canvas.push_quad(pu0, c0, pu1, c1, pl1, c1, pl0, c0);
+        // Lower feather skirt
+        canvas.push_quad(pl0, c0, pl1, c1, l1, zero, l0, zero);
+    }
+}
+
 // ============================================================================
-// 1. OxideMidnight - Precision Architectural Glass & Telemetry Instrument
+// 1. OxideMidnight - Seamless Smoked-Glass Volumetric Silk Folds & Soft Bokeh
 // ============================================================================
 fn paint_oxide_midnight_backdrop(
     canvas: &mut RoundedClipCanvas,
@@ -2128,232 +2318,161 @@ fn paint_oxide_midnight_backdrop(
     let t = time_secs as f32;
     let zero = Color32::TRANSPARENT;
 
-    // 1. Deep architectural indigo top atmospheric wash + subtle cyan-steel top-right sheen
-    let indigo_top = Color32::from_rgb(24, 38, 72);
-    let slate_mid = Color32::from_rgb(16, 24, 44);
+    let indigo_top = Color32::from_rgb(18, 32, 64);
+    let abyss_bot = Color32::from_rgb(9, 14, 28);
+    let deep_cobalt = Color32::from_rgb(36, 94, 192);
+    let cyan_steel = Color32::from_rgb(36, 148, 214);
+    let bokeh_mist = Color32::from_rgb(192, 232, 255);
+
+    // 1. Deep calm smoked-glass base gradient (zero circular spotlight rings or sharp edges)
     canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.62)),
-        alpha_c(indigo_top, sf.a(96)),
+        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.58)),
+        alpha_c(indigo_top, sf.a(92)),
         zero,
     );
     canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(sf.uv(0.0, 0.58), sf.uv(1.0, 1.0)),
+        Rect::from_min_max(sf.uv(0.0, 0.46), sf.uv(1.0, 1.0)),
         zero,
-        alpha_c(slate_mid, sf.a(62)),
+        alpha_c(abyss_bot, sf.a(78)),
     );
 
-    // Crisp linear cyan-steel edge sheen tucked along the top-right edge (zero circular orbs!)
-    let cyan_steel = Color32::from_rgb(42, 168, 232);
-    let ice_cyan = Color32::from_rgb(0, 214, 255);
-    let cobalt = Color32::from_rgb(66, 134, 236);
-    let ice_white = Color32::from_rgb(196, 236, 255);
-    canvas.push_quad(
-        sf.uv(0.36, 0.0),
-        zero,
-        sf.uv(1.0, 0.0),
-        alpha_c(cyan_steel, sf.a(44)),
-        sf.uv(1.0, 0.24),
-        zero,
-        sf.uv(0.54, 0.16),
-        zero,
-    );
+    // 2. Three broad, sweeping `/--\` plateau-Gaussian smoked-glass silk swells spanning vx = -580..1360
+    // (ZERO sharp C0 centerline creases, ZERO laser stripes, ZERO disconnected endpoints!)
+    struct SilkFold {
+        y_left: f32,
+        y_right: f32,
+        amp1: f32,
+        amp2: f32,
+        freq1: f32,
+        freq2: f32,
+        speed: f32,
+        hp_outer: f32,
+        ho_outer: f32,
+        hp_inner: f32,
+        ho_inner: f32,
+        a_outer: u8,
+        a_inner: u8,
+    }
 
-    // 2. Layered chamfered architectural glass light-caustic ribbons sweeping diagonally upper-right
-    let drift_seed = hash_range(seed, 10, 0, 0, 0.0, TAU);
-    let global_drift = organic_wave(t, 0.24, drift_seed);
-
-    let ribbons: &[(f32, f32, f32, f32, f32, Color32, u8)] = &[
-        (360.0, -30.0, 815.0, 265.0, 56.0, cobalt, 28),
-        (455.0, -35.0, 825.0, 205.0, 40.0, cyan_steel, 34),
-        (530.0, -25.0, 830.0, 168.0, 22.0, ice_cyan, 44),
-        (392.0, 55.0, 820.0, 340.0, 48.0, cobalt, 20),
-        (600.0, -25.0, 830.0, 118.0, 16.0, ice_white, 30),
+    let folds = [
+        SilkFold {
+            y_left: 365.0,
+            y_right: 52.0,
+            amp1: 84.0,
+            amp2: 34.0,
+            freq1: 2.30,
+            freq2: 4.3,
+            speed: 0.21,
+            hp_outer: 38.0,
+            ho_outer: 168.0,
+            hp_inner: 18.0,
+            ho_inner: 82.0,
+            a_outer: 22,
+            a_inner: 22,
+        },
+        SilkFold {
+            y_left: 562.0,
+            y_right: 274.0,
+            amp1: 76.0,
+            amp2: 28.0,
+            freq1: 2.02,
+            freq2: 3.8,
+            speed: 0.17,
+            hp_outer: 42.0,
+            ho_outer: 176.0,
+            hp_inner: 20.0,
+            ho_inner: 88.0,
+            a_outer: 18,
+            a_inner: 17,
+        },
+        SilkFold {
+            y_left: 170.0,
+            y_right: -38.0,
+            amp1: 56.0,
+            amp2: 22.0,
+            freq1: 2.70,
+            freq2: 5.0,
+            speed: 0.25,
+            hp_outer: 32.0,
+            ho_outer: 142.0,
+            hp_inner: 15.0,
+            ho_inner: 68.0,
+            a_outer: 16,
+            a_inner: 15,
+        },
     ];
 
-    for (idx, &(x0, y0, x1, y1, half_w, col, base_a)) in ribbons.iter().enumerate() {
-        let phase = hash_range(seed, 11, 0, idx as u64, 0.0, TAU);
-        let shift = organic_wave(t, 0.30 + idx as f32 * 0.04, phase) * 14.0 + global_drift * 8.0;
-        let pulse = 0.78 + 0.22 * organic_wave(t, 0.44, phase + 1.1);
-        let a_mid = sf.a(((base_a as f32) * pulse).round() as u8);
-        let p_start = sf.top_right_pt(x0 + shift, y0);
-        let p_end = sf.top_right_pt(x1 + shift * 0.65, y1);
-        let p_mid = Pos2::new(
-            (p_start.x + p_end.x) * 0.5,
-            (p_start.y + p_end.y) * 0.5,
-        );
-        let hw = sf.len(half_w);
+    const FOLD_PTS: usize = 28;
+    let mut band_outer = [(Pos2::ZERO, 0.0_f32, 0.0_f32, Color32::TRANSPARENT); FOLD_PTS];
+    let mut band_inner = [(Pos2::ZERO, 0.0_f32, 0.0_f32, Color32::TRANSPARENT); FOLD_PTS];
+    // Extend virtual-X span past both edges of wide hero banners (e.g. 720x105 Active Theme strip)
+    // while keeping standard 780x580 geometry pixel-identical (`half_span_vx == 970.0`).
+    let half_span_vx = ((rect.width() * 0.5) / sf.fit_scale.max(0.05) + 320.0).max(970.0);
+    let vx_start = 390.0 - half_span_vx;
+    let vx_span = half_span_vx * 2.0;
 
-        let spine = [
-            (p_start, hw * 0.85, alpha_c(col, a_mid / 3)),
-            (p_mid, hw, alpha_c(col, a_mid)),
-            (p_end, hw * 0.80, alpha_c(col, a_mid / 4)),
-        ];
-        art_a_feathered_ribbon(canvas, &spine);
+    for (fi, f) in folds.iter().enumerate() {
+        let ph1 = hash_range(seed, 11, 0, fi as u64, 0.0, TAU);
+        let ph2 = hash_range(seed, 12, 0, fi as u64, 0.0, TAU);
+        for i in 0..FOLD_PTS {
+            let t_seg = i as f32 / (FOLD_PTS - 1) as f32;
+            let vx = vx_start + vx_span * t_seg;
+            let u = (vx + 580.0) / 1940.0;
+            let base_y = f.y_left + (f.y_right - f.y_left) * u;
+            let und = (u * f.freq1 - t * f.speed + ph1).sin() * f.amp1
+                + (u * f.freq2 + t * (f.speed * 0.68) + ph2).cos() * f.amp2;
+            let pt = sf.center_pt(vx, base_y + und);
 
-        // Razor-thin specular chamfer ridge along the caustic crease
-        if idx == 1 || idx == 2 || idx == 4 {
-            let rim_a = sf.a(((base_a as f32) * 1.15 * pulse).min(255.0) as u8);
-            canvas.push_thick_segment_gradient(
-                p_start,
-                zero,
-                p_mid,
-                alpha_c(ice_white, rim_a),
-                sf.len(0.8),
-                sf.len(1.4),
+            let swell = 0.72 + 0.28 * (u * 3.5 - t * (f.speed * 1.1) + ph1 * 0.8).sin();
+            let w_mod = 0.84 + 0.26 * (u * 2.8 + t * (f.speed * 0.75) + ph2).cos();
+
+            band_outer[i] = (
+                pt,
+                sf.len(f.hp_outer * w_mod),
+                sf.len(f.ho_outer * w_mod),
+                alpha_c(deep_cobalt, sf.a(((f.a_outer as f32) * swell).round() as u8)),
             );
-            canvas.push_thick_segment_gradient(
-                p_mid,
-                alpha_c(ice_white, rim_a),
-                p_end,
-                zero,
-                sf.len(1.4),
-                sf.len(0.7),
+            band_inner[i] = (
+                pt,
+                sf.len(f.hp_inner * w_mod),
+                sf.len(f.ho_inner * w_mod),
+                alpha_c(cyan_steel, sf.a(((f.a_inner as f32) * swell).round() as u8)),
             );
         }
+        art_a_plateau_ribbon(canvas, &band_outer);
+        art_a_plateau_ribbon(canvas, &band_inner);
     }
 
-    // 3. Precision instrument blueprint / radar hairline arcs & tick marks at bottom-right
-    let dial_c = sf.bot_right_pt(746.0, 546.0);
-    let arc_start = std::f32::consts::PI * 0.98;
-    let arc_end = std::f32::consts::PI * 1.52;
-    let arc_radii: &[(f32, f32, Color32, u8)] = &[
-        (108.0, 1.15, ice_cyan, 56),
-        (168.0, 1.35, cyan_steel, 68),
-        (236.0, 1.0, cobalt, 48),
-        (292.0, 0.85, cobalt, 28),
-    ];
-
-    for &(rad, w, col, a) in arc_radii {
-        let r = sf.len(rad);
-        canvas.push_ellipse_arc(
-            dial_c,
-            r,
-            r,
-            0.0,
-            arc_start,
-            arc_end,
-            sf.len(w).max(0.7),
-            alpha_c(col, sf.a(a)),
-            22,
-        );
-    }
-
-    // Precision blueprint witness axes fading smoothly outward from dial origin
-    let axis_angles = [
-        std::f32::consts::PI * 1.06,
-        std::f32::consts::PI * 1.25,
-        std::f32::consts::PI * 1.44,
-    ];
-    for (i, &ang) in axis_angles.iter().enumerate() {
-        let dir = Vec2::new(ang.cos(), ang.sin());
-        let p0 = dial_c + dir * sf.len(76.0);
-        let p1 = dial_c + dir * sf.len(if i == 1 { 310.0 } else { 255.0 });
-        canvas.push_thick_segment_gradient(
-            p0,
-            alpha_c(cyan_steel, sf.a(42)),
-            p1,
-            zero,
-            sf.len(0.85).max(0.6),
-            sf.len(0.65).max(0.5),
-        );
-    }
-
-    // Calibrated radial graduation ticks along the 168px precision instrument ring
-    let tick_count = 17usize;
-    for i in 0..tick_count {
-        let frac = i as f32 / (tick_count - 1) as f32;
-        let ang = arc_start + (arc_end - arc_start) * frac;
-        let dir = Vec2::new(ang.cos(), ang.sin());
-        let major = i % 4 == 0;
-        let r0 = sf.len(if major { 156.0 } else { 162.0 });
-        let r1 = sf.len(if major { 181.0 } else { 174.0 });
-        let t_col = if major { ice_cyan } else { cyan_steel };
-        let t_a = if major { 92 } else { 52 };
-        canvas.push_thick_segment(
-            dial_c + dir * r0,
-            dial_c + dir * r1,
-            sf.len(if major { 1.35 } else { 0.9 }).max(0.65),
-            alpha_c(t_col, sf.a(t_a)),
-        );
-    }
-
-    // Slow sweeping radar sector hairline
-    let sweep_phase = hash_range(seed, 12, 0, 0, 0.0, 1.0);
-    let sweep_u = 0.5 + 0.5 * organic_wave(t, 0.36, sweep_phase * TAU);
-    let sweep_a = arc_start + (arc_end - arc_start) * sweep_u;
-    let sweep_dir = Vec2::new(sweep_a.cos(), sweep_a.sin());
-    canvas.push_thick_segment_gradient(
-        dial_c + sweep_dir * sf.len(108.0),
-        alpha_c(ice_cyan, sf.a(96)),
-        dial_c + sweep_dir * sf.len(242.0),
-        zero,
-        sf.len(1.6).max(0.9),
-        sf.len(0.7).max(0.5),
-    );
-
-    // 4. Travelling cyan telemetry pulse packets along arcs (epoch_life -> unique across epochs!)
-    for idx in 0..6usize {
-        let stream = 130 + idx as u64;
-        let rate = hash_range(seed, stream, 0, 0, 0.10, 0.18);
+    // 3. Twelve subtle out-of-focus ambient bokeh dust motes drifting softly along the silk folds
+    for idx in 0..12usize {
+        let stream = 140 + idx as u64;
+        let rate = hash_range(seed, stream, 0, 0, 0.09, 0.16);
         let init = hash_unit(seed, stream, 0, 1);
         let (epoch, p) = epoch_life(t, rate, init);
-        let life = art_a_life_alpha(p, 0.16, 0.18);
-        if life <= 0.01 {
-            continue;
-        }
-        let ring_pick = (hash_unit(seed, stream, epoch, 2) * 3.0).floor() as usize;
-        let rad = sf.len(match ring_pick {
-            0 => 108.0,
-            1 => 168.0,
-            _ => 236.0,
-        });
-        let reverse = hash_unit(seed, stream, epoch, 3) > 0.5;
-        let u = if reverse { 1.0 - p } else { p };
-        let ang = arc_start + (arc_end - arc_start) * u;
-        let tail_ang = ang + (if reverse { 0.075 } else { -0.075 });
-        let head = dial_c + Vec2::new(ang.cos(), ang.sin()) * rad;
-        let tail = dial_c + Vec2::new(tail_ang.cos(), tail_ang.sin()) * rad;
-        let col = if idx % 2 == 0 { ice_cyan } else { ice_white };
-        let a = sf.a((175.0 * life).round() as u8);
-        canvas.push_thick_segment_gradient(
-            head,
-            alpha_c(col, a),
-            tail,
-            zero,
-            sf.len(2.4).max(1.2),
-            sf.len(0.8).max(0.5),
-        );
-        canvas.push_circle_filled(head, sf.len(2.2).max(1.1), alpha_c(ice_white, a), 8);
-    }
+        let life = art_a_life_alpha(p, 0.26, 0.28);
 
-    // 5. Crisp specular micro-glints along the upper-right glass caustic ridges (epoch_life)
-    for idx in 0..8usize {
-        let stream = 150 + idx as u64;
-        let rate = hash_range(seed, stream, 0, 0, 0.09, 0.17);
-        let init = hash_unit(seed, stream, 0, 1);
-        let (epoch, p) = epoch_life(t, rate, init);
-        let life = art_a_life_alpha(p, 0.25, 0.28);
-        if life <= 0.01 {
+        let f_pick = (hash_unit(seed, stream, epoch, 2) * 3.0).floor() as usize;
+        let f = &folds[f_pick.min(2)];
+        let u0 = hash_range(seed, stream, epoch, 3, 0.24, 0.74);
+        let u = u0 + p * 0.07;
+        let vx = -580.0 + 1940.0 * u;
+        let base_y = f.y_left + (f.y_right - f.y_left) * u;
+        let offset_y = hash_range(seed, stream, epoch, 4, -48.0, 48.0) - p * 16.0;
+        let pos = sf.center_pt(vx, base_y + offset_y);
+
+        let halo_r = sf.len(hash_range(seed, stream, epoch, 5, 10.0, 21.0));
+        if pos.x + halo_r < rect.left()
+            || pos.x - halo_r > rect.right()
+            || pos.y + halo_r < rect.top()
+            || pos.y - halo_r > rect.bottom()
+        {
             continue;
         }
-        let r_idx = ((hash_unit(seed, stream, epoch, 2) * 3.0).floor() as usize).min(2);
-        let along = hash_range(seed, stream, epoch, 3, 0.14, 0.88);
-        let (x0, y0, x1, y1, _, _, _) = ribbons[r_idx];
-        let gx = x0 + (x1 - x0) * along + global_drift * 8.0;
-        let gy = y0 + (y1 - y0) * along + hash_range(seed, stream, epoch, 4, -8.0, 8.0);
-        let pos = sf.top_right_pt(gx, gy);
-        let sz = sf.len(hash_range(seed, stream, epoch, 5, 5.5, 11.5)) * (0.65 + 0.35 * life);
-        let core_a = sf.a((210.0 * life).round() as u8);
-        let ray_a = sf.a((145.0 * life).round() as u8);
-        canvas.push_star_flare(
-            pos,
-            sz,
-            sz * 0.58,
-            sf.len(1.15).max(0.65),
-            0.55 + p * 0.45,
-            alpha_c(ice_white, core_a),
-            alpha_c(ice_cyan, ray_a),
-        );
+        let halo_col = if idx % 2 == 0 { cyan_steel } else { deep_cobalt };
+        let halo_a = sf.a((26.0 * life).round().max(1.0) as u8);
+        let core_a = sf.a((48.0 * life).round().max(1.0) as u8);
+        canvas.push_radial_glow(pos, halo_r, halo_col, halo_a, 10);
+        canvas.push_radial_glow(pos, (halo_r * 0.38).max(1.4), bokeh_mist, core_a, 8);
     }
 }
 
@@ -3392,592 +3511,9 @@ fn paint_crimson_torii_backdrop(
 // ============================================================================
 // 5. NeoTokyoNeon - Rainy Cyberpunk Tokyo Outward-Radiating Mega-City Vista
 // ============================================================================
-fn paint_neotokyo_backdrop(
-    canvas: &mut RoundedClipCanvas,
-    rect: Rect,
-    mode: BackdropMode,
-    time_secs: f64,
-    seed: u64,
-    intensity_mult: f32,
-) {
-    let sf = SceneFrame::new(rect, mode, intensity_mult);
-    let t = time_secs as f32;
-    let zero = Color32::TRANSPARENT;
-
-    // Horizon & crisp outward vanishing point anchored consistently across all aspect ratios
-    let vp_vx = 505.0_f32;
-    let vp_vy = 354.0_f32;
-    let vp = sf.bot_center_pt(vp_vx, vp_vy);
-    let horizon_y = vp.y;
-
-    let neon_cyan = Color32::from_rgb(54, 240, 255);
-    let neon_magenta = Color32::from_rgb(255, 72, 206);
-    let neon_violet = Color32::from_rgb(138, 76, 255);
-    let neon_amber = Color32::from_rgb(255, 198, 78);
-
-    // 1. Deep midnight-violet cyberpunk sky haze + distant neon urban skyglow
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), horizon_y)),
-        alpha_c(Color32::from_rgb(12, 10, 28), sf.a(84)),
-        alpha_c(Color32::from_rgb(44, 20, 76), sf.a(118)),
-    );
-    canvas.push_radial_glow(
-        vp + Vec2::new(-sf.len(42.0), -sf.len(10.0)),
-        sf.len(210.0),
-        neon_magenta,
-        sf.a(46),
-        16,
-    );
-    canvas.push_radial_glow(
-        vp + Vec2::new(sf.len(54.0), -sf.len(14.0)),
-        sf.len(195.0),
-        neon_cyan,
-        sf.a(40),
-        16,
-    );
-
-    // Wet dark-indigo cyberpunk avenue surface below horizon
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(Pos2::new(rect.left(), horizon_y), rect.right_bottom()),
-        alpha_c(Color32::from_rgb(20, 12, 40), sf.a(205)),
-        alpha_c(Color32::from_rgb(10, 8, 22), sf.a(236)),
-    );
-
-    // 2. Layered Tokyo Mega-Tower Skyline framing both right & far-left of the avenue canyon
-    // Tuple: (left_vx, width_vx, top_vy, has_spire, accent_kind 0=cyan 1=magenta 2=amber, sign_side -1/0/1)
-    let towers: &[(f32, f32, f32, bool, u8, i8)] = &[
-        // Extended far-left towers (visible cleanly on wide PreviewCards too!)
-        (-150.0, 96.0, 178.0, true, 0, 1),
-        (-42.0, 82.0, 224.0, false, 1, 1),
-        // Left-side Shinjuku skyline framing the left canyon edge
-        (48.0, 78.0, 196.0, true, 0, 1),
-        (134.0, 68.0, 248.0, false, 1, 1),
-        (214.0, 62.0, 274.0, true, 2, 1),
-        (292.0, 56.0, 304.0, false, 0, 0),
-        // Distant central canyon towers receding toward vanishing point
-        (370.0, 48.0, 316.0, false, 1, 0),
-        (426.0, 40.0, 326.0, true, 0, 0),
-        // Hero right-side Tokyo mega-towers framing the right canyon wall
-        (562.0, 60.0, 256.0, true, 1, -1),
-        (630.0, 78.0, 154.0, true, 0, -1),
-        (716.0, 84.0, 198.0, true, 1, -1),
-        (806.0, 96.0, 172.0, false, 0, -1),
-    ];
-
-    let tower_dark = alpha_c(Color32::from_rgb(15, 13, 34), sf.a(236));
-    let tower_step = alpha_c(Color32::from_rgb(23, 19, 48), sf.a(232));
-
-    for (ti, &(lx, bw, top_vy, has_spire, accent_kind, sign_side)) in towers.iter().enumerate() {
-        let h_var = hash_range(seed, 501, 0, ti as u64, -10.0, 10.0);
-        let ty = (top_vy + h_var).clamp(132.0, 338.0);
-        let p_tl = sf.bot_center_pt(lx, ty);
-        let p_br = sf.bot_center_pt(lx + bw, vp_vy + 6.0);
-        let b_rect = Rect::from_min_max(p_tl, p_br);
-        canvas.push_rect_filled(b_rect, tower_dark);
-
-        // Futuristic architectural setback crown
-        let crown_w = bw * 0.56;
-        let crown_lx = lx + (bw - crown_w) * 0.5;
-        let crown_h = (vp_vy - ty) * 0.14;
-        let crown_rect = Rect::from_min_max(
-            sf.bot_center_pt(crown_lx, ty - crown_h),
-            sf.bot_center_pt(crown_lx + crown_w, ty + 1.0),
-        );
-        canvas.push_rect_filled(crown_rect, tower_step);
-
-        let accent = match accent_kind {
-            0 => neon_cyan,
-            1 => neon_magenta,
-            _ => neon_amber,
-        };
-
-        // Crisp rooftop neon cornice trim + blinking crimson aviation spire
-        canvas.push_thick_segment(
-            p_tl,
-            Pos2::new(p_br.x, p_tl.y),
-            sf.len(1.8).max(0.8),
-            alpha_c(accent, sf.a(178)),
-        );
-        if has_spire {
-            let sx = lx + bw * 0.5;
-            let spire_base = sf.bot_center_pt(sx, ty - crown_h);
-            let spire_tip = sf.bot_center_pt(sx, ty - crown_h - 34.0);
-            canvas.push_thick_segment(
-                spire_base,
-                spire_tip,
-                sf.len(1.5).max(0.7),
-                alpha_c(Color32::from_rgb(112, 108, 168), sf.a(190)),
-            );
-            let blink = 0.35 + 0.65 * (0.5 + 0.5 * (t * 2.6 + ti as f32 * 1.7).sin());
-            canvas.push_circle_filled(
-                spire_tip,
-                sf.len(2.4).max(1.0),
-                alpha_c(Color32::from_rgb(255, 68, 102), sf.a((235.0 * blink).round() as u8)),
-                7,
-            );
-        }
-
-        // Recessed architectural horizontal window strips (crisp horizontal bands, NOT clutter!)
-        let rows = ((vp_vy - ty) / 26.0).floor().clamp(1.0, 6.0) as usize;
-        for r in 0..rows {
-            let wy = ty + 18.0 + r as f32 * 22.0;
-            if wy > vp_vy - 10.0 {
-                break;
-            }
-            let lit = hash_unit(seed, 502, ti as u64, r as u64) > 0.26;
-            if !lit {
-                continue;
-            }
-            let w_col = if (r + ti) % 3 == 0 {
-                accent
-            } else {
-                Color32::from_rgb(132, 164, 244)
-            };
-            canvas.push_thick_segment(
-                sf.bot_center_pt(lx + bw * 0.14, wy),
-                sf.bot_center_pt(lx + bw * 0.86, wy),
-                sf.len(2.2).max(0.85),
-                alpha_c(w_col, sf.a(116)),
-            );
-        }
-
-        // Projecting holographic neon signboards jutting outward from canyon-facing facades
-        if sign_side != 0 && (vp_vy - ty) > 65.0 {
-            let sign_y = ty + (vp_vy - ty) * 0.36;
-            let sign_x = if sign_side < 0 { lx - 16.0 } else { lx + bw + 4.0 };
-            let sign_rect = Rect::from_min_max(
-                sf.bot_center_pt(sign_x, sign_y),
-                sf.bot_center_pt(sign_x + 12.0, sign_y + 42.0),
-            );
-            let flicker = 0.84 + 0.16 * organic_wave(t, 3.2, ti as f32 * 1.9);
-            let sa = sf.a((214.0 * flicker).round() as u8);
-            // Outer glow + neon frame + crisp minimalist glyph bars
-            canvas.push_radial_glow(sign_rect.center(), sf.len(26.0), accent, sf.a(42), 8);
-            canvas.push_rect_filled(sign_rect, alpha_c(Color32::from_rgb(24, 14, 48), sf.a(210)));
-            canvas.push_thick_segment(
-                sign_rect.left_top(),
-                sign_rect.left_bottom(),
-                sf.len(1.8).max(0.8),
-                alpha_c(accent, sa),
-            );
-            canvas.push_thick_segment(
-                sign_rect.right_top(),
-                sign_rect.right_bottom(),
-                sf.len(1.8).max(0.8),
-                alpha_c(accent, sa),
-            );
-            for g in 0..3usize {
-                let gy = sign_y + 9.0 + g as f32 * 11.0;
-                canvas.push_thick_segment(
-                    sf.bot_center_pt(sign_x + 3.0, gy),
-                    sf.bot_center_pt(sign_x + 9.0, gy),
-                    sf.len(2.0).max(0.8),
-                    alpha_c(Color32::from_rgb(244, 250, 255), sa),
-                );
-            }
-        }
-
-        // Horizontal holographic rooftop/mid-tower neon billboards on major Shinjuku towers
-        if (ti == 2 || ti == 9 || ti == 10) && (vp_vy - ty) > 95.0 {
-            let hb_y = ty + 24.0;
-            let hb_rect = Rect::from_min_max(
-                sf.bot_center_pt(lx + bw * 0.10, hb_y),
-                sf.bot_center_pt(lx + bw * 0.90, hb_y + 16.0),
-            );
-            let hcol = if ti == 9 { neon_magenta } else { neon_cyan };
-            let ha = sf.a(206);
-            canvas.push_rect_filled(hb_rect, alpha_c(Color32::from_rgb(26, 14, 52), sf.a(214)));
-            canvas.push_thick_segment(
-                hb_rect.left_top(),
-                hb_rect.right_top(),
-                sf.len(1.6).max(0.75),
-                alpha_c(hcol, ha),
-            );
-            canvas.push_thick_segment(
-                hb_rect.left_bottom(),
-                hb_rect.right_bottom(),
-                sf.len(1.6).max(0.75),
-                alpha_c(hcol, ha),
-            );
-            canvas.push_thick_segment(
-                sf.bot_center_pt(lx + bw * 0.22, hb_y + 8.0),
-                sf.bot_center_pt(lx + bw * 0.78, hb_y + 8.0),
-                sf.len(2.4).max(0.9),
-                alpha_c(Color32::from_rgb(244, 250, 255), ha),
-            );
-        }
-    }
-
-    // 3. True Outward-Radiating Perspective Neon Avenue from vanishing point `vp`!
-    // Roadway outer rails + express lanes shooting boldly outward to the full bottom corners
-    let lane_targets_vx: &[(f32, Color32, f32, u8)] = &[
-        (-210.0, neon_magenta, 2.6, 175),
-        (-35.0, neon_violet, 1.8, 128),
-        (145.0, neon_cyan, 2.2, 168),
-        (325.0, neon_cyan, 1.5, 118),
-        (505.0, neon_magenta, 1.8, 152),
-        (680.0, neon_cyan, 2.2, 168),
-        (850.0, neon_violet, 1.8, 128),
-        (1030.0, neon_magenta, 2.6, 175),
-    ];
-
-    for &(bx, col, w_bot, base_a) in lane_targets_vx {
-        let end_pt = sf.bot_center_pt(bx, 586.0);
-        canvas.push_thick_segment_gradient(
-            vp,
-            alpha_c(col, sf.a(base_a / 2)),
-            end_pt,
-            alpha_c(col, sf.a(base_a)),
-            sf.len(0.75).max(0.5),
-            sf.len(w_bot).max(1.1),
-        );
-    }
-
-    // Receding horizontal perspective road elevation ribs scrolling smoothly outward toward viewer
-    let scroll = (t * 0.42 + hash_range(seed, 505, 0, 0, 0.0, 1.0)).fract();
-    for i in 0..7usize {
-        let z = ((i as f32 + scroll) / 7.0).clamp(0.02, 1.0);
-        let z2 = z * z;
-        let ry = vp_vy + (584.0 - vp_vy) * z2;
-        let x_l = vp_vx + (-210.0 - vp_vx) * z2;
-        let x_r = vp_vx + (1030.0 - vp_vx) * z2;
-        let col = if i % 2 == 0 { neon_cyan } else { neon_magenta };
-        let a = sf.a((128.0 * z * (1.0 - 0.12 * z)).round() as u8);
-        canvas.push_thick_segment(
-            sf.bot_center_pt(x_l, ry),
-            sf.bot_center_pt(x_r, ry),
-            sf.len(0.8 + z * 1.4).max(0.6),
-            alpha_c(col, a),
-        );
-    }
-
-    // Wet-street horizontal neon reflection shimmer bands on lower avenue
-    for i in 0..8usize {
-        let ph = hash_range(seed, 508, 0, i as u64, 0.0, TAU);
-        let rx = hash_range(seed, 509, 0, i as u64, 140.0, 740.0);
-        let ry = hash_range(seed, 510, 0, i as u64, 388.0, 560.0);
-        let rw = hash_range(seed, 511, 0, i as u64, 24.0, 62.0);
-        let shimmer = 0.6 + 0.4 * organic_wave(t, 1.6, ph);
-        let col = if i % 2 == 0 { neon_cyan } else { neon_magenta };
-        let c = sf.bot_center_pt(rx + organic_wave(t, 0.9, ph) * 6.0, ry);
-        let sh_col = alpha_c(col, sf.a((48.0 * shimmer).round() as u8));
-        let sh_w = sf.len(3.4).max(1.2);
-        canvas.push_thick_segment_gradient(c - Vec2::new(sf.len(rw), 0.0), zero, c, sh_col, sh_w, sh_w);
-        canvas.push_thick_segment_gradient(c, sh_col, c + Vec2::new(sf.len(rw), 0.0), zero, sh_w, sh_w);
-    }
-
-    // 4. Fourteen fast-moving cyber traffic light streaks rushing OUTWARD from `vp` (epoch_life!)
-    let traffic_lanes: &[f32] = &[-120.0, 45.0, 235.0, 415.0, 590.0, 760.0, 940.0];
-    for idx in 0..14usize {
-        let stream = 540 + idx as u64;
-        let rate = hash_range(seed, stream, 0, 0, 0.24, 0.44);
-        let init = hash_unit(seed, stream, 0, 1);
-        let (epoch, p) = epoch_life(t, rate, init);
-        let life = art_a_life_alpha(p, 0.08, 0.10);
-        if life <= 0.01 {
-            continue;
-        }
-        let lane_i = (hash_unit(seed, stream, epoch, 2) * traffic_lanes.len() as f32).floor() as usize
-            % traffic_lanes.len();
-        let lane_bx = traffic_lanes[lane_i] + hash_range(seed, stream, epoch, 3, -24.0, 24.0);
-        let z_head = (p * p).clamp(0.03, 1.0);
-        let z_tail = ((p - 0.14).max(0.0).powi(2)).clamp(0.01, z_head);
-
-        let head = sf.bot_center_pt(
-            vp_vx + (lane_bx - vp_vx) * z_head,
-            vp_vy + (586.0 - vp_vy) * z_head,
-        );
-        let tail = sf.bot_center_pt(
-            vp_vx + (lane_bx - vp_vx) * z_tail,
-            vp_vy + (586.0 - vp_vy) * z_tail,
-        );
-        let is_cyan = lane_i >= 3;
-        let streak_col = if is_cyan { neon_cyan } else { neon_magenta };
-        let a = sf.a((232.0 * life * (0.4 + 0.6 * p)).round() as u8);
-        canvas.push_thick_segment_gradient(
-            head,
-            alpha_c(Color32::from_rgb(245, 250, 255), a),
-            tail,
-            alpha_c(streak_col, a / 4),
-            sf.len(1.6 + 3.2 * z_head).max(1.0),
-            sf.len(0.8 + 1.2 * z_tail).max(0.6),
-        );
-    }
-
-    // 5. Sixteen fine diagonal cyber-rain streaks (delicate & angled, never vertical clutter)
-    for idx in 0..16usize {
-        let stream = 580 + idx as u64;
-        let rate = hash_range(seed, stream, 0, 0, 0.36, 0.66);
-        let init = hash_unit(seed, stream, 0, 1);
-        let (epoch, p) = epoch_life(t, rate, init);
-        let life = art_a_life_alpha(p, 0.10, 0.15);
-        if life <= 0.01 {
-            continue;
-        }
-        let u0 = hash_range(seed, stream, epoch, 2, 0.04, 1.06);
-        let v0 = hash_range(seed, stream, epoch, 3, -0.06, 0.42);
-        let pos = sf.uv(u0 - p * 0.14, v0 + p * 0.68);
-        let rlen = sf.len(hash_range(seed, stream, epoch, 4, 16.0, 28.0));
-        let rdir = Vec2::new(-0.24, 0.97);
-        let rcol = if idx % 3 == 0 { neon_magenta } else { neon_cyan };
-        canvas.push_thick_segment_gradient(
-            pos,
-            alpha_c(rcol, sf.a((78.0 * life).round() as u8)),
-            pos - rdir * rlen,
-            zero,
-            sf.len(1.0).max(0.6),
-            sf.len(0.55).max(0.45),
-        );
-    }
-}
-
 // ============================================================================
 // 6. NordicAurora - Polar Starfield, Folding Aurora Curtains & Arctic Fjords
 // ============================================================================
-fn paint_nordic_aurora_backdrop(
-    canvas: &mut RoundedClipCanvas,
-    rect: Rect,
-    mode: BackdropMode,
-    time_secs: f64,
-    seed: u64,
-    intensity_mult: f32,
-) {
-    let sf = SceneFrame::new(rect, mode, intensity_mult);
-    let t = time_secs as f32;
-    let zero = Color32::TRANSPARENT;
-
-    // 1. Deep polar night sky wash
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.78)),
-        alpha_c(Color32::from_rgb(8, 15, 25), sf.a(86)),
-        alpha_c(Color32::from_rgb(18, 38, 52), sf.a(96)),
-    );
-
-    // 2. Crisp Arctic starfield (seed-varied) + 3 bright polar stars
-    let star_white = Color32::from_rgb(232, 248, 255);
-    let star_aqua = Color32::from_rgb(142, 232, 248);
-    for idx in 0..26usize {
-        let su = hash_range(seed, 601, 0, idx as u64, 0.03, 0.97);
-        let sv = hash_range(seed, 602, 0, idx as u64, 0.04, 0.62);
-        let ph = hash_range(seed, 603, 0, idx as u64, 0.0, TAU);
-        let tw = 0.55 + 0.45 * (t * hash_range(seed, 604, 0, idx as u64, 1.1, 2.6) + ph).sin();
-        let pos = sf.uv(su, sv);
-        let r = sf.len(hash_range(seed, 605, 0, idx as u64, 0.9, 1.8));
-        if idx < 3 {
-            canvas.push_star_flare(
-                pos,
-                sf.len(7.5) * tw,
-                sf.len(4.8) * tw,
-                sf.len(1.0).max(0.6),
-                0.0,
-                alpha_c(star_white, sf.a((210.0 * tw).round() as u8)),
-                alpha_c(star_aqua, sf.a((145.0 * tw).round() as u8)),
-            );
-        } else {
-            canvas.push_circle_filled(
-                pos,
-                r.max(0.75),
-                alpha_c(star_white, sf.a((182.0 * tw).round() as u8)),
-                6,
-            );
-        }
-    }
-
-    // 3. Three Layered Folding Aurora Borealis Curtains sweeping across the upper half
-    let emerald = Color32::from_rgb(66, 250, 194);
-    let aqua = Color32::from_rgb(56, 206, 236);
-    let violet = Color32::from_rgb(144, 96, 248);
-
-    // (base_v, wave_amp_v, height_px, freq, speed, base_alpha, seed_stream)
-    let curtains: &[(f32, f32, f32, f32, f32, f32, u64)] = &[
-        (0.32, 0.075, 138.0, 5.2, 0.34, 92.0, 610),
-        (0.42, 0.068, 122.0, 6.4, 0.28, 118.0, 611),
-        (0.50, 0.055, 96.0, 4.5, 0.40, 80.0, 612),
-    ];
-
-    let cols = 22usize;
-    for (ci, &(base_v, amp_v, h_px, freq, speed, base_a, stream)) in curtains.iter().enumerate() {
-        let c_seed = hash_range(seed, stream, 0, 0, 0.0, TAU);
-        let mut spine_x = [0.0_f32; 23];
-        let mut spine_y = [0.0_f32; 23];
-        let mut ray_h = [0.0_f32; 23];
-        let mut col_i = [0.0_f32; 23];
-
-        for i in 0..=cols {
-            let u = -0.04 + 1.08 * (i as f32 / cols as f32);
-            let wave1 = (u * freq + t * speed + c_seed).sin();
-            let wave2 = (u * freq * 1.73 - t * speed * 0.78 + c_seed * 1.4).cos();
-            let fold = 0.5 + 0.5 * (u * (freq + 2.4) + t * speed * 1.35 + c_seed).sin();
-            let env = art_a_smoothstep(-0.04, 0.16, u) * (1.0 - art_a_smoothstep(0.84, 1.04, u));
-            let v = base_v + (wave1 * 0.64 + wave2 * 0.36) * amp_v;
-            let p = sf.uv(u, v);
-            spine_x[i] = p.x;
-            spine_y[i] = p.y;
-            ray_h[i] = sf.len(h_px) * (0.64 + 0.46 * fold);
-            col_i[i] = env * (0.45 + 0.55 * fold);
-        }
-
-        for i in 0..cols {
-            let p0_bot = Pos2::new(spine_x[i], spine_y[i]);
-            let p1_bot = Pos2::new(spine_x[i + 1], spine_y[i + 1]);
-            let p0_mid = Pos2::new(spine_x[i], spine_y[i] - ray_h[i] * 0.46);
-            let p1_mid = Pos2::new(spine_x[i + 1], spine_y[i + 1] - ray_h[i + 1] * 0.46);
-            let p0_top = Pos2::new(spine_x[i], spine_y[i] - ray_h[i]);
-            let p1_top = Pos2::new(spine_x[i + 1], spine_y[i + 1] - ray_h[i + 1]);
-
-            let a0_b = sf.a((base_a * col_i[i]).round() as u8);
-            let a1_b = sf.a((base_a * col_i[i + 1]).round() as u8);
-            let a0_m = sf.a((base_a * 0.58 * col_i[i]).round() as u8);
-            let a1_m = sf.a((base_a * 0.58 * col_i[i + 1]).round() as u8);
-
-            let bot_rgb = if ci == 0 { aqua } else { emerald };
-            let mid_rgb = if ci == 2 { violet } else { aqua };
-
-            // Lower vibrant emerald/aqua curtain band
-            canvas.push_quad(
-                p0_mid,
-                alpha_c(mid_rgb, a0_m),
-                p1_mid,
-                alpha_c(mid_rgb, a1_m),
-                p1_bot,
-                alpha_c(bot_rgb, a1_b),
-                p0_bot,
-                alpha_c(bot_rgb, a0_b),
-            );
-            // Upper ethereal violet-magenta fade to TRANSPARENT
-            canvas.push_quad(
-                p0_top,
-                zero,
-                p1_top,
-                zero,
-                p1_mid,
-                alpha_c(violet, (a1_m as f32 * 0.72) as u8),
-                p0_mid,
-                alpha_c(violet, (a0_m as f32 * 0.72) as u8),
-            );
-        }
-    }
-
-    // Travelling aurora shimmer pulses gliding smoothly along curtain crests (epoch_life!)
-    for idx in 0..10usize {
-        let stream = 640 + idx as u64;
-        let rate = hash_range(seed, stream, 0, 0, 0.065, 0.12);
-        let init = hash_unit(seed, stream, 0, 1);
-        let (epoch, p) = epoch_life(t, rate, init);
-        let life = art_a_life_alpha(p, 0.20, 0.22);
-        if life <= 0.01 {
-            continue;
-        }
-        let ci = idx % curtains.len();
-        let (base_v, amp_v, h_px, freq, speed, _, cstream) = curtains[ci];
-        let c_seed = hash_range(seed, cstream, 0, 0, 0.0, TAU);
-        let start_u = hash_range(seed, stream, epoch, 2, 0.08, 0.62);
-        let span_u = hash_range(seed, stream, epoch, 3, 0.22, 0.42);
-        let u = start_u + span_u * p;
-        let v = base_v + (u * freq + t * speed + c_seed).sin() * amp_v * 0.7;
-        let base_pt = sf.uv(u, v);
-        let tip_pt = base_pt - Vec2::new(0.0, sf.len(h_px * 0.72));
-        let col = if idx % 2 == 0 { emerald } else { aqua };
-        canvas.push_thick_segment_gradient(
-            base_pt,
-            alpha_c(col, sf.a((112.0 * life).round() as u8)),
-            tip_pt,
-            zero,
-            sf.len(4.2).max(1.4),
-            sf.len(1.6).max(0.7),
-        );
-    }
-
-    // 4. Crisp snow-dusted jagged Arctic fjord mountain silhouettes anchored to bottom
-    let bot_y = rect.bottom() + 1.0;
-    let fjord_y = sf.cover_pt(390.0, 536.0, 1.0).y;
-
-    let back_peaks: &[(f32, f32)] = &[
-        (-30.0, 512.0),
-        (65.0, 446.0),
-        (145.0, 484.0),
-        (235.0, 434.0),
-        (325.0, 492.0),
-        (430.0, 466.0),
-        (535.0, 424.0),
-        (625.0, 470.0),
-        (715.0, 412.0),
-        (815.0, 464.0),
-    ];
-    let back_pts: Vec<Pos2> = back_peaks.iter().map(|&(x, y)| sf.cover_pt(x, y, 1.0)).collect();
-    art_a_mountain_ridge(
-        canvas,
-        &back_pts,
-        fjord_y + 2.0,
-        alpha_c(Color32::from_rgb(20, 38, 52), sf.a(194)),
-        alpha_c(Color32::from_rgb(10, 20, 30), sf.a(228)),
-    );
-
-    let front_peaks: &[(f32, f32)] = &[
-        (-30.0, 492.0),
-        (85.0, 468.0),
-        (195.0, 520.0),
-        (335.0, 534.0),
-        (485.0, 522.0),
-        (610.0, 462.0),
-        (705.0, 436.0),
-        (815.0, 478.0),
-    ];
-    let front_pts: Vec<Pos2> = front_peaks.iter().map(|&(x, y)| sf.cover_pt(x, y, 1.0)).collect();
-    art_a_mountain_ridge(
-        canvas,
-        &front_pts,
-        fjord_y + 2.0,
-        alpha_c(Color32::from_rgb(13, 24, 36), sf.a(226)),
-        alpha_c(Color32::from_rgb(8, 15, 24), sf.a(244)),
-    );
-
-    // Pale moonlit snow rim highlights along prominent mountain ridges
-    let snow_rim = alpha_c(Color32::from_rgb(176, 244, 240), sf.a(116));
-    let rim_segments: &[((f32, f32), (f32, f32))] = &[
-        ((65.0, 446.0), (105.0, 468.0)),
-        ((235.0, 434.0), (280.0, 464.0)),
-        ((535.0, 424.0), (578.0, 448.0)),
-        ((715.0, 412.0), (762.0, 438.0)),
-        ((705.0, 436.0), (758.0, 456.0)),
-    ];
-    for &(a, b) in rim_segments {
-        canvas.push_thick_segment_gradient(
-            sf.cover_pt(a.0, a.1, 1.0),
-            snow_rim,
-            sf.cover_pt(b.0, b.1, 1.0),
-            zero,
-            sf.len(2.0).max(0.85),
-            sf.len(0.8).max(0.5),
-        );
-    }
-
-    // Calm dark Arctic fjord water band with subtle emerald aurora reflection shimmer
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(Pos2::new(rect.left(), fjord_y), Pos2::new(rect.right(), bot_y)),
-        alpha_c(Color32::from_rgb(12, 26, 36), sf.a(226)),
-        alpha_c(Color32::from_rgb(7, 14, 22), sf.a(244)),
-    );
-    for i in 0..7usize {
-        let ph = hash_range(seed, 660, 0, i as u64, 0.0, TAU);
-        let ru = hash_range(seed, 661, 0, i as u64, 0.14, 0.86);
-        let rv_off = 6.0 + (i as f32) * 5.2;
-        let rw = sf.len(hash_range(seed, 662, 0, i as u64, 24.0, 56.0));
-        let p = Pos2::new(
-            sf.uv(ru, 0.0).x + organic_wave(t, 0.8, ph) * sf.len(8.0),
-            fjord_y + sf.len(rv_off),
-        );
-        let shimmer = 0.55 + 0.45 * organic_wave(t, 1.3, ph);
-        let col = if i % 2 == 0 { emerald } else { aqua };
-        canvas.push_thick_segment(
-            p - Vec2::new(rw, 0.0),
-            p + Vec2::new(rw, 0.0),
-            sf.len(1.8).max(0.75),
-            alpha_c(col, sf.a((54.0 * shimmer).round() as u8)),
-        );
-    }
-}
-
 // ============================================================================
 // 7. SunsetVapor - Chord-Sliced Coral-Gold Sun, Palms & Shimmering Bay
 // ============================================================================
@@ -4435,426 +3971,9 @@ fn paint_obsidian_gold_backdrop(
 // ============================================================================
 // 9. AbyssalOcean - Volumetric Sunlight God-Rays, Kelp & Bioluminescent Jellyfish
 // ============================================================================
-fn paint_abyssal_ocean_backdrop(
-    canvas: &mut RoundedClipCanvas,
-    rect: Rect,
-    mode: BackdropMode,
-    time_secs: f64,
-    seed: u64,
-    intensity_mult: f32,
-) {
-    let sf = SceneFrame::new(rect, mode, intensity_mult);
-    let t = time_secs as f32;
-    let zero = Color32::TRANSPARENT;
-
-    let aqua_light = Color32::from_rgb(76, 238, 248);
-    let seafoam = Color32::from_rgb(138, 248, 224);
-    let deep_cyan = Color32::from_rgb(24, 114, 142);
-
-    // 1. Deep abyssal pelagic depth gradient
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.52)),
-        alpha_c(Color32::from_rgb(16, 66, 86), sf.a(98)),
-        alpha_c(Color32::from_rgb(10, 30, 46), sf.a(94)),
-    );
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(sf.uv(0.0, 0.52), sf.uv(1.0, 1.0)),
-        alpha_c(Color32::from_rgb(10, 30, 46), sf.a(94)),
-        alpha_c(Color32::from_rgb(5, 12, 22), sf.a(148)),
-    );
-
-    // Subtle rippling sea-surface caustic sheen hugging the top edge
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.07)),
-        alpha_c(aqua_light, sf.a(38)),
-        zero,
-    );
-
-    // 2. Five Volumetric Underwater Sunlight God-Rays descending diagonally from upper-right
-    // (top_vx, bot_vx, top_hw, bot_hw, base_alpha)
-    let rays: &[(f32, f32, f32, f32, f32)] = &[
-        (430.0, 270.0, 18.0, 62.0, 28.0),
-        (525.0, 375.0, 26.0, 84.0, 40.0),
-        (610.0, 485.0, 22.0, 74.0, 46.0),
-        (695.0, 595.0, 24.0, 78.0, 38.0),
-        (765.0, 690.0, 18.0, 60.0, 30.0),
-    ];
-
-    for (ri, &(tx, bx, thw, bhw, base_a)) in rays.iter().enumerate() {
-        let ph = hash_range(seed, 901, 0, ri as u64, 0.0, TAU);
-        let sway = organic_wave(t, 0.34 + ri as f32 * 0.04, ph);
-        let ripple = 0.68 + 0.32 * organic_wave(t, 0.62, ph + 1.3);
-        let p_top = sf.top_right_pt(tx + sway * 10.0, -8.0);
-        let p_mid = sf.top_right_pt((tx + bx) * 0.5 + sway * 16.0, 240.0);
-        let p_bot = sf.top_right_pt(bx + sway * 22.0, 495.0);
-        let col = if ri % 2 == 0 { aqua_light } else { seafoam };
-        let top_a = sf.a((base_a * ripple).round() as u8);
-        let mid_a = sf.a((base_a * 0.52 * ripple).round() as u8);
-
-        let spine = [
-            (p_top, sf.len(thw), alpha_c(col, top_a)),
-            (p_mid, sf.len((thw + bhw) * 0.5), alpha_c(col, mid_a)),
-            (p_bot, sf.len(bhw), zero),
-        ];
-        art_a_feathered_ribbon(canvas, &spine);
-    }
-
-    // 3. Bioluminescent Deep-Sea Kelp silhouettes anchored firmly to bottom-right seabed
-    let seabed: &[(f32, f32)] = &[
-        (-30.0, 566.0),
-        (165.0, 558.0),
-        (360.0, 568.0),
-        (540.0, 550.0),
-        (670.0, 536.0),
-        (815.0, 544.0),
-    ];
-    let sb_pts: Vec<Pos2> = seabed.iter().map(|&(x, y)| sf.cover_pt(x, y, 1.0)).collect();
-    art_a_mountain_ridge(
-        canvas,
-        &sb_pts,
-        rect.bottom() + 1.0,
-        alpha_c(Color32::from_rgb(10, 28, 40), sf.a(202)),
-        alpha_c(Color32::from_rgb(5, 13, 22), sf.a(240)),
-    );
-
-    let kelp_specs: &[(f32, f32, f32, f32)] = &[
-        (604.0, 128.0, 4.8, 0.45),
-        (648.0, 186.0, 5.8, 0.72),
-        (696.0, 218.0, 6.6, 0.95),
-        (738.0, 162.0, 5.4, 0.78),
-        (766.0, 198.0, 6.0, 0.88),
-    ];
-
-    for (ki, &(kx, kh, kw, depth)) in kelp_specs.iter().enumerate() {
-        let ph = hash_range(seed, 910, 0, ki as u64, 0.0, TAU);
-        let sw1 = organic_wave(t, 0.62, ph) * 16.0;
-        let sw2 = organic_wave(t, 0.56, ph + 1.2) * 24.0;
-        let k0 = sf.bot_right_pt(kx, 586.0);
-        let k1 = sf.bot_right_pt(kx + sw1, 586.0 - kh * 0.52);
-        let k2 = sf.bot_right_pt(kx + sw2, 586.0 - kh);
-
-        let k_base = alpha_c(Color32::from_rgb(11, 44, 58), sf.a((150.0 + 82.0 * depth) as u8));
-        let k_tip = alpha_c(
-            lerp_color32(deep_cyan, seafoam, depth * 0.55),
-            sf.a((135.0 + 75.0 * depth) as u8),
-        );
-        canvas.push_bezier_ribbon(k0, k1, k2, sf.len(kw), sf.len(1.6), k_base, k_tip, 9);
-
-        // Stalk-anchored undulating kelp blades (rooted strictly at exact quad_bezier points!)
-        for bi in 0..4usize {
-            let u = 0.24 + bi as f32 * 0.20;
-            let root = quad_bezier(k0, k1, k2, u);
-            let side: f32 = if (bi + ki) % 2 == 0 { -1.0 } else { 1.0 };
-            let blen = sf.len((26.0 + depth * 14.0) * (1.1 - u * 0.35));
-            let b_sway = organic_wave(t, 0.92, ph + bi as f32) * sf.len(6.0);
-            let b_ctrl = root + Vec2::new(side * blen * 0.55, -blen * 0.36 + b_sway * 0.5);
-            let b_tip = root + Vec2::new(side * blen, -blen * 0.22 + b_sway);
-            canvas.push_bezier_ribbon(
-                root,
-                b_ctrl,
-                b_tip,
-                sf.len(4.6 * depth).max(1.2),
-                sf.len(0.8).max(0.5),
-                k_base,
-                k_tip,
-                5,
-            );
-        }
-    }
-
-    // 4. Two Delicate Translucent Bioluminescent Jellyfish drifting smoothly upward
-    // (vx, vy, scale, tint_is_violet, phase_offset)
-    let jellies: &[(f32, f32, f32, bool, f32)] = &[
-        (618.0, 224.0, 1.0, false, 0.4),
-        (488.0, 342.0, 0.68, true, 2.5),
-    ];
-
-    for (ji, &(jvx, jvy, jscale, violet_tint, jph)) in jellies.iter().enumerate() {
-        let jseed = hash_range(seed, 920, 0, ji as u64, 0.0, TAU) + jph;
-        let pulse_phase = t * 1.15 + jseed;
-        let contract = pulse_phase.sin();
-        let bob_y = organic_wave(t, 0.38, jseed) * 14.0 - contract * 4.5;
-        let bob_x = organic_wave(t, 0.26, jseed + 1.4) * 10.0;
-        let jc = sf.right_pt(jvx + bob_x, jvy + bob_y);
-
-        let bell_rx = sf.len(28.0 * jscale * (1.0 - 0.10 * contract));
-        let bell_ry = sf.len(21.0 * jscale * (1.0 + 0.12 * contract));
-        let j_main = if violet_tint {
-            Color32::from_rgb(138, 178, 255)
-        } else {
-            aqua_light
-        };
-        let j_core = if violet_tint {
-            Color32::from_rgb(206, 222, 255)
-        } else {
-            seafoam
-        };
-
-        canvas.push_radial_glow(jc, bell_rx * 2.1, j_main, sf.a(54), 12);
-
-        // Flowing trailing tentacles rooted strictly along the exact lower rim of the bell
-        let tent_count = if ji == 0 { 5usize } else { 4usize };
-        for ti in 0..tent_count {
-            let f = (ti as f32 / (tent_count - 1) as f32) * 2.0 - 1.0;
-            let root = Pos2::new(jc.x + f * bell_rx * 0.72, jc.y - bell_ry * 0.04);
-            let tlen = sf.len((64.0 + (1.0 - f.abs()) * 34.0) * jscale);
-            let w1 = (pulse_phase - 1.1 + ti as f32 * 0.6).sin() * sf.len(11.0 * jscale);
-            let w2 = (pulse_phase - 2.3 + ti as f32 * 0.8).sin() * sf.len(16.0 * jscale);
-            canvas.push_bezier_ribbon(
-                root,
-                Pos2::new(root.x + w1 + f * sf.len(5.0), root.y + tlen * 0.48),
-                Pos2::new(root.x + w2 + f * sf.len(8.0), root.y + tlen),
-                sf.len(2.2 * jscale).max(0.85),
-                sf.len(0.6).max(0.45),
-                alpha_c(j_core, sf.a(168)),
-                alpha_c(j_main, sf.a(18)),
-                7,
-            );
-        }
-
-        // Translucent domed umbrella bell (convex upper semicircle fan + bright luminous rim arc)
-        let bell_segs = 10usize;
-        let mut bell_poly: Vec<(Pos2, Color32)> = Vec::with_capacity(bell_segs + 1);
-        for i in 0..=bell_segs {
-            let a = std::f32::consts::PI + (i as f32 / bell_segs as f32) * std::f32::consts::PI;
-            let p = Pos2::new(jc.x + a.cos() * bell_rx, jc.y + a.sin() * bell_ry);
-            let dome_top = (-a.sin()).clamp(0.0, 1.0);
-            let col = lerp_color32(
-                alpha_c(j_main, sf.a(118)),
-                alpha_c(j_core, sf.a(188)),
-                dome_top,
-            );
-            bell_poly.push((p, col));
-        }
-        canvas.push_convex_poly_colored(&bell_poly);
-
-        // Crisp glowing bell crest arc & bioluminescent inner dome nucleus
-        canvas.push_ellipse_arc(
-            jc,
-            bell_rx,
-            bell_ry,
-            0.0,
-            std::f32::consts::PI,
-            TAU,
-            sf.len(2.2 * jscale).max(0.9),
-            alpha_c(j_core, sf.a(214)),
-            12,
-        );
-        canvas.push_circle_filled(
-            jc - Vec2::new(0.0, bell_ry * 0.36),
-            bell_rx * 0.32,
-            alpha_c(Color32::from_rgb(236, 255, 252), sf.a(148)),
-            10,
-        );
-    }
-
-    // 5. Twenty rising epoch_life bioluminescent plankton motes & tiny bubble glints
-    for idx in 0..20usize {
-        let stream = 940 + idx as u64;
-        let rate = hash_range(seed, stream, 0, 0, 0.058, 0.125);
-        let init = hash_unit(seed, stream, 0, 1);
-        let (epoch, p) = epoch_life(t, rate, init);
-        let life = art_a_life_alpha(p, 0.15, 0.18);
-        if life <= 0.01 {
-            continue;
-        }
-        let u0 = hash_range(seed, stream, epoch, 2, 0.08, 0.96);
-        let v0 = hash_range(seed, stream, epoch, 3, 0.56, 1.04);
-        let rise = hash_range(seed, stream, epoch, 4, 0.45, 0.92);
-        let ph = hash_range(seed, stream, epoch, 5, 0.0, TAU);
-        let u = u0 + (p * 5.6 + ph).sin() * 0.022;
-        let v = v0 - rise * p;
-        let pos = sf.uv(u, v);
-
-        if idx % 3 == 0 {
-            // Crisp specular deep-sea micro-bubble
-            let br = sf.len(hash_range(seed, stream, epoch, 6, 2.6, 5.2));
-            let ba = sf.a((154.0 * life).round() as u8);
-            canvas.push_circle_stroke(pos, br.max(1.2), sf.len(0.95).max(0.6), alpha_c(aqua_light, ba), 12);
-            canvas.push_circle_filled(
-                pos + Vec2::new(-br * 0.32, -br * 0.32),
-                (br * 0.28).max(0.65),
-                alpha_c(Color32::from_rgb(236, 254, 255), ba),
-                6,
-            );
-        } else {
-            // Bioluminescent plankton mote
-            let mr = sf.len(hash_range(seed, stream, epoch, 6, 1.4, 2.5));
-            let col = if idx % 2 == 0 { aqua_light } else { seafoam };
-            canvas.push_radial_glow(pos, mr * 4.2, col, sf.a((88.0 * life).round() as u8), 8);
-            canvas.push_circle_filled(
-                pos,
-                mr.max(0.8),
-                alpha_c(Color32::from_rgb(228, 255, 252), sf.a((224.0 * life).round() as u8)),
-                6,
-            );
-        }
-    }
-}
-
 // ============================================================================
 // 10. AmethystVelvet - Flowing Silk-Veil Light Folds & Faceted Amethyst Crystals
 // ============================================================================
-fn paint_amethyst_velvet_backdrop(
-    canvas: &mut RoundedClipCanvas,
-    rect: Rect,
-    mode: BackdropMode,
-    time_secs: f64,
-    seed: u64,
-    intensity_mult: f32,
-) {
-    let sf = SceneFrame::new(rect, mode, intensity_mult);
-    let t = time_secs as f32;
-
-    let lavender = Color32::from_rgb(206, 162, 255);
-    let periwinkle = Color32::from_rgb(154, 188, 255);
-    let royal_violet = Color32::from_rgb(112, 68, 188);
-    let crystal_ice = Color32::from_rgb(242, 232, 255);
-
-    // 1. Plush royal-plum velvet atmospheric depth wash
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.56)),
-        alpha_c(Color32::from_rgb(20, 13, 34), sf.a(80)),
-        alpha_c(Color32::from_rgb(46, 26, 78), sf.a(92)),
-    );
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(sf.uv(0.0, 0.56), sf.uv(1.0, 1.0)),
-        alpha_c(Color32::from_rgb(46, 26, 78), sf.a(92)),
-        alpha_c(Color32::from_rgb(24, 14, 44), sf.a(118)),
-    );
-
-    // 2. Three Flowing Silk-Veil Light Folds drifting diagonally across the canvas
-    // (v_start, v_end, amp_v, half_w_px, base_a, col_a, col_b, stream)
-    let veils: &[(f32, f32, f32, f32, f32, Color32, Color32, u64)] = &[
-        (0.76, 0.14, 0.085, 76.0, 44.0, royal_violet, lavender, 1001),
-        (0.92, 0.30, 0.075, 64.0, 52.0, lavender, periwinkle, 1002),
-        (0.54, 0.04, 0.068, 52.0, 34.0, periwinkle, lavender, 1003),
-    ];
-
-    let steps = 16usize;
-    for (vi, &(vs, ve, amp, hw_px, base_a, col_a, col_b, stream)) in veils.iter().enumerate() {
-        let ph = hash_range(seed, stream, 0, 0, 0.0, TAU);
-        let speed = 0.28 + vi as f32 * 0.07;
-        let mut spine: Vec<(Pos2, f32, Color32)> = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let f = i as f32 / steps as f32;
-            let u = -0.06 + 1.12 * f;
-            let base_v = vs + (ve - vs) * f;
-            let undulate = (f * 4.4 + t * speed + ph).sin() * 0.65
-                + (f * 7.2 - t * speed * 0.72 + ph * 1.5).cos() * 0.35;
-            let v = base_v + undulate * amp;
-            let edge_env = art_a_smoothstep(0.0, 0.18, f) * (1.0 - art_a_smoothstep(0.82, 1.0, f));
-            let shimmer = 0.72 + 0.28 * (f * 5.0 - t * 0.65 + ph).cos();
-            let col_rgb = lerp_color32(col_a, col_b, f);
-            let a = sf.a((base_a * edge_env * shimmer).round() as u8);
-            let hw = sf.len(hw_px) * (0.78 + 0.34 * (f * std::f32::consts::PI).sin());
-            spine.push((sf.uv(u, v), hw, alpha_c(col_rgb, a)));
-        }
-        art_a_feathered_ribbon(canvas, &spine);
-
-        // Luminous silk crest sheen along the center spine of the hero veil
-        if vi == 1 {
-            let mut sheen: Vec<(Pos2, f32, Color32)> = Vec::with_capacity(steps + 1);
-            for (i, &(p, _, _)) in spine.iter().enumerate() {
-                let f = i as f32 / steps as f32;
-                let env = art_a_smoothstep(0.05, 0.25, f) * (1.0 - art_a_smoothstep(0.75, 0.95, f));
-                sheen.push((
-                    p,
-                    sf.len(2.4).max(0.9),
-                    alpha_c(crystal_ice, sf.a((62.0 * env).round() as u8)),
-                ));
-            }
-            canvas.push_tapered_polyline(&sheen);
-        }
-    }
-
-    // 3. Faceted Amethyst Crystal Cluster anchored cleanly at bottom-right
-    let aura_c = sf.bot_right_pt(698.0, 512.0);
-    let crystal_pulse = 0.90 + 0.10 * organic_wave(t, 0.55, hash_range(seed, 1010, 0, 0, 0.0, TAU));
-    canvas.push_radial_glow(
-        aura_c,
-        sf.len(175.0) * crystal_pulse,
-        lavender,
-        sf.a(54),
-        14,
-    );
-
-    // Five interlocking hexagonal crystal prisms rising from lower-right corner (back to front)
-    // (base_vx, base_vy, angle_rad_from_up, height_px, half_w_px, brightness_shift)
-    let crystals: &[(f32, f32, f32, f32, f32, f32)] = &[
-        (644.0, 594.0, -0.54, 152.0, 21.0, 0.18),
-        (752.0, 594.0, 0.18, 174.0, 24.0, 0.28),
-        (694.0, 596.0, -0.22, 232.0, 31.0, 0.60),
-        (742.0, 596.0, -0.04, 138.0, 22.0, 0.85),
-        (620.0, 596.0, -0.68, 108.0, 17.0, 0.72),
-    ];
-
-    for (ci, &(bx, by, ang, h_px, hw_px, bright)) in crystals.iter().enumerate() {
-        let ang_j = hash_range(seed, 1015, 0, ci as u64, -0.04, 0.04);
-        let a = -FRAC_PI_2 + ang + ang_j;
-        let dir = Vec2::new(a.cos(), a.sin());
-        let base = sf.bot_right_pt(bx, by);
-        let h = sf.len(h_px);
-        let hw = sf.len(hw_px);
-
-        let dark_rgb = lerp_color32(Color32::from_rgb(38, 20, 68), Color32::from_rgb(64, 34, 110), bright);
-        let mid_rgb = lerp_color32(Color32::from_rgb(86, 48, 148), Color32::from_rgb(126, 78, 198), bright);
-        let light_rgb = lerp_color32(lavender, periwinkle, (ci as f32) * 0.16);
-
-        art_a_amethyst_crystal(
-            canvas,
-            base,
-            dir,
-            h,
-            hw,
-            alpha_c(dark_rgb, sf.a(236)),
-            alpha_c(mid_rgb, sf.a(228)),
-            alpha_c(light_rgb, sf.a((210.0 * crystal_pulse).round() as u8)),
-            alpha_c(crystal_ice, sf.a((216.0 * crystal_pulse).round() as u8)),
-        );
-    }
-
-    // 4. Eighteen twinkling epoch_life celestial stardust glints drifting over silk veils
-    for idx in 0..18usize {
-        let stream = 1040 + idx as u64;
-        let rate = hash_range(seed, stream, 0, 0, 0.072, 0.142);
-        let init = hash_unit(seed, stream, 0, 1);
-        let (epoch, p) = epoch_life(t, rate, init);
-        let life = art_a_life_alpha(p, 0.22, 0.26);
-        if life <= 0.01 {
-            continue;
-        }
-        let u0 = hash_range(seed, stream, epoch, 2, 0.08, 0.96);
-        let v0 = hash_range(seed, stream, epoch, 3, 0.08, 0.92);
-        let du = hash_range(seed, stream, epoch, 4, -0.05, 0.07);
-        let dv = hash_range(seed, stream, epoch, 5, -0.08, -0.02);
-        let pos = sf.uv(u0 + du * p, v0 + dv * p);
-        let col = if idx % 3 == 0 { periwinkle } else { lavender };
-
-        if idx < 8 {
-            let sz = sf.len(hash_range(seed, stream, epoch, 6, 6.0, 12.0)) * (0.55 + 0.45 * life);
-            canvas.push_star_flare(
-                pos,
-                sz,
-                sz * 0.62,
-                sf.len(1.15).max(0.6),
-                p * 0.6,
-                alpha_c(crystal_ice, sf.a((236.0 * life).round() as u8)),
-                alpha_c(col, sf.a((168.0 * life).round() as u8)),
-            );
-        } else {
-            let r = sf.len(hash_range(seed, stream, epoch, 6, 1.5, 2.6));
-            canvas.push_radial_glow(pos, r * 3.8, col, sf.a((82.0 * life).round() as u8), 8);
-            canvas.push_circle_filled(
-                pos,
-                r.max(0.8),
-                alpha_c(crystal_ice, sf.a((218.0 * life).round() as u8)),
-                6,
-            );
-        }
-    }
-}
-
 // ============================================================================
 // OxideStrap Procedural Backdrops - Part B (Themes 11-20)
 // Standalone Rust fragment for direct inclusion into `src/ui/themes.rs`.
@@ -5057,404 +4176,6 @@ fn art_b_draw_maple_leaf(
 // ============================================================================
 // 11. SolarSystem - Framed 3D Tilted Heliospheric Orrery
 // ============================================================================
-
-fn paint_solar_system_backdrop(
-    canvas: &mut RoundedClipCanvas,
-    rect: Rect,
-    mode: BackdropMode,
-    time_secs: f64,
-    seed: u64,
-    intensity_mult: f32,
-) {
-    let sf = SceneFrame::new(rect, mode, intensity_mult);
-    let t = time_secs as f32;
-
-    let sun_core = Color32::from_rgb(255, 236, 154);
-    let sun_gold = Color32::from_rgb(255, 204, 76);
-    let sun_amber = Color32::from_rgb(246, 152, 42);
-    let orbit_gold = Color32::from_rgb(232, 198, 128);
-    let ring_gold = Color32::from_rgb(248, 220, 146);
-    let ring_outer = Color32::from_rgb(224, 186, 114);
-
-    // 1. Deep heliospheric sky wash + faint golden zodiacal dust band
-    canvas.push_vertical_gradient_rect(
-        rect,
-        alpha_c(Color32::from_rgb(8, 12, 28), sf.a(42)),
-        alpha_c(Color32::from_rgb(16, 15, 34), sf.a(34)),
-    );
-    let sun_c = sf.right_pt(495.0, 278.0);
-    let orbit_tilt = -0.22_f32;
-    let dust_drift = organic_wave(t, 0.16, hash_range(seed, 1102, 0, 0, 0.0, TAU)) * sf.len(8.0);
-    canvas.push_radial_glow(
-        sf.right_pt(375.0, 308.0) + Vec2::new(dust_drift, 0.0),
-        sf.len(165.0),
-        Color32::from_rgb(164, 126, 68),
-        sf.a(14),
-        12,
-    );
-    canvas.push_radial_glow(
-        sf.right_pt(615.0, 248.0) - Vec2::new(dust_drift * 0.7, 0.0),
-        sf.len(130.0),
-        Color32::from_rgb(186, 140, 74),
-        sf.a(16),
-        12,
-    );
-
-    // 2. Deep starry heliosphere dust field (24 crisp subtle stars)
-    for i in 0..24u64 {
-        let s = 1110 + i;
-        let u = hash_range(seed, s, 0, 0, 0.03, 0.97);
-        let v = hash_range(seed, s, 0, 1, 0.04, 0.96);
-        let pos = sf.uv(u, v);
-        // Keep stars unobtrusive right behind the bright sun disc
-        if pos.distance(sun_c) < sf.len(48.0) {
-            continue;
-        }
-        let freq = hash_range(seed, s, 0, 2, 0.75, 2.25);
-        let ph = hash_range(seed, s, 0, 3, 0.0, TAU);
-        let tw = 0.35 + 0.65 * (0.5 + 0.5 * organic_wave(t, freq, ph));
-        let r = sf.len(hash_range(seed, s, 0, 4, 0.85, 1.85)).max(0.65);
-        let a = ((sf.a(128) as f32) * tw).round() as u8;
-        let col = match hash_u64(seed, s, 0, 5) % 4 {
-            0 => Color32::from_rgb(255, 232, 178),
-            1 => Color32::from_rgb(174, 218, 255),
-            _ => Color32::from_rgb(242, 244, 252),
-        };
-        if a > 4 {
-            canvas.push_circle_filled(pos, r, alpha_c(col, a), 6);
-        }
-    }
-
-    // 3. Planet definitions - bold framed 3D orrery completely inside viewport (rx <= 258)
-    struct SolarPlanet {
-        rx_canon: f32,
-        speed: f32,
-        radius_canon: f32,
-        body: Color32,
-        shadow: Color32,
-        highlight: Color32,
-        eq_band: Option<Color32>,
-        has_moon: bool,
-        has_rings: bool,
-    }
-
-    let planets = [
-        SolarPlanet {
-            rx_canon: 62.0,
-            speed: 0.88,
-            radius_canon: 3.8,
-            body: Color32::from_rgb(196, 188, 178),
-            shadow: Color32::from_rgb(108, 102, 98),
-            highlight: Color32::from_rgb(240, 234, 224),
-            eq_band: None,
-            has_moon: false,
-            has_rings: false,
-        },
-        SolarPlanet {
-            rx_canon: 94.0,
-            speed: 0.59,
-            radius_canon: 6.0,
-            body: Color32::from_rgb(244, 206, 138),
-            shadow: Color32::from_rgb(154, 114, 62),
-            highlight: Color32::from_rgb(255, 236, 192),
-            eq_band: None,
-            has_moon: false,
-            has_rings: false,
-        },
-        SolarPlanet {
-            rx_canon: 132.0,
-            speed: 0.40,
-            radius_canon: 7.4,
-            body: Color32::from_rgb(76, 170, 252),
-            shadow: Color32::from_rgb(30, 74, 138),
-            highlight: Color32::from_rgb(196, 236, 255),
-            eq_band: None,
-            has_moon: true,
-            has_rings: false,
-        },
-        SolarPlanet {
-            rx_canon: 170.0,
-            speed: 0.28,
-            radius_canon: 5.6,
-            body: Color32::from_rgb(232, 108, 72),
-            shadow: Color32::from_rgb(126, 48, 34),
-            highlight: Color32::from_rgb(255, 166, 126),
-            eq_band: None,
-            has_moon: false,
-            has_rings: false,
-        },
-        SolarPlanet {
-            rx_canon: 214.0,
-            speed: 0.175,
-            radius_canon: 11.4,
-            body: Color32::from_rgb(234, 178, 120),
-            shadow: Color32::from_rgb(132, 86, 52),
-            highlight: Color32::from_rgb(255, 224, 182),
-            eq_band: Some(Color32::from_rgb(186, 112, 68)),
-            has_moon: false,
-            has_rings: false,
-        },
-        SolarPlanet {
-            rx_canon: 256.0,
-            speed: 0.115,
-            radius_canon: 9.6,
-            body: Color32::from_rgb(246, 216, 142),
-            shadow: Color32::from_rgb(148, 116, 62),
-            highlight: Color32::from_rgb(255, 240, 196),
-            eq_band: Some(Color32::from_rgb(214, 174, 102)),
-            has_moon: false,
-            has_rings: true,
-        },
-    ];
-
-    let mut orbit_angles = [0.0_f32; 6];
-    let mut order: [usize; 6] = [0, 1, 2, 3, 4, 5];
-    for i in 0..planets.len() {
-        let init_a = hash_range(seed, 1150 + i as u64, 0, 0, 0.0, TAU);
-        orbit_angles[i] = init_a + t * planets[i].speed;
-    }
-    // Sort planet draw indices back-to-front by orbital depth sin(angle)
-    order.sort_by(|&a, &b| {
-        orbit_angles[a]
-            .sin()
-            .total_cmp(&orbit_angles[b].sin())
-    });
-
-    let ring_w_base = sf.len(0.95).max(0.6);
-
-    // Helper closure for rendering one planet (including Earth's Moon and 3-layer Z-sorted Saturn!)
-    let draw_solar_planet = |canvas: &mut RoundedClipCanvas, idx: usize| {
-        let pl = &planets[idx];
-        let ang = orbit_angles[idx];
-        let rx = sf.len(pl.rx_canon);
-        let ry = rx * 0.38;
-        let pos = art_b_ellipse_pt(sun_c, rx, ry, orbit_tilt, ang);
-        let depth_sin = ang.sin();
-        let depth_scale = 0.88 + 0.16 * depth_sin;
-        let pr = (sf.len(pl.radius_canon) * depth_scale).max(1.6);
-        let pa = sf.a(if depth_sin >= 0.0 { 236 } else { 196 });
-
-        let saturn_tilt = -0.34_f32;
-        if pl.has_rings {
-            // Saturn Z-Layer 1: Back ring arcs (PI..TAU) cleanly BEHIND Saturn's globe
-            let inner_rx = pr * 1.88;
-            let inner_ry = pr * 0.62;
-            let outer_rx = pr * 2.42;
-            let outer_ry = pr * 0.80;
-            canvas.push_ellipse_arc(
-                pos,
-                outer_rx,
-                outer_ry,
-                saturn_tilt,
-                std::f32::consts::PI,
-                TAU,
-                (pr * 0.24).max(0.85),
-                alpha_c(ring_outer, sf.a(152)),
-                14,
-            );
-            canvas.push_ellipse_arc(
-                pos,
-                inner_rx,
-                inner_ry,
-                saturn_tilt,
-                std::f32::consts::PI,
-                TAU,
-                (pr * 0.30).max(0.95),
-                alpha_c(ring_gold, sf.a(196)),
-                14,
-            );
-        }
-
-        // Earth Moon behind Earth when moon_a.sin() < 0
-        let moon_a = t * 2.65 + ang * 2.0;
-        let moon_orb_rx = pr * 2.15;
-        let moon_orb_ry = pr * 0.82;
-        let moon_pos = art_b_ellipse_pt(pos, moon_orb_rx, moon_orb_ry, orbit_tilt, moon_a);
-        let moon_r = (pr * 0.29).max(0.95);
-        if pl.has_moon && moon_a.sin() < 0.0 {
-            canvas.push_circle_filled(
-                moon_pos,
-                moon_r,
-                alpha_c(Color32::from_rgb(218, 228, 242), sf.a(196)),
-                8,
-            );
-        }
-
-        // Planet globe (Z-Layer 2 for Saturn)
-        art_b_draw_planet(
-            canvas,
-            pos,
-            sun_c,
-            pr,
-            pl.body,
-            pl.shadow,
-            pl.highlight,
-            pa,
-            pl.eq_band,
-            if pl.has_rings { saturn_tilt } else { orbit_tilt },
-        );
-
-        // Earth Moon in front of Earth when moon_a.sin() >= 0
-        if pl.has_moon && moon_a.sin() >= 0.0 {
-            canvas.push_circle_filled(
-                moon_pos,
-                moon_r,
-                alpha_c(Color32::from_rgb(236, 242, 252), sf.a(228)),
-                8,
-            );
-        }
-
-        if pl.has_rings {
-            // Saturn Z-Layer 3: Front ring arcs (0..PI) wrapping cleanly IN FRONT of Saturn!
-            let inner_rx = pr * 1.88;
-            let inner_ry = pr * 0.62;
-            let outer_rx = pr * 2.42;
-            let outer_ry = pr * 0.80;
-            canvas.push_ellipse_arc(
-                pos,
-                inner_rx,
-                inner_ry,
-                saturn_tilt,
-                0.0,
-                std::f32::consts::PI,
-                (pr * 0.30).max(0.95),
-                alpha_c(ring_gold, sf.a(228)),
-                14,
-            );
-            canvas.push_ellipse_arc(
-                pos,
-                outer_rx,
-                outer_ry,
-                saturn_tilt,
-                0.0,
-                std::f32::consts::PI,
-                (pr * 0.24).max(0.85),
-                alpha_c(ring_outer, sf.a(184)),
-                14,
-            );
-        }
-    };
-
-    // 4. PASS 1 (Back 3D Layer): Back half of all tilted orbit rings (PI..TAU)
-    for (idx, pl) in planets.iter().enumerate() {
-        let rx = sf.len(pl.rx_canon);
-        let ry = rx * 0.38;
-        let base_a = 44u8.saturating_sub((idx as u8) * 3);
-        canvas.push_ellipse_arc(
-            sun_c,
-            rx,
-            ry,
-            orbit_tilt,
-            std::f32::consts::PI,
-            TAU,
-            ring_w_base,
-            alpha_c(orbit_gold, sf.a(base_a)),
-            16,
-        );
-    }
-    // Draw all planets currently BEHIND the Sun (sin(angle) < 0)
-    for &idx in &order {
-        if orbit_angles[idx].sin() < 0.0 {
-            draw_solar_planet(canvas, idx);
-        }
-    }
-
-    // 5. PASS 2 (Hero Sun): Layered golden-amber Gaussian corona + glowing photosphere disc
-    let sun_r = sf.len(27.5).max(6.0);
-    let sun_breathe = 0.94 + 0.06 * organic_wave(t, 0.55, hash_range(seed, 1180, 0, 0, 0.0, TAU));
-    canvas.push_radial_glow(sun_c, sf.len(154.0) * sun_breathe, sun_amber, sf.a(68), 20);
-    canvas.push_radial_glow(sun_c, sf.len(96.0) * sun_breathe, sun_gold, sf.a(156), 20);
-    canvas.push_radial_glow(sun_c, sf.len(54.0) * sun_breathe, Color32::from_rgb(255, 222, 108), sf.a(218), 18);
-
-    // Subtle soft curved solar prominence arcs hugging the photosphere (zero rigid needles)
-    for p_idx in 0..3u64 {
-        let s = 1190 + p_idx;
-        let base_a = hash_range(seed, s, 0, 0, 0.0, TAU) + t * (0.14 + p_idx as f32 * 0.05);
-        let lift = 0.65 + 0.35 * organic_wave(t, 0.8 + p_idx as f32 * 0.17, p_idx as f32 * 1.9);
-        let span = 0.52_f32;
-        let a0 = base_a - span * 0.5;
-        let a2 = base_a + span * 0.5;
-        let p0 = sun_c + Vec2::new(a0.cos(), a0.sin()) * (sun_r * 0.96);
-        let p2 = sun_c + Vec2::new(a2.cos(), a2.sin()) * (sun_r * 0.96);
-        let p1 = sun_c + Vec2::new(base_a.cos(), base_a.sin()) * (sun_r * (1.26 + 0.18 * lift));
-        let prom_a = ((sf.a(96) as f32) * lift).round() as u8;
-        canvas.push_bezier_ribbon(
-            p0,
-            p1,
-            p2,
-            sf.len(2.4).max(0.9),
-            sf.len(1.4).max(0.6),
-            alpha_c(sun_amber, prom_a),
-            alpha_c(sun_gold, prom_a / 2),
-            6,
-        );
-    }
-
-    // Multi-layered sunlit photosphere disc with warm amber limb darkening
-    canvas.push_circle_filled(sun_c, sun_r, alpha_c(Color32::from_rgb(255, 178, 52), sf.a(248)), 28);
-    canvas.push_circle_filled(sun_c, sun_r * 0.89, alpha_c(sun_gold, sf.a(252)), 24);
-    canvas.push_circle_filled(sun_c, sun_r * 0.58, alpha_c(sun_core, sf.a(246)), 18);
-
-    // 6. PASS 3 (Front 3D Layer): Front half of all orbit rings (0..PI) + foreground planets
-    for (idx, pl) in planets.iter().enumerate() {
-        let rx = sf.len(pl.rx_canon);
-        let ry = rx * 0.38;
-        let base_a = 66u8.saturating_sub((idx as u8) * 4);
-        canvas.push_ellipse_arc(
-            sun_c,
-            rx,
-            ry,
-            orbit_tilt,
-            0.0,
-            std::f32::consts::PI,
-            (ring_w_base * 1.15).max(0.65),
-            alpha_c(orbit_gold, sf.a(base_a)),
-            16,
-        );
-    }
-    for &idx in &order {
-        if orbit_angles[idx].sin() >= 0.0 {
-            draw_solar_planet(canvas, idx);
-        }
-    }
-
-    // 7. One graceful epoch_life deep-space comet gliding cleanly across the upper sky
-    let c_stream = 1225u64;
-    let c_rate = hash_range(seed, c_stream, 0, 0, 0.11, 0.17);
-    let (c_epoch, c_cycle) = epoch_life(t, c_rate, hash_unit(seed, c_stream, 0, 1));
-    let c_win = 0.62_f32;
-    if c_cycle < c_win {
-        let p = c_cycle / c_win;
-        let fade = (p / 0.16).min((1.0 - p) / 0.24).clamp(0.0, 1.0);
-        let sx = hash_range(seed, c_stream, c_epoch, 2, 650.0, 770.0);
-        let sy = hash_range(seed, c_stream, c_epoch, 3, 28.0, 128.0);
-        let ex = hash_range(seed, c_stream, c_epoch, 4, 120.0, 340.0);
-        let ey = hash_range(seed, c_stream, c_epoch, 5, 110.0, 225.0);
-        let arc_lift = hash_range(seed, c_stream, c_epoch, 6, -42.0, -14.0);
-        let cp0 = sf.center_pt(sx, sy);
-        let cp2 = sf.center_pt(ex, ey);
-        let cp1 = sf.center_pt((sx + ex) * 0.5, (sy + ey) * 0.5 + arc_lift);
-
-        let ion_col = Color32::from_rgb(154, 230, 255);
-        let ca = ((sf.a(178) as f32) * fade).round() as u8;
-        if ca > 4 {
-            let tail_steps = 6usize;
-            let mut tail_pts = Vec::with_capacity(tail_steps + 1);
-            for k in 0..=tail_steps {
-                let frac = k as f32 / tail_steps as f32;
-                let s_t = (p - (1.0 - frac) * 0.26).clamp(0.0, 1.0);
-                let pos = quad_bezier(cp0, cp1, cp2, s_t);
-                let w = sf.len(0.5 + frac * 2.4).max(0.45);
-                let col = alpha_c(ion_col, ((ca as f32) * frac * frac).round() as u8);
-                tail_pts.push((pos, w, col));
-            }
-            canvas.push_tapered_polyline(&tail_pts);
-            let head = quad_bezier(cp0, cp1, cp2, p);
-            canvas.push_radial_glow(head, sf.len(9.5).max(3.5), ion_col, ((ca as f32) * 0.58) as u8, 8);
-            canvas.push_circle_filled(head, sf.len(2.1).max(1.0), alpha_c(Color32::WHITE, ca), 8);
-        }
-    }
-}
 
 // ============================================================================
 // 12. StarGazer - Observatory Midnight Sky, Milky Way & Recognizable Constellations
@@ -5801,447 +4522,107 @@ fn paint_star_gazer_backdrop(
 // 13. GlacierFrost - Faceted Crystalline Ice-Shelf, Frost Ferns & 6-Point Snowflakes
 // ============================================================================
 
-fn paint_glacier_frost_backdrop(
-    canvas: &mut RoundedClipCanvas,
-    rect: Rect,
-    mode: BackdropMode,
-    time_secs: f64,
-    seed: u64,
-    intensity_mult: f32,
-) {
-    let sf = SceneFrame::new(rect, mode, intensity_mult);
-    let t = time_secs as f32;
-
-    let ice_cyan = Color32::from_rgb(132, 222, 255);
-    let frost_white = Color32::from_rgb(232, 246, 255);
-    let deep_glacier = Color32::from_rgb(42, 114, 184);
-    let prism_teal = Color32::from_rgb(92, 196, 244);
-
-    // 1. Crisp arctic cobalt-ice vertical atmospheric wash + soft glacial blooms
-    canvas.push_vertical_gradient_rect(
-        rect,
-        alpha_c(Color32::from_rgb(14, 38, 72), sf.a(54)),
-        alpha_c(Color32::from_rgb(28, 78, 128), sf.a(44)),
-    );
-    let drift = organic_wave(t, 0.22, hash_range(seed, 2100, 0, 0, 0.0, TAU)) * sf.len(14.0);
-    canvas.push_radial_glow(
-        sf.top_right_pt(650.0, 95.0) + Vec2::new(drift * 0.6, 0.0),
-        sf.len(175.0),
-        ice_cyan,
-        sf.a(42),
-        14,
-    );
-    canvas.push_radial_glow(
-        sf.bot_right_pt(640.0, 470.0) - Vec2::new(drift * 0.5, 0.0),
-        sf.len(195.0),
-        deep_glacier,
-        sf.a(56),
-        14,
-    );
-
-    // 2. Translucent diagonal ice-prism light refraction beams sweeping from upper-right
-    for b in 0..3u64 {
-        let s = 2108 + b;
-        let sway = organic_wave(t, 0.28 + b as f32 * 0.07, hash_range(seed, s, 0, 0, 0.0, TAU)) * sf.len(18.0);
-        let top_x = 520.0 + (b as f32) * 115.0 + hash_range(seed, s, 0, 1, -18.0, 18.0);
-        let beam_w = sf.len(hash_range(seed, s, 0, 2, 28.0, 52.0));
-        let p_top = sf.top_right_pt(top_x, -10.0) + Vec2::new(sway, 0.0);
-        let dir = Vec2::new(-0.56, 0.83).normalized();
-        let perp = Vec2::new(-dir.y, dir.x);
-        let reach = sf.len(420.0);
-        let p_bot = p_top + dir * reach;
-        let pulse = 0.72 + 0.28 * organic_wave(t, 0.44 + b as f32 * 0.11, b as f32 * 1.7);
-        let ba = ((sf.a(26) as f32) * pulse).round() as u8;
-        if ba > 2 {
-            let c_top = alpha_c(frost_white, ba);
-            let c_mid = alpha_c(ice_cyan, (ba as f32 * 0.45) as u8);
-            canvas.push_quad(
-                p_top - perp * (beam_w * 0.45),
-                c_top,
-                p_top + perp * (beam_w * 0.45),
-                c_top,
-                p_bot + perp * beam_w,
-                Color32::TRANSPARENT,
-                p_bot - perp * beam_w,
-                Color32::TRANSPARENT,
-            );
-            canvas.push_thick_segment_gradient(p_top, c_mid, p_bot, Color32::TRANSPARENT, sf.len(2.2).max(0.8), 0.5);
-        }
-    }
-
-    // 3. Faceted Crystalline Ice-Shelf Cluster anchored firmly to bottom-right corner
-    let crystal_specs: [(f32, f32, f32, f32); 5] = [
-        (540.0, 128.0, 34.0, -0.16),
-        (602.0, 194.0, 42.0, -0.08),
-        (666.0, 258.0, 48.0, -0.03),
-        (722.0, 212.0, 42.0, 0.08),
-        (764.0, 168.0, 36.0, 0.14),
-    ];
-    for (idx, &(bx, h_base, w_base, lean_base)) in crystal_specs.iter().enumerate() {
-        let s = 2120 + idx as u64;
-        let h = h_base * hash_range(seed, s, 0, 0, 0.88, 1.14);
-        let w = w_base * hash_range(seed, s, 0, 1, 0.90, 1.12);
-        let lean = lean_base + hash_range(seed, s, 0, 2, -0.05, 0.05);
-        let shimmer = 0.72 + 0.28 * organic_wave(t, 0.48 + idx as f32 * 0.09, idx as f32 * 1.4);
-
-        let base_c = sf.bot_right_pt(bx, 586.0);
-        let base_l = sf.bot_right_pt(bx - w, 586.0);
-        let base_r = sf.bot_right_pt(bx + w, 586.0);
-        let mid_l = sf.bot_right_pt(bx - w * 0.62 + h * lean * 0.6, 586.0 - h * 0.62);
-        let mid_r = sf.bot_right_pt(bx + w * 0.52 + h * lean * 0.6, 586.0 - h * 0.68);
-        let tip = sf.bot_right_pt(bx + h * lean, 586.0 - h);
-
-        let shadow_a = ((sf.a(66) as f32) * shimmer).round() as u8;
-        let lit_a = ((sf.a(96) as f32) * shimmer).round() as u8;
-        let edge_a = ((sf.a(168) as f32) * shimmer).round() as u8;
-
-        // Shadowed left glacial facet
-        canvas.push_quad(
-            tip,
-            alpha_c(prism_teal, lit_a),
-            mid_l,
-            alpha_c(deep_glacier, shadow_a),
-            base_l,
-            alpha_c(deep_glacier, shadow_a / 2),
-            base_c,
-            alpha_c(deep_glacier, shadow_a),
-        );
-        // Sunlit right crystalline facet
-        canvas.push_quad(
-            tip,
-            alpha_c(frost_white, lit_a),
-            base_c,
-            alpha_c(prism_teal, shadow_a),
-            base_r,
-            alpha_c(deep_glacier, shadow_a / 2),
-            mid_r,
-            alpha_c(ice_cyan, lit_a),
-        );
-        // Razor-crisp cyan-white specular facet edges
-        canvas.push_thick_segment_gradient(
-            tip,
-            alpha_c(frost_white, edge_a),
-            base_c,
-            Color32::TRANSPARENT,
-            sf.len(1.6).max(0.75),
-            0.5,
-        );
-        canvas.push_thick_segment_gradient(
-            tip,
-            alpha_c(frost_white, (edge_a as f32 * 0.85) as u8),
-            mid_r,
-            alpha_c(ice_cyan, edge_a / 3),
-            sf.len(1.2).max(0.6),
-            0.5,
-        );
-    }
-
-    // 4. Branching Frost Fern Rime Needles anchored firmly to top-right corner
-    let fern_anchors: [(f32, f32, f32, f32); 3] = [
-        (784.0, 26.0, 622.0, 92.0),
-        (784.0, 64.0, 656.0, 154.0),
-        (742.0, -4.0, 616.0, 56.0),
-    ];
-    for (idx, &(x0, y0, x2, y2)) in fern_anchors.iter().enumerate() {
-        let s = 2132 + idx as u64;
-        let shimmer = 0.72 + 0.28 * organic_wave(t, 0.55 + idx as f32 * 0.13, idx as f32 * 2.1);
-        let p0 = sf.top_right_pt(x0, y0);
-        let p2 = sf.top_right_pt(x2 + hash_range(seed, s, 0, 0, -12.0, 12.0), y2 + hash_range(seed, s, 0, 1, -8.0, 8.0));
-        let p1 = Pos2::new((p0.x + p2.x) * 0.5, (p0.y + p2.y) * 0.5 + sf.len(14.0));
-        let fa = ((sf.a(144) as f32) * shimmer).round() as u8;
-        canvas.push_bezier_ribbon(
-            p0,
-            p1,
-            p2,
-            sf.len(2.6).max(1.0),
-            sf.len(0.7).max(0.45),
-            alpha_c(frost_white, fa),
-            alpha_c(ice_cyan, fa / 3),
-            6,
-        );
-        // Rime fern side-needles growing out of the main crystal spine
-        for k in 1..=3 {
-            let kt = k as f32 * 0.24;
-            let joint = quad_bezier(p0, p1, p2, kt);
-            let tan = quad_bezier_tangent(p0, p1, p2, kt);
-            let base_ang = tan.y.atan2(tan.x);
-            let n_len = sf.len(26.0 - k as f32 * 4.5);
-            for sign in [-1.0_f32, 1.0_f32] {
-                let na = base_ang + sign * 0.72;
-                let tip = joint + Vec2::new(na.cos(), na.sin()) * n_len;
-                canvas.push_thick_segment_gradient(
-                    joint,
-                    alpha_c(frost_white, (fa as f32 * 0.8) as u8),
-                    tip,
-                    Color32::TRANSPARENT,
-                    sf.len(1.1).max(0.55),
-                    0.4,
-                );
-            }
-        }
-    }
-
-    // 5. True 6-Point Branched Geometric Snowflakes (14 drifting epoch_life flakes + 10 frost glints)
-    for i in 0..14u64 {
-        let s = 2150 + i;
-        let rate = hash_range(seed, s, 0, 0, 0.055, 0.135);
-        let phase = hash_unit(seed, s, 0, 1);
-        let (epoch, life) = epoch_life(t, rate, phase);
-
-        let start_u = hash_range(seed, s, epoch, 2, 0.04, 1.04);
-        let wind = hash_range(seed, s, epoch, 3, -0.16, -0.05);
-        let sway = organic_wave(t + i as f32 * 0.65, 0.85, hash_range(seed, s, epoch, 4, 0.0, TAU)) * 0.024;
-        let u = start_u + wind * life + sway;
-        let v = -0.06 + life * 1.14;
-        let p = sf.uv(u, v);
-
-        let fade = (life * 6.0).min(1.0) * ((1.0 - life) * 5.0).min(1.0);
-        let is_hero = i < 6;
-        let rad = sf.len(if is_hero {
-            hash_range(seed, s, epoch, 5, 7.2, 11.8)
-        } else {
-            hash_range(seed, s, epoch, 5, 3.6, 5.8)
-        });
-        let a = ((sf.a(if is_hero { 182 } else { 132 }) as f32) * fade).round() as u8;
-        let rot = life * hash_range(seed, s, epoch, 6, 1.4, 3.2) + hash_range(seed, s, epoch, 7, 0.0, TAU);
-        let col = if i % 3 == 0 { frost_white } else { ice_cyan };
-        art_b_draw_snowflake(
-            canvas,
-            p,
-            rad,
-            rot,
-            sf.len(if is_hero { 1.15 } else { 0.85 }),
-            col,
-            ice_cyan,
-            a,
-            is_hero,
-        );
-    }
-
-    // Crisp diamond frost dust glints
-    for i in 0..10u64 {
-        let s = 2180 + i;
-        let rate = hash_range(seed, s, 0, 0, 0.08, 0.19);
-        let (epoch, life) = epoch_life(t, rate, hash_unit(seed, s, 0, 1));
-        let u = hash_range(seed, s, epoch, 2, 0.05, 0.96) - life * 0.09;
-        let v = -0.04 + life * 1.08;
-        let p = sf.uv(u, v);
-        let fade = (life * 5.5).min(1.0) * ((1.0 - life) * 5.0).min(1.0);
-        let tw = 0.45 + 0.55 * (0.5 + 0.5 * organic_wave(t, 2.2, i as f32 * 1.3));
-        let a = ((sf.a(148) as f32) * fade * tw).round() as u8;
-        let d = sf.len(hash_range(seed, s, epoch, 3, 1.8, 3.2)).max(1.0);
-        if a > 4 {
-            canvas.push_convex_poly_solid(
-                &[
-                    Pos2::new(p.x, p.y - d),
-                    Pos2::new(p.x + d * 0.72, p.y),
-                    Pos2::new(p.x, p.y + d),
-                    Pos2::new(p.x - d * 0.72, p.y),
-                ],
-                alpha_c(frost_white, a),
-            );
-        }
-    }
-}
-
 // ============================================================================
 // 14. VolcanicMagma - Grounded Basalt Caldera Terrain & Molten Rock Fissures
 // ============================================================================
 
-fn paint_volcanic_magma_backdrop(
-    canvas: &mut RoundedClipCanvas,
-    rect: Rect,
-    mode: BackdropMode,
-    time_secs: f64,
-    seed: u64,
-    intensity_mult: f32,
-) {
-    let sf = SceneFrame::new(rect, mode, intensity_mult);
-    let t = time_secs as f32;
-
-    let magma_red = Color32::from_rgb(218, 52, 20);
-    let lava_orange = Color32::from_rgb(255, 134, 42);
-    let core_gold = Color32::from_rgb(255, 224, 118);
-    let basalt_far = Color32::from_rgb(32, 20, 20);
-    let basalt_dark = Color32::from_rgb(17, 11, 12);
-    let basalt_bevel = Color32::from_rgb(76, 36, 24);
-
-    // 1. Dark smoky volcanic atmosphere wash + smooth horizontal caldera glow (zero round spotlight balls!)
-    let heat_pulse = 0.80 + 0.20 * organic_wave(t, 0.52, hash_range(seed, 2200, 0, 0, 0.0, TAU));
-    let caldera_top_y = sf.cover_pt(390.0, 270.0, 1.0).y.clamp(rect.top(), rect.bottom());
-    let caldera_mid_y = sf.cover_pt(390.0, 415.0, 1.0).y.clamp(caldera_top_y, rect.bottom());
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), caldera_top_y)),
-        alpha_c(Color32::from_rgb(16, 10, 11), sf.a(54)),
-        alpha_c(Color32::from_rgb(38, 15, 12), sf.a(44)),
-    );
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(Pos2::new(rect.left(), caldera_top_y), Pos2::new(rect.right(), caldera_mid_y)),
-        alpha_c(Color32::from_rgb(38, 15, 12), sf.a(44)),
-        alpha_c(magma_red, ((sf.a(86) as f32) * heat_pulse).round() as u8),
-    );
-    canvas.push_vertical_gradient_rect(
-        Rect::from_min_max(Pos2::new(rect.left(), caldera_mid_y), rect.right_bottom()),
-        alpha_c(lava_orange, ((sf.a(72) as f32) * heat_pulse).round() as u8),
-        alpha_c(magma_red, ((sf.a(48) as f32) * heat_pulse).round() as u8),
-    );
-
-    // 2. GROUNDED Dark-Basalt Rocky Caldera Ridge anchored firmly to the lower ~38%
-    let rim_base: [(f32, f32); 10] = [
-        (0.0, 430.0),
-        (88.0, 396.0),
-        (178.0, 418.0),
-        (276.0, 384.0),
-        (372.0, 414.0),
-        (468.0, 372.0),
-        (562.0, 404.0),
-        (654.0, 366.0),
-        (728.0, 392.0),
-        (780.0, 382.0),
-    ];
-    let mut rim_pts = [Pos2::ZERO; 10];
-    for i in 0..10 {
-        let j = if i == 0 || i == 9 {
-            0.0
-        } else {
-            hash_range(seed, 2210 + i as u64, 0, 0, -14.0, 14.0)
-        };
-        rim_pts[i] = sf.cover_pt(rim_base[i].0, rim_base[i].1 + j, 1.0);
-    }
-    let far_col = alpha_c(basalt_far, sf.a(236));
-    let rim_glow_col = alpha_c(lava_orange, ((sf.a(72) as f32) * heat_pulse).round() as u8);
-    for i in 0..9 {
-        let b0 = Pos2::new(rim_pts[i].x, rect.bottom() + 2.0);
-        let b1 = Pos2::new(rim_pts[i + 1].x, rect.bottom() + 2.0);
-        canvas.push_convex_poly_solid(&[rim_pts[i], rim_pts[i + 1], b1, b0], far_col);
-        canvas.push_thick_segment(rim_pts[i], rim_pts[i + 1], sf.clen(1.5).max(0.75), rim_glow_col);
-    }
-
-    // 3. Foreground Fractured Obsidian Basalt Plates (creating rocky seams for molten fissures)
-    let plate_bounds: [(f32, f32, f32, f32); 6] = [
-        (0.0, 128.0, 456.0, 442.0),
-        (134.0, 266.0, 446.0, 464.0),
-        (274.0, 412.0, 452.0, 434.0),
-        (420.0, 548.0, 438.0, 462.0),
-        (558.0, 676.0, 448.0, 424.0),
-        (686.0, 780.0, 432.0, 444.0),
-    ];
-    let plate_col = alpha_c(basalt_dark, sf.a(248));
-    let bevel_col = alpha_c(basalt_bevel, sf.a(128));
-    for (idx, &(x0, x1, y0, y1)) in plate_bounds.iter().enumerate() {
-        let s = 2225 + idx as u64;
-        let ym = (y0 + y1) * 0.5 + hash_range(seed, s, 0, 0, -14.0, 8.0);
-        let xm = (x0 + x1) * 0.5 + hash_range(seed, s, 0, 1, -14.0, 14.0);
-        let p_tl = sf.cover_pt(x0, y0, 1.0);
-        let p_tm = sf.cover_pt(xm, ym, 1.0);
-        let p_tr = sf.cover_pt(x1, y1, 1.0);
-        let p_br = Pos2::new(p_tr.x, rect.bottom() + 2.0);
-        let p_bl = Pos2::new(p_tl.x, rect.bottom() + 2.0);
-        canvas.push_convex_poly_solid(&[p_tl, p_tm, p_tr, p_br, p_bl], plate_col);
-        canvas.push_thick_segment(p_tl, p_tm, sf.clen(1.3).max(0.7), bevel_col);
-        canvas.push_thick_segment(p_tm, p_tr, sf.clen(1.3).max(0.7), bevel_col);
-    }
-
-    // 4. Glowing Molten Magma Fissures Nestled STRICTLY INSIDE the Basalt Rock Seams
-    let seam_roots: [(f32, f32); 5] = [
-        (131.0, 452.0),
-        (270.0, 456.0),
-        (416.0, 442.0),
-        (553.0, 450.0),
-        (681.0, 432.0),
-    ];
-    for (f_idx, &(rx, ry_top)) in seam_roots.iter().enumerate() {
-        let s = 2240 + f_idx as u64;
-        let vein_pulse = 0.68
-            + 0.32 * organic_wave(t, 0.72 + f_idx as f32 * 0.13, hash_range(seed, s, 0, 0, 0.0, TAU));
-        let steps = 5usize;
-        let mut pts_outer = Vec::with_capacity(steps + 1);
-        let mut pts_mid = Vec::with_capacity(steps + 1);
-        let mut pts_core = Vec::with_capacity(steps + 1);
-
-        let mut cur_x = rx;
-        let slant = if f_idx % 2 == 0 { 16.0_f32 } else { -18.0_f32 };
-        let y_bot = 584.0_f32;
-        for k in 0..=steps {
-            let frac = k as f32 / steps as f32; // 0 = top of rock seam, 1 = deep bottom base
-            let cur_y = ry_top + (y_bot - ry_top) * frac;
-            if k > 0 {
-                cur_x += slant * 0.45 + hash_range(seed, s, 0, 10 + k as u64, -19.0, 19.0);
-            }
-            let pos = sf.cover_pt(cur_x, cur_y, 1.0);
-            let width_grow = 0.42 + 0.72 * frac;
-            let oa = ((sf.a(118) as f32) * vein_pulse * (0.55 + 0.45 * frac)).round() as u8;
-            let ma = ((sf.a(188) as f32) * vein_pulse * (0.60 + 0.40 * frac)).round() as u8;
-            let ca = ((sf.a(236) as f32) * vein_pulse * (0.65 + 0.35 * frac)).round() as u8;
-            pts_outer.push((pos, sf.clen(9.5 * width_grow).max(2.6), alpha_c(magma_red, oa)));
-            pts_mid.push((pos, sf.clen(4.4 * width_grow).max(1.3), alpha_c(lava_orange, ma)));
-            pts_core.push((pos, sf.clen(1.7 * width_grow).max(0.65), alpha_c(core_gold, ca)));
-        }
-        canvas.push_tapered_polyline(&pts_outer);
-        canvas.push_tapered_polyline(&pts_mid);
-        canvas.push_tapered_polyline(&pts_core);
-        // Organic diagonal magma branch splitting off mid-fissure across the basalt plate
-        if pts_mid.len() >= 4 {
-            let b_root = pts_mid[2].0;
-            let b_dir = if f_idx % 2 == 0 { -1.0_f32 } else { 1.0_f32 };
-            let b_mid = b_root + Vec2::new(sf.clen(b_dir * 26.0), sf.clen(20.0));
-            let b_tip = b_mid + Vec2::new(sf.clen(b_dir * 24.0), sf.clen(14.0));
-            let ba = ((sf.a(148) as f32) * vein_pulse).round() as u8;
-            canvas.push_tapered_polyline(&[
-                (b_root, sf.clen(3.6).max(1.1), alpha_c(lava_orange, ba)),
-                (b_mid, sf.clen(2.0).max(0.75), alpha_c(lava_orange, (ba as f32 * 0.65) as u8)),
-                (b_tip, sf.clen(0.7).max(0.45), Color32::TRANSPARENT),
-            ]);
-            canvas.push_tapered_polyline(&[
-                (b_root, sf.clen(1.3).max(0.55), alpha_c(core_gold, ba)),
-                (b_mid, sf.clen(0.8).max(0.45), alpha_c(core_gold, (ba as f32 * 0.55) as u8)),
-                (b_tip, sf.clen(0.4), Color32::TRANSPARENT),
-            ]);
-        }
-    }
-
-    // 5. Buoyant Rising Glowing Ash Embers & Sparks (22 epoch_life particles)
-    for i in 0..22u64 {
-        let s = 2260 + i;
-        let rate = hash_range(seed, s, 0, 0, 0.12, 0.30);
-        let phase = hash_unit(seed, s, 0, 1);
-        let (epoch, life) = epoch_life(t, rate, phase);
-
-        let start_x = hash_range(seed, s, epoch, 2, 60.0, 745.0);
-        let start_y = hash_range(seed, s, epoch, 3, 455.0, 565.0);
-        let rise = hash_range(seed, s, epoch, 4, 250.0, 480.0);
-        let curl = organic_wave(t + i as f32 * 0.45, 1.35, hash_range(seed, s, epoch, 5, 0.0, TAU))
-            * sf.len(26.0);
-        let head = sf.cover_pt(start_x, start_y - life * rise, 1.0) + Vec2::new(curl * life, 0.0);
-        let tail = head + Vec2::new(-curl * 0.14, sf.len(11.0));
-
-        let fade = (life * 7.0).min(1.0) * ((1.0 - life) * 3.2).min(1.0);
-        let a = ((sf.a(192) as f32) * fade).round() as u8;
-        if a <= 3 {
-            continue;
-        }
-        let col = if life < 0.38 {
-            core_gold
-        } else if life < 0.72 {
-            lava_orange
-        } else {
-            magma_red
-        };
-        canvas.push_thick_segment_gradient(
-            tail,
-            Color32::TRANSPARENT,
-            head,
-            alpha_c(col, a),
-            0.45,
-            sf.len(1.8).max(0.8),
-        );
-        canvas.push_radial_glow(head, sf.len(5.2).max(2.2), lava_orange, ((a as f32) * 0.42) as u8, 8);
-    }
-}
-
 // ============================================================================
-// 15. EmeraldMatrix - Refined Multi-Depth CRT Digital Rain & Segmented Glyphs
+// 15. EmeraldMatrix - Authentic Half-Width Japanese Katakana & Matrix Digit Rain
 // ============================================================================
+
+// 44 authentic half-width Japanese Katakana + Matrix numerals encoded purely as
+// normalized vector stroke segments `(x0, y0, x1, y1)` in `[-1.0, 1.0] x [-1.0, 1.0]`
+// (100% 7-bit ASCII, zero font/tofu dependency, razor-crisp at every DPI).
+const MATRIX_KATAKANA_GLYPHS: &[&[(f32, f32, f32, f32)]] = &[
+    // 0: A
+    &[(-0.82, -0.76, 0.84, -0.76), (0.84, -0.76, 0.22, -0.06), (0.04, -0.32, -0.56, 0.86)],
+    // 1: I
+    &[(0.72, -0.84, -0.80, 0.10), (0.08, -0.38, 0.08, 0.88)],
+    // 2: U
+    &[(0.00, -0.92, 0.00, -0.52), (-0.72, -0.52, -0.72, 0.08), (-0.72, -0.52, 0.76, -0.52), (0.76, -0.52, -0.24, 0.88)],
+    // 3: E
+    &[(-0.68, -0.68, 0.68, -0.68), (0.00, -0.68, 0.00, 0.72), (-0.88, 0.72, 0.88, 0.72)],
+    // 4: O
+    &[(-0.82, -0.36, 0.82, -0.36), (0.22, -0.88, 0.22, 0.88), (0.22, -0.36, -0.78, 0.68)],
+    // 5: KA
+    &[(-0.78, -0.38, 0.78, -0.38), (0.78, -0.38, 0.52, 0.86), (0.02, -0.88, -0.64, 0.86)],
+    // 6: KI
+    &[(-0.72, -0.34, 0.72, -0.52), (-0.84, 0.22, 0.84, 0.02), (-0.18, -0.88, 0.22, 0.88)],
+    // 7: KU
+    &[(-0.12, -0.88, -0.74, -0.18), (-0.34, -0.58, 0.76, -0.58), (0.76, -0.58, -0.48, 0.88)],
+    // 8: KE
+    &[(-0.24, -0.86, -0.78, 0.02), (-0.48, -0.34, 0.84, -0.34), (0.22, -0.34, -0.22, 0.88)],
+    // 9: KO
+    &[(-0.74, -0.68, 0.74, -0.68), (0.74, -0.68, 0.74, 0.74), (-0.74, 0.74, 0.74, 0.74)],
+    // 10: SA
+    &[(-0.84, -0.22, 0.84, -0.22), (-0.36, -0.78, -0.36, 0.28), (0.38, -0.86, 0.10, 0.88)],
+    // 11: SHI
+    &[(-0.66, -0.72, -0.20, -0.48), (-0.78, -0.20, -0.30, 0.04), (-0.56, 0.78, 0.80, -0.42)],
+    // 12: SU
+    &[(-0.76, -0.68, 0.72, -0.68), (0.72, -0.68, -0.74, 0.82), (0.06, 0.12, 0.80, 0.84)],
+    // 13: SE
+    &[(-0.82, -0.22, 0.82, -0.44), (0.82, -0.44, 0.32, 0.18), (-0.30, -0.86, -0.30, 0.74), (-0.30, 0.74, 0.74, 0.74)],
+    // 14: SO
+    &[(-0.62, -0.78, -0.30, -0.26), (0.68, -0.80, -0.44, 0.86)],
+    // 15: TA
+    &[(-0.18, -0.86, -0.76, -0.10), (-0.42, -0.58, 0.72, -0.58), (0.72, -0.58, -0.52, 0.88), (-0.38, -0.12, 0.36, 0.24)],
+    // 16: CHI
+    &[(0.60, -0.86, -0.62, -0.58), (-0.84, -0.12, 0.84, -0.12), (0.08, -0.70, -0.32, 0.88)],
+    // 17: TSU
+    &[(-0.72, -0.74, -0.44, -0.20), (-0.12, -0.82, 0.08, -0.26), (0.76, -0.72, -0.32, 0.86)],
+    // 18: TE
+    &[(-0.58, -0.74, 0.58, -0.74), (-0.84, -0.18, 0.84, -0.18), (0.06, -0.18, -0.32, 0.88)],
+    // 19: TO
+    &[(-0.26, -0.88, -0.26, 0.88), (-0.26, -0.18, 0.68, 0.22)],
+    // 20: NA
+    &[(-0.84, -0.24, 0.84, -0.24), (0.06, -0.88, -0.32, 0.88)],
+    // 21: NI
+    &[(-0.60, -0.46, 0.60, -0.46), (-0.86, 0.52, 0.86, 0.52)],
+    // 22: NU
+    &[(-0.74, -0.68, 0.70, -0.68), (0.70, -0.68, -0.68, 0.86), (-0.44, -0.18, 0.70, 0.68)],
+    // 23: NO
+    &[(0.66, -0.84, 0.16, 0.12), (0.16, 0.12, -0.66, 0.86)],
+    // 24: HA
+    &[(-0.22, -0.74, -0.78, 0.78), (0.22, -0.74, 0.78, 0.78)],
+    // 25: HI
+    &[(-0.66, -0.84, -0.66, 0.76), (-0.66, 0.76, 0.74, 0.76), (-0.66, -0.08, 0.66, -0.32)],
+    // 26: FU
+    &[(-0.76, -0.68, 0.76, -0.68), (0.76, -0.68, -0.56, 0.86)],
+    // 27: HE
+    &[(-0.84, 0.08, -0.28, -0.52), (-0.28, -0.52, 0.84, 0.62)],
+    // 28: MA
+    &[(-0.82, -0.64, 0.82, -0.64), (0.82, -0.64, 0.02, 0.28), (-0.46, 0.02, 0.42, 0.82)],
+    // 29: MI
+    &[(-0.58, -0.76, 0.62, -0.48), (-0.66, -0.10, 0.66, 0.16), (-0.74, 0.52, 0.78, 0.82)],
+    // 30: MU
+    &[(0.06, -0.84, -0.74, 0.68), (-0.74, 0.68, 0.66, 0.50), (0.36, 0.02, 0.82, 0.84)],
+    // 31: ME
+    &[(0.62, -0.86, -0.68, 0.86), (-0.54, -0.32, 0.64, 0.46)],
+    // 32: MO
+    &[(-0.64, -0.62, 0.64, -0.62), (-0.84, -0.02, 0.84, -0.02), (-0.08, -0.62, -0.08, 0.76), (-0.08, 0.76, 0.74, 0.76)],
+    // 33: YA
+    &[(-0.82, -0.16, 0.82, -0.48), (0.82, -0.48, 0.32, 0.20), (-0.34, -0.86, 0.18, 0.88)],
+    // 34: YU
+    &[(-0.56, -0.62, 0.56, -0.62), (0.56, -0.62, 0.42, 0.72), (-0.86, 0.72, 0.86, 0.72)],
+    // 35: YO
+    &[(-0.66, -0.68, 0.68, -0.68), (-0.62, 0.02, 0.68, 0.02), (-0.66, 0.74, 0.68, 0.74), (0.68, -0.68, 0.68, 0.74)],
+    // 36: RA
+    &[(-0.56, -0.78, 0.56, -0.78), (-0.76, -0.24, 0.76, -0.24), (0.76, -0.24, -0.26, 0.88)],
+    // 37: RI
+    &[(-0.46, -0.76, -0.46, 0.24), (0.46, -0.82, 0.18, 0.88)],
+    // 38: RU
+    &[(-0.36, -0.78, -0.76, 0.82), (0.22, -0.84, 0.22, 0.76), (0.22, 0.76, 0.86, 0.16)],
+    // 39: RE
+    &[(-0.44, -0.84, -0.44, 0.78), (-0.44, 0.78, 0.82, -0.10)],
+    // 40: RO
+    &[(-0.64, -0.66, 0.64, -0.66), (0.64, -0.66, 0.64, 0.68), (0.64, 0.68, -0.64, 0.68), (-0.64, 0.68, -0.64, -0.66)],
+    // 41: WA
+    &[(-0.68, -0.68, -0.68, 0.06), (-0.68, -0.68, 0.74, -0.68), (0.74, -0.68, -0.18, 0.88)],
+    // 42: N
+    &[(-0.68, -0.66, -0.18, -0.32), (-0.62, 0.80, 0.78, -0.52)],
+    // 43: Digit 7 / Matrix slash-numeral
+    &[(-0.68, -0.78, 0.68, -0.78), (0.68, -0.78, -0.28, 0.86), (-0.36, 0.06, 0.44, 0.06)],
+];
 
 fn paint_emerald_matrix_backdrop(
     canvas: &mut RoundedClipCanvas,
@@ -6254,36 +4635,36 @@ fn paint_emerald_matrix_backdrop(
     let sf = SceneFrame::new(rect, mode, intensity_mult);
     let t = time_secs as f32;
 
-    let phosphor_head = Color32::from_rgb(206, 255, 224);
-    let matrix_bright = Color32::from_rgb(64, 244, 136);
-    let matrix_mid = Color32::from_rgb(32, 182, 94);
-    let matrix_deep = Color32::from_rgb(16, 98, 52);
+    let phosphor_head = Color32::from_rgb(220, 255, 234);
+    let matrix_bright = Color32::from_rgb(64, 246, 138);
+    let matrix_mid = Color32::from_rgb(30, 184, 94);
+    let matrix_deep = Color32::from_rgb(14, 96, 50);
 
-    // 1. Deep CRT phosphor-black atmosphere + subtle phosphor bloom
+    // 1. Deep CRT phosphor-black atmosphere + subtle ambient emerald glow
     canvas.push_vertical_gradient_rect(
         rect,
-        alpha_c(Color32::from_rgb(6, 15, 10), sf.a(54)),
-        alpha_c(Color32::from_rgb(10, 26, 16), sf.a(46)),
+        alpha_c(Color32::from_rgb(5, 14, 9), sf.a(56)),
+        alpha_c(Color32::from_rgb(9, 25, 15), sf.a(48)),
     );
     let hum = 0.84 + 0.16 * organic_wave(t, 0.55, hash_range(seed, 2300, 0, 0, 0.0, TAU));
     canvas.push_radial_glow(
         sf.right_pt(615.0, 215.0),
-        sf.len(190.0),
+        sf.len(185.0),
         matrix_deep,
-        ((sf.a(52) as f32) * hum).round() as u8,
-        14,
+        ((sf.a(50) as f32) * hum).round() as u8,
+        12,
     );
     canvas.push_radial_glow(
         sf.right_pt(495.0, 425.0),
-        sf.len(150.0),
+        sf.len(145.0),
         matrix_mid,
-        ((sf.a(26) as f32) * hum).round() as u8,
-        12,
+        ((sf.a(24) as f32) * hum).round() as u8,
+        10,
     );
 
     // 2. Whisper-subtle horizontal CRT scanlines
-    let scan_count = 18usize;
-    let scan_col = alpha_c(Color32::from_rgb(36, 132, 74), sf.a(14));
+    let scan_count = 16usize;
+    let scan_col = alpha_c(Color32::from_rgb(34, 128, 72), sf.a(13));
     for i in 0..scan_count {
         let y = rect.top() + rect.height() * ((i as f32 + 0.5) / scan_count as f32);
         canvas.push_rect_filled(
@@ -6292,43 +4673,44 @@ fn paint_emerald_matrix_backdrop(
         );
     }
 
-    // 3. 22 Depth-Layered Digital Rain Columns (far, mid, near) with segmented glyph ticks
-    // Smooth continuous epoch_life velocity and silky exponential tail decay - zero 7Hz strobe!
-    let col_count = 22usize;
+    // 3. 26 Parallax Depth-Layered Japanese Katakana Streams (far, mid, near)
+    // Crisp vector strokes, white-mint leading glyph with soft glow, exponential tail decay,
+    // and movie-accurate ~15% gentle trailing cell mutation.
+    let col_count = 26usize;
+    let glyph_count = MATRIX_KATAKANA_GLYPHS.len();
+
     for i in 0..col_count {
         let s = 2320 + i as u64;
-        let depth = i % 3; // 0=far, 1=mid, 2=near
-        let (speed_lo, speed_hi, cell_canon, depth_alpha) = match depth {
-            0 => (0.12_f32, 0.21_f32, 11.5_f32, 0.52_f32),
-            1 => (0.19, 0.31, 14.5, 0.78),
-            _ => (0.27, 0.42, 18.0, 1.0),
+        let depth = i % 3; // 0=far faint tiny, 1=mid-ground, 2=crisp foreground
+        let (speed_lo, speed_hi, cell_canon, depth_alpha, trail_cells) = match depth {
+            0 => (0.11_f32, 0.19_f32, 10.2_f32, 0.44_f32, 6usize),
+            1 => (0.18, 0.30, 14.2, 0.76, 7usize),
+            _ => (0.26, 0.42, 18.6, 1.0, 8usize),
         };
         let rate = hash_range(seed, s, 0, 0, speed_lo, speed_hi);
         let phase = hash_unit(seed, s, 0, 1);
         let (epoch, life) = epoch_life(t, rate, phase);
 
-        // Evenly distributed lanes with seeded epoch jitter (no PreviewCard/Window fork!)
         let base_u = (i as f32 + 0.5) / (col_count as f32);
-        let lane_u = (base_u + hash_range(seed, s, epoch, 2, -0.022, 0.022)).clamp(0.03, 0.97);
+        let lane_u = (base_u + hash_range(seed, s, epoch, 2, -0.018, 0.018)).clamp(0.03, 0.97);
         let x = sf.uv(lane_u, 0.0).x;
 
-        let cell_h = sf.len(cell_canon).max(4.5);
-        let cell_w = (cell_h * 0.56).max(2.6);
-        let stroke = (cell_h * 0.14).clamp(0.65, 2.0);
-        let step_y = cell_h * 1.28;
-        let head_y = rect.top() - cell_h + life * (rect.height() + step_y * 8.5);
+        let cell_h = sf.len(cell_canon).max(4.8);
+        let cell_w = (cell_h * 0.62).max(3.0);
+        let stroke = (cell_h * 0.125).clamp(0.70, 2.05);
+        let step_y = cell_h * 1.24;
+        let head_y = rect.top() - cell_h + life * (rect.height() + step_y * (trail_cells as f32 + 1.2));
         let end_fade = ((1.0 - life) * 5.0).min(1.0);
-        let trail_cells: usize = if depth == 2 { 8 } else { 7 };
 
         for k in 0..trail_cells {
             let cy = head_y - (k as f32) * step_y;
             if cy < rect.top() - cell_h || cy > rect.bottom() + cell_h {
                 continue;
             }
-            // Smooth exponential phosphor decay along tail + whisper-gentle breathing
-            let decay = (-0.34 * (k as f32)).exp();
-            let breathe = 0.88 + 0.12 * organic_wave(t, 0.9 + (k as f32) * 0.15, (s + k as u64) as f32);
-            let base_a: u8 = if k == 0 { 224 } else { 154 };
+            let decay = (-0.36 * (k as f32)).exp();
+            let breathe =
+                0.88 + 0.12 * organic_wave(t, 0.85 + (k as f32) * 0.14, (s + k as u64) as f32);
+            let base_a: u8 = if k == 0 { 236 } else { 166 };
             let a = ((sf.a(base_a) as f32) * depth_alpha * decay * end_fade * breathe)
                 .round()
                 .clamp(0.0, 255.0) as u8;
@@ -6345,100 +4727,34 @@ fn paint_emerald_matrix_backdrop(
             };
             let c_draw = alpha_c(col, a);
             let p = Pos2::new(x, cy);
-            let hw = cell_w * 0.5;
+            let hw = cell_w * 0.48;
             let hh = cell_h * 0.44;
 
-            // Deterministically pick a crisp segmented digital glyph silhouette (2-3 micro-strokes)
-            let glyph_id = hash_u64(seed, s, epoch, 30 + k as u64) % 6;
-            match glyph_id {
-                0 => {
-                    // Katakana-like top bar + right vertical hook
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw, p.y - hh), Pos2::new(p.x + hw, p.y - hh + stroke)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x + hw - stroke, p.y - hh), Pos2::new(p.x + hw, p.y + hh)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw * 0.4, p.y), Pos2::new(p.x + hw * 0.5, p.y + stroke)),
-                        c_draw,
-                    );
-                }
-                1 => {
-                    // Split parallel vertical rails + center cross-tick
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw, p.y - hh), Pos2::new(p.x - hw + stroke, p.y + hh * 0.6)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x + hw - stroke, p.y - hh * 0.5), Pos2::new(p.x + hw, p.y + hh)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw * 0.5, p.y - stroke * 0.5), Pos2::new(p.x + hw * 0.5, p.y + stroke * 0.5)),
-                        c_draw,
-                    );
-                }
-                2 => {
-                    // Stacked asymmetric horizontal data bars
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw, p.y - hh), Pos2::new(p.x + hw * 0.8, p.y - hh + stroke)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw * 0.3, p.y - stroke * 0.5), Pos2::new(p.x + hw, p.y + stroke * 0.5)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw * 0.7, p.y + hh - stroke), Pos2::new(p.x + hw * 0.4, p.y + hh)),
-                        c_draw,
-                    );
-                }
-                3 => {
-                    // Central spine + upper-left & lower-right ticks
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - stroke * 0.5, p.y - hh), Pos2::new(p.x + stroke * 0.5, p.y + hh)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw, p.y - hh * 0.55), Pos2::new(p.x, p.y - hh * 0.55 + stroke)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x, p.y + hh * 0.35), Pos2::new(p.x + hw, p.y + hh * 0.35 + stroke)),
-                        c_draw,
-                    );
-                }
-                4 => {
-                    // Bracket frame left + bottom bar
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw, p.y - hh), Pos2::new(p.x - hw + stroke, p.y + hh)),
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw, p.y + hh - stroke), Pos2::new(p.x + hw, p.y + hh)),
-                        c_draw,
-                    );
-                }
-                _ => {
-                    // Diagonal slash micro-glyph + accent dot
-                    canvas.push_thick_segment(
-                        Pos2::new(p.x + hw * 0.75, p.y - hh),
-                        Pos2::new(p.x - hw * 0.75, p.y + hh),
-                        stroke,
-                        c_draw,
-                    );
-                    canvas.push_rect_filled(
-                        Rect::from_min_max(Pos2::new(p.x - hw, p.y - hh), Pos2::new(p.x - hw + stroke * 1.4, p.y - hh + stroke * 1.4)),
-                        c_draw,
-                    );
-                }
+            // Movie-accurate gentle mutation: ~15% of trailing cells smoothly swap every 0.45-0.90s
+            let mut_phase = hash_unit(seed, s, epoch, 80 + k as u64);
+            let mut_step = if mut_phase < 0.16 {
+                (t * hash_range(seed, s, epoch, 90 + k as u64, 1.1, 2.2)).floor() as u64
+            } else {
+                0
+            };
+            let glyph_id = (hash_u64(seed, s, epoch, 30 + k as u64)
+                .wrapping_add(mut_step.wrapping_mul(7)) as usize)
+                % glyph_count;
+
+            for &(x0, y0, x1, y1) in MATRIX_KATAKANA_GLYPHS[glyph_id] {
+                let pa = Pos2::new(p.x + x0 * hw, p.y + y0 * hh);
+                let pb = Pos2::new(p.x + x1 * hw, p.y + y1 * hh);
+                canvas.push_thick_segment(pa, pb, stroke, c_draw);
             }
 
             if k == 0 {
-                canvas.push_radial_glow(p, cell_w * 2.2, matrix_bright, ((a as f32) * 0.36) as u8, 8);
+                canvas.push_radial_glow(
+                    p,
+                    cell_w * 2.1,
+                    matrix_bright,
+                    ((a as f32) * 0.38).round() as u8,
+                    8,
+                );
             }
         }
     }
@@ -6447,268 +4763,6 @@ fn paint_emerald_matrix_backdrop(
 // ============================================================================
 // 16. StormfrontLightning - Cumulonimbus Thunderheads, Rain & Branching Bolts
 // ============================================================================
-
-fn paint_stormfront_lightning_backdrop(
-    canvas: &mut RoundedClipCanvas,
-    rect: Rect,
-    mode: BackdropMode,
-    time_secs: f64,
-    seed: u64,
-    intensity_mult: f32,
-) {
-    let sf = SceneFrame::new(rect, mode, intensity_mult);
-    let t = time_secs as f32;
-
-    let cloud_deep = Color32::from_rgb(24, 30, 50);
-    let cloud_mid = Color32::from_rgb(44, 54, 88);
-    let cloud_silver = Color32::from_rgb(138, 154, 214);
-    let arc_blue = Color32::from_rgb(132, 198, 255);
-    let arc_ice = Color32::from_rgb(196, 232, 255);
-    let bolt_white = Color32::from_rgb(246, 251, 255);
-
-    // 1. Live multi-channel storm cadence (identical across PreviewCard & WindowAmbient - zero frozen preview!)
-    let mut bolt_flash_max = 0.0_f32;
-    let mut bolts: [(u64, u64, f32); 3] = [(0, 0, 0.0); 3];
-    for b in 0..3usize {
-        let s = 2420 + b as u64;
-        let rate = match b {
-            0 => 0.34,
-            1 => 0.27,
-            _ => 0.21,
-        };
-        let phase = (hash_unit(seed, s, 0, 0) + (b as f32) * 0.33).fract();
-        let (epoch, life) = epoch_life(t, rate, phase);
-        // Natural double-stroke flash with luminous ionized afterglow
-        let flash = if (0.02..=0.58).contains(&life) {
-            let local = (life - 0.02) / 0.56;
-            let primary = (1.0 - (local * 1.85).min(1.0)).powf(1.25);
-            let restrike = if local > 0.26 && local < 0.88 {
-                let r = (local - 0.26) / 0.62;
-                (1.0 - r).powf(1.55) * 0.85
-            } else {
-                0.0
-            };
-            primary.max(restrike)
-        } else {
-            0.0
-        };
-        bolts[b] = (s, epoch, flash);
-        bolt_flash_max = bolt_flash_max.max(flash);
-    }
-
-    // Distant sheet-lightning pulse illuminating the thunderheads between direct strikes
-    let (sh_ep, sh_life) = epoch_life(t, 0.44, hash_unit(seed, 2418, 0, 0));
-    let sheet_flash = if sh_life < 0.38 {
-        let q = sh_life / 0.38;
-        (q * std::f32::consts::PI).sin().powf(1.5) * hash_range(seed, 2418, sh_ep, 1, 0.38, 0.78)
-    } else {
-        0.0
-    };
-    let sky_illum = bolt_flash_max.max(sheet_flash * 0.85);
-
-    // 2. Brooding storm sky atmospheric wash
-    canvas.push_vertical_gradient_rect(
-        rect,
-        alpha_c(
-            lerp_color32(Color32::from_rgb(16, 22, 38), Color32::from_rgb(56, 76, 132), sky_illum * 0.48),
-            sf.a(68),
-        ),
-        alpha_c(Color32::from_rgb(13, 17, 29), sf.a(46)),
-    );
-
-    // 3. Smooth Layered Cumulonimbus Thunderhead Cloud Decks (NO overlapping circle seams!)
-    let cloud_drift = organic_wave(t, 0.16, hash_range(seed, 2400, 0, 0, 0.0, TAU)) * sf.clen(18.0);
-    let top_y = rect.top() - 2.0;
-
-    let draw_cloud_deck = |canvas: &mut RoundedClipCanvas,
-                           profile: &[(f32, f32)],
-                           drift_mult: f32,
-                           top_col: Color32,
-                           bot_col: Color32,
-                           rim_col: Color32| {
-        let mut pts = Vec::with_capacity(profile.len());
-        for &(vx, vy) in profile {
-            pts.push(sf.cover_pt(vx, vy, 0.0) + Vec2::new(cloud_drift * drift_mult, 0.0));
-        }
-        for i in 0..(pts.len() - 1) {
-            let a = pts[i];
-            let b = pts[i + 1];
-            canvas.push_quad(
-                Pos2::new(a.x, top_y),
-                top_col,
-                Pos2::new(b.x, top_y),
-                top_col,
-                b,
-                bot_col,
-                a,
-                bot_col,
-            );
-            // Soft cloud-bottom atmospheric fade mist
-            let mist_h = sf.clen(34.0);
-            canvas.push_quad(
-                a,
-                rim_col,
-                b,
-                rim_col,
-                Pos2::new(b.x, b.y + mist_h),
-                Color32::TRANSPARENT,
-                Pos2::new(a.x, a.y + mist_h),
-                Color32::TRANSPARENT,
-            );
-        }
-    };
-
-    // Upper silver-lit anvil bank
-    let upper_deck: &[(f32, f32)] = &[
-        (-30.0, 122.0),
-        (85.0, 142.0),
-        (185.0, 108.0),
-        (295.0, 136.0),
-        (415.0, 102.0),
-        (530.0, 144.0),
-        (645.0, 112.0),
-        (745.0, 138.0),
-        (815.0, 118.0),
-    ];
-    draw_cloud_deck(
-        canvas,
-        upper_deck,
-        0.55,
-        alpha_c(lerp_color32(cloud_mid, cloud_silver, 0.20 + 0.45 * sky_illum), sf.a(148)),
-        alpha_c(lerp_color32(cloud_mid, cloud_silver, 0.30 + 0.55 * sky_illum), sf.a((84.0 + 52.0 * sky_illum) as u8)),
-        alpha_c(lerp_color32(cloud_mid, arc_blue, 0.20 + 0.55 * sky_illum), sf.a((46.0 + 48.0 * sky_illum) as u8)),
-    );
-
-    // Lower brooding dark-slate storm belly hanging softly across upper sky
-    let lower_deck: &[(f32, f32)] = &[
-        (-30.0, 86.0),
-        (105.0, 104.0),
-        (225.0, 74.0),
-        (355.0, 108.0),
-        (485.0, 82.0),
-        (605.0, 116.0),
-        (715.0, 84.0),
-        (815.0, 96.0),
-    ];
-    draw_cloud_deck(
-        canvas,
-        lower_deck,
-        1.0,
-        alpha_c(cloud_deep, sf.a(228)),
-        alpha_c(cloud_deep, sf.a(172)),
-        alpha_c(lerp_color32(cloud_deep, arc_blue, sky_illum * 0.45), sf.a((58.0 + 42.0 * sky_illum) as u8)),
-    );
-
-    // 4. Organic Branching Forked Lightning Bolts (continuous mitered tapered polylines)
-    for &(s, epoch, flash) in &bolts {
-        if flash <= 0.03 {
-            continue;
-        }
-        let start_x = hash_range(seed, s, epoch, 1, 455.0, 718.0);
-        let start_y = hash_range(seed, s, epoch, 2, 72.0, 102.0);
-        let end_y = hash_range(seed, s, epoch, 3, 450.0, 545.0);
-        let steps = 7usize;
-
-        let mut spine = [Pos2::ZERO; 8];
-        let mut cur_x = start_x;
-        for k in 0..=steps {
-            let frac = k as f32 / steps as f32;
-            if k > 0 {
-                cur_x += hash_range(seed, s, epoch, 10 + k as u64, -34.0, 34.0);
-            }
-            let cur_y = start_y + (end_y - start_y) * frac;
-            spine[k] = sf.right_pt(cur_x.clamp(350.0, 755.0), cur_y);
-        }
-
-        // Electric bloom at cloud emergence point
-        canvas.push_radial_glow(
-            spine[0],
-            sf.len(96.0),
-            arc_blue,
-            ((sf.a(118) as f32) * flash).round() as u8,
-            12,
-        );
-
-        let halo_a = ((sf.a(108) as f32) * flash).round() as u8;
-        let sheath_a = ((sf.a(178) as f32) * flash).round() as u8;
-        let core_a = ((sf.a(246) as f32) * flash).round() as u8;
-
-        let mut halo_pts = Vec::with_capacity(steps + 1);
-        let mut sheath_pts = Vec::with_capacity(steps + 1);
-        let mut core_pts = Vec::with_capacity(steps + 1);
-        for k in 0..=steps {
-            let taper = 1.0 - (k as f32 / steps as f32) * 0.68;
-            let p = spine[k];
-            halo_pts.push((p, sf.len(9.2 * taper).max(2.2), alpha_c(arc_blue, halo_a)));
-            sheath_pts.push((p, sf.len(4.0 * taper).max(1.1), alpha_c(arc_ice, sheath_a)));
-            core_pts.push((p, sf.len(1.7 * taper).max(0.6), alpha_c(bolt_white, core_a)));
-        }
-        canvas.push_tapered_polyline(&halo_pts);
-        canvas.push_tapered_polyline(&sheath_pts);
-        canvas.push_tapered_polyline(&core_pts);
-
-        // 2-3 thinner secondary forks branching organically off the main leader
-        for &fork_idx in &[2usize, 4usize, 5usize] {
-            if fork_idx == 5 && hash_unit(seed, s, epoch, 28) < 0.45 {
-                continue;
-            }
-            let dir_x = if hash_unit(seed, s, epoch, 30 + fork_idx as u64) > 0.5 {
-                1.0_f32
-            } else {
-                -1.0_f32
-            };
-            let f0 = spine[fork_idx];
-            let f1 = f0
-                + Vec2::new(
-                    sf.len(dir_x * hash_range(seed, s, epoch, 40 + fork_idx as u64, 22.0, 44.0)),
-                    sf.len(hash_range(seed, s, epoch, 50 + fork_idx as u64, 34.0, 58.0)),
-                );
-            let f2 = f1
-                + Vec2::new(
-                    sf.len(dir_x * hash_range(seed, s, epoch, 60 + fork_idx as u64, 18.0, 42.0)),
-                    sf.len(hash_range(seed, s, epoch, 70 + fork_idx as u64, 32.0, 56.0)),
-                );
-            canvas.push_tapered_polyline(&[
-                (f0, sf.len(3.8).max(1.1), alpha_c(arc_blue, (halo_a as f32 * 0.78) as u8)),
-                (f1, sf.len(2.2).max(0.75), alpha_c(arc_blue, (halo_a as f32 * 0.52) as u8)),
-                (f2, sf.len(0.8).max(0.45), Color32::TRANSPARENT),
-            ]);
-            canvas.push_tapered_polyline(&[
-                (f0, sf.len(1.25).max(0.6), alpha_c(bolt_white, (core_a as f32 * 0.82) as u8)),
-                (f1, sf.len(0.85).max(0.5), alpha_c(arc_ice, (core_a as f32 * 0.56) as u8)),
-                (f2, sf.len(0.45), Color32::TRANSPARENT),
-            ]);
-        }
-    }
-
-    // 5. Consistent-Angle Wind-Driven Diagonal Storm Rain Streaks (true isotropic slant!)
-    let rain_dir = Vec2::new(-0.24, 0.97).normalized();
-    for i in 0..28u64 {
-        let s = 2460 + i;
-        let rate = hash_range(seed, s, 0, 0, 0.52, 1.08);
-        let phase = hash_unit(seed, s, 0, 1);
-        let (epoch, life) = epoch_life(t, rate, phase);
-
-        let start_u = hash_range(seed, s, epoch, 2, 0.04, 1.18);
-        let origin = Pos2::new(sf.uv(start_u, 0.0).x, rect.top() - sf.len(36.0));
-        let travel = (rect.height() + sf.len(84.0)) / rain_dir.y;
-        let head = origin + rain_dir * (life * travel);
-        let streak_len = sf.len(hash_range(seed, s, epoch, 3, 34.0, 62.0)).max(12.0);
-        let tail = head - rain_dir * streak_len;
-
-        let a = ((sf.a(66) as f32) * (0.65 + 0.55 * sky_illum)).round().clamp(0.0, 255.0) as u8;
-        if a > 3 {
-            canvas.push_thick_segment_gradient(
-                tail,
-                Color32::TRANSPARENT,
-                head,
-                alpha_c(arc_blue, a),
-                0.45,
-                sf.len(1.05).max(0.65),
-            );
-        }
-    }
-}
 
 // ============================================================================
 // 17. AutumnMaple - Connected Maple Bough & True 5-Lobed Palmate Momiji Leaves
@@ -7541,6 +5595,3384 @@ fn paint_midnight_rain_backdrop(
     }
 }
 
+
+// ============================================================================
+// 3D Volumetric Perspective Themes & Grounded Neo-Tokyo Urban Canyon
+// ============================================================================
+// ============================================================================
+// OxideStrap 3D Volumetric Perspective Vector Backdrops (8 Upgraded Themes)
+// Standalone Rust fragment for direct inclusion into `src/ui/themes.rs`.
+// All private helpers are prefixed with `vol3d_` to guarantee zero symbol clashes.
+// ============================================================================
+
+/// Shared 3D perspective projection camera relative to an explicit screen vanishing point `vp`.
+/// `+world_x` is right, `+world_y` is UP, and `world_z > 0.5` is depth into the screen.
+/// Returns `(projected_screen_pos, inv_z)`.
+#[inline]
+fn vol3d_project_from_vp(
+    sf: SceneFrame,
+    vp: Pos2,
+    world_x: f32,
+    world_y: f32,
+    world_z: f32,
+    focal: f32,
+) -> (Pos2, f32) {
+    let z = world_z.max(0.5);
+    let inv_z = 1.0 / z;
+    let scale = sf.len(focal) * inv_z;
+    (
+        Pos2::new(vp.x + world_x * scale, vp.y - world_y * scale),
+        inv_z,
+    )
+}
+
+/// Shared 3D perspective camera helper anchored via `SceneFrame::bot_center_pt(vx_vp, vy_vp)`.
+/// `+world_y` is UP, `world_z > 0.5` is depth into screen. Returns `(Pos2, inv_z)`.
+#[inline]
+fn vol3d_project(
+    sf: SceneFrame,
+    vx_vp: f32,
+    vy_vp: f32,
+    world_x: f32,
+    world_y: f32,
+    world_z: f32,
+    focal: f32,
+) -> (Pos2, f32) {
+    let vp = sf.bot_center_pt(vx_vp, vy_vp);
+    vol3d_project_from_vp(sf, vp, world_x, world_y, world_z, focal)
+}
+
+/// Exact 3D optical view-grazing column density factor for volumetric sheets & curtains:
+/// `view_dir = normalize(X, Z)`, `tan_dir = normalize(dX, dZ)`, `(|view.dot(tan)|)^power`.
+/// Peaks dramatically wherever a 3D curtain folds edge-on toward the viewer.
+#[inline]
+fn vol3d_grazing_factor(x: f32, z: f32, dx: f32, dz: f32, power: f32) -> f32 {
+    let vlen = (x * x + z * z).sqrt().max(1e-4);
+    let tlen = (dx * dx + dz * dz).sqrt().max(1e-4);
+    let dot = ((x * dx + z * dz) / (vlen * tlen)).abs().clamp(0.0, 1.0);
+    dot.powf(power)
+}
+
+/// Emits a single `/--\` plateau-Gaussian 3D volumetric aurora plasma plume aligned along the
+/// geomagnetic field line toward `corona_pt`, using a shared-vertex `4 x 6` grid (`24` verts!)
+/// when inside `safe_inner` so 46+ overlapping plumes per curtain fuse into pure silky 3D gas!
+#[allow(clippy::too_many_arguments)]
+fn vol3d_aurora_plume(
+    canvas: &mut RoundedClipCanvas,
+    base_pt: Pos2,
+    corona_pt: Pos2,
+    fringe_len: f32,
+    core_h: f32,
+    mid_h: f32,
+    top_h: f32,
+    hw_base: f32,
+    c_fringe: Color32,
+    c_core: Color32,
+    c_mid: Color32,
+    c_top: Color32,
+) {
+    if hw_base < 0.6 || (c_core.a() == 0 && c_mid.a() == 0) {
+        return;
+    }
+    let to_zenith = corona_pt - base_pt;
+    let dlen = to_zenith.length();
+    let up = if dlen > 1.0 {
+        to_zenith / dlen
+    } else {
+        Vec2::new(0.0, -1.0)
+    };
+    let perp = Vec2::new(-up.y, up.x);
+    let zero = Color32::TRANSPARENT;
+
+    let stations: [(Pos2, f32, Color32); 6] = [
+        (base_pt - up * fringe_len, hw_base * 0.88, zero),
+        (base_pt, hw_base * 0.96, c_fringe),
+        (base_pt + up * core_h, hw_base * 1.05, c_core),
+        (base_pt + up * mid_h, hw_base * 1.18, c_mid),
+        (base_pt + up * top_h, hw_base * 1.34, c_top),
+        (base_pt + up * (top_h * 1.36), hw_base * 1.48, zero),
+    ];
+
+    // Check bounding box for shared-vertex `4 x 6 = 24` fast path inside safe non-corner interior
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(pt, hw, _) in &stations {
+        for &s in &[-1.0_f32, 1.0_f32] {
+            let p = pt + perp * (hw * s);
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+    }
+    if max_x <= canvas.bounds.left()
+        || min_x >= canvas.bounds.right()
+        || max_y <= canvas.bounds.top()
+        || min_y >= canvas.bounds.bottom()
+    {
+        return;
+    }
+
+    if canvas.safe_inner.is_positive()
+        && min_x >= canvas.safe_inner.left()
+        && max_x <= canvas.safe_inner.right()
+        && min_y >= canvas.safe_inner.top()
+        && max_y <= canvas.safe_inner.bottom()
+    {
+        let base = canvas.mesh.vertices.len() as u32;
+        for &(pt, hw, col) in &stations {
+            let hp = hw * 0.28;
+            canvas.mesh.vertices.push(Vertex { pos: pt - perp * hw, uv: WHITE_UV, color: zero });
+            canvas.mesh.vertices.push(Vertex { pos: pt - perp * hp, uv: WHITE_UV, color: col });
+            canvas.mesh.vertices.push(Vertex { pos: pt + perp * hp, uv: WHITE_UV, color: col });
+            canvas.mesh.vertices.push(Vertex { pos: pt + perp * hw, uv: WHITE_UV, color: zero });
+        }
+        for r in 0..5u32 {
+            let r0 = base + r * 4;
+            let r1 = r0 + 4;
+            for c in 0..3u32 {
+                canvas.mesh.indices.push(r0 + c);
+                canvas.mesh.indices.push(r0 + c + 1);
+                canvas.mesh.indices.push(r1 + c + 1);
+                canvas.mesh.indices.push(r0 + c);
+                canvas.mesh.indices.push(r1 + c + 1);
+                canvas.mesh.indices.push(r1 + c);
+            }
+        }
+        return;
+    }
+
+    // Exact rounded-corner polygon-clipping fallback for plumes touching viewport borders
+    for r in 0..5usize {
+        let (pa, hwa, ca) = stations[r];
+        let (pb, hwb, cb) = stations[r + 1];
+        if ca.a() == 0 && cb.a() == 0 {
+            continue;
+        }
+        let hpa = hwa * 0.28;
+        let hpb = hwb * 0.28;
+        canvas.push_quad(pa - perp * hwa, zero, pa - perp * hpa, ca, pb - perp * hpb, cb, pb - perp * hwb, zero);
+        canvas.push_quad(pa - perp * hpa, ca, pa + perp * hpa, ca, pb + perp * hpb, cb, pb - perp * hpb, cb);
+        canvas.push_quad(pa + perp * hpa, ca, pa + perp * hwa, zero, pb + perp * hwb, zero, pb + perp * hpb, cb);
+    }
+}
+
+// ============================================================================
+// 1. NordicAurora - Photorealistic 3D Volumetric Serpentine Aurora & Lofoten Fjord
+// ============================================================================
+fn paint_nordic_aurora_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let oxy_emerald = Color32::from_rgb(44, 238, 152);
+    let fold_mint = Color32::from_rgb(182, 255, 226);
+    let glacial_teal = Color32::from_rgb(38, 196, 224);
+    let crown_violet = Color32::from_rgb(136, 78, 228);
+    let rim_rose = Color32::from_rgb(230, 126, 200);
+
+    // Unified isotropic `bot_center_pt` camera for BOTH 3D aurora AND opaque fjord mountains!
+    let vp_vx = 386.0_f32;
+    let vp_vy = 408.0_f32;
+    let focal = 326.0_f32;
+    let corona_pt = sf.bot_center_pt(404.0, -340.0);
+    let fjord_y = sf.bot_center_pt(390.0, 526.0).y;
+    // Highest alpine peak sits at vy >= 436.0; aurora fringe is strictly clamped <= 398.0!
+    let max_aurora_y = sf.bot_center_pt(390.0, 398.0).y;
+
+    // 1. Seamless multi-band polar night sky wash (ZERO circular radial-glow Mach-band rings!)
+    let mid_sky_y = sf.bot_center_pt(390.0, 210.0).y;
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), mid_sky_y)),
+        alpha_c(Color32::from_rgb(6, 10, 24), sf.a(116)),
+        alpha_c(Color32::from_rgb(12, 26, 42), sf.a(124)),
+    );
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(Pos2::new(rect.left(), mid_sky_y), Pos2::new(rect.right(), fjord_y + 2.0)),
+        alpha_c(Color32::from_rgb(12, 26, 42), sf.a(124)),
+        alpha_c(Color32::from_rgb(14, 36, 48), sf.a(138)),
+    );
+
+    // 2. Pinpoint polar starfield strictly in the upper sky above the mountain horizon
+    let star_white = Color32::from_rgb(230, 244, 255);
+    for idx in 0..26usize {
+        let su = hash_range(seed, 601, 0, idx as u64, 0.02, 0.98);
+        let sv = hash_range(seed, 602, 0, idx as u64, 0.03, 0.63);
+        let pos = sf.uv(su, sv);
+        if pos.y >= max_aurora_y {
+            continue;
+        }
+        let ph = hash_range(seed, 603, 0, idx as u64, 0.0, TAU);
+        let freq = hash_range(seed, 604, 0, idx as u64, 1.1, 2.5);
+        let tw = 0.55 + 0.45 * (t * freq + ph).sin();
+        let r = sf.len(hash_range(seed, 605, 0, idx as u64, 0.75, 1.40)).max(0.65);
+        let col = if idx % 5 == 0 {
+            Color32::from_rgb(184, 228, 255)
+        } else {
+            star_white
+        };
+        canvas.push_circle_filled(
+            pos,
+            r,
+            alpha_c(col, sf.a((176.0 * tw).round() as u8)),
+            6,
+        );
+    }
+
+    // 3. Genuine 3D Volumetric Serpentine Aurora Borealis Curtains (46 dense `/--\` Gaussian plumes
+    // per curtain -- ZERO horizontal wire across ray bottoms, ZERO vertical comb-teeth!)
+    struct VolumetricCurtain {
+        z_far: f32,
+        z_near: f32,
+        x_far: f32,
+        x_near: f32,
+        y_far: f32,
+        y_near: f32,
+        x_amp: f32,
+        z_amp: f32,
+        h_scale: f32,
+        speed: f32,
+        freq: f32,
+        alpha_scale: f32,
+        stream: u64,
+    }
+
+    let curtains = [
+        VolumetricCurtain {
+            z_far: 9.0,
+            z_near: 4.3,
+            x_far: -11.4,
+            x_near: 10.2,
+            y_far: 0.78,
+            y_near: 1.42,
+            x_amp: 2.30,
+            z_amp: 0.55,
+            h_scale: 1.95,
+            speed: 0.40,
+            freq: 4.6,
+            alpha_scale: 0.52,
+            stream: 610,
+        },
+        VolumetricCurtain {
+            z_far: 8.4,
+            z_near: 1.74,
+            x_far: 3.8,
+            x_near: -3.4,
+            y_far: 0.58,
+            y_near: 1.14,
+            x_amp: 2.85,
+            z_amp: 0.72,
+            h_scale: 2.15,
+            speed: 0.52,
+            freq: 5.5,
+            alpha_scale: 0.80,
+            stream: 611,
+        },
+        VolumetricCurtain {
+            z_far: 7.6,
+            z_near: 1.98,
+            x_far: -3.6,
+            x_near: 4.1,
+            y_far: 0.68,
+            y_near: 1.24,
+            x_amp: 2.45,
+            z_amp: 0.60,
+            h_scale: 1.92,
+            speed: 0.60,
+            freq: 5.9,
+            alpha_scale: 0.68,
+            stream: 612,
+        },
+    ];
+
+    const PLUMES: usize = 46;
+    let mut mirror_x = [0.0_f32; 9];
+    let mut mirror_i = [0.0_f32; 9];
+
+    for (ci, cur) in curtains.iter().enumerate() {
+        let ph1 = hash_range(seed, cur.stream, 0, 0, 0.0, TAU);
+        let ph2 = hash_range(seed, cur.stream, 0, 1, 0.0, TAU);
+
+        let mut wx = [0.0_f32; PLUMES];
+        let mut wz = [0.0_f32; PLUMES];
+        let mut wy_b = [0.0_f32; PLUMES];
+        let mut base_pts = [Pos2::ZERO; PLUMES];
+        let mut inv_zs = [0.0_f32; PLUMES];
+
+        for i in 0..PLUMES {
+            let s = i as f32 / (PLUMES - 1) as f32;
+            let z_lin = cur.z_far + (cur.z_near - cur.z_far) * s;
+            let amp_env = 0.45 + 0.75 * s;
+            let wave1 = (s * cur.freq - t * cur.speed + ph1).sin();
+            let wave2 = (s * (cur.freq * 1.58) + t * (cur.speed * 0.72) + ph2).cos();
+            let z = (z_lin + (wave2 * 0.65 + wave1 * 0.35) * cur.z_amp * amp_env).max(1.68);
+            let x_lin = cur.x_far + (cur.x_near - cur.x_far) * s;
+            let x = x_lin + (wave1 * 0.70 + wave2 * 0.30) * cur.x_amp * amp_env;
+            let y_und = (s * 4.4 - t * (cur.speed * 0.8) + ph1).sin() * 0.08;
+            let yb = (cur.y_far + (cur.y_near - cur.y_far) * s + y_und).max(0.48);
+
+            wx[i] = x;
+            wz[i] = z;
+            wy_b[i] = yb;
+            let (mut pb, iz) = vol3d_project(sf, vp_vx, vp_vy, x, yb, z, focal);
+            let fl = (sf.len(34.0) * iz).clamp(sf.len(4.5), sf.len(17.0));
+            if pb.y + fl > max_aurora_y {
+                pb.y = max_aurora_y - fl;
+            }
+            base_pts[i] = pb;
+            inv_zs[i] = iz;
+        }
+
+        let mut order = [0usize; PLUMES];
+        for (idx, slot) in order.iter_mut().enumerate() {
+            *slot = idx;
+        }
+        order.sort_by(|&a, &b| wz[b].total_cmp(&wz[a]));
+
+        for &i in &order {
+            let s = i as f32 / (PLUMES - 1) as f32;
+            let i_prev = i.saturating_sub(1);
+            let i_next = (i + 1).min(PLUMES - 1);
+            let dx = wx[i_next] - wx[i_prev];
+            let dz = wz[i_next] - wz[i_prev];
+            let grazing = vol3d_grazing_factor(wx[i], wz[i], dx, dz, 1.40);
+            let ray_ripple = 0.74
+                + 0.26 * (s * 26.0 - t * (cur.speed * 2.4) + ph1).sin()
+                + 0.16 * (s * 43.0 + t * (cur.speed * 1.6) + ph2).cos();
+            let taper_ends = art_a_smoothstep(0.0, 0.14, s) * (1.0 - art_a_smoothstep(0.86, 1.0, s));
+            let atmo_trans = art_a_smoothstep(9.8, 3.6, wz[i]) * 0.50 + 0.50;
+            let intensity =
+                (taper_ends * atmo_trans * cur.alpha_scale * (0.44 + 0.74 * grazing) * ray_ripple)
+                    .clamp(0.0, 1.35);
+            if intensity < 0.03 {
+                continue;
+            }
+
+            let yb = wy_b[i];
+            let p_base = base_pts[i];
+            let inv_z = inv_zs[i];
+
+            let h_world = cur.h_scale * (0.80 + 0.34 * grazing + 0.10 * ray_ripple);
+            let (p_core_3d, _) =
+                vol3d_project(sf, vp_vx, vp_vy, wx[i], yb + h_world * 0.24, wz[i], focal);
+            let (p_mid_3d, _) =
+                vol3d_project(sf, vp_vx, vp_vy, wx[i], yb + h_world * 0.56, wz[i], focal);
+            let (p_top_3d, _) =
+                vol3d_project(sf, vp_vx, vp_vy, wx[i], yb + h_world, wz[i], focal);
+
+            let fringe_len = (sf.len(34.0) * inv_z).clamp(sf.len(4.5), sf.len(17.0));
+            let core_h = (p_base.y - p_core_3d.y).max(sf.len(12.0));
+            let mid_h = (p_base.y - p_mid_3d.y).max(core_h + sf.len(15.0));
+            let top_h = (p_base.y - p_top_3d.y).max(mid_h + sf.len(20.0));
+            let hw = (sf.len(76.0) * inv_z).clamp(sf.len(13.0), sf.len(38.0));
+
+            if ci == 1 && i % 5 == 2 && (i / 5) < 9 {
+                let slot = i / 5;
+                mirror_x[slot] = p_base.x;
+                mirror_i[slot] = intensity * 1.3;
+            }
+
+            let fold_boost = ((grazing - 0.22) * 1.15).clamp(0.0, 0.85);
+            let core_rgb = lerp_color32(oxy_emerald, fold_mint, fold_boost * 0.80);
+            let fringe_rgb = lerp_color32(
+                lerp_color32(oxy_emerald, fold_mint, 0.50),
+                rim_rose,
+                fold_boost * 0.46,
+            );
+            let mid_rgb = lerp_color32(glacial_teal, oxy_emerald, fold_boost * 0.34);
+
+            let a_fringe = sf.a((21.0 * intensity).min(58.0).round() as u8);
+            let a_core = sf.a((28.0 * intensity).min(72.0).round() as u8);
+            let a_mid = sf.a((18.0 * intensity).min(48.0).round() as u8);
+            let a_top = sf.a((12.0 * intensity).min(34.0).round() as u8);
+
+            vol3d_aurora_plume(
+                canvas,
+                p_base,
+                corona_pt,
+                fringe_len,
+                core_h,
+                mid_h,
+                top_h,
+                hw,
+                alpha_c(fringe_rgb, a_fringe),
+                alpha_c(core_rgb, a_core),
+                alpha_c(mid_rgb, a_mid),
+                alpha_c(crown_violet, a_top),
+            );
+        }
+    }
+
+    // 4. Eight delicate 3D substorm field-line shimmer rays gliding along the curtains
+    // (epoch_life with rate >= 0.12 guarantees distinct epochs & screen positions at t=2.5 vs t=22.5)
+    for idx in 0..8usize {
+        let stream = 640 + idx as u64;
+        let rate = hash_range(seed, stream, 0, 0, 0.12, 0.22);
+        let init = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init);
+        let life = art_a_life_alpha(p, 0.22, 0.24);
+
+        let cur = &curtains[idx % curtains.len()];
+        let ph1 = hash_range(seed, cur.stream, 0, 0, 0.0, TAU);
+        let ph2 = hash_range(seed, cur.stream, 0, 1, 0.0, TAU);
+        let s0 = hash_range(seed, stream, epoch, 2, 0.14, 0.62);
+        let s = (s0 + p * 0.22).clamp(0.12, 0.86);
+        let amp_env = 0.45 + 0.75 * s;
+        let wave1 = (s * cur.freq - t * cur.speed + ph1).sin();
+        let wave2 = (s * (cur.freq * 1.58) + t * (cur.speed * 0.72) + ph2).cos();
+        let z = (cur.z_far + (cur.z_near - cur.z_far) * s + wave2 * cur.z_amp * amp_env * 0.65).max(1.70);
+        let x = cur.x_far + (cur.x_near - cur.x_far) * s + wave1 * cur.x_amp * amp_env * 0.70;
+        let yb = cur.y_far + (cur.y_near - cur.y_far) * s;
+
+        let (mut pb, iz) = vol3d_project(sf, vp_vx, vp_vy, x, yb + 0.04, z, focal);
+        let (pt, _) = vol3d_project(sf, vp_vx, vp_vy, x, yb + cur.h_scale * 0.82, z, focal);
+        let fl = (sf.len(20.0) * iz).clamp(sf.len(4.0), sf.len(12.0));
+        if pb.y + fl > max_aurora_y {
+            pb.y = max_aurora_y - fl;
+        }
+        let h_tot = (pb.y - pt.y).max(sf.len(26.0));
+        let hw = (sf.len(20.0) * iz).clamp(sf.len(3.8), sf.len(12.5));
+        let a = sf.a((44.0 * life).round().max(1.0) as u8);
+        vol3d_aurora_plume(
+            canvas,
+            pb,
+            corona_pt,
+            fl,
+            h_tot * 0.36,
+            h_tot * 0.72,
+            h_tot,
+            hw,
+            alpha_c(fold_mint, a / 2),
+            alpha_c(fold_mint, a),
+            alpha_c(glacial_teal, a / 2),
+            zero,
+        );
+    }
+
+    // 5. Three Layered 100%-OPAQUE (`alpha = 255` solid rock!) Organic Lofoten Fjord Mountain Ranges
+    // Multi-point natural craggy sub-slopes with zero blocky overlapping skew seams!
+    let far_range: &[(f32, f32)] = &[
+        (-580.0, 492.0), (-515.0, 472.0), (-458.0, 452.0), (-402.0, 474.0),
+        (-342.0, 488.0), (-278.0, 464.0), (-222.0, 446.0), (-168.0, 468.0),
+        (-112.0, 484.0), (-58.0, 466.0), (-8.0, 448.0), (38.0, 468.0),
+        (86.0, 486.0), (132.0, 462.0), (174.0, 442.0), (218.0, 464.0),
+        (266.0, 484.0), (324.0, 502.0), (388.0, 506.0), (446.0, 488.0),
+        (488.0, 462.0), (526.0, 440.0), (568.0, 458.0), (612.0, 478.0),
+        (658.0, 456.0), (702.0, 438.0), (748.0, 460.0), (798.0, 480.0),
+        (856.0, 462.0), (912.0, 444.0), (978.0, 472.0), (1048.0, 486.0),
+        (1124.0, 464.0), (1192.0, 448.0), (1274.0, 472.0), (1360.0, 490.0),
+    ];
+    let far_pts: Vec<Pos2> = far_range
+        .iter()
+        .enumerate()
+        .map(|(i, &(vx, vy))| {
+            let j = hash_range(seed, 650, 0, i as u64, -3.5, 3.5);
+            sf.bot_center_pt(vx, (vy + j).max(436.0))
+        })
+        .collect();
+    art_a_mountain_ridge(
+        canvas,
+        &far_pts,
+        fjord_y + 3.0,
+        Color32::from_rgb(20, 43, 56),
+        Color32::from_rgb(10, 21, 32),
+    );
+
+    let near_range: &[(f32, f32)] = &[
+        (-580.0, 472.0), (-496.0, 458.0), (-418.0, 446.0), (-346.0, 466.0),
+        (-272.0, 482.0), (-198.0, 468.0), (-134.0, 454.0), (-78.0, 474.0),
+        (-24.0, 488.0), (28.0, 472.0), (74.0, 458.0), (124.0, 482.0),
+        (182.0, 506.0), (254.0, 522.0), (385.0, 525.0), (496.0, 520.0),
+        (562.0, 502.0), (618.0, 476.0), (668.0, 450.0), (716.0, 466.0),
+        (768.0, 480.0), (832.0, 466.0), (892.0, 452.0), (964.0, 474.0),
+        (1036.0, 488.0), (1116.0, 468.0), (1188.0, 456.0), (1276.0, 474.0),
+        (1360.0, 486.0),
+    ];
+    let near_pts: Vec<Pos2> = near_range
+        .iter()
+        .map(|&(vx, vy)| sf.bot_center_pt(vx, vy))
+        .collect();
+    art_a_mountain_ridge(
+        canvas,
+        &near_pts,
+        fjord_y + 3.0,
+        Color32::from_rgb(12, 26, 38),
+        Color32::from_rgb(5, 11, 19),
+    );
+
+    // 6. 100% Opaque dark Arctic fjord water mirroring soft vertical emerald-teal aurora columns
+    let bot_y = rect.bottom() + 2.0;
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(Pos2::new(rect.left(), fjord_y), Pos2::new(rect.right(), bot_y)),
+        Color32::from_rgb(8, 22, 32),
+        Color32::from_rgb(4, 9, 16),
+    );
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(
+            Pos2::new(rect.left(), fjord_y - sf.len(1.5)),
+            Pos2::new(rect.right(), fjord_y + sf.len(6.0)),
+        ),
+        alpha_c(oxy_emerald, sf.a(16)),
+        zero,
+    );
+
+    let water_h = (rect.bottom() - fjord_y).max(4.0);
+    for k in 0..9usize {
+        if mirror_i[k] < 0.05 {
+            continue;
+        }
+        let ph = hash_range(seed, 660, 0, k as u64, 0.0, TAU);
+        let sway = organic_wave(t, 0.85, ph) * sf.len(6.0);
+        let cx = mirror_x[k] + sway;
+        let col = if k % 3 == 0 { glacial_teal } else { oxy_emerald };
+        let shimmer = 0.74 + 0.26 * organic_wave(t, 1.3, ph + 0.8);
+        let ca = sf.a((32.0 * mirror_i[k].min(1.2) * shimmer).round() as u8);
+        let col_hw = sf.len(26.0 + (k % 3) as f32 * 8.0);
+        let col_spine = [
+            (Pos2::new(cx, fjord_y + 1.0), col_hw * 0.75, alpha_c(col, ca)),
+            (
+                Pos2::new(cx + sway * 0.4, fjord_y + water_h * 0.52),
+                col_hw,
+                alpha_c(col, (ca as f32 * 0.62) as u8),
+            ),
+            (Pos2::new(cx, rect.bottom()), col_hw * 1.25, zero),
+        ];
+        art_a_feathered_ribbon(canvas, &col_spine);
+    }
+
+    for r in 0..7usize {
+        let ph = hash_range(seed, 665, 0, r as u64, 0.0, TAU);
+        let vf = (r as f32 + 0.6) / 7.6;
+        let ry = fjord_y + water_h * vf;
+        let rx = sf.bot_center_pt(130.0 + (r as f32 * 68.0) % 520.0, 540.0).x
+            + organic_wave(t, 0.8, ph) * sf.len(14.0);
+        let rw = sf.len(32.0 + vf * 42.0);
+        let ra = sf.a((32.0 * (1.0 - vf * 0.35)).round() as u8);
+        let c = Pos2::new(rx, ry);
+        let w = sf.len(1.0).max(0.6);
+        canvas.push_thick_segment_gradient(
+            c - Vec2::new(rw, 0.0),
+            zero,
+            c,
+            alpha_c(oxy_emerald, ra),
+            w,
+            w,
+        );
+        canvas.push_thick_segment_gradient(
+            c,
+            alpha_c(oxy_emerald, ra),
+            c + Vec2::new(rw, 0.0),
+            zero,
+            w,
+            w,
+        );
+    }
+}
+
+// ============================================================================
+// 2. NeoTokyoNeon - Photorealistic Rainy Night Tokyo Bay Panorama, Skyline & Viaduct
+// ============================================================================
+fn paint_neotokyo_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let bay_y = sf.bot_center_pt(390.0, 484.0).y;
+    let deck_y = sf.bot_center_pt(390.0, 466.0).y;
+
+    let cyber_cyan = Color32::from_rgb(72, 214, 248);
+    let tokyo_rose = Color32::from_rgb(236, 82, 168);
+    let tower_orange = Color32::from_rgb(255, 116, 48);
+    let warm_gold = Color32::from_rgb(255, 214, 152);
+    let office_ice = Color32::from_rgb(214, 232, 252);
+    let office_warm = Color32::from_rgb(252, 228, 188);
+
+    // 1. Overcast nocturnal Tokyo marine sky + seamless warm/cool horizon urban light-dome
+    let mid_sky = sf.bot_center_pt(390.0, 230.0).y;
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), mid_sky)),
+        alpha_c(Color32::from_rgb(8, 11, 22), sf.a(118)),
+        alpha_c(Color32::from_rgb(18, 20, 38), sf.a(132)),
+    );
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(Pos2::new(rect.left(), mid_sky), Pos2::new(rect.right(), bay_y + 2.0)),
+        alpha_c(Color32::from_rgb(18, 20, 38), sf.a(132)),
+        alpha_c(Color32::from_rgb(34, 26, 52), sf.a(152)),
+    );
+    let pulse = 0.88 + 0.12 * organic_wave(t, 0.45, hash_range(seed, 500, 0, 0, 0.0, TAU));
+    // Soft diffused cloud-base city glow behind the central skyline & Tokyo Tower
+    canvas.push_radial_glow(
+        sf.bot_center_pt(230.0, 370.0),
+        sf.len(260.0),
+        Color32::from_rgb(32, 118, 176),
+        sf.a((28.0 * pulse).round() as u8),
+        12,
+    );
+    canvas.push_radial_glow(
+        sf.bot_center_pt(558.0, 345.0),
+        sf.len(210.0),
+        tower_orange,
+        sf.a((26.0 * pulse).round() as u8),
+        12,
+    );
+
+    // Subtle drifting nocturnal stratus cloud layers high above the towers
+    for ci in 0..3usize {
+        let ph = hash_range(seed, 501, 0, ci as u64, 0.0, TAU);
+        let drift = organic_wave(t, 0.14 + ci as f32 * 0.04, ph) * 24.0;
+        let cy = 96.0 + ci as f32 * 56.0;
+        let ccol = if ci == 1 {
+            Color32::from_rgb(42, 32, 66)
+        } else {
+            Color32::from_rgb(24, 34, 60)
+        };
+        let cloud_spine = [
+            (sf.bot_center_pt(-540.0 + drift, cy + 14.0), sf.len(36.0), zero),
+            (
+                sf.bot_center_pt(150.0 + drift, cy),
+                sf.len(52.0),
+                alpha_c(ccol, sf.a(24)),
+            ),
+            (
+                sf.bot_center_pt(615.0 + drift, cy + 8.0),
+                sf.len(46.0),
+                alpha_c(ccol, sf.a(22)),
+            ),
+            (sf.bot_center_pt(1320.0 + drift, cy - 6.0), sf.len(34.0), zero),
+        ];
+        art_a_feathered_ribbon(canvas, &cloud_spine);
+    }
+
+    // 2. Plane 1 -- Far Misty Metropolis Backdrop High-Rises (100% opaque atmospheric slate)
+    let far_skyline: &[(f32, f32, f32)] = &[
+        (-530.0, 56.0, 332.0), (-456.0, 52.0, 298.0), (-384.0, 62.0, 318.0),
+        (-298.0, 54.0, 278.0), (-226.0, 58.0, 304.0), (-142.0, 50.0, 266.0),
+        (-74.0, 62.0, 292.0), (8.0, 56.0, 252.0), (82.0, 64.0, 276.0),
+        (166.0, 54.0, 242.0), (242.0, 58.0, 268.0), (316.0, 52.0, 248.0),
+        (392.0, 58.0, 282.0), (468.0, 48.0, 312.0), (602.0, 52.0, 296.0),
+        (672.0, 60.0, 258.0), (754.0, 54.0, 284.0), (832.0, 62.0, 262.0),
+        (918.0, 56.0, 294.0), (1004.0, 60.0, 272.0), (1092.0, 58.0, 308.0),
+        (1184.0, 66.0, 326.0),
+    ];
+    for (fi, &(fx, fw, ftop)) in far_skyline.iter().enumerate() {
+        let jh = hash_range(seed, 504, 0, fi as u64, -9.0, 9.0);
+        let p0 = sf.bot_center_pt(fx, ftop + jh);
+        let p1 = sf.bot_center_pt(fx + fw, 484.0);
+        let r = Rect::from_min_max(Pos2::new(p0.x, p0.y), Pos2::new(p1.x, deck_y + 2.0));
+        canvas.push_vertical_gradient_rect(
+            r,
+            Color32::from_rgb(24, 27, 48),
+            Color32::from_rgb(32, 29, 54),
+        );
+    }
+
+    // 3. Plane 2 -- Eleven Overlapping Mid-Ground 3D Shiodome/Minato High-Rises + Distant Micro-Windows
+    // Eliminates side-by-side gaps between foreground towers so the city reads as a deep dense metropolis!
+    let mid_towers: &[(f32, f32, f32, f32)] = &[
+        (-418.0, 62.0, 10.0, 222.0),
+        (-296.0, 66.0, 10.0, 206.0),
+        (-188.0, 60.0, 10.0, 214.0),
+        (-86.0, 68.0, 10.0, 192.0),
+        (12.0, 64.0, 10.0, 184.0),
+        (116.0, 66.0, 9.0, 174.0),
+        (232.0, 68.0, 8.0, 186.0),
+        (324.0, 62.0, 6.0, 198.0),
+        (686.0, 64.0, -9.0, 188.0),
+        (786.0, 66.0, -10.0, 196.0),
+        (974.0, 68.0, -11.0, 204.0),
+    ];
+    for (mi, &(mvx, mw, mside, mtop_base)) in mid_towers.iter().enumerate() {
+        let mtop = mtop_base + hash_range(seed, 506, 0, mi as u64, -8.0, 8.0);
+        let tl = sf.bot_center_pt(mvx, mtop);
+        let tr = sf.bot_center_pt(mvx + mw, mtop);
+        let br = Pos2::new(tr.x, deck_y + 2.0);
+        let bl = Pos2::new(tl.x, deck_y + 2.0);
+        let m_face_t = Color32::from_rgb(20, 24, 44);
+        let m_face_b = Color32::from_rgb(16, 19, 36);
+        let m_side = Color32::from_rgb(13, 15, 30);
+        if mside > 0.0 {
+            let st = sf.bot_center_pt(mvx + mw + mside, mtop + 5.0);
+            canvas.push_quad(tr, m_side, st, m_side, Pos2::new(st.x, deck_y + 2.0), m_side, br, m_side);
+        } else {
+            let st = sf.bot_center_pt(mvx + mside, mtop + 5.0);
+            canvas.push_quad(st, m_side, tl, m_side, bl, m_side, Pos2::new(st.x, deck_y + 2.0), m_side);
+        }
+        canvas.push_quad(tl, m_face_t, tr, m_face_t, br, m_face_b, bl, m_face_b);
+
+        // Soft atmospheric-hazed micro-windows on mid-ground towers
+        let m_floors = ((450.0 - (mtop + 10.0)) / 13.5).floor().clamp(3.0, 18.0) as usize;
+        let win_h = sf.len(1.25).max(0.65);
+        for fl in 0..m_floors {
+            let wy = mtop + 10.0 + fl as f32 * 13.5;
+            for bay in 0..3usize {
+                if hash_unit(seed, 507 + mi as u64, fl as u64, bay as u64) < 0.62 {
+                    continue;
+                }
+                let bx = mvx + 6.0 + bay as f32 * ((mw - 12.0) / 3.0);
+                let blen = ((mw - 12.0) / 3.0) * 0.58;
+                canvas.push_thick_segment(
+                    sf.bot_center_pt(bx, wy),
+                    sf.bot_center_pt(bx + blen, wy),
+                    win_h,
+                    alpha_c(office_ice, sf.a(92)),
+                );
+            }
+        }
+    }
+
+    // 4. Open-Lattice Illuminated Tokyo Tower Spire (vx = 558, authentic airy floodlit steel truss!)
+    {
+        let tx = 558.0_f32;
+        let truss_orange = Color32::from_rgb(246, 116, 52);
+        let truss_gold = Color32::from_rgb(255, 198, 126);
+        let truss_glow = alpha_c(tower_orange, sf.a(92));
+
+        // Parabolic Eiffel/Tokyo-Tower chord stations (vy, half_width)
+        let tiers: &[(f32, f32)] = &[
+            (470.0, 33.0),
+            (434.0, 20.5),
+            (394.0, 14.0),
+            (356.0, 10.2),
+            (316.0, 7.2),
+            (274.0, 4.8),
+            (226.0, 2.7),
+            (178.0, 1.2),
+        ];
+
+        // Open arched base legs straddling ground with clear night sky arch underneath
+        let leg_w = sf.len(2.4).max(1.0);
+        let arch_l_bot = sf.bot_center_pt(tx - 33.0, 470.0);
+        let arch_l_in = sf.bot_center_pt(tx - 21.0, 470.0);
+        let arch_r_in = sf.bot_center_pt(tx + 21.0, 470.0);
+        let arch_r_bot = sf.bot_center_pt(tx + 33.0, 470.0);
+        let t1_l = sf.bot_center_pt(tx - 20.5, 434.0);
+        let t1_c_l = sf.bot_center_pt(tx - 9.5, 442.0);
+        let t1_c_r = sf.bot_center_pt(tx + 9.5, 442.0);
+        let t1_r = sf.bot_center_pt(tx + 20.5, 434.0);
+
+        canvas.push_quad(arch_l_bot, truss_glow, arch_l_in, truss_glow, t1_c_l, truss_glow, t1_l, truss_glow);
+        canvas.push_quad(arch_r_in, truss_glow, arch_r_bot, truss_glow, t1_r, truss_glow, t1_c_r, truss_glow);
+        canvas.push_thick_segment(arch_l_bot, t1_l, leg_w, alpha_c(truss_orange, sf.a(228)));
+        canvas.push_thick_segment(arch_r_bot, t1_r, leg_w, alpha_c(truss_orange, sf.a(228)));
+        canvas.push_thick_segment(arch_l_in, t1_c_l, leg_w * 0.7, alpha_c(truss_gold, sf.a(180)));
+        canvas.push_thick_segment(arch_r_in, t1_c_r, leg_w * 0.7, alpha_c(truss_gold, sf.a(180)));
+        canvas.push_thick_segment(t1_c_l, t1_c_r, leg_w * 0.75, alpha_c(truss_orange, sf.a(210)));
+
+        // Airy translucent warm-lit inner lattice volume + crisp illuminated outer steel chords & X-braces
+        for ti in 1..(tiers.len() - 1) {
+            let (y0, hw0) = tiers[ti];
+            let (y1, hw1) = tiers[ti + 1];
+            let bl = sf.bot_center_pt(tx - hw0, y0);
+            let br = sf.bot_center_pt(tx + hw0, y0);
+            let tl = sf.bot_center_pt(tx - hw1, y1);
+            let tr = sf.bot_center_pt(tx + hw1, y1);
+
+            let inner_a = sf.a(if ti % 2 == 0 { 98 } else { 78 });
+            let g_col = alpha_c(tower_orange, inner_a);
+            canvas.push_quad(tl, g_col, tr, g_col, br, g_col, bl, g_col);
+
+            let chord_w = sf.len(1.7 - ti as f32 * 0.14).max(0.75);
+            let brace_w = sf.len(0.95).max(0.55);
+            let chord_c = alpha_c(if ti >= 5 { office_warm } else { truss_orange }, sf.a(226));
+            let brace_c = alpha_c(truss_gold, sf.a(178));
+            canvas.push_thick_segment(bl, tl, chord_w, chord_c);
+            canvas.push_thick_segment(br, tr, chord_w, chord_c);
+            canvas.push_thick_segment(bl, br, brace_w, chord_c);
+            canvas.push_thick_segment(bl, tr, brace_w, brace_c);
+            canvas.push_thick_segment(br, tl, brace_w, brace_c);
+        }
+
+        // Two-story Main Deck (vy = 394) & Top Special Deck (vy = 274) with warm observation windows
+        let main_deck = Rect::from_min_max(
+            sf.bot_center_pt(tx - 17.5, 386.0),
+            sf.bot_center_pt(tx + 17.5, 397.0),
+        );
+        canvas.push_rect_filled(main_deck, Color32::from_rgb(36, 26, 40));
+        canvas.push_thick_segment(
+            sf.bot_center_pt(tx - 16.0, 389.5),
+            sf.bot_center_pt(tx + 16.0, 389.5),
+            sf.len(1.6).max(0.85),
+            warm_gold,
+        );
+        canvas.push_thick_segment(
+            sf.bot_center_pt(tx - 16.0, 394.0),
+            sf.bot_center_pt(tx + 16.0, 394.0),
+            sf.len(1.3).max(0.75),
+            alpha_c(truss_orange, sf.a(230)),
+        );
+
+        let top_deck = Rect::from_min_max(
+            sf.bot_center_pt(tx - 7.5, 269.0),
+            sf.bot_center_pt(tx + 7.5, 277.0),
+        );
+        canvas.push_rect_filled(top_deck, Color32::from_rgb(40, 28, 44));
+        canvas.push_thick_segment(
+            sf.bot_center_pt(tx - 6.4, 273.0),
+            sf.bot_center_pt(tx + 6.4, 273.0),
+            sf.len(1.5).max(0.8),
+            warm_gold,
+        );
+
+        // Red-and-white upper antenna spire + slow-pulsing red JCAB aviation beacons
+        canvas.push_thick_segment(
+            sf.bot_center_pt(tx, 178.0),
+            sf.bot_center_pt(tx, 156.0),
+            sf.len(1.6).max(0.8),
+            truss_orange,
+        );
+        canvas.push_thick_segment(
+            sf.bot_center_pt(tx, 156.0),
+            sf.bot_center_pt(tx, 136.0),
+            sf.len(1.2).max(0.65),
+            office_warm,
+        );
+        let blink = 0.35 + 0.65 * (0.5 + 0.5 * (t * 2.5).sin());
+        let red_beacon = Color32::from_rgb(255, 56, 82);
+        for &by in &[136.0_f32, 178.0, 269.0] {
+            let bp = sf.bot_center_pt(tx, by);
+            canvas.push_radial_glow(bp, sf.len(8.0), red_beacon, sf.a((105.0 * blink).round() as u8), 8);
+            canvas.push_circle_filled(
+                bp,
+                sf.len(1.5).max(0.8),
+                alpha_c(Color32::from_rgb(255, 194, 200), sf.a((245.0 * blink).round() as u8)),
+                6,
+            );
+        }
+    }
+
+    // Subtle mid-harbour marine rain-mist separating mid-ground towers from foreground monoliths
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(
+            Pos2::new(rect.left(), sf.bot_center_pt(390.0, 320.0).y),
+            Pos2::new(rect.right(), deck_y + 1.0),
+        ),
+        zero,
+        alpha_c(Color32::from_rgb(34, 30, 58), sf.a(52)),
+    );
+
+    // 5. Plane 3 -- Twelve Foreground 100%-Opaque 3D Waterfront Skyscrapers
+    // Zero cartoonish glowing square Post-its or Tron outlines -- pure 3D architectural shading,
+    // foreshortened 3D side-wall windows, vertical atrium glass columns, and dense micro-windows!
+    struct SkylineTower {
+        vx: f32,
+        w: f32,
+        side_dx: f32,
+        top_vy: f32,
+        crown: u8,  // 0=stepped penthouse, 1=Shinjuku twin-crown, 2=chamfered glass, 3=spire landmark
+        accent: u8, // 0=cyan, 1=rose, 2=gold
+        atrium_col: bool,
+    }
+
+    let towers = [
+        SkylineTower { vx: -482.0, w: 70.0, side_dx: 15.0, top_vy: 216.0, crown: 0, accent: 0, atrium_col: false },
+        SkylineTower { vx: -358.0, w: 74.0, side_dx: 15.0, top_vy: 184.0, crown: 3, accent: 1, atrium_col: true },
+        SkylineTower { vx: -236.0, w: 68.0, side_dx: 14.0, top_vy: 236.0, crown: 2, accent: 2, atrium_col: false },
+        SkylineTower { vx: -132.0, w: 76.0, side_dx: 15.0, top_vy: 170.0, crown: 0, accent: 0, atrium_col: true },
+        SkylineTower { vx: -22.0, w: 70.0, side_dx: 14.0, top_vy: 212.0, crown: 3, accent: 1, atrium_col: false },
+        SkylineTower { vx: 82.0, w: 78.0, side_dx: 14.0, top_vy: 162.0, crown: 2, accent: 0, atrium_col: true },
+        SkylineTower { vx: 184.0, w: 86.0, side_dx: 13.0, top_vy: 142.0, crown: 1, accent: 2, atrium_col: false },
+        SkylineTower { vx: 298.0, w: 70.0, side_dx: 10.0, top_vy: 196.0, crown: 3, accent: 0, atrium_col: true },
+        SkylineTower { vx: 404.0, w: 74.0, side_dx: 8.0, top_vy: 176.0, crown: 0, accent: 1, atrium_col: false },
+        // Open harbour view corridor (vx = 486..618) showcasing Tokyo Tower & mid-ground skyline
+        SkylineTower { vx: 622.0, w: 78.0, side_dx: -13.0, top_vy: 158.0, crown: 3, accent: 0, atrium_col: true },
+        SkylineTower { vx: 734.0, w: 72.0, side_dx: -14.0, top_vy: 204.0, crown: 2, accent: 2, atrium_col: false },
+        SkylineTower { vx: 842.0, w: 80.0, side_dx: -15.0, top_vy: 168.0, crown: 0, accent: 1, atrium_col: true },
+        SkylineTower { vx: 958.0, w: 74.0, side_dx: -16.0, top_vy: 214.0, crown: 3, accent: 0, atrium_col: false },
+        SkylineTower { vx: 1072.0, w: 78.0, side_dx: -16.0, top_vy: 182.0, crown: 1, accent: 2, atrium_col: false },
+    ];
+
+    for (ti, tw) in towers.iter().enumerate() {
+        let jh = hash_range(seed, 510, 0, ti as u64, -10.0, 10.0);
+        let top_v = (tw.top_vy + jh).clamp(124.0, 276.0);
+        let acc_col = match tw.accent {
+            0 => cyber_cyan,
+            1 => tokyo_rose,
+            _ => warm_gold,
+        };
+
+        let face_top = Color32::from_rgb(15, 19, 34);
+        let face_bot = Color32::from_rgb(10, 13, 24);
+        let side_top = Color32::from_rgb(9, 11, 21);
+        let side_bot = Color32::from_rgb(6, 8, 15);
+
+        let tl = sf.bot_center_pt(tw.vx, top_v);
+        let tr = sf.bot_center_pt(tw.vx + tw.w, top_v);
+        let br = Pos2::new(tr.x, deck_y + 2.0);
+        let bl = Pos2::new(tl.x, deck_y + 2.0);
+
+        // 100% Opaque 3D perspective side return wall + subtle foreshortened side-wall floor windows
+        let (side_x0, side_x1) = if tw.side_dx > 0.0 {
+            let sr_top = sf.bot_center_pt(tw.vx + tw.w + tw.side_dx, top_v + 7.0);
+            let sr_bot = Pos2::new(sr_top.x, deck_y + 2.0);
+            canvas.push_quad(tr, side_top, sr_top, side_top, sr_bot, side_bot, br, side_bot);
+            (tw.vx + tw.w + 2.2, tw.vx + tw.w + tw.side_dx - 2.2)
+        } else {
+            let sl_top = sf.bot_center_pt(tw.vx + tw.side_dx, top_v + 7.0);
+            let sl_bot = Pos2::new(sl_top.x, deck_y + 2.0);
+            canvas.push_quad(sl_top, side_top, tl, side_top, bl, side_bot, sl_bot, side_bot);
+            (tw.vx + tw.side_dx + 2.2, tw.vx - 2.2)
+        };
+
+        // 100% Opaque primary harbour-facing curtain-wall facade
+        if tw.crown == 2 {
+            let tr_diag = sf.bot_center_pt(tw.vx + tw.w, top_v + 20.0);
+            canvas.push_quad(tl, face_top, tr_diag, face_top, br, face_bot, bl, face_bot);
+        } else {
+            canvas.push_quad(tl, face_top, tr, face_top, br, face_bot, bl, face_bot);
+        }
+
+        // Authentic Tokyo rooftop crowns, mechanical penthouses, twin turrets & aviation masts
+        match tw.crown {
+            0 => {
+                let ph0 = sf.bot_center_pt(tw.vx + tw.w * 0.16, top_v - 11.0);
+                let ph1 = sf.bot_center_pt(tw.vx + tw.w * 0.84, top_v);
+                canvas.push_rect_filled(Rect::from_min_max(ph0, ph1), face_top);
+                // Delicate recessed crown cove light band
+                canvas.push_thick_segment(
+                    sf.bot_center_pt(tw.vx + tw.w * 0.20, top_v - 7.5),
+                    sf.bot_center_pt(tw.vx + tw.w * 0.80, top_v - 7.5),
+                    sf.len(1.15).max(0.65),
+                    alpha_c(acc_col, sf.a(128)),
+                );
+            }
+            1 => {
+                for &(c0, c1) in &[(0.08_f32, 0.41_f32), (0.59_f32, 0.92_f32)] {
+                    let t0 = sf.bot_center_pt(tw.vx + tw.w * c0, top_v - 20.0);
+                    let t1 = sf.bot_center_pt(tw.vx + tw.w * c1, top_v);
+                    canvas.push_rect_filled(Rect::from_min_max(t0, t1), face_top);
+                    canvas.push_thick_segment(
+                        Pos2::new(t0.x + sf.len(2.5), t0.y + sf.len(4.0)),
+                        Pos2::new(t1.x - sf.len(2.5), t0.y + sf.len(4.0)),
+                        sf.len(1.2).max(0.65),
+                        alpha_c(warm_gold, sf.a(152)),
+                    );
+                }
+            }
+            3 => {
+                let ph0 = sf.bot_center_pt(tw.vx + tw.w * 0.20, top_v - 13.0);
+                let ph1 = sf.bot_center_pt(tw.vx + tw.w * 0.80, top_v);
+                canvas.push_rect_filled(Rect::from_min_max(ph0, ph1), face_top);
+                canvas.push_thick_segment(
+                    sf.bot_center_pt(tw.vx + tw.w * 0.24, top_v - 9.0),
+                    sf.bot_center_pt(tw.vx + tw.w * 0.76, top_v - 9.0),
+                    sf.len(1.15).max(0.65),
+                    alpha_c(acc_col, sf.a(142)),
+                );
+                let mx = tw.vx + tw.w * 0.50;
+                let m_base = sf.bot_center_pt(mx, top_v - 13.0);
+                let m_tip = sf.bot_center_pt(mx, top_v - 38.0);
+                canvas.push_thick_segment(
+                    m_base,
+                    m_tip,
+                    sf.len(1.0).max(0.55),
+                    Color32::from_rgb(118, 132, 168),
+                );
+                let b_pulse = 0.30 + 0.70 * (0.5 + 0.5 * (t * 2.8 + ti as f32 * 1.4).sin());
+                canvas.push_circle_filled(
+                    m_tip,
+                    sf.len(1.35).max(0.75),
+                    alpha_c(
+                        Color32::from_rgb(255, 62, 88),
+                        sf.a((236.0 * b_pulse).round() as u8),
+                    ),
+                    6,
+                );
+            }
+            _ => {}
+        }
+
+        // Subtle recessed vertical elevator/atrium light core on selected modern towers
+        if tw.atrium_col {
+            let ax = tw.vx + tw.w * 0.50;
+            let a_top = sf.bot_center_pt(ax, top_v + 16.0);
+            let a_bot = Pos2::new(a_top.x, deck_y - sf.len(4.0));
+            canvas.push_thick_segment_gradient(
+                a_top,
+                alpha_c(acc_col, sf.a(72)),
+                a_bot,
+                alpha_c(acc_col, sf.a(22)),
+                sf.len(2.0).max(0.9),
+                sf.len(1.6).max(0.8),
+            );
+        }
+
+        // Dense realistic-scale micro-window suites across both front facade AND 3D side return!
+        let body_start = if tw.crown == 2 { top_v + 22.0 } else { top_v + 7.0 };
+        let avail_h = (456.0 - body_start).max(24.0);
+        let floors = (avail_h / 9.2).floor().clamp(5.0, 30.0) as usize;
+        let bays = 6usize;
+        let bay_span = (tw.w - 9.0) / bays as f32;
+        let win_h = sf.len(1.4).max(0.72);
+
+        for fl in 0..floors {
+            let wy = body_start + fl as f32 * 9.2;
+            for bay in 0..bays {
+                let h_val = hash_unit(seed, 520 + ti as u64, fl as u64, bay as u64);
+                if h_val < 0.54 {
+                    continue;
+                }
+                let wx0 = tw.vx + 4.8 + bay as f32 * bay_span;
+                let suite_len =
+                    bay_span * hash_range(seed, 540 + ti as u64, fl as u64, bay as u64, 0.36, 0.76);
+                let p_a = sf.bot_center_pt(wx0, wy);
+                let p_b = sf.bot_center_pt(wx0 + suite_len, wy);
+
+                let w_col = if h_val > 0.94 {
+                    acc_col
+                } else if h_val > 0.76 {
+                    office_warm
+                } else {
+                    office_ice
+                };
+                let wa =
+                    sf.a(hash_range(seed, 560 + ti as u64, fl as u64, bay as u64, 108.0, 206.0) as u8);
+                canvas.push_thick_segment(p_a, p_b, win_h, alpha_c(w_col, wa));
+            }
+
+            // Foreshortened lit window slit on the 3D side return face every ~2nd floor
+            if fl % 2 == 0 && (side_x1 - side_x0) > 2.5
+                && hash_unit(seed, 575 + ti as u64, fl as u64, 0) > 0.52
+            {
+                let sa = sf.bot_center_pt(side_x0, wy + 2.8);
+                let sb = sf.bot_center_pt(side_x0 + (side_x1 - side_x0) * 0.65, wy + 4.2);
+                canvas.push_thick_segment(sa, sb, win_h * 0.85, alpha_c(office_warm, sf.a(86)));
+            }
+        }
+    }
+
+    // 6. Grounded Waterfront Seawall & Elevated Shuto Expressway Viaduct (vy = 466..484)
+    canvas.push_rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.left(), deck_y),
+            Pos2::new(rect.right(), deck_y + sf.len(5.0).max(1.6)),
+        ),
+        Color32::from_rgb(18, 21, 34),
+    );
+    canvas.push_rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.left(), bay_y - sf.len(3.8)),
+            Pos2::new(rect.right(), bay_y + 1.0),
+        ),
+        Color32::from_rgb(11, 14, 24),
+    );
+    let mut pier_vx = -520.0_f32;
+    while pier_vx <= 1300.0 {
+        let px0 = sf.bot_center_pt(pier_vx, 470.0).x;
+        let px1 = sf.bot_center_pt(pier_vx + 8.5, 470.0).x;
+        canvas.push_rect_filled(
+            Rect::from_min_max(Pos2::new(px0, deck_y + sf.len(3.8)), Pos2::new(px1, bay_y)),
+            Color32::from_rgb(13, 15, 26),
+        );
+        let lp = Pos2::new(px0 + sf.len(4.2), deck_y - sf.len(2.8));
+        canvas.push_radial_glow(lp, sf.len(6.5), warm_gold, sf.a(38), 7);
+        canvas.push_circle_filled(lp, sf.len(0.85).max(0.5), alpha_c(warm_gold, sf.a(176)), 6);
+        pier_vx += 58.0;
+    }
+
+    // Live moving Shuto Expressway traffic: warm-gold headlights & ruby-red taillights
+    // (epoch_life with rate >= 0.11 guarantees smooth 30 FPS motion + unique positions across epochs!)
+    let ruby_tail = Color32::from_rgb(255, 52, 84);
+    for idx in 0..16usize {
+        let stream = 570 + idx as u64;
+        let rate = hash_range(seed, stream, 0, 0, 0.11, 0.21);
+        let init = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init);
+        let life = art_a_life_alpha(p, 0.10, 0.10);
+
+        let eastbound = idx % 2 == 0;
+        let span_start = hash_range(seed, stream, epoch, 2, -460.0, 980.0);
+        let travel = hash_range(seed, stream, epoch, 3, 210.0, 360.0);
+        let vx = if eastbound {
+            span_start + travel * p
+        } else {
+            span_start + 240.0 - travel * p
+        };
+        let vy = if eastbound { 464.7 } else { 465.8 };
+        let head = sf.bot_center_pt(vx, vy);
+        let dir_x = if eastbound { -1.0 } else { 1.0 };
+        let tail = Pos2::new(head.x + dir_x * sf.len(10.5), head.y);
+        let col = if eastbound { warm_gold } else { ruby_tail };
+        let a = sf.a((216.0 * life).round().max(1.0) as u8);
+        canvas.push_thick_segment_gradient(
+            head,
+            alpha_c(col, a),
+            tail,
+            zero,
+            sf.len(1.4).max(0.75),
+            sf.len(0.65).max(0.45),
+        );
+    }
+
+    // 7. 100% Opaque Dark Rain-Rippled Tokyo Bay Water Reflecting Soft Vertical City Glow
+    let bot_y = rect.bottom() + 2.0;
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(Pos2::new(rect.left(), bay_y), Pos2::new(rect.right(), bot_y)),
+        Color32::from_rgb(9, 13, 24),
+        Color32::from_rgb(4, 6, 14),
+    );
+
+    let bay_h = (rect.bottom() - bay_y).max(4.0);
+    let refl_sources: &[(f32, Color32, f32, u8)] = &[
+        (-322.0, tokyo_rose, 24.0, 30),
+        (-96.0, cyber_cyan, 26.0, 32),
+        (16.0, office_warm, 22.0, 26),
+        (118.0, cyber_cyan, 26.0, 32),
+        (224.0, warm_gold, 30.0, 38),
+        (332.0, cyber_cyan, 22.0, 28),
+        (438.0, tokyo_rose, 22.0, 28),
+        (558.0, tower_orange, 34.0, 50),
+        (658.0, cyber_cyan, 28.0, 34),
+        (768.0, office_warm, 24.0, 26),
+        (880.0, tokyo_rose, 24.0, 30),
+        (992.0, cyber_cyan, 24.0, 30),
+    ];
+    for (ri, &(rvx, rcol, rhw, ra)) in refl_sources.iter().enumerate() {
+        let ph = hash_range(seed, 585, 0, ri as u64, 0.0, TAU);
+        let sway = organic_wave(t, 1.05, ph) * sf.len(4.5);
+        let rx = sf.bot_center_pt(rvx, 486.0).x;
+        let hw = sf.len(rhw);
+        let ca = sf.a(ra);
+        let spine = [
+            (Pos2::new(rx, bay_y + 1.0), hw * 0.72, alpha_c(rcol, ca)),
+            (
+                Pos2::new(rx + sway, bay_y + bay_h * 0.48),
+                hw,
+                alpha_c(rcol, (ca as f32 * 0.58) as u8),
+            ),
+            (Pos2::new(rx - sway * 0.5, rect.bottom()), hw * 1.2, zero),
+        ];
+        art_a_feathered_ribbon(canvas, &spine);
+    }
+
+    for wi in 0..10usize {
+        let ph = hash_range(seed, 588, 0, wi as u64, 0.0, TAU);
+        let vf = (wi as f32 + 0.5) / 10.5;
+        let wy = bay_y + bay_h * vf;
+        let wx = sf.bot_center_pt(-140.0 + (wi as f32 * 112.0) % 980.0, 510.0).x
+            + organic_wave(t, 0.9, ph) * sf.len(12.0);
+        let ww = sf.len(26.0 + vf * 36.0);
+        let wcol = if wi % 3 == 0 {
+            tower_orange
+        } else if wi % 2 == 0 {
+            cyber_cyan
+        } else {
+            warm_gold
+        };
+        let wa = sf.a((28.0 * (1.0 - vf * 0.3)).round() as u8);
+        let c = Pos2::new(wx, wy);
+        let th = sf.len(0.95).max(0.55);
+        canvas.push_thick_segment_gradient(c - Vec2::new(ww, 0.0), zero, c, alpha_c(wcol, wa), th, th);
+        canvas.push_thick_segment_gradient(c, alpha_c(wcol, wa), c + Vec2::new(ww, 0.0), zero, th, th);
+    }
+
+    // 8. Delicate nocturnal rain mist streaks catching ambient harbour light
+    let rdir = Vec2::new(-0.18, 0.984).normalized();
+    for idx in 0..15usize {
+        let stream = 590 + idx as u64;
+        let rate = hash_range(seed, stream, 0, 0, 0.55, 0.92);
+        let init = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init);
+        let life = art_a_life_alpha(p, 0.10, 0.14);
+        if life <= 0.01 {
+            continue;
+        }
+        let u0 = hash_range(seed, stream, epoch, 2, 0.03, 1.08);
+        let v0 = hash_range(seed, stream, epoch, 3, -0.05, 0.32);
+        let pos = sf.uv(u0 - p * 0.12, v0 + p * 0.76);
+        let rlen = sf.len(hash_range(seed, stream, epoch, 4, 15.0, 26.0));
+        let rcol = Color32::from_rgb(164, 202, 234);
+        let ra = sf.a((36.0 * life).round() as u8);
+        canvas.push_thick_segment_gradient(
+            pos,
+            alpha_c(rcol, ra),
+            pos - rdir * rlen,
+            zero,
+            sf.len(0.75).max(0.5),
+            0.4,
+        );
+    }
+}
+
+// ============================================================================
+// 3. AbyssalOcean - 3D Volumetric Sunlit Surface, God-Rays & Bioluminescent Trench
+// ============================================================================
+fn paint_abyssal_ocean_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let aqua_light = Color32::from_rgb(76, 238, 248);
+    let seafoam = Color32::from_rgb(138, 248, 224);
+    let deep_cyan = Color32::from_rgb(24, 114, 142);
+    let biolum_violet = Color32::from_rgb(142, 182, 255);
+
+    let vp_vx = 415.0_f32;
+    let vp_vy = 290.0_f32;
+    let focal = 285.0_f32;
+
+    // 1. Deep pelagic depth gradient
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.52)),
+        alpha_c(Color32::from_rgb(14, 72, 94), sf.a(106)),
+        alpha_c(Color32::from_rgb(9, 32, 50), sf.a(98)),
+    );
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(sf.uv(0.0, 0.52), sf.uv(1.0, 1.0)),
+        alpha_c(Color32::from_rgb(9, 32, 50), sf.a(98)),
+        alpha_c(Color32::from_rgb(4, 11, 22), sf.a(156)),
+    );
+
+    // 2. True 3D perspective sunlit ocean surface overhead (world_y = +4.2, receding ripples!)
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.14)),
+        alpha_c(aqua_light, sf.a(48)),
+        zero,
+    );
+    let surf_scroll = (t * 0.85 + hash_range(seed, 900, 0, 0, 0.0, 1.0)).fract();
+    for ri in 0..6usize {
+        let frac = ((ri as f32 + surf_scroll) / 6.0).clamp(0.02, 1.0);
+        let wz = 4.15 + 7.4 * frac * frac;
+        let depth_vis = (1.0 - frac * 0.78).clamp(0.15, 1.0);
+        let mut pts = Vec::with_capacity(9);
+        for k in 0..=8usize {
+            let kf = k as f32 / 8.0;
+            let wx = -11.5 + 23.0 * kf;
+            let wy = 4.2 + (wx * 0.72 + t * 1.55 + ri as f32 * 1.2).sin() * 0.24;
+            let (p, iz) = vol3d_project(sf, vp_vx, vp_vy, wx, wy, wz, focal);
+            let env = art_a_smoothstep(0.0, 0.14, kf) * (1.0 - art_a_smoothstep(0.86, 1.0, kf));
+            let col = if ri % 2 == 0 { aqua_light } else { seafoam };
+            let a = sf.a((74.0 * depth_vis * env).round() as u8);
+            pts.push((p, (sf.len(22.0) * iz).clamp(1.2, 5.2), alpha_c(col, a)));
+        }
+        canvas.push_tapered_polyline(&pts);
+    }
+
+    // 3. Volumetric 3D god-ray light shafts descending through pelagic haze (z = 7.8 -> 2.4)
+    let ray_specs: &[(f32, f32, f32, f32)] = &[
+        (-1.2, 7.6, 0.95, 24.0),
+        (2.4, 6.4, 1.05, 30.0),
+        (5.4, 5.2, 1.12, 36.0),
+        (0.6, 4.1, 1.00, 42.0),
+        (3.4, 3.1, 1.18, 48.0),
+        (5.2, 2.4, 0.96, 44.0),
+    ];
+    for (ri, &(rx_top, rz, r_hw, base_a)) in ray_specs.iter().enumerate() {
+        let ph = hash_range(seed, 901, 0, ri as u64, 0.0, TAU);
+        let sway = organic_wave(t, 0.92 + ri as f32 * 0.08, ph) * 0.55;
+        let ripple = 0.66 + 0.34 * organic_wave(t, 1.35, ph + 1.4);
+        let depth_contrast = art_a_smoothstep(8.8, 2.2, rz) * 0.65 + 0.35;
+
+        let (p_top, iz_t) = vol3d_project(sf, vp_vx, vp_vy, rx_top + sway * 0.4, 4.35, rz, focal);
+        let (p_mid, iz_m) =
+            vol3d_project(sf, vp_vx, vp_vy, rx_top - 1.1 + sway * 0.75, 0.9, rz + 0.25, focal);
+        let (p_bot, iz_b) =
+            vol3d_project(sf, vp_vx, vp_vy, rx_top - 2.3 + sway, -2.5, rz + 0.55, focal);
+
+        let col = if ri % 2 == 0 { aqua_light } else { seafoam };
+        let top_a = sf.a((base_a * depth_contrast * ripple).round() as u8);
+        let mid_a = sf.a((base_a * 0.54 * depth_contrast * ripple).round() as u8);
+        let spine = [
+            (p_top, (sf.len(r_hw * 72.0) * iz_t).max(6.0), alpha_c(col, top_a)),
+            (p_mid, (sf.len(r_hw * 145.0) * iz_m).max(12.0), alpha_c(col, mid_a)),
+            (p_bot, (sf.len(r_hw * 210.0) * iz_b).max(18.0), zero),
+        ];
+        art_a_feathered_ribbon(canvas, &spine);
+    }
+
+    // 4. Far & Mid 3D perspective seabed trench ridges (grounded cleanly to bottom edge)
+    let bot_y = rect.bottom() + 1.0;
+    let far_trench_wx: &[(f32, f32)] = &[
+        (-13.0, -2.1),
+        (-7.5, -1.6),
+        (-2.5, -2.4),
+        (2.8, -1.9),
+        (7.2, -1.3),
+        (13.0, -1.7),
+    ];
+    let far_pts: Vec<Pos2> = far_trench_wx
+        .iter()
+        .enumerate()
+        .map(|(i, &(wx, wy))| {
+            let j = hash_range(seed, 905, 0, i as u64, -0.18, 0.18);
+            vol3d_project(sf, vp_vx, vp_vy, wx, wy + j, 6.8, focal).0
+        })
+        .collect();
+    art_a_mountain_ridge(
+        canvas,
+        &far_pts,
+        bot_y,
+        alpha_c(Color32::from_rgb(13, 42, 58), sf.a(148)),
+        alpha_c(Color32::from_rgb(6, 18, 30), sf.a(205)),
+    );
+
+    // 5. Three depth-sorted layers of translucent 3D volumetric bioluminescent jellyfish!
+    // Sorted far -> mid -> near for true aerial pelagic perspective.
+    struct JellySpec {
+        wx: f32,
+        wy: f32,
+        wz: f32,
+        bell_r: f32,
+        violet: bool,
+        phase: f32,
+        stream: u64,
+    }
+    let jellies = [
+        JellySpec {
+            wx: -2.1,
+            wy: 0.65,
+            wz: 6.4,
+            bell_r: 0.92,
+            violet: true,
+            phase: 1.9,
+            stream: 920,
+        },
+        JellySpec {
+            wx: 1.35,
+            wy: -0.35,
+            wz: 4.3,
+            bell_r: 0.88,
+            violet: true,
+            phase: 0.4,
+            stream: 921,
+        },
+        JellySpec {
+            wx: 2.35,
+            wy: 0.55,
+            wz: 2.75,
+            bell_r: 0.82,
+            violet: false,
+            phase: 2.8,
+            stream: 922,
+        },
+    ];
+
+    for (ji, jl) in jellies.iter().enumerate() {
+        let jseed = hash_range(seed, jl.stream, 0, 0, 0.0, TAU) + jl.phase;
+        let pulse_phase = t * 1.95 + jseed;
+        let contract = pulse_phase.sin();
+        let swim_y = organic_wave(t, 0.68, jseed) * 0.42 - contract * 0.12;
+        let swim_x = organic_wave(t, 0.46, jseed + 1.7) * 0.34;
+        let (jc, iz) = vol3d_project(sf, vp_vx, vp_vy, jl.wx + swim_x, jl.wy + swim_y, jl.wz, focal);
+
+        let depth_vis = art_a_smoothstep(8.2, 2.4, jl.wz) * 0.58 + 0.42;
+        let bell_rx = (sf.len(jl.bell_r * 98.0) * iz * (1.0 - 0.11 * contract)).max(4.0);
+        let bell_ry = (sf.len(jl.bell_r * 74.0) * iz * (1.0 + 0.14 * contract)).max(3.2);
+
+        let j_main = if jl.violet { biolum_violet } else { aqua_light };
+        let j_core = if jl.violet {
+            Color32::from_rgb(212, 228, 255)
+        } else {
+            seafoam
+        };
+        let j_fog_main = lerp_color32(deep_cyan, j_main, depth_vis);
+
+        // Volumetric bioluminescent pelagic aura
+        canvas.push_radial_glow(
+            jc,
+            bell_rx * 2.25,
+            j_fog_main,
+            sf.a((64.0 * depth_vis * (0.82 + 0.18 * contract)).round() as u8),
+            10,
+        );
+
+        // Flowing trailing tentacles rooted strictly along the 3D lower rim of the bell
+        let tent_count = if ji == 2 { 5usize } else { 4usize };
+        for ti in 0..tent_count {
+            let f = (ti as f32 / (tent_count - 1) as f32) * 2.0 - 1.0;
+            let root = Pos2::new(jc.x + f * bell_rx * 0.70, jc.y + (1.0 - f * f) * bell_ry * 0.10);
+            let tlen = bell_ry * (3.1 + (1.0 - f.abs()) * 1.45);
+            let w1 = (pulse_phase - 1.15 + ti as f32 * 0.65).sin() * bell_rx * 0.44;
+            let w2 = (pulse_phase - 2.45 + ti as f32 * 0.82).sin() * bell_rx * 0.62;
+            canvas.push_bezier_ribbon(
+                root,
+                Pos2::new(root.x + w1 + f * bell_rx * 0.16, root.y + tlen * 0.48),
+                Pos2::new(root.x + w2 + f * bell_rx * 0.28, root.y + tlen),
+                (bell_rx * 0.085).max(0.75),
+                (bell_rx * 0.025).max(0.45),
+                alpha_c(j_core, sf.a((176.0 * depth_vis).round() as u8)),
+                alpha_c(j_fog_main, sf.a((20.0 * depth_vis).round() as u8)),
+                6,
+            );
+        }
+
+        // Translucent 3D domed umbrella bell + underside 3D rim cavity for volumetric thickness
+        let bell_segs = 10usize;
+        let mut bell_poly: Vec<(Pos2, Color32)> = Vec::with_capacity(bell_segs + 1);
+        for i in 0..=bell_segs {
+            let a = std::f32::consts::PI + (i as f32 / bell_segs as f32) * std::f32::consts::PI;
+            let p = Pos2::new(jc.x + a.cos() * bell_rx, jc.y + a.sin() * bell_ry);
+            let dome_top = (-a.sin()).clamp(0.0, 1.0);
+            let col = lerp_color32(
+                alpha_c(j_fog_main, sf.a((112.0 * depth_vis).round() as u8)),
+                alpha_c(j_core, sf.a((198.0 * depth_vis).round() as u8)),
+                dome_top,
+            );
+            bell_poly.push((p, col));
+        }
+        canvas.push_convex_poly_colored(&bell_poly);
+
+        // 3D underside elliptical rim band giving unmistakable translucent bell volume
+        canvas.push_ellipse_arc(
+            jc,
+            bell_rx * 0.94,
+            bell_ry * 0.24,
+            0.0,
+            0.0,
+            std::f32::consts::PI,
+            (bell_rx * 0.085).max(0.8),
+            alpha_c(j_core, sf.a((172.0 * depth_vis).round() as u8)),
+            10,
+        );
+        // Bright outer bell crest arc
+        canvas.push_ellipse_arc(
+            jc,
+            bell_rx,
+            bell_ry,
+            0.0,
+            std::f32::consts::PI,
+            TAU,
+            (bell_rx * 0.09).max(0.85),
+            alpha_c(j_core, sf.a((222.0 * depth_vis).round() as u8)),
+            12,
+        );
+        // Pulsing internal bioluminescent core inside the translucent bell
+        let core_pulse = 0.85 + 0.15 * contract;
+        canvas.push_circle_filled(
+            jc - Vec2::new(0.0, bell_ry * 0.36),
+            (bell_rx * 0.33 * core_pulse).max(1.4),
+            alpha_c(
+                Color32::from_rgb(238, 255, 252),
+                sf.a((164.0 * depth_vis * core_pulse).round() as u8),
+            ),
+            9,
+        );
+    }
+
+    // 6. Foreground grounded seabed trench ridge + swaying kelp fronds
+    let near_trench_wx: &[(f32, f32)] = &[
+        (-10.0, -2.55),
+        (-5.0, -2.42),
+        (-0.6, -2.62),
+        (2.4, -2.28),
+        (4.8, -1.96),
+        (9.5, -2.14),
+    ];
+    let near_pts: Vec<Pos2> = near_trench_wx
+        .iter()
+        .map(|&(wx, wy)| vol3d_project(sf, vp_vx, vp_vy, wx, wy, 2.55, focal).0)
+        .collect();
+    art_a_mountain_ridge(
+        canvas,
+        &near_pts,
+        bot_y,
+        alpha_c(Color32::from_rgb(9, 26, 38), sf.a(222)),
+        alpha_c(Color32::from_rgb(4, 11, 20), sf.a(248)),
+    );
+
+    let kelp_specs: &[(f32, f32, f32, f32)] = &[
+        (1.65, 3.25, 1.65, 0.56),
+        (2.15, 2.90, 2.05, 0.74),
+        (2.45, 2.55, 2.28, 0.96),
+        (2.88, 2.70, 1.92, 0.82),
+        (3.18, 2.48, 2.12, 0.90),
+    ];
+    for (ki, &(kx, kz, kh, depth_w)) in kelp_specs.iter().enumerate() {
+        let ph = hash_range(seed, 910, 0, ki as u64, 0.0, TAU);
+        let sw1 = organic_wave(t, 1.15, ph) * 0.34;
+        let sw2 = organic_wave(t, 1.02, ph + 1.3) * 0.54;
+        let base_wy = -1.08 * kz;
+        let (k0, iz) = vol3d_project(sf, vp_vx, vp_vy, kx, base_wy, kz, focal);
+        let (k1, _) = vol3d_project(sf, vp_vx, vp_vy, kx + sw1, base_wy + kh * 0.52, kz, focal);
+        let (k2, _) = vol3d_project(sf, vp_vx, vp_vy, kx + sw2, base_wy + kh, kz, focal);
+
+        let k_base = alpha_c(Color32::from_rgb(10, 42, 56), sf.a((156.0 + 80.0 * depth_w) as u8));
+        let k_tip = alpha_c(
+            lerp_color32(deep_cyan, seafoam, depth_w * 0.58),
+            sf.a((142.0 + 76.0 * depth_w) as u8),
+        );
+        let stalk_w = (sf.len(16.0) * iz).clamp(2.2, 6.8);
+        canvas.push_bezier_ribbon(k0, k1, k2, stalk_w, (stalk_w * 0.28).max(0.8), k_base, k_tip, 7);
+
+        for bi in 0..3usize {
+            let u = 0.28 + bi as f32 * 0.24;
+            let root = quad_bezier(k0, k1, k2, u);
+            let side: f32 = if (bi + ki) % 2 == 0 { -1.0 } else { 1.0 };
+            let blen = (sf.len(82.0) * iz) * (1.05 - u * 0.32);
+            let b_sway = organic_wave(t, 1.45, ph + bi as f32) * sf.len(7.0);
+            let b_ctrl = root + Vec2::new(side * blen * 0.55, -blen * 0.35 + b_sway * 0.5);
+            let b_tip = root + Vec2::new(side * blen, -blen * 0.20 + b_sway);
+            canvas.push_bezier_ribbon(
+                root,
+                b_ctrl,
+                b_tip,
+                (stalk_w * 0.68).max(1.1),
+                0.55,
+                k_base,
+                k_tip,
+                4,
+            );
+        }
+    }
+
+    // 7. Twenty-two lively rising 3D volumetric plankton & specular bubble glints (epoch_life!)
+    for idx in 0..22usize {
+        let stream = 940 + idx as u64;
+        let rate = hash_range(seed, stream, 0, 0, 0.10, 0.21);
+        let init = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init);
+        let life = art_a_life_alpha(p, 0.14, 0.18);
+        if life <= 0.01 {
+            continue;
+        }
+        let wz = hash_range(seed, stream, epoch, 2, 2.2, 7.6);
+        let wx0 = hash_range(seed, stream, epoch, 3, -4.8, 5.2) * (wz / 4.2);
+        let wy0 = hash_range(seed, stream, epoch, 4, -3.2, -1.2);
+        let rise = hash_range(seed, stream, epoch, 5, 3.6, 6.4);
+        let ph = hash_range(seed, stream, epoch, 6, 0.0, TAU);
+        let wx = wx0 + (p * 6.4 + ph).sin() * 0.26;
+        let wy = wy0 + rise * p;
+        let (pos, iz) = vol3d_project(sf, vp_vx, vp_vy, wx, wy, wz, focal);
+        let depth_vis = art_a_smoothstep(8.2, 2.2, wz) * 0.62 + 0.38;
+
+        if idx % 3 == 0 {
+            let br = (sf.len(14.5) * iz).clamp(1.3, 5.4);
+            let ba = sf.a((164.0 * life * depth_vis).round() as u8);
+            canvas.push_circle_stroke(pos, br, sf.len(0.95).max(0.6), alpha_c(aqua_light, ba), 10);
+            canvas.push_circle_filled(
+                pos + Vec2::new(-br * 0.32, -br * 0.32),
+                (br * 0.28).max(0.65),
+                alpha_c(Color32::from_rgb(238, 254, 255), ba),
+                6,
+            );
+        } else {
+            let mr = (sf.len(7.6) * iz).clamp(0.85, 2.8);
+            let col = if idx % 2 == 0 { aqua_light } else { seafoam };
+            canvas.push_radial_glow(
+                pos,
+                mr * 4.2,
+                col,
+                sf.a((92.0 * life * depth_vis).round() as u8),
+                8,
+            );
+            canvas.push_circle_filled(
+                pos,
+                mr,
+                alpha_c(
+                    Color32::from_rgb(230, 255, 252),
+                    sf.a((228.0 * life * depth_vis).round() as u8),
+                ),
+                6,
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 4. SolarSystem - True 3D Perspective Volumetric Orrery & Radiant Golden Sun
+// ============================================================================
+fn paint_solar_system_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let sun_core = Color32::from_rgb(255, 238, 152);
+    let sun_gold = Color32::from_rgb(255, 204, 72);
+    let sun_amber = Color32::from_rgb(248, 152, 38);
+    let orbit_gold = Color32::from_rgb(236, 200, 126);
+    let ring_gold = Color32::from_rgb(250, 222, 144);
+    let ring_outer = Color32::from_rgb(228, 186, 110);
+
+    // 1. Deep heliospheric cosmic wash + subtle golden zodiacal dust band
+    canvas.push_vertical_gradient_rect(
+        rect,
+        alpha_c(Color32::from_rgb(8, 12, 28), sf.a(48)),
+        alpha_c(Color32::from_rgb(16, 14, 34), sf.a(38)),
+    );
+    let sun_c = sf.right_pt(490.0, 275.0);
+    let dust_drift = organic_wave(t, 0.55, hash_range(seed, 1102, 0, 0, 0.0, TAU)) * sf.len(10.0);
+    canvas.push_radial_glow(
+        sf.right_pt(370.0, 305.0) + Vec2::new(dust_drift, 0.0),
+        sf.len(165.0),
+        Color32::from_rgb(176, 132, 66),
+        sf.a(16),
+        10,
+    );
+    canvas.push_radial_glow(
+        sf.right_pt(610.0, 245.0) - Vec2::new(dust_drift * 0.7, 0.0),
+        sf.len(135.0),
+        Color32::from_rgb(196, 144, 72),
+        sf.a(18),
+        10,
+    );
+
+    // 2. Crisp twinkling heliosphere starfield (24 stars)
+    for i in 0..24u64 {
+        let s = 1110 + i;
+        let u = hash_range(seed, s, 0, 0, 0.03, 0.97);
+        let v = hash_range(seed, s, 0, 1, 0.04, 0.96);
+        let pos = sf.uv(u, v);
+        if pos.distance(sun_c) < sf.len(52.0) {
+            continue;
+        }
+        let freq = hash_range(seed, s, 0, 2, 1.1, 2.8);
+        let ph = hash_range(seed, s, 0, 3, 0.0, TAU);
+        let tw = 0.38 + 0.62 * (0.5 + 0.5 * organic_wave(t, freq, ph));
+        let r = sf.len(hash_range(seed, s, 0, 4, 0.85, 1.85)).max(0.65);
+        let a = ((sf.a(136) as f32) * tw).round() as u8;
+        let col = match hash_u64(seed, s, 0, 5) % 4 {
+            0 => Color32::from_rgb(255, 232, 174),
+            1 => Color32::from_rgb(174, 218, 255),
+            _ => Color32::from_rgb(242, 244, 252),
+        };
+        if a > 4 {
+            canvas.push_circle_filled(pos, r, alpha_c(col, a), 6);
+        }
+    }
+
+    // 3. True 3D perspective camera around `sun_c`:
+    // Planets on the near front arc (sin(angle) > 0) genuinely approach the viewer (smaller z_cam)
+    // and swell larger & brighter; planets on the far rear arc (sin(angle) < 0) recede cleanly.
+    let cam_dist = 9.4_f32;
+    let focal = 660.0_f32;
+    let pitch = 0.41_f32;
+    let roll = -0.22_f32;
+    let (sp, cp) = pitch.sin_cos();
+    let (sr, cr) = roll.sin_cos();
+
+    let project_ecliptic = |ox: f32, oy: f32, oz: f32| -> (Pos2, f32, f32) {
+        let y_tilted = oy * cp - oz * sp;
+        let z_cam = (cam_dist - oz * cp - oy * sp).max(2.0);
+        let x_rot = ox * cr - y_tilted * sr;
+        let y_rot = ox * sr + y_tilted * cr;
+        let (pos, inv_z) = vol3d_project_from_vp(sf, sun_c, x_rot, y_rot, z_cam, focal);
+        (pos, inv_z, z_cam)
+    };
+
+    struct SolarPlanet3D {
+        r_world: f32,
+        speed: f32,
+        radius_canon: f32,
+        body: Color32,
+        shadow: Color32,
+        highlight: Color32,
+        eq_band: Option<Color32>,
+        has_moon: bool,
+        has_rings: bool,
+    }
+
+    let planets = [
+        SolarPlanet3D {
+            r_world: 0.86,
+            speed: 1.80,
+            radius_canon: 4.1,
+            body: Color32::from_rgb(202, 192, 180),
+            shadow: Color32::from_rgb(108, 102, 98),
+            highlight: Color32::from_rgb(242, 236, 226),
+            eq_band: None,
+            has_moon: false,
+            has_rings: false,
+        },
+        SolarPlanet3D {
+            r_world: 1.26,
+            speed: 1.25,
+            radius_canon: 6.2,
+            body: Color32::from_rgb(248, 206, 134),
+            shadow: Color32::from_rgb(156, 114, 58),
+            highlight: Color32::from_rgb(255, 238, 192),
+            eq_band: None,
+            has_moon: false,
+            has_rings: false,
+        },
+        SolarPlanet3D {
+            r_world: 1.72,
+            speed: 0.85,
+            radius_canon: 7.5,
+            body: Color32::from_rgb(76, 174, 255),
+            shadow: Color32::from_rgb(28, 72, 140),
+            highlight: Color32::from_rgb(202, 238, 255),
+            eq_band: None,
+            has_moon: true,
+            has_rings: false,
+        },
+        SolarPlanet3D {
+            r_world: 2.18,
+            speed: 0.62,
+            radius_canon: 5.8,
+            body: Color32::from_rgb(236, 110, 72),
+            shadow: Color32::from_rgb(126, 48, 34),
+            highlight: Color32::from_rgb(255, 168, 128),
+            eq_band: None,
+            has_moon: false,
+            has_rings: false,
+        },
+        SolarPlanet3D {
+            r_world: 2.74,
+            speed: 0.38,
+            radius_canon: 11.4,
+            body: Color32::from_rgb(236, 180, 120),
+            shadow: Color32::from_rgb(134, 86, 52),
+            highlight: Color32::from_rgb(255, 226, 184),
+            eq_band: Some(Color32::from_rgb(188, 114, 68)),
+            has_moon: false,
+            has_rings: false,
+        },
+        SolarPlanet3D {
+            r_world: 3.30,
+            speed: 0.26,
+            radius_canon: 9.8,
+            body: Color32::from_rgb(248, 218, 140),
+            shadow: Color32::from_rgb(150, 116, 60),
+            highlight: Color32::from_rgb(255, 242, 196),
+            eq_band: Some(Color32::from_rgb(218, 176, 100)),
+            has_moon: false,
+            has_rings: true,
+        },
+    ];
+
+    let mut orbit_angles = [0.0_f32; 6];
+    let mut planet_z = [0.0_f32; 6];
+    let mut planet_pos = [Pos2::ZERO; 6];
+    let mut planet_inv_z = [0.0_f32; 6];
+    let mut order: [usize; 6] = [0, 1, 2, 3, 4, 5];
+
+    for i in 0..planets.len() {
+        let init_a = hash_range(seed, 1150 + i as u64, 0, 0, 0.0, TAU);
+        let ang = init_a + t * planets[i].speed;
+        orbit_angles[i] = ang;
+        let ox = ang.cos() * planets[i].r_world;
+        let oz = ang.sin() * planets[i].r_world;
+        let (pos, iz, z_cam) = project_ecliptic(ox, 0.0, oz);
+        planet_pos[i] = pos;
+        planet_inv_z[i] = iz;
+        planet_z[i] = z_cam;
+    }
+
+    // Strict back-to-front 3D depth sorting (largest z_cam first)
+    order.sort_by(|&a, &b| planet_z[b].total_cmp(&planet_z[a]));
+
+    let draw_orbit_half = |canvas: &mut RoundedClipCanvas,
+                           r_world: f32,
+                           a_start: f32,
+                           a_end: f32,
+                           base_a: u8| {
+        let steps = 16usize;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let a = a_start + (a_end - a_start) * (k as f32 / steps as f32);
+            let (p, iz, _) = project_ecliptic(a.cos() * r_world, 0.0, a.sin() * r_world);
+            let rel_scale = (cam_dist * iz).clamp(0.65, 1.55);
+            let w = (sf.len(0.95) * rel_scale).max(0.55);
+            let alpha = ((sf.a(base_a) as f32) * (0.68 + 0.36 * rel_scale))
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            pts.push((p, w, alpha_c(orbit_gold, alpha)));
+        }
+        canvas.push_tapered_polyline(&pts);
+    };
+
+    let draw_planet_3d = |canvas: &mut RoundedClipCanvas, idx: usize| {
+        let pl = &planets[idx];
+        let ang = orbit_angles[idx];
+        let pos = planet_pos[idx];
+        let rel_scale = (cam_dist * planet_inv_z[idx]).clamp(0.72, 1.48);
+        let pr = (sf.len(pl.radius_canon) * rel_scale).max(1.8);
+        let depth_bright = art_a_smoothstep(cam_dist + 3.5, cam_dist - 3.0, planet_z[idx]);
+        let pa = sf.a((192.0 + 54.0 * depth_bright).round() as u8);
+
+        let saturn_tilt = -0.34_f32;
+        if pl.has_rings {
+            // Saturn Z-Layer 1: Back translucent ring system (PI..TAU) cleanly behind Saturn
+            canvas.push_ellipse_arc(
+                pos,
+                pr * 2.48,
+                pr * 0.82,
+                saturn_tilt,
+                std::f32::consts::PI,
+                TAU,
+                (pr * 0.24).max(0.85),
+                alpha_c(ring_outer, sf.a((148.0 + 36.0 * depth_bright).round() as u8)),
+                14,
+            );
+            canvas.push_ellipse_arc(
+                pos,
+                pr * 1.92,
+                pr * 0.64,
+                saturn_tilt,
+                std::f32::consts::PI,
+                TAU,
+                (pr * 0.30).max(0.95),
+                alpha_c(ring_gold, sf.a((192.0 + 36.0 * depth_bright).round() as u8)),
+                14,
+            );
+        }
+
+        // Fast orbiting Moon around Earth (using `art_b_ellipse_pt`)
+        let moon_a = t * 4.4 + ang * 2.0;
+        let moon_pos = art_b_ellipse_pt(pos, pr * 2.15, pr * 0.84, roll, moon_a);
+        let moon_r = (pr * 0.29).max(0.95);
+        if pl.has_moon && moon_a.sin() < 0.0 {
+            canvas.push_circle_filled(
+                moon_pos,
+                moon_r,
+                alpha_c(Color32::from_rgb(218, 228, 242), sf.a(196)),
+                8,
+            );
+        }
+
+        // Z-Layer 2: Shaded 3D planet sphere via `art_b_draw_planet`
+        art_b_draw_planet(
+            canvas,
+            pos,
+            sun_c,
+            pr,
+            pl.body,
+            pl.shadow,
+            pl.highlight,
+            pa,
+            pl.eq_band,
+            if pl.has_rings { saturn_tilt } else { roll },
+        );
+
+        if pl.has_moon && moon_a.sin() >= 0.0 {
+            canvas.push_circle_filled(
+                moon_pos,
+                moon_r,
+                alpha_c(Color32::from_rgb(240, 246, 255), sf.a(234)),
+                8,
+            );
+        }
+
+        if pl.has_rings {
+            // Saturn Z-Layer 3: Front translucent ring system (0..PI) wrapping in front of Saturn
+            canvas.push_ellipse_arc(
+                pos,
+                pr * 1.92,
+                pr * 0.64,
+                saturn_tilt,
+                0.0,
+                std::f32::consts::PI,
+                (pr * 0.30).max(0.95),
+                alpha_c(ring_gold, sf.a((216.0 + 30.0 * depth_bright).round() as u8)),
+                14,
+            );
+            canvas.push_ellipse_arc(
+                pos,
+                pr * 2.48,
+                pr * 0.82,
+                saturn_tilt,
+                0.0,
+                std::f32::consts::PI,
+                (pr * 0.24).max(0.85),
+                alpha_c(ring_outer, sf.a((176.0 + 28.0 * depth_bright).round() as u8)),
+                14,
+            );
+        }
+    };
+
+    // 4. PASS 1 (Far 3D Layer): Back orbit arcs (PI..TAU) + all planets behind Sun (z_cam > cam_dist)
+    for (idx, pl) in planets.iter().enumerate() {
+        let base_a = 48u8.saturating_sub((idx as u8) * 3);
+        draw_orbit_half(canvas, pl.r_world, std::f32::consts::PI, TAU, base_a);
+    }
+    for &idx in &order {
+        if planet_z[idx] > cam_dist {
+            draw_planet_3d(canvas, idx);
+        }
+    }
+
+    // 5. PASS 2 (Hero Sun): Volumetric rotating golden coronal streamers + rich golden-amber photosphere
+    let sun_r = sf.len(31.0).max(6.8);
+    let sun_breathe = 0.94 + 0.06 * organic_wave(t, 0.95, hash_range(seed, 1180, 0, 0, 0.0, TAU));
+    canvas.push_radial_glow(sun_c, sf.len(166.0) * sun_breathe, sun_amber, sf.a(82), 14);
+    canvas.push_radial_glow(sun_c, sf.len(106.0) * sun_breathe, sun_gold, sf.a(178), 14);
+    canvas.push_radial_glow(
+        sun_c,
+        sf.len(62.0) * sun_breathe,
+        Color32::from_rgb(255, 220, 96),
+        sf.a(232),
+        14,
+    );
+
+    // 6 volumetric soft rotating golden coronal streamers curving smoothly outward
+    for s_idx in 0..6u64 {
+        let base_a = (s_idx as f32) * (TAU / 6.0)
+            + hash_range(seed, 1184, 0, s_idx, -0.22, 0.22)
+            + t * 0.42;
+        let pulse = 0.70 + 0.30 * organic_wave(t, 1.35 + s_idx as f32 * 0.14, s_idx as f32 * 1.4);
+        let dir0 = Vec2::new(base_a.cos(), base_a.sin());
+        let dir1 = Vec2::new((base_a + 0.16).cos(), (base_a + 0.16).sin());
+        let dir2 = Vec2::new((base_a + 0.30).cos(), (base_a + 0.30).sin());
+        let reach = sun_r * (2.65 + 0.55 * pulse);
+        let sa = sf.a((88.0 * pulse).round() as u8);
+        let spine = [
+            (sun_c + dir0 * (sun_r * 0.85), sun_r * 0.34, alpha_c(sun_gold, sa)),
+            (
+                sun_c + dir1 * (reach * 0.54),
+                sun_r * 0.44,
+                alpha_c(sun_amber, (sa as f32 * 0.52) as u8),
+            ),
+            (sun_c + dir2 * reach, sun_r * 0.16, zero),
+        ];
+        art_a_feathered_ribbon(canvas, &spine);
+    }
+
+    // 3 curved solar prominence plasma loops hugging the photosphere
+    for p_idx in 0..3u64 {
+        let s = 1190 + p_idx;
+        let base_a = hash_range(seed, s, 0, 0, 0.0, TAU) + t * (0.34 + p_idx as f32 * 0.09);
+        let lift = 0.65 + 0.35 * organic_wave(t, 1.25 + p_idx as f32 * 0.19, p_idx as f32 * 1.9);
+        let span = 0.54_f32;
+        let a0 = base_a - span * 0.5;
+        let a2 = base_a + span * 0.5;
+        let p0 = sun_c + Vec2::new(a0.cos(), a0.sin()) * (sun_r * 0.95);
+        let p2 = sun_c + Vec2::new(a2.cos(), a2.sin()) * (sun_r * 0.95);
+        let p1 = sun_c + Vec2::new(base_a.cos(), base_a.sin()) * (sun_r * (1.28 + 0.18 * lift));
+        let prom_a = ((sf.a(118) as f32) * lift).round() as u8;
+        canvas.push_bezier_ribbon(
+            p0,
+            p1,
+            p2,
+            sf.len(2.6).max(0.95),
+            sf.len(1.4).max(0.6),
+            alpha_c(sun_amber, prom_a),
+            alpha_c(sun_gold, prom_a / 2),
+            6,
+        );
+    }
+
+    // Rich golden-amber sunlit photosphere disc (generous warm gold pixel coverage!)
+    canvas.push_circle_filled(
+        sun_c,
+        sun_r,
+        alpha_c(Color32::from_rgb(255, 176, 46), sf.a(252)),
+        26,
+    );
+    canvas.push_circle_filled(sun_c, sun_r * 0.89, alpha_c(sun_gold, sf.a(254)), 22);
+    canvas.push_circle_filled(sun_c, sun_r * 0.56, alpha_c(sun_core, sf.a(248)), 16);
+
+    // 6. PASS 3 (Near 3D Layer): Front orbit arcs (0..PI) + all planets in front of Sun
+    for (idx, pl) in planets.iter().enumerate() {
+        let base_a = 72u8.saturating_sub((idx as u8) * 4);
+        draw_orbit_half(canvas, pl.r_world, 0.0, std::f32::consts::PI, base_a);
+    }
+    for &idx in &order {
+        if planet_z[idx] <= cam_dist {
+            draw_planet_3d(canvas, idx);
+        }
+    }
+
+    // 7. Crisp curving 3D comet gliding gracefully across the upper cosmos (epoch_life!)
+    let c_stream = 1225u64;
+    let c_rate = hash_range(seed, c_stream, 0, 0, 0.16, 0.24);
+    let (c_epoch, c_cycle) = epoch_life(t, c_rate, hash_unit(seed, c_stream, 0, 1));
+    let c_win = 0.68_f32;
+    if c_cycle < c_win {
+        let p = c_cycle / c_win;
+        let fade = art_a_life_alpha(p, 0.16, 0.24);
+        let ox0 = hash_range(seed, c_stream, c_epoch, 2, 2.6, 4.0);
+        let oy0 = hash_range(seed, c_stream, c_epoch, 3, 2.0, 3.2);
+        let oz0 = hash_range(seed, c_stream, c_epoch, 4, -2.4, -0.8);
+        let ox2 = hash_range(seed, c_stream, c_epoch, 5, -4.6, -2.4);
+        let oy2 = hash_range(seed, c_stream, c_epoch, 6, 0.8, 2.0);
+        let oz2 = hash_range(seed, c_stream, c_epoch, 7, 1.2, 2.6);
+
+        let eval_comet = |u: f32| -> (Pos2, f32) {
+            let mt = 1.0 - u;
+            let cx = mt * ox0 + u * ox2;
+            let cy = mt * oy0 + u * oy2 + 0.65 * (u * std::f32::consts::PI).sin();
+            let cz = mt * oz0 + u * oz2;
+            let (pos, iz, _) = project_ecliptic(cx, cy, cz);
+            (pos, iz)
+        };
+
+        let ion_col = Color32::from_rgb(154, 232, 255);
+        let ca = ((sf.a(194) as f32) * fade).round() as u8;
+        if ca > 4 {
+            let tail_steps = 6usize;
+            let mut tail_pts = Vec::with_capacity(tail_steps + 1);
+            for k in 0..=tail_steps {
+                let frac = k as f32 / tail_steps as f32;
+                let s_t = (p - (1.0 - frac) * 0.24).clamp(0.0, 1.0);
+                let (pos, iz) = eval_comet(s_t);
+                let w = (sf.len(0.6 + frac * 2.6) * (cam_dist * iz)).max(0.45);
+                let col = alpha_c(ion_col, ((ca as f32) * frac * frac).round() as u8);
+                tail_pts.push((pos, w, col));
+            }
+            canvas.push_tapered_polyline(&tail_pts);
+            let (head, h_iz) = eval_comet(p);
+            let h_scale = (cam_dist * h_iz).clamp(0.75, 1.45);
+            canvas.push_radial_glow(
+                head,
+                (sf.len(10.5) * h_scale).max(3.5),
+                ion_col,
+                ((ca as f32) * 0.62) as u8,
+                8,
+            );
+            canvas.push_circle_filled(
+                head,
+                (sf.len(2.2) * h_scale).max(1.0),
+                alpha_c(Color32::WHITE, ca),
+                8,
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 5. StormfrontLightning - 3D Volumetric Storm Ceiling & Depth-Layered Bolts
+// ============================================================================
+fn paint_stormfront_lightning_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let cloud_deep = Color32::from_rgb(20, 26, 44);
+    let cloud_mid = Color32::from_rgb(42, 52, 86);
+    let cloud_silver = Color32::from_rgb(144, 162, 224);
+    let arc_blue = Color32::from_rgb(126, 196, 255);
+    let arc_ice = Color32::from_rgb(198, 234, 255);
+    let bolt_white = Color32::from_rgb(246, 252, 255);
+
+    let vp_vx = 415.0_f32;
+    let vp_vy = 395.0_f32;
+    let focal = 285.0_f32;
+
+    // 1. Three lively staggered 3D lightning bolt channels (far z=6.6, mid z=4.2, near z=2.5)
+    let bolt_depths: [f32; 3] = [6.6, 4.2, 2.5];
+    let mut bolts: [(u64, u64, f32, f32); 3] = [(0, 0, 0.0, 0.0); 3];
+    let mut bolt_flash_max = 0.0_f32;
+
+    for b in 0..3usize {
+        let s = 2420 + b as u64;
+        let rate = match b {
+            0 => 0.44,
+            1 => 0.36,
+            _ => 0.29,
+        };
+        let phase = (hash_unit(seed, s, 0, 0) + (b as f32) * 0.33).fract();
+        let (epoch, life) = epoch_life(t, rate, phase);
+        let flash = if (0.02..=0.60).contains(&life) {
+            let local = (life - 0.02) / 0.58;
+            let primary = (1.0 - (local * 1.82).min(1.0)).powf(1.22);
+            let restrike = if local > 0.25 && local < 0.88 {
+                let r = (local - 0.25) / 0.63;
+                (1.0 - r).powf(1.50) * 0.86
+            } else {
+                0.0
+            };
+            primary.max(restrike)
+        } else {
+            0.0
+        };
+        let wx_origin = hash_range(seed, s, epoch, 1, -0.6, 3.6) * (bolt_depths[b] / 3.8);
+        bolts[b] = (s, epoch, flash, wx_origin);
+        bolt_flash_max = bolt_flash_max.max(flash);
+    }
+
+    // Distant sheet-lightning pulse illuminating upper thunderheads between direct strikes
+    let (sh_ep, sh_life) = epoch_life(t, 0.56, hash_unit(seed, 2418, 0, 0));
+    let sheet_flash = if sh_life < 0.38 {
+        let q = sh_life / 0.38;
+        (q * std::f32::consts::PI).sin().powf(1.45) * hash_range(seed, 2418, sh_ep, 1, 0.42, 0.82)
+    } else {
+        0.0
+    };
+    let sky_illum = bolt_flash_max.max(sheet_flash * 0.85);
+
+    // 2. Brooding 3D storm sky wash reacting cleanly to live lightning flash
+    canvas.push_vertical_gradient_rect(
+        rect,
+        alpha_c(
+            lerp_color32(
+                Color32::from_rgb(14, 20, 36),
+                Color32::from_rgb(60, 82, 142),
+                sky_illum * 0.52,
+            ),
+            sf.a(76),
+        ),
+        alpha_c(Color32::from_rgb(11, 15, 28), sf.a(54)),
+    );
+
+    // Helper: projects one 3D volumetric cumulonimbus cloud deck at depth `wz` with feathered
+    // atmospheric mist bottom (ZERO circle seams) and live internal 3D lightning illumination!
+    let top_y = rect.top() - 2.0;
+    let draw_3d_cloud_ceiling = |canvas: &mut RoundedClipCanvas,
+                                 wz: f32,
+                                 base_wy: f32,
+                                 drift_spd: f32,
+                                 deck_illum: f32,
+                                 lit_wx: f32,
+                                 dark_rgb: Color32,
+                                 lit_rgb: Color32,
+                                 base_a: f32,
+                                 stream: u64| {
+        let ph = hash_range(seed, stream, 0, 0, 0.0, TAU);
+        let drift_wx = organic_wave(t, drift_spd, ph) * 1.15;
+        const SEGS: usize = 10;
+        let span_wx = wz * 3.1;
+
+        let mut pts = [Pos2::ZERO; SEGS + 1];
+        let mut local_glow = [0.0_f32; SEGS + 1];
+        let mut mist_h = [0.0_f32; SEGS + 1];
+
+        for i in 0..=SEGS {
+            let f = i as f32 / SEGS as f32;
+            let wx = -span_wx + 2.0 * span_wx * f;
+            let billow = (wx * 0.58 + t * drift_spd * 1.2 + ph).sin() * 0.34
+                + (wx * 1.15 - t * drift_spd * 0.8 + ph * 1.4).cos() * 0.22;
+            let wy = base_wy + billow;
+            let (p, iz) = vol3d_project(sf, vp_vx, vp_vy, wx + drift_wx, wy, wz, focal);
+            pts[i] = p;
+            mist_h[i] = (sf.len(165.0) * iz).clamp(18.0, 62.0);
+            let dist_x = ((wx - lit_wx) / (wz * 0.95)).abs();
+            let prox = (1.0 - dist_x).clamp(0.0, 1.0);
+            local_glow[i] = (deck_illum * (0.28 + 0.72 * prox * prox)).clamp(0.0, 1.0);
+        }
+
+        for i in 0..SEGS {
+            let a = pts[i];
+            let b = pts[i + 1];
+            let g0 = local_glow[i];
+            let g1 = local_glow[i + 1];
+            let c_top0 = alpha_c(lerp_color32(dark_rgb, lit_rgb, g0 * 0.55), sf.a(base_a as u8));
+            let c_top1 = alpha_c(lerp_color32(dark_rgb, lit_rgb, g1 * 0.55), sf.a(base_a as u8));
+            let c_bot0 = alpha_c(
+                lerp_color32(dark_rgb, lit_rgb, 0.16 + g0 * 0.78),
+                sf.a((base_a * 0.74 + 54.0 * g0).min(242.0) as u8),
+            );
+            let c_bot1 = alpha_c(
+                lerp_color32(dark_rgb, lit_rgb, 0.16 + g1 * 0.78),
+                sf.a((base_a * 0.74 + 54.0 * g1).min(242.0) as u8),
+            );
+            let c_rim0 = alpha_c(
+                lerp_color32(dark_rgb, arc_blue, 0.18 + g0 * 0.72),
+                sf.a((46.0 + 78.0 * g0).min(210.0) as u8),
+            );
+            let c_rim1 = alpha_c(
+                lerp_color32(dark_rgb, arc_blue, 0.18 + g1 * 0.72),
+                sf.a((46.0 + 78.0 * g1).min(210.0) as u8),
+            );
+
+            canvas.push_quad(
+                Pos2::new(a.x, top_y),
+                c_top0,
+                Pos2::new(b.x, top_y),
+                c_top1,
+                b,
+                c_bot1,
+                a,
+                c_bot0,
+            );
+            // Smooth feathered atmospheric mist underside fading seamlessly to TRANSPARENT
+            canvas.push_quad(
+                a,
+                c_rim0,
+                b,
+                c_rim1,
+                Pos2::new(b.x, b.y + mist_h[i + 1]),
+                zero,
+                Pos2::new(a.x, a.y + mist_h[i]),
+                zero,
+            );
+        }
+    };
+
+    // Helper: draws one 3D perspective forked lightning channel at depth `wz`
+    let draw_3d_bolt = |canvas: &mut RoundedClipCanvas,
+                        s: u64,
+                        epoch: u64,
+                        flash: f32,
+                        wx_origin: f32,
+                        wz: f32,
+                        y_top_w: f32| {
+        if flash <= 0.03 {
+            return;
+        }
+        let depth_vis = art_a_smoothstep(8.2, 2.2, wz) * 0.58 + 0.42;
+        let steps = 7usize;
+        let y_bot_w = hash_range(seed, s, epoch, 2, -1.55, -0.65);
+
+        let mut spine = [Pos2::ZERO; 8];
+        let mut spine_iz = [0.0_f32; 8];
+        let mut cur_x = wx_origin;
+        for k in 0..=steps {
+            let frac = k as f32 / steps as f32;
+            if k > 0 {
+                cur_x += hash_range(seed, s, epoch, 10 + k as u64, -0.42, 0.42) * (wz / 3.2);
+            }
+            let cur_y = y_top_w + (y_bot_w - y_top_w) * frac;
+            let (p, iz) = vol3d_project(sf, vp_vx, vp_vy, cur_x, cur_y, wz, focal);
+            spine[k] = p;
+            spine_iz[k] = iz;
+        }
+
+        // Volumetric cloud-base ionized bloom
+        canvas.push_radial_glow(
+            spine[0],
+            (sf.len(320.0) * spine_iz[0]).clamp(26.0, 118.0),
+            arc_blue,
+            ((sf.a(128) as f32) * flash * depth_vis).round() as u8,
+            10,
+        );
+
+        let halo_a = ((sf.a(116) as f32) * flash * depth_vis).round() as u8;
+        let sheath_a = ((sf.a(188) as f32) * flash * depth_vis).round() as u8;
+        let core_a = ((sf.a(250) as f32) * flash * depth_vis).round() as u8;
+
+        let mut halo_pts = Vec::with_capacity(steps + 1);
+        let mut sheath_pts = Vec::with_capacity(steps + 1);
+        let mut core_pts = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let taper = 1.0 - (k as f32 / steps as f32) * 0.66;
+            let scale = (spine_iz[k] * 3.1).clamp(0.45, 1.35);
+            let p = spine[k];
+            halo_pts.push((p, (sf.len(9.6) * taper * scale).max(2.0), alpha_c(arc_blue, halo_a)));
+            sheath_pts.push((p, (sf.len(4.2) * taper * scale).max(1.0), alpha_c(arc_ice, sheath_a)));
+            core_pts.push((p, (sf.len(1.8) * taper * scale).max(0.6), alpha_c(bolt_white, core_a)));
+        }
+        canvas.push_tapered_polyline(&halo_pts);
+        canvas.push_tapered_polyline(&sheath_pts);
+        canvas.push_tapered_polyline(&core_pts);
+
+        // 2-3 secondary organic branches forking off the 3D leader
+        for &fork_idx in &[2usize, 4usize, 5usize] {
+            if fork_idx == 5 && hash_unit(seed, s, epoch, 28) < 0.45 {
+                continue;
+            }
+            let dir_x = if hash_unit(seed, s, epoch, 30 + fork_idx as u64) > 0.5 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
+            let sc = (spine_iz[fork_idx] * 3.0).clamp(0.45, 1.3);
+            let f0 = spine[fork_idx];
+            let f1 = f0
+                + Vec2::new(
+                    sf.len(dir_x * hash_range(seed, s, epoch, 40 + fork_idx as u64, 20.0, 42.0)) * sc,
+                    sf.len(hash_range(seed, s, epoch, 50 + fork_idx as u64, 30.0, 54.0)) * sc,
+                );
+            let f2 = f1
+                + Vec2::new(
+                    sf.len(dir_x * hash_range(seed, s, epoch, 60 + fork_idx as u64, 16.0, 38.0)) * sc,
+                    sf.len(hash_range(seed, s, epoch, 70 + fork_idx as u64, 28.0, 50.0)) * sc,
+                );
+            canvas.push_tapered_polyline(&[
+                (f0, (sf.len(3.8) * sc).max(1.0), alpha_c(arc_blue, (halo_a as f32 * 0.78) as u8)),
+                (f1, (sf.len(2.2) * sc).max(0.7), alpha_c(arc_blue, (halo_a as f32 * 0.50) as u8)),
+                (f2, 0.5, zero),
+            ]);
+            canvas.push_tapered_polyline(&[
+                (f0, (sf.len(1.3) * sc).max(0.55), alpha_c(bolt_white, (core_a as f32 * 0.84) as u8)),
+                (f1, (sf.len(0.85) * sc).max(0.45), alpha_c(arc_ice, (core_a as f32 * 0.56) as u8)),
+                (f2, 0.45, zero),
+            ]);
+        }
+    };
+
+    // 3. Interleaved Back-to-Front 3D Cloud Ceilings (z = 7.0 -> 4.2 -> 2.2) & Depth-Matched Bolts!
+    // Far ceiling (z = 7.0) + far bolt (z = 6.6)
+    draw_3d_cloud_ceiling(
+        canvas,
+        7.0,
+        5.55,
+        0.58,
+        bolts[0].2.max(sheet_flash * 0.85),
+        bolts[0].3,
+        cloud_mid,
+        cloud_silver,
+        152.0,
+        2401,
+    );
+    draw_3d_bolt(canvas, bolts[0].0, bolts[0].1, bolts[0].2, bolts[0].3, bolt_depths[0], 5.4);
+
+    // Mid ceiling (z = 4.2) + mid bolt (z = 4.2)
+    draw_3d_cloud_ceiling(
+        canvas,
+        4.2,
+        3.65,
+        0.78,
+        bolts[1].2.max(sheet_flash * 0.55),
+        bolts[1].3,
+        Color32::from_rgb(30, 38, 66),
+        cloud_silver,
+        192.0,
+        2402,
+    );
+    draw_3d_bolt(canvas, bolts[1].0, bolts[1].1, bolts[1].2, bolts[1].3, bolt_depths[1], 3.55);
+
+    // Near ominous overhanging foreground storm ceiling (z = 2.2) + hero near bolt (z = 2.5)
+    draw_3d_bolt(canvas, bolts[2].0, bolts[2].1, bolts[2].2, bolts[2].3, bolt_depths[2], 2.52);
+    draw_3d_cloud_ceiling(
+        canvas,
+        2.2,
+        2.28,
+        1.02,
+        bolts[2].2.max(bolts[1].2 * 0.35),
+        bolts[2].3,
+        cloud_deep,
+        arc_blue,
+        234.0,
+        2403,
+    );
+
+    // 4. Two Depth Layers of Isotropic Wind-Driven Storm Rain (far misty + near crisp bright!)
+    let rain_dir = Vec2::new(-0.25, 0.968).normalized();
+    for i in 0..32u64 {
+        let s = 2460 + i;
+        let near = i >= 16;
+        let rate = hash_range(
+            seed,
+            s,
+            0,
+            0,
+            if near { 0.78 } else { 0.48 },
+            if near { 1.32 } else { 0.84 },
+        );
+        let phase = hash_unit(seed, s, 0, 1);
+        let (epoch, life) = epoch_life(t, rate, phase);
+
+        let start_u = hash_range(seed, s, epoch, 2, 0.04, 1.20);
+        let origin = Pos2::new(sf.uv(start_u, 0.0).x, rect.top() - sf.len(38.0));
+        let travel = (rect.height() + sf.len(86.0)) / rain_dir.y;
+        let head = origin + rain_dir * (life * travel);
+        let streak_len = sf.len(hash_range(
+            seed,
+            s,
+            epoch,
+            3,
+            if near { 42.0 } else { 22.0 },
+            if near { 68.0 } else { 38.0 },
+        ))
+        .max(10.0);
+        let tail = head - rain_dir * streak_len;
+
+        let base_a = if near { 86.0 } else { 44.0 };
+        let a = ((sf.a(base_a as u8) as f32) * (0.65 + 0.60 * sky_illum))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        if a > 3 {
+            let rcol = if near { arc_ice } else { arc_blue };
+            canvas.push_thick_segment_gradient(
+                tail,
+                zero,
+                head,
+                alpha_c(rcol, a),
+                0.45,
+                sf.len(if near { 1.25 } else { 0.75 }).max(0.55),
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 6. GlacierFrost - 3D Volumetric Ice Cavern, Prism Rays & Branched Snowflakes
+// ============================================================================
+fn paint_glacier_frost_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let ice_cyan = Color32::from_rgb(132, 224, 255);
+    let frost_white = Color32::from_rgb(234, 248, 255);
+    let deep_glacier = Color32::from_rgb(38, 108, 180);
+    let prism_teal = Color32::from_rgb(88, 196, 246);
+    let mist_ice = Color32::from_rgb(76, 152, 214);
+
+    let vp_vx = 415.0_f32;
+    let vp_vy = 295.0_f32;
+    let focal = 310.0_f32;
+
+    // 1. Crisp arctic cobalt-ice cavern wash + soft glacial light blooms
+    canvas.push_vertical_gradient_rect(
+        rect,
+        alpha_c(Color32::from_rgb(13, 36, 70), sf.a(62)),
+        alpha_c(Color32::from_rgb(26, 78, 130), sf.a(54)),
+    );
+    let glow_drift = organic_wave(t, 0.75, hash_range(seed, 2100, 0, 0, 0.0, TAU)) * sf.len(16.0);
+    canvas.push_radial_glow(
+        sf.top_right_pt(650.0, 90.0) + Vec2::new(glow_drift * 0.7, 0.0),
+        sf.len(175.0),
+        ice_cyan,
+        sf.a(46),
+        12,
+    );
+    canvas.push_radial_glow(
+        sf.bot_right_pt(645.0, 475.0) - Vec2::new(glow_drift * 0.5, 0.0),
+        sf.len(190.0),
+        deep_glacier,
+        sf.a(58),
+        12,
+    );
+
+    // Helper: draws one 3D faceted glacial ice spire (either rising from floor or hanging from ceiling)
+    let draw_3d_ice_spire = |canvas: &mut RoundedClipCanvas,
+                             wx: f32,
+                             base_wy: f32,
+                             tip_dy: f32,
+                             half_w: f32,
+                             lean: f32,
+                             wz: f32,
+                             shimmer: f32| {
+        let depth_vis = art_a_smoothstep(8.8, 2.2, wz) * 0.62 + 0.38;
+        let (b_l, _) = vol3d_project(sf, vp_vx, vp_vy, wx - half_w, base_wy, wz, focal);
+        let (b_c, iz) = vol3d_project(sf, vp_vx, vp_vy, wx, base_wy, wz - 0.14, focal);
+        let (b_r, _) = vol3d_project(sf, vp_vx, vp_vy, wx + half_w, base_wy, wz, focal);
+        let (m_l, _) = vol3d_project(
+            sf,
+            vp_vx,
+            vp_vy,
+            wx - half_w * 0.58 + tip_dy * lean * 0.55,
+            base_wy + tip_dy * 0.62,
+            wz,
+            focal,
+        );
+        let (m_r, _) = vol3d_project(
+            sf,
+            vp_vx,
+            vp_vy,
+            wx + half_w * 0.50 + tip_dy * lean * 0.55,
+            base_wy + tip_dy * 0.68,
+            wz,
+            focal,
+        );
+        let (tip, _) = vol3d_project(
+            sf,
+            vp_vx,
+            vp_vy,
+            wx + tip_dy * lean,
+            base_wy + tip_dy,
+            wz - 0.06,
+            focal,
+        );
+
+        let sh_rgb = lerp_color32(mist_ice, deep_glacier, depth_vis);
+        let lt_rgb = lerp_color32(ice_cyan, frost_white, 0.45 + 0.45 * depth_vis);
+        let shadow_a = sf.a((76.0 * depth_vis * shimmer).round() as u8);
+        let lit_a = sf.a((112.0 * depth_vis * shimmer).round() as u8);
+        let edge_a = sf.a((186.0 * depth_vis * shimmer).round() as u8);
+
+        canvas.push_quad(
+            tip,
+            alpha_c(prism_teal, lit_a),
+            m_l,
+            alpha_c(sh_rgb, shadow_a),
+            b_l,
+            alpha_c(sh_rgb, shadow_a / 2),
+            b_c,
+            alpha_c(sh_rgb, shadow_a),
+        );
+        canvas.push_quad(
+            tip,
+            alpha_c(lt_rgb, lit_a),
+            b_c,
+            alpha_c(prism_teal, shadow_a),
+            b_r,
+            alpha_c(sh_rgb, shadow_a / 2),
+            m_r,
+            alpha_c(ice_cyan, lit_a),
+        );
+        let rw = (sf.len(4.6) * iz).clamp(0.65, 1.9);
+        canvas.push_thick_segment_gradient(tip, alpha_c(frost_white, edge_a), b_c, zero, rw, 0.45);
+        canvas.push_thick_segment_gradient(
+            tip,
+            alpha_c(frost_white, (edge_a as f32 * 0.82) as u8),
+            m_r,
+            alpha_c(ice_cyan, edge_a / 3),
+            (rw * 0.78).max(0.55),
+            0.45,
+        );
+    };
+
+    // 2. Far Misty 3D Ice Cavern Arches & Distant Spires (z = 6.8..7.5, grounded past viewport borders)
+    let far_arches: &[(f32, f32, f32, f32, f32, f32)] = &[
+        (-5.8, -7.6, 4.6, 2.0, 0.12, 7.2),
+        (-1.4, -7.9, 3.8, 1.7, 0.05, 7.5),
+        (3.4, -7.4, 5.2, 2.1, -0.08, 7.0),
+        (7.2, -7.2, 6.0, 2.3, -0.14, 6.8),
+        // Upper cavern stalactite arch overhang (anchored past top border)
+        (2.8, 7.6, -4.0, 1.8, -0.10, 7.2),
+        (6.6, 7.3, -4.9, 2.2, -0.16, 6.9),
+    ];
+    for (idx, &(wx, by, dy, hw, lean, wz)) in far_arches.iter().enumerate() {
+        let sh = 0.78 + 0.22 * organic_wave(t, 0.72 + idx as f32 * 0.08, idx as f32 * 1.1);
+        draw_3d_ice_spire(canvas, wx, by, dy, hw, lean, wz, sh);
+    }
+
+    // 3. Sweeping Volumetric Internal Cyan-White Prism Refraction Beams (lively smooth sweep!)
+    for b in 0..4u64 {
+        let s = 2108 + b;
+        let sway = organic_wave(t, 0.88 + b as f32 * 0.14, hash_range(seed, s, 0, 0, 0.0, TAU))
+            * sf.len(26.0);
+        let top_x = 465.0 + (b as f32) * 96.0 + hash_range(seed, s, 0, 1, -16.0, 16.0);
+        let beam_hw = sf.len(hash_range(seed, s, 0, 2, 24.0, 44.0));
+        let p_top = sf.top_right_pt(top_x, -12.0) + Vec2::new(sway, 0.0);
+        let dir = Vec2::new(-0.55, 0.835).normalized();
+        let p_mid = p_top + dir * sf.len(225.0);
+        let p_bot = p_top + dir * sf.len(455.0);
+        let pulse = 0.68 + 0.32 * organic_wave(t, 1.15 + b as f32 * 0.15, b as f32 * 1.7);
+        let ba = ((sf.a(38) as f32) * pulse).round() as u8;
+        if ba > 2 {
+            let spine = [
+                (p_top, beam_hw * 0.55, alpha_c(frost_white, ba)),
+                (p_mid, beam_hw * 0.95, alpha_c(ice_cyan, (ba as f32 * 0.54) as u8)),
+                (p_bot, beam_hw * 1.25, zero),
+            ];
+            art_a_feathered_ribbon(canvas, &spine);
+        }
+    }
+
+    // 4. Mid Translucent Crystalline Spires (z = 4.4..4.7, strictly grounded past floor & ceiling)
+    let mid_spires: &[(f32, f32, f32, f32, f32, f32)] = &[
+        (1.9, -4.95, 3.25, 0.90, -0.10, 4.7),
+        (3.3, -4.75, 3.90, 0.98, -0.05, 4.5),
+        (4.6, -4.85, 3.55, 0.92, 0.08, 4.6),
+        (3.4, 4.85, -2.85, 0.84, -0.14, 4.6),
+        (4.7, 4.65, -3.30, 0.94, -0.06, 4.4),
+    ];
+    for (idx, &(wx, by, dy, hw, lean, wz)) in mid_spires.iter().enumerate() {
+        let s = 2116 + idx as u64;
+        let hv = hash_range(seed, s, 0, 0, 0.90, 1.12);
+        let sh = 0.74 + 0.26 * organic_wave(t, 0.95 + idx as f32 * 0.11, idx as f32 * 1.5);
+        draw_3d_ice_spire(canvas, wx, by, dy * hv, hw, lean, wz, sh);
+    }
+
+    // 5. Near Razor-Crisp Bottom-Right & Top-Right Faceted Glacial Ice Clusters (z = 2.4..2.7)
+    let near_spires: &[(f32, f32, f32, f32, f32, f32)] = &[
+        (1.05, -2.85, 1.48, 0.42, -0.14, 2.7),
+        (1.68, -2.72, 2.08, 0.50, -0.06, 2.55),
+        (2.26, -2.60, 2.42, 0.54, -0.02, 2.42),
+        (2.82, -2.68, 1.88, 0.48, 0.08, 2.52),
+        // Hanging razor-crisp upper-right cavern crystal icicles
+        (1.98, 2.80, -1.45, 0.36, -0.16, 2.62),
+        (2.68, 2.66, -1.78, 0.44, -0.10, 2.48),
+    ];
+    for (idx, &(wx, by, dy, hw, lean, wz)) in near_spires.iter().enumerate() {
+        let s = 2124 + idx as u64;
+        let hv = hash_range(seed, s, 0, 0, 0.90, 1.12);
+        let sh = 0.74 + 0.26 * organic_wave(t, 1.18 + idx as f32 * 0.13, idx as f32 * 1.6);
+        draw_3d_ice_spire(canvas, wx, by, dy * hv, hw, lean, wz, sh);
+    }
+
+    // 6. Sixteen Lively Depth-Sorted Rotating 6-Point Branched Crystalline Snowflakes!
+    struct Flake3D {
+        pos: Pos2,
+        wz: f32,
+        rad: f32,
+        rot: f32,
+        arm_w: f32,
+        col: Color32,
+        alpha: u8,
+        is_hero: bool,
+    }
+    let mut flakes: Vec<Flake3D> = Vec::with_capacity(16);
+    for i in 0..16u64 {
+        let s = 2150 + i;
+        let is_hero = i < 6;
+        let wz = if is_hero {
+            hash_range(seed, s, 0, 9, 2.1, 3.4)
+        } else {
+            hash_range(seed, s, 0, 9, 4.0, 6.8)
+        };
+        let rate = if is_hero {
+            hash_range(seed, s, 0, 0, 0.12, 0.22)
+        } else {
+            hash_range(seed, s, 0, 0, 0.08, 0.15)
+        };
+        let phase = hash_unit(seed, s, 0, 1);
+        let (epoch, life) = epoch_life(t, rate, phase);
+        let fade = art_a_life_alpha(life, 0.14, 0.18);
+        if fade <= 0.01 {
+            continue;
+        }
+        let span_x = wz * 1.48;
+        let span_y = wz * 1.12;
+        let wx0 = hash_range(seed, s, epoch, 2, -span_x * 0.85, span_x * 1.15);
+        let wind = hash_range(seed, s, epoch, 3, -span_x * 0.35, -span_x * 0.12);
+        let sway = organic_wave(t + i as f32 * 0.7, 1.25, hash_range(seed, s, epoch, 4, 0.0, TAU))
+            * (wz * 0.08);
+        let wx = wx0 + wind * life + sway;
+        let wy = span_y - life * (2.22 * span_y);
+        let (pos, iz) = vol3d_project(sf, vp_vx, vp_vy, wx, wy, wz, focal);
+        let depth_vis = art_a_smoothstep(7.4, 2.0, wz) * 0.56 + 0.44;
+        let rad = (sf.len(if is_hero {
+            hash_range(seed, s, epoch, 5, 22.0, 32.0)
+        } else {
+            hash_range(seed, s, epoch, 5, 18.0, 26.0)
+        }) * iz)
+            .clamp(2.2, 13.5);
+        let rot = t * hash_range(seed, s, epoch, 6, 0.65, 1.35)
+            * (if i % 2 == 0 { 1.0 } else { -1.0 })
+            + hash_range(seed, s, epoch, 7, 0.0, TAU);
+        let col = if i % 3 == 0 { frost_white } else { ice_cyan };
+        let alpha = sf.a(((if is_hero { 196.0 } else { 142.0 }) * fade * depth_vis).round() as u8);
+        flakes.push(Flake3D {
+            pos,
+            wz,
+            rad,
+            rot,
+            arm_w: (sf.len(if is_hero { 3.2 } else { 2.6 }) * iz).clamp(0.65, 1.45),
+            col,
+            alpha,
+            is_hero,
+        });
+    }
+    // Depth-sort snowflakes back-to-front
+    flakes.sort_by(|a, b| b.wz.total_cmp(&a.wz));
+    for fl in &flakes {
+        art_b_draw_snowflake(
+            canvas,
+            fl.pos,
+            fl.rad,
+            fl.rot,
+            fl.arm_w,
+            fl.col,
+            ice_cyan,
+            fl.alpha,
+            fl.is_hero,
+        );
+    }
+
+    // 7. Ten twinkling 3D diamond frost-crystal glints (epoch_life!)
+    for i in 0..10u64 {
+        let s = 2180 + i;
+        let rate = hash_range(seed, s, 0, 0, 0.14, 0.28);
+        let (epoch, life) = epoch_life(t, rate, hash_unit(seed, s, 0, 1));
+        let fade = art_a_life_alpha(life, 0.16, 0.18);
+        if fade <= 0.01 {
+            continue;
+        }
+        let u = hash_range(seed, s, epoch, 2, 0.05, 0.96) - life * 0.10;
+        let v = -0.04 + life * 1.08;
+        let p = sf.uv(u, v);
+        let tw = 0.45 + 0.55 * (0.5 + 0.5 * organic_wave(t, 2.8, i as f32 * 1.3));
+        let a = ((sf.a(158) as f32) * fade * tw).round() as u8;
+        let d = sf.len(hash_range(seed, s, epoch, 3, 1.8, 3.3)).max(1.0);
+        if a > 4 {
+            canvas.push_convex_poly_solid(
+                &[
+                    Pos2::new(p.x, p.y - d),
+                    Pos2::new(p.x + d * 0.72, p.y),
+                    Pos2::new(p.x, p.y + d),
+                    Pos2::new(p.x - d * 0.72, p.y),
+                ],
+                alpha_c(frost_white, a),
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 7. VolcanicMagma - 3D Perspective Caldera Floor, Molten Rivers & Heat Plumes
+// ============================================================================
+fn paint_volcanic_magma_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let magma_red = Color32::from_rgb(220, 52, 18);
+    let lava_orange = Color32::from_rgb(255, 136, 40);
+    let core_gold = Color32::from_rgb(255, 226, 118);
+    let basalt_far = Color32::from_rgb(30, 18, 19);
+    let basalt_dark = Color32::from_rgb(16, 10, 12);
+    let basalt_bevel = Color32::from_rgb(86, 38, 22);
+
+    let vp_vx = 395.0_f32;
+    let vp_vy = 328.0_f32;
+    let focal = 265.0_f32;
+    let cam_h = 1.52_f32;
+
+    let proj = |wx: f32, wy: f32, wz: f32| -> (Pos2, f32) {
+        vol3d_project(sf, vp_vx, vp_vy, wx, wy - cam_h, wz, focal)
+    };
+
+    // 1. Smoky volcanic sky wash + pulsing horizon caldera heat glow
+    let heat_pulse = 0.78 + 0.22 * organic_wave(t, 1.05, hash_range(seed, 2200, 0, 0, 0.0, TAU));
+    let horizon_y = proj(0.0, 0.0, 7.6).0.y.clamp(rect.top(), rect.bottom());
+    let upper_y = (horizon_y - sf.len(135.0)).clamp(rect.top(), horizon_y);
+
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), upper_y)),
+        alpha_c(Color32::from_rgb(15, 9, 11), sf.a(62)),
+        alpha_c(Color32::from_rgb(42, 16, 13), sf.a(54)),
+    );
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(Pos2::new(rect.left(), upper_y), Pos2::new(rect.right(), horizon_y)),
+        alpha_c(Color32::from_rgb(42, 16, 13), sf.a(54)),
+        alpha_c(magma_red, ((sf.a(102) as f32) * heat_pulse).round() as u8),
+    );
+
+    // 2. Soft volumetric undulating volcanic heat-haze & smoke plumes rising off the caldera ridge
+    for pi in 0..4usize {
+        let ph = hash_range(seed, 2205, 0, pi as u64, 0.0, TAU);
+        let base_wx = -5.2 + (pi as f32) * 3.45 + hash_range(seed, 2206, 0, pi as u64, -0.6, 0.6);
+        let wz = 6.2 - (pi % 2) as f32 * 1.1;
+        let steps = 5usize;
+        let mut spine = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let f = k as f32 / steps as f32;
+            let wy = 0.7 + f * 5.2;
+            let curl = (f * 3.6 - t * (1.05 + pi as f32 * 0.14) + ph).sin() * (0.35 + f * 0.95);
+            let (p, iz) = proj(base_wx + curl, wy, wz);
+            let env = art_a_smoothstep(0.0, 0.20, f) * (1.0 - art_a_smoothstep(0.68, 1.0, f));
+            let col = lerp_color32(lava_orange, Color32::from_rgb(68, 34, 30), f.powf(0.7));
+            let a = sf.a((48.0 * env * heat_pulse).round() as u8);
+            spine.push((p, (sf.len(165.0 + f * 150.0) * iz).max(16.0), alpha_c(col, a)));
+        }
+        art_a_feathered_ribbon(canvas, &spine);
+    }
+
+    // 3. Distant glowing jagged caldera rim ridge at z = 7.5
+    let rim_wx: &[(f32, f32)] = &[
+        (-15.5, 0.85),
+        (-11.0, 1.85),
+        (-7.4, 1.18),
+        (-3.8, 2.25),
+        (-0.8, 1.25),
+        (2.4, 2.55),
+        (5.8, 1.48),
+        (9.2, 2.65),
+        (12.6, 1.70),
+        (16.0, 1.95),
+    ];
+    let mut rim_pts = [Pos2::ZERO; 10];
+    for i in 0..10 {
+        let j = if i == 0 || i == 9 {
+            0.0
+        } else {
+            hash_range(seed, 2210 + i as u64, 0, 0, -0.35, 0.35)
+        };
+        rim_pts[i] = proj(rim_wx[i].0, rim_wx[i].1 + j, 7.5).0;
+    }
+    let far_ridge_col = alpha_c(basalt_far, sf.a(240));
+    let rim_glow_col = alpha_c(lava_orange, ((sf.a(98) as f32) * heat_pulse).round() as u8);
+    let floor_top_y = proj(0.0, 0.0, 7.5).0.y;
+    for i in 0..9 {
+        let b0 = Pos2::new(rim_pts[i].x, floor_top_y + sf.len(18.0));
+        let b1 = Pos2::new(rim_pts[i + 1].x, floor_top_y + sf.len(18.0));
+        canvas.push_convex_poly_solid(&[rim_pts[i], rim_pts[i + 1], b1, b0], far_ridge_col);
+        canvas.push_thick_segment(rim_pts[i], rim_pts[i + 1], sf.len(1.8).max(0.8), rim_glow_col);
+    }
+
+    // 4. Glowing 3D perspective molten magma bed substrate receding from z = 7.5 to z = 1.50
+    let bot_y = rect.bottom() + 2.0;
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(Pos2::new(rect.left(), floor_top_y), Pos2::new(rect.right(), bot_y)),
+        alpha_c(magma_red, sf.a((178.0 * heat_pulse).round() as u8)),
+        alpha_c(lava_orange, sf.a((216.0 * heat_pulse).round() as u8)),
+    );
+
+    // 5. Three depth rows of 3D fractured dark-basalt tectonic crust slabs leaving perspective
+    //    molten magma rivers & fissures snaking cleanly between the plates!
+    // Each row: (z_far, z_near, slab_h, x_ranges)
+    let draw_basalt_slab = |canvas: &mut RoundedClipCanvas,
+                            x_l_far: f32,
+                            x_r_far: f32,
+                            x_l_near: f32,
+                            x_r_near: f32,
+                            z_far_l: f32,
+                            z_far_r: f32,
+                            z_near_l: f32,
+                            z_near_r: f32,
+                            slab_h: f32| {
+        let fog_t = art_a_smoothstep(3.4, 7.4, (z_far_l + z_near_r) * 0.5);
+        let top_rgb = lerp_color32(basalt_dark, basalt_far, fog_t * 0.65);
+        let bev_rgb = lerp_color32(basalt_bevel, magma_red, 0.25 * heat_pulse);
+        let top_col = alpha_c(top_rgb, sf.a(248));
+        let bev_col = alpha_c(bev_rgb, sf.a((212.0 - 48.0 * fog_t) as u8));
+
+        let (tf_l, _) = proj(x_l_far, slab_h, z_far_l);
+        let (tf_r, _) = proj(x_r_far, slab_h, z_far_r);
+        let (tn_r, iz_n) = proj(x_r_near, slab_h, z_near_r);
+        let (tn_l, _) = proj(x_l_near, slab_h, z_near_l);
+        let (bn_r, _) = proj(x_r_near, 0.0, z_near_r);
+        let (bn_l, _) = proj(x_l_near, 0.0, z_near_l);
+
+        // Top dark-basalt obsidian crust surface (irregular fractured polygon, zero straight rows!)
+        canvas.push_quad(tf_l, top_col, tf_r, top_col, tn_r, top_col, tn_l, top_col);
+        // Glowing heat-lit front cliff bevel facing the viewer
+        canvas.push_quad(tn_l, bev_col, tn_r, bev_col, bn_r, top_col, bn_l, top_col);
+        // Subtle glowing ember edge along the fractured front lip
+        canvas.push_thick_segment(
+            tn_l,
+            tn_r,
+            (sf.len(3.0) * iz_n).clamp(0.65, 1.6),
+            alpha_c(lava_orange, sf.a((78.0 * heat_pulse * (1.0 - 0.45 * fog_t)) as u8)),
+        );
+    };
+
+    // 4 sinuous 3D magma river channels curving from z = 7.4 down to z = 1.55
+    let river_centers: [f32; 4] = [-4.2, -1.35, 1.45, 4.35];
+    let eval_river_x = |ri: usize, wz: f32| -> f32 {
+        let base = river_centers[ri];
+        let j = hash_range(seed, 2225, 0, ri as u64, -0.32, 0.32);
+        let sign = if ri % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        base + j + sign * (wz * 0.72 + ri as f32 * 1.1).sin() * 0.58
+    };
+
+    let depth_rows: &[(f32, f32, f32)] = &[
+        (7.35, 4.95, 0.18),
+        (4.78, 2.95, 0.22),
+        (2.80, 1.44, 0.26),
+    ];
+
+    // Paint 5 organically angled basalt rock plates per depth row (irregular fractured seams!)
+    for (row_i, &(zf, zn, sh)) in depth_rows.iter().enumerate() {
+        let gap_f = 0.24_f32;
+        let gap_n = 0.28_f32;
+        for pi in 0..5usize {
+            let slot = (row_i * 5 + pi) as u64;
+            let zf_l = (zf + hash_range(seed, 2230, slot, 0, -0.32, 0.26)).max(zn + 0.45);
+            let zf_r = (zf + hash_range(seed, 2230, slot, 1, -0.32, 0.26)).max(zn + 0.45);
+            let zn_l = (zn + hash_range(seed, 2230, slot, 2, -0.22, 0.24)).clamp(1.38, zf_l - 0.35);
+            let zn_r = (zn + hash_range(seed, 2230, slot, 3, -0.22, 0.24)).clamp(1.38, zf_r - 0.35);
+            let xl_f = if pi == 0 {
+                -15.0
+            } else {
+                eval_river_x(pi - 1, zf_l) + gap_f
+            };
+            let xr_f = if pi == 4 {
+                15.0
+            } else {
+                eval_river_x(pi, zf_r) - gap_f
+            };
+            let xl_n = if pi == 0 {
+                -15.0
+            } else {
+                eval_river_x(pi - 1, zn_l) + gap_n
+            };
+            let xr_n = if pi == 4 {
+                15.0
+            } else {
+                eval_river_x(pi, zn_r) - gap_n
+            };
+            draw_basalt_slab(canvas, xl_f, xr_f, xl_n, xr_n, zf_l, zf_r, zn_l, zn_r, sh);
+        }
+    }
+
+    // 6. Glowing animated 3D perspective magma rivers & branching fissures snaking between slabs
+    for ri in 0..4usize {
+        let ph = hash_range(seed, 2240, 0, ri as u64, 0.0, TAU);
+        let steps = 8usize;
+        let mut pts_outer = Vec::with_capacity(steps + 1);
+        let mut pts_core = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let f = k as f32 / steps as f32; // 0 = far z=7.4, 1 = near z=1.55
+            let wz = 7.4 - f * (7.4 - 1.55);
+            let wx = eval_river_x(ri, wz);
+            let (pos, iz) = proj(wx, 0.06, wz);
+            // Travelling molten surge flowing briskly forward along the 3D magma river
+            let surge = 0.64 + 0.36 * (f * 6.5 - t * 2.25 + ph).sin();
+            let oa = sf.a(((188.0 * surge) * (0.52 + 0.48 * f)).round() as u8);
+            let ca = sf.a(((242.0 * surge) * (0.58 + 0.42 * f)).round() as u8);
+            pts_outer.push((pos, (sf.len(22.0) * iz).clamp(2.2, 13.5), alpha_c(lava_orange, oa)));
+            pts_core.push((pos, (sf.len(8.5) * iz).clamp(0.85, 5.2), alpha_c(core_gold, ca)));
+        }
+        canvas.push_tapered_polyline(&pts_outer);
+        canvas.push_tapered_polyline(&pts_core);
+
+        // Glowing cross-fissure connecting plates at the row seam (z ~ 2.84)
+        let seam_z = 2.84_f32;
+        let sx = eval_river_x(ri, seam_z);
+        let dir = if ri % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let (f0, iz0) = proj(sx, 0.08, seam_z);
+        let (f1, _) = proj(sx + dir * 0.85, 0.08, seam_z - 0.14);
+        let (f2, _) = proj(sx + dir * 1.55, 0.08, seam_z - 0.04);
+        let fa = sf.a((176.0 * heat_pulse).round() as u8);
+        canvas.push_tapered_polyline(&[
+            (f0, (sf.len(10.0) * iz0).clamp(1.5, 4.6), alpha_c(lava_orange, fa)),
+            (f1, (sf.len(5.8) * iz0).clamp(1.0, 2.8), alpha_c(lava_orange, (fa as f32 * 0.7) as u8)),
+            (f2, 0.6, zero),
+        ]);
+        canvas.push_tapered_polyline(&[
+            (f0, (sf.len(4.2) * iz0).clamp(0.8, 2.0), alpha_c(core_gold, fa)),
+            (f1, (sf.len(2.4) * iz0).clamp(0.6, 1.2), alpha_c(core_gold, (fa as f32 * 0.6) as u8)),
+            (f2, 0.4, zero),
+        ]);
+    }
+
+    // 7. Twenty-four lively 3D depth-sorted buoyant ash embers rising from the magma rivers
+    struct Ember3D {
+        head: Pos2,
+        tail: Pos2,
+        wz: f32,
+        iz: f32,
+        col: Color32,
+        alpha: u8,
+    }
+    let mut embers: Vec<Ember3D> = Vec::with_capacity(24);
+    for i in 0..24u64 {
+        let s = 2260 + i;
+        let rate = hash_range(seed, s, 0, 0, 0.16, 0.36);
+        let phase = hash_unit(seed, s, 0, 1);
+        let (epoch, life) = epoch_life(t, rate, phase);
+        let fade = art_a_life_alpha(life, 0.12, 0.24);
+        if fade <= 0.01 {
+            continue;
+        }
+        let wz = hash_range(seed, s, epoch, 2, 1.9, 6.8);
+        let wx0 = hash_range(seed, s, epoch, 3, -5.2, 5.2) * (wz / 3.8);
+        let rise = hash_range(seed, s, epoch, 4, 2.8, 5.6);
+        let ph = hash_range(seed, s, epoch, 5, 0.0, TAU);
+        let curl = organic_wave(t + i as f32 * 0.45, 1.75, ph) * 0.42;
+        let wx = wx0 + curl * life;
+        let wy = 0.18 + life * rise;
+        let (head, iz) = proj(wx, wy, wz);
+        let (tail, _) = proj(wx - curl * 0.14, (wy - 0.24).max(0.05), wz);
+        let depth_vis = art_a_smoothstep(7.6, 1.9, wz) * 0.56 + 0.44;
+        let alpha = sf.a((208.0 * fade * depth_vis).round() as u8);
+        let col = if life < 0.36 {
+            core_gold
+        } else if life < 0.72 {
+            lava_orange
+        } else {
+            magma_red
+        };
+        embers.push(Ember3D {
+            head,
+            tail,
+            wz,
+            iz,
+            col,
+            alpha,
+        });
+    }
+    embers.sort_by(|a, b| b.wz.total_cmp(&a.wz));
+    for em in &embers {
+        if em.alpha <= 3 {
+            continue;
+        }
+        canvas.push_thick_segment_gradient(
+            em.tail,
+            zero,
+            em.head,
+            alpha_c(em.col, em.alpha),
+            0.45,
+            (sf.len(5.8) * em.iz).clamp(0.85, 2.6),
+        );
+        canvas.push_radial_glow(
+            em.head,
+            (sf.len(16.0) * em.iz).clamp(2.4, 7.2),
+            lava_orange,
+            ((em.alpha as f32) * 0.44) as u8,
+            8,
+        );
+    }
+}
+
+// ============================================================================
+// 8. AmethystVelvet - 3D Perspective Nebula Silk Curtains & Faceted Crystals
+// ============================================================================
+fn paint_amethyst_velvet_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let lavender = Color32::from_rgb(208, 164, 255);
+    let lavender_hot = Color32::from_rgb(236, 214, 255);
+    let periwinkle = Color32::from_rgb(154, 190, 255);
+    let royal_violet = Color32::from_rgb(112, 66, 192);
+    let deep_plum = Color32::from_rgb(66, 34, 118);
+    let crystal_ice = Color32::from_rgb(244, 234, 255);
+
+    let vp_vx = 385.0_f32;
+    let vp_vy = 305.0_f32;
+    let focal = 325.0_f32;
+
+    // 1. Plush royal-plum velvet atmospheric depth gradient
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(sf.uv(0.0, 0.0), sf.uv(1.0, 0.56)),
+        alpha_c(Color32::from_rgb(19, 12, 34), sf.a(86)),
+        alpha_c(Color32::from_rgb(46, 26, 80), sf.a(98)),
+    );
+    canvas.push_vertical_gradient_rect(
+        Rect::from_min_max(sf.uv(0.0, 0.56), sf.uv(1.0, 1.0)),
+        alpha_c(Color32::from_rgb(46, 26, 80), sf.a(98)),
+        alpha_c(Color32::from_rgb(22, 13, 42), sf.a(126)),
+    );
+
+    // 2. Three True 3D Perspective-Folded Celestial Velvet / Nebula Curtains!
+    // Sweeping diagonally in 3D space with optical grazing luminance: luminous lavender ridges
+    // where the silk folds edge-on toward the viewer, soft royal-plum velvet shadows in troughs.
+    struct VelvetCurtain {
+        z_far: f32,
+        z_near: f32,
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+        x_amp: f32,
+        y_amp: f32,
+        half_h: f32,
+        speed: f32,
+        freq: f32,
+        base_a: f32,
+        col_trough: Color32,
+        col_crest: Color32,
+        is_hero: bool,
+        stream: u64,
+    }
+
+    let curtains = [
+        VelvetCurtain {
+            z_far: 8.4,
+            z_near: 4.5,
+            x0: -9.8,
+            x1: 8.6,
+            y0: -2.4,
+            y1: 3.1,
+            x_amp: 0.95,
+            y_amp: 0.85,
+            half_h: 1.55,
+            speed: 0.92,
+            freq: 3.6,
+            base_a: 74.0,
+            col_trough: deep_plum,
+            col_crest: lavender,
+            is_hero: false,
+            stream: 1001,
+        },
+        VelvetCurtain {
+            z_far: 7.2,
+            z_near: 3.1,
+            x0: -8.2,
+            x1: 6.4,
+            y0: -2.8,
+            y1: 2.1,
+            x_amp: 0.92,
+            y_amp: 0.78,
+            half_h: 1.38,
+            speed: 1.18,
+            freq: 4.0,
+            base_a: 98.0,
+            col_trough: royal_violet,
+            col_crest: lavender_hot,
+            is_hero: true,
+            stream: 1002,
+        },
+        VelvetCurtain {
+            z_far: 5.8,
+            z_near: 2.55,
+            x0: -6.4,
+            x1: 4.8,
+            y0: -0.7,
+            y1: 2.2,
+            x_amp: 0.78,
+            y_amp: 0.65,
+            half_h: 1.08,
+            speed: 1.34,
+            freq: 4.4,
+            base_a: 68.0,
+            col_trough: royal_violet,
+            col_crest: periwinkle,
+            is_hero: false,
+            stream: 1003,
+        },
+    ];
+
+    const VSTEPS: usize = 20;
+    for vc in &curtains {
+        let ph = hash_range(seed, vc.stream, 0, 0, 0.0, TAU);
+        let ph2 = hash_range(seed, vc.stream, 0, 1, 0.0, TAU);
+
+        let mut wx = [0.0_f32; VSTEPS + 1];
+        let mut wy = [0.0_f32; VSTEPS + 1];
+        let mut wz = [0.0_f32; VSTEPS + 1];
+        let mut p_up = [Pos2::ZERO; VSTEPS + 1];
+        let mut p_mid = [Pos2::ZERO; VSTEPS + 1];
+        let mut p_dn = [Pos2::ZERO; VSTEPS + 1];
+        let mut inv_zs = [0.0_f32; VSTEPS + 1];
+        let mut graz = [0.0_f32; VSTEPS + 1];
+        let mut env_a = [0.0_f32; VSTEPS + 1];
+
+        for i in 0..=VSTEPS {
+            let s = i as f32 / VSTEPS as f32;
+            let z_lin = vc.z_far + (vc.z_near - vc.z_far) * s;
+            let z_fold = (s * vc.freq * 0.78 + t * vc.speed * 0.90 + ph2).sin() * 0.45;
+            wz[i] = (z_lin + z_fold).max(1.9);
+
+            let x_lin = vc.x0 + (vc.x1 - vc.x0) * s;
+            let x_fold = (s * vc.freq + t * vc.speed + ph).sin() * 0.65
+                + (s * vc.freq * 1.62 - t * vc.speed * 0.72 + ph2).cos() * 0.35;
+            wx[i] = x_lin + x_fold * vc.x_amp;
+
+            let y_lin = vc.y0 + (vc.y1 - vc.y0) * s;
+            let y_und = (s * 4.4 - t * vc.speed * 0.85 + ph).sin() * vc.y_amp;
+            wy[i] = y_lin + y_und;
+        }
+
+        for i in 0..=VSTEPS {
+            let s = i as f32 / VSTEPS as f32;
+            let i_prev = i.saturating_sub(1);
+            let i_next = (i + 1).min(VSTEPS);
+            let g = vol3d_grazing_factor(
+                wx[i],
+                wz[i],
+                wx[i_next] - wx[i_prev],
+                wz[i_next] - wz[i_prev],
+                1.22,
+            );
+            graz[i] = g;
+            let end_env = art_a_smoothstep(0.0, 0.14, s) * (1.0 - art_a_smoothstep(0.84, 1.0, s));
+            let shimmer = 0.74 + 0.26 * (s * 8.5 - t * (vc.speed * 1.45) + ph).cos();
+            env_a[i] = end_env * shimmer;
+
+            let hh = vc.half_h * (0.76 + 0.36 * (s * std::f32::consts::PI).sin());
+            let (pu, _) = vol3d_project(sf, vp_vx, vp_vy, wx[i], wy[i] + hh, wz[i], focal);
+            let (pm, iz) = vol3d_project(sf, vp_vx, vp_vy, wx[i], wy[i], wz[i], focal);
+            let (pd, _) = vol3d_project(sf, vp_vx, vp_vy, wx[i], wy[i] - hh, wz[i], focal);
+            p_up[i] = pu;
+            p_mid[i] = pm;
+            p_dn[i] = pd;
+            inv_zs[i] = iz;
+        }
+
+        // Back-to-front segment sort for seamless 3D folded silk overlap
+        let mut seg_order: [usize; VSTEPS] = [0; VSTEPS];
+        for (idx, slot) in seg_order.iter_mut().enumerate() {
+            *slot = idx;
+        }
+        seg_order.sort_by(|&a, &b| (wz[b] + wz[b + 1]).total_cmp(&(wz[a] + wz[a + 1])));
+
+        for &i in &seg_order {
+            let g0 = graz[i];
+            let g1 = graz[i + 1];
+            let c0_rgb = lerp_color32(vc.col_trough, vc.col_crest, (0.22 + 0.78 * g0).clamp(0.0, 1.0));
+            let c1_rgb = lerp_color32(vc.col_trough, vc.col_crest, (0.22 + 0.78 * g1).clamp(0.0, 1.0));
+            let a0 = sf.a((vc.base_a * env_a[i] * (0.38 + 0.78 * g0)).min(185.0).round() as u8);
+            let a1 = sf.a((vc.base_a * env_a[i + 1] * (0.38 + 0.78 * g1)).min(185.0).round() as u8);
+            let cm0 = alpha_c(c0_rgb, a0);
+            let cm1 = alpha_c(c1_rgb, a1);
+
+            // Feathered upper and lower silk halves fading cleanly to TRANSPARENT
+            canvas.push_quad(p_up[i], zero, p_up[i + 1], zero, p_mid[i + 1], cm1, p_mid[i], cm0);
+            canvas.push_quad(p_mid[i], cm0, p_mid[i + 1], cm1, p_dn[i + 1], zero, p_dn[i], zero);
+        }
+
+        // Luminous grazing velvet crest sheen along the hero 3D silk fold
+        if vc.is_hero {
+            let mut sheen = Vec::with_capacity(VSTEPS + 1);
+            for i in 0..=VSTEPS {
+                let sa = sf.a((108.0 * env_a[i] * (0.18 + 0.82 * graz[i])).round() as u8);
+                sheen.push((
+                    p_mid[i],
+                    (sf.len(8.2) * inv_zs[i]).clamp(0.85, 3.0),
+                    alpha_c(crystal_ice, sa),
+                ));
+            }
+            canvas.push_tapered_polyline(&sheen);
+        }
+    }
+
+    // 3. Grounded Bottom-Right 3D Translucent Faceted Amethyst Crystal Cluster + Volumetric Rays
+    let aura_c = sf.bot_right_pt(694.0, 506.0);
+    let crystal_pulse =
+        0.88 + 0.12 * organic_wave(t, 1.15, hash_range(seed, 1010, 0, 0, 0.0, TAU));
+    canvas.push_radial_glow(
+        aura_c,
+        sf.len(185.0) * crystal_pulse,
+        lavender,
+        sf.a(62),
+        12,
+    );
+
+    // Internal volumetric lavender-periwinkle crystal prism light rays radiating upward from cluster
+    for r_idx in 0..3usize {
+        let ph = hash_range(seed, 1012, 0, r_idx as u64, 0.0, TAU);
+        let sway = organic_wave(t, 1.05 + r_idx as f32 * 0.18, ph) * 0.08;
+        let ray_ang = -FRAC_PI_2 - 0.48 + (r_idx as f32) * 0.26 + sway;
+        let dir = Vec2::new(ray_ang.cos(), ray_ang.sin());
+        let origin = sf.bot_right_pt(664.0 + r_idx as f32 * 36.0, 560.0);
+        let reach = sf.len(255.0 + r_idx as f32 * 32.0);
+        let rcol = if r_idx == 1 { periwinkle } else { lavender_hot };
+        let ra = sf.a((46.0 * crystal_pulse).round() as u8);
+        let spine = [
+            (origin, sf.len(14.0), alpha_c(rcol, ra)),
+            (origin + dir * (reach * 0.52), sf.len(26.0), alpha_c(rcol, (ra as f32 * 0.52) as u8)),
+            (origin + dir * reach, sf.len(42.0), zero),
+        ];
+        art_a_feathered_ribbon(canvas, &spine);
+    }
+
+    // Six interlocking grounded hexagonal crystal prisms (back-to-front depth layering)
+    let crystals: &[(f32, f32, f32, f32, f32, f32)] = &[
+        (642.0, 596.0, -0.56, 158.0, 22.0, 0.16),
+        (754.0, 596.0, 0.19, 178.0, 25.0, 0.28),
+        (694.0, 598.0, -0.22, 238.0, 32.0, 0.62),
+        (742.0, 598.0, -0.04, 144.0, 23.0, 0.86),
+        (616.0, 598.0, -0.70, 114.0, 18.0, 0.72),
+        (670.0, 598.0, -0.38, 128.0, 19.0, 0.90),
+    ];
+
+    for (ci, &(bx, by, ang, h_px, hw_px, bright)) in crystals.iter().enumerate() {
+        let ang_j = hash_range(seed, 1015, 0, ci as u64, -0.04, 0.04);
+        let a = -FRAC_PI_2 + ang + ang_j;
+        let dir = Vec2::new(a.cos(), a.sin());
+        let base = sf.bot_right_pt(bx, by);
+        let h = sf.len(h_px);
+        let hw = sf.len(hw_px);
+        let glint = 0.84 + 0.16 * organic_wave(t, 1.45 + ci as f32 * 0.17, ci as f32 * 1.3);
+
+        let dark_rgb = lerp_color32(
+            Color32::from_rgb(36, 18, 66),
+            Color32::from_rgb(66, 36, 114),
+            bright,
+        );
+        let mid_rgb = lerp_color32(
+            Color32::from_rgb(88, 48, 152),
+            Color32::from_rgb(132, 82, 206),
+            bright,
+        );
+        let light_rgb = lerp_color32(lavender, periwinkle, (ci as f32) * 0.15);
+
+        art_a_amethyst_crystal(
+            canvas,
+            base,
+            dir,
+            h,
+            hw,
+            alpha_c(dark_rgb, sf.a(238)),
+            alpha_c(mid_rgb, sf.a(228)),
+            alpha_c(light_rgb, sf.a((214.0 * crystal_pulse * glint).round() as u8)),
+            alpha_c(crystal_ice, sf.a((224.0 * crystal_pulse * glint).round() as u8)),
+        );
+    }
+
+    // 4. Twenty twinkling depth-sorted 3D celestial stardust glints (epoch_life!)
+    struct Dust3D {
+        pos: Pos2,
+        wz: f32,
+        iz: f32,
+        life: f32,
+        col: Color32,
+        is_flare: bool,
+        rot: f32,
+        size_base: f32,
+    }
+    let mut dust: Vec<Dust3D> = Vec::with_capacity(20);
+    for idx in 0..20usize {
+        let stream = 1040 + idx as u64;
+        let rate = hash_range(seed, stream, 0, 0, 0.11, 0.22);
+        let init = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init);
+        let life = art_a_life_alpha(p, 0.20, 0.24);
+        if life <= 0.01 {
+            continue;
+        }
+        let is_flare = idx < 8;
+        let wz = if is_flare {
+            hash_range(seed, stream, epoch, 2, 2.2, 4.4)
+        } else {
+            hash_range(seed, stream, epoch, 2, 4.2, 7.2)
+        };
+        let wx0 = hash_range(seed, stream, epoch, 3, -1.2, 1.35) * wz;
+        let wy0 = hash_range(seed, stream, epoch, 4, -0.82, 0.90) * wz;
+        let dwx = hash_range(seed, stream, epoch, 5, -0.22, 0.34) * wz;
+        let dwy = hash_range(seed, stream, epoch, 6, 0.12, 0.42) * wz;
+        let (pos, iz) = vol3d_project(sf, vp_vx, vp_vy, wx0 + dwx * p, wy0 + dwy * p, wz, focal);
+        let col = if idx % 3 == 0 { periwinkle } else { lavender };
+        let size_base = hash_range(seed, stream, epoch, 7, 18.0, 34.0);
+        dust.push(Dust3D {
+            pos,
+            wz,
+            iz,
+            life,
+            col,
+            is_flare,
+            rot: p * 1.1 + idx as f32 * 0.4,
+            size_base,
+        });
+    }
+    dust.sort_by(|a, b| b.wz.total_cmp(&a.wz));
+    for d in &dust {
+        let depth_vis = art_a_smoothstep(7.8, 2.1, d.wz) * 0.56 + 0.44;
+        if d.is_flare {
+            let sz = (sf.len(d.size_base) * d.iz * (0.58 + 0.42 * d.life)).clamp(3.2, 14.0);
+            canvas.push_star_flare(
+                d.pos,
+                sz,
+                sz * 0.62,
+                (sf.len(3.4) * d.iz).clamp(0.6, 1.5),
+                d.rot,
+                alpha_c(crystal_ice, sf.a((240.0 * d.life * depth_vis).round() as u8)),
+                alpha_c(d.col, sf.a((176.0 * d.life * depth_vis).round() as u8)),
+            );
+        } else {
+            let r = (sf.len(d.size_base * 0.28) * d.iz).clamp(0.85, 2.8);
+            canvas.push_radial_glow(
+                d.pos,
+                r * 3.8,
+                d.col,
+                sf.a((86.0 * d.life * depth_vis).round() as u8),
+                8,
+            );
+            canvas.push_circle_filled(
+                d.pos,
+                r,
+                alpha_c(crystal_ice, sf.a((224.0 * d.life * depth_vis).round() as u8)),
+                6,
+            );
+        }
+    }
+}
+
 fn paint_effect_style_to_canvas(
     canvas: &mut RoundedClipCanvas,
     rect: Rect,
@@ -7691,7 +9123,26 @@ fn paint_builtin_to_canvas(
     }
 }
 
+/// Builds the clipped procedural aesthetic backdrop mesh for a built-in `UiTheme` variant
+/// using an explicit deterministic `seed`.
+pub(crate) fn build_theme_backdrop_mesh_with_seed(
+    rect: Rect,
+    rounding: Rounding,
+    theme: UiTheme,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+) -> Option<Mesh> {
+    if rect.width() <= 8.0 || rect.height() <= 8.0 {
+        return None;
+    }
+    let mut canvas = RoundedClipCanvas::new(rect, rounding);
+    paint_builtin_to_canvas(&mut canvas, rect, theme, mode, time_secs, seed, 1.0);
+    canvas.into_mesh()
+}
+
 /// Builds the clipped procedural aesthetic backdrop mesh for a built-in `UiTheme` variant.
+#[allow(dead_code)]
 pub(crate) fn build_theme_backdrop_mesh(
     rect: Rect,
     rounding: Rounding,
@@ -7699,13 +9150,14 @@ pub(crate) fn build_theme_backdrop_mesh(
     mode: BackdropMode,
     time_secs: f64,
 ) -> Option<Mesh> {
-    if rect.width() <= 8.0 || rect.height() <= 8.0 {
-        return None;
-    }
-    let mut canvas = RoundedClipCanvas::new(rect, rounding);
-    let seed = default_seed_for_theme(theme);
-    paint_builtin_to_canvas(&mut canvas, rect, theme, mode, time_secs, seed, 1.0);
-    canvas.into_mesh()
+    build_theme_backdrop_mesh_with_seed(
+        rect,
+        rounding,
+        theme,
+        mode,
+        time_secs,
+        default_seed_for_theme(theme),
+    )
 }
 
 /// Builds the clipped procedural effect backdrop mesh for a custom theme effect layer.
@@ -7730,6 +9182,97 @@ pub(crate) fn build_custom_effect_backdrop_mesh(
     canvas.into_mesh()
 }
 
+fn paint_volumetric_aurora_surface(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    rounding: Rounding,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+    cache_tag: &str,
+) {
+    if crate::launcher::gpu_driver::is_test_harness_active() {
+        crate::ui::aurora_volumetric::paint_volumetric_aurora_cpu_texture(
+            ctx,
+            painter,
+            rect,
+            rounding,
+            time_secs,
+            seed,
+            intensity_mult,
+            cache_tag,
+        );
+        return;
+    }
+
+    if !crate::ui::aurora_volumetric::paint_volumetric_aurora_gpu(
+        painter,
+        rect,
+        rounding,
+        time_secs,
+        seed,
+        intensity_mult,
+    ) {
+        crate::ui::aurora_volumetric::paint_volumetric_aurora_cpu_texture(
+            ctx,
+            painter,
+            rect,
+            rounding,
+            time_secs,
+            seed,
+            intensity_mult,
+            cache_tag,
+        );
+    }
+}
+
+/// Paints the animated procedural aesthetic artwork for any of the 20 built-in `UiTheme` variants
+/// using an explicit deterministic `seed`, clipped strictly to `rounding`.
+/// For `UiTheme::NordicAurora`, uses the real-time GPU GLSL 3D volumetric raymarcher in live
+/// OpenGL windows and the 1:1 CPU volumetric textured renderer in software/headless harnesses
+/// or legacy OpenGL fallbacks.
+pub fn paint_theme_backdrop_with_seed(
+    painter: &Painter,
+    rect: Rect,
+    rounding: Rounding,
+    theme: UiTheme,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+) {
+    if rect.width() <= 8.0 || rect.height() <= 8.0 {
+        return;
+    }
+    if theme == UiTheme::NordicAurora {
+        let intensity_mult = if matches!(mode, BackdropMode::PreviewCard) {
+            1.0
+        } else {
+            0.92
+        };
+        let cache_tag = match mode {
+            BackdropMode::WindowAmbient => "builtin_aurora_window",
+            BackdropMode::PreviewCard => "builtin_aurora_preview",
+        };
+        paint_volumetric_aurora_surface(
+            painter.ctx(),
+            painter,
+            rect,
+            rounding,
+            time_secs,
+            seed,
+            intensity_mult,
+            cache_tag,
+        );
+        return;
+    }
+    if let Some(mesh) =
+        build_theme_backdrop_mesh_with_seed(rect, rounding, theme, mode, time_secs, seed)
+    {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
 /// Paints the animated procedural aesthetic artwork for any of the 20 built-in `UiTheme` variants,
 /// clipped with exact rounded-corner geometry matching `rounding` so zero sharp pixels bleed
 /// outside rounded window or card borders.
@@ -7741,9 +9284,89 @@ pub fn paint_theme_backdrop(
     mode: BackdropMode,
     time_secs: f64,
 ) {
-    if let Some(mesh) = build_theme_backdrop_mesh(rect, rounding, theme, mode, time_secs) {
-        painter.add(Shape::mesh(mesh));
+    paint_theme_backdrop_with_seed(
+        painter,
+        rect,
+        rounding,
+        theme,
+        mode,
+        time_secs,
+        default_seed_for_theme(theme),
+    );
+}
+
+/// Paints a custom user theme using an optional `session_seed_xor` mixed into `custom.seed`:
+/// rounded-clipped background image or animated GIF (when set), followed by its deterministic
+/// seeded procedural effect layer (when ambient effects are enabled).
+/// Returns `true` if continuous animation repaints are needed.
+pub fn paint_custom_theme_backdrop_with_seed(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    rounding: Rounding,
+    custom: &CustomTheme,
+    ambient_effects: bool,
+    mode: BackdropMode,
+    time_secs: f64,
+    session_seed_xor: u64,
+) -> bool {
+    if rect.width() <= 8.0 || rect.height() <= 8.0 {
+        return false;
     }
+    let c = custom.sanitized();
+    let effective_seed = c.seed ^ session_seed_xor;
+    let gif_animated = crate::ui::theme_media::paint_custom_theme_media(
+        ctx,
+        painter,
+        rect,
+        rounding,
+        &c,
+        time_secs,
+    );
+    let has_effect = ambient_effects
+        && c.effect_style != ThemeEffectStyle::None
+        && c.effect_intensity > 0.01;
+    if has_effect {
+        let has_media = c
+            .background_media
+            .as_deref()
+            .map_or(false, |s| !s.trim().is_empty());
+        if c.effect_style == ThemeEffectStyle::AuroraCurtains && !has_media {
+            let mode_mult = if matches!(mode, BackdropMode::PreviewCard) {
+                1.0
+            } else {
+                0.92
+            };
+            let cache_tag = format!(
+                "custom_aurora_{}_{}",
+                c.id,
+                if matches!(mode, BackdropMode::PreviewCard) { "p" } else { "w" }
+            );
+            paint_volumetric_aurora_surface(
+                ctx,
+                painter,
+                rect,
+                rounding,
+                time_secs,
+                effective_seed,
+                c.effect_intensity * mode_mult,
+                &cache_tag,
+            );
+        } else {
+            let mut canvas = RoundedClipCanvas::new(rect, rounding);
+            paint_effect_style_to_canvas(
+                &mut canvas,
+                rect,
+                mode,
+                c.effect_style,
+                time_secs,
+                effective_seed,
+                c.effect_intensity,
+            );
+            canvas.finish(painter);
+        }
+    }
+    gif_animated || has_effect
 }
 
 /// Paints a custom user theme: rounded-clipped background image or animated GIF (when set),
@@ -7759,35 +9382,17 @@ pub fn paint_custom_theme_backdrop(
     mode: BackdropMode,
     time_secs: f64,
 ) -> bool {
-    if rect.width() <= 8.0 || rect.height() <= 8.0 {
-        return false;
-    }
-    let c = custom.sanitized();
-    let gif_animated = crate::ui::theme_media::paint_custom_theme_media(
+    paint_custom_theme_backdrop_with_seed(
         ctx,
         painter,
         rect,
         rounding,
-        &c,
+        custom,
+        ambient_effects,
+        mode,
         time_secs,
-    );
-    let has_effect = ambient_effects
-        && c.effect_style != ThemeEffectStyle::None
-        && c.effect_intensity > 0.01;
-    if has_effect {
-        let mut canvas = RoundedClipCanvas::new(rect, rounding);
-        paint_effect_style_to_canvas(
-            &mut canvas,
-            rect,
-            mode,
-            c.effect_style,
-            time_secs,
-            c.seed,
-            c.effect_intensity,
-        );
-        canvas.finish(painter);
-    }
-    gif_animated || has_effect
+        0,
+    )
 }
 
 #[cfg(test)]
@@ -8056,6 +9661,62 @@ mod tests {
                     v.color
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_prefers_calm_fps_partition_and_straight_edge_fast_clip() {
+        let calm_themes = [
+            UiTheme::OxideMidnight,
+            UiTheme::KyotoMatcha,
+            UiTheme::CrimsonTorii,
+            UiTheme::ObsidianGold,
+            UiTheme::AbyssalOcean,
+            UiTheme::AmethystVelvet,
+            UiTheme::SunsetVapor,
+            UiTheme::SolarEclipse,
+            UiTheme::StarGazer,
+            UiTheme::GlacierFrost,
+            UiTheme::RetroSynth,
+            UiTheme::AutumnMaple,
+            UiTheme::NordicAurora,
+        ];
+        let brisk_themes = [
+            UiTheme::EmeraldMatrix,
+            UiTheme::JapaneseSakura,
+            UiTheme::NeoTokyoNeon,
+            UiTheme::SolarSystem,
+            UiTheme::VolcanicMagma,
+            UiTheme::StormfrontLightning,
+            UiTheme::MidnightRain,
+        ];
+        assert_eq!(calm_themes.len() + brisk_themes.len(), UiTheme::all().len());
+        for t in calm_themes {
+            assert!(prefers_calm_fps(t), "{:?} should prefer calm FPS", t);
+        }
+        for t in brisk_themes {
+            assert!(!prefers_calm_fps(t), "{:?} should prefer brisk FPS", t);
+        }
+
+        // Verify straight-edge axis clipping keeps all vertices strictly inside rounded bounds
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 580.0));
+        let radius = 10.0_f32;
+        let mut canvas = RoundedClipCanvas::new(rect, Rounding::same(radius));
+        let c = alpha_c(Color32::from_rgb(36, 148, 214), 48);
+        canvas.push_quad(
+            Pos2::new(-80.0, 120.0),
+            Color32::TRANSPARENT,
+            Pos2::new(860.0, 140.0),
+            c,
+            Pos2::new(860.0, 260.0),
+            c,
+            Pos2::new(-80.0, 240.0),
+            Color32::TRANSPARENT,
+        );
+        assert!(!canvas.mesh.vertices.is_empty());
+        for v in &canvas.mesh.vertices {
+            let d = rounded_rect_sdf(rect, radius, v.pos);
+            assert!(d <= 0.15, "Straight-edge fast clip bled outside rect: {:?} sdf={:.3}", v.pos, d);
         }
     }
 }

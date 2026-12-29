@@ -7,6 +7,10 @@ use eframe::egui;
 
 use crate::fastflags::manager::FastFlagManager;
 use crate::ui::app::MainWindow;
+use crate::ui::i18n::{effective_language, tr_owned, tr_str};
+use crate::ui::icons::{icon_small_button, UiIcon};
+use crate::ui::style::StyleManager;
+use crate::ui::themes::ThemePalette;
 
 const INSPECTOR_PARSE_CACHE_ID: &str = "oxidestrap_fastflags_inspector_parse_cache";
 
@@ -65,18 +69,30 @@ fn get_or_update_inspector_rows(
 
 impl MainWindow {
     pub(in crate::ui) fn render_active_overrides_inspector(&mut self, ui: &mut egui::Ui) {
+        let ui_lang = effective_language(&self.config);
+        let palette = ThemePalette::for_config(&self.config);
         ui.add_space(6.0);
-        ui.group(|ui| {
+        StyleManager::card_frame(&palette).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let toggle_lbl = if self.qol.inspector_open {
-                    "[-] Hide Active FastFlags Override Table"
+                let (toggle_icon, toggle_lbl) = if self.qol.inspector_open {
+                    (
+                        UiIcon::Minus,
+                        tr_str(ui_lang, "Hide Active FastFlags Override Table"),
+                    )
                 } else {
-                    "[+] Inspect / Remove Individual Flags in Table"
+                    (
+                        UiIcon::Plus,
+                        tr_str(ui_lang, "Inspect / Remove Individual Flags in Table"),
+                    )
                 };
-                if ui.small_button(toggle_lbl).clicked() {
+                if icon_small_button(ui, toggle_icon, palette.accent_primary, toggle_lbl).clicked()
+                {
                     self.qol.inspector_open = !self.qol.inspector_open;
                 }
-                ui.weak("Filter active keys visually and remove individual overrides without editing raw JSON.");
+                ui.weak(tr_str(
+                    ui_lang,
+                    "Filter active keys visually and remove individual overrides without editing raw JSON.",
+                ));
             });
 
             if !self.qol.inspector_open {
@@ -87,23 +103,40 @@ impl MainWindow {
             let Some(all_rows) = get_or_update_inspector_rows(ui.ctx(), &self.flags_editor_text) else {
                 ui.colored_label(
                     egui::Color32::from_rgb(255, 115, 115),
-                    "Fix JSON syntax in the editor below before inspecting individual keys.",
+                    tr_str(
+                        ui_lang,
+                        "Fix JSON syntax in the editor below before inspecting individual keys.",
+                    ),
                 );
                 return;
             };
 
             ui.horizontal_wrapped(|ui| {
-                ui.label("Filter Active Keys:");
+                ui.label(tr_str(ui_lang, "Filter Active Keys:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.qol.inspector_filter)
                         .id(egui::Id::new("flags_inspector_filter_input"))
-                        .hint_text("Type key name (e.g. D3D11, Fps, Render)...")
+                        .hint_text(tr_str(
+                            ui_lang,
+                            "Type key name (e.g. D3D11, Fps, Render)...",
+                        ))
                         .desired_width(220.0),
                 );
-                if !self.qol.inspector_filter.is_empty() && ui.small_button("Clear").clicked() {
+                if !self.qol.inspector_filter.is_empty()
+                    && icon_small_button(
+                        ui,
+                        UiIcon::Close,
+                        palette.text_muted,
+                        tr_str(ui_lang, "Clear"),
+                    )
+                    .clicked()
+                {
                     self.qol.inspector_filter.clear();
                 }
-                ui.weak(format!("{} active override(s)", all_rows.len()));
+                ui.weak(tr_owned(
+                    ui_lang,
+                    &format!("{} active override(s)", all_rows.len()),
+                ));
             });
 
             let filter_q = self.qol.inspector_filter.trim().to_ascii_lowercase();
@@ -120,7 +153,7 @@ impl MainWindow {
                 .drag_to_scroll(false)
                 .show(ui, |ui| {
                     if !has_matches {
-                        ui.weak("No matching active FastFlags found.");
+                        ui.weak(tr_str(ui_lang, "No matching active FastFlags found."));
                     } else {
                         egui::Grid::new("active_overrides_inspector_grid")
                             .num_columns(4)
@@ -136,18 +169,25 @@ impl MainWindow {
                                     ui.monospace(
                                         egui::RichText::new(k)
                                             .size(11.0)
-                                            .color(egui::Color32::from_rgb(225, 232, 245)),
+                                            .color(palette.text_primary),
                                     );
                                     ui.monospace(
                                         egui::RichText::new(val_str)
                                             .size(11.0)
-                                            .color(egui::Color32::from_rgb(0, 215, 255)),
+                                            .color(palette.accent_primary),
                                     );
-                                    ui.weak(*sec);
-                                    if ui
-                                        .small_button("[x] Remove")
-                                        .on_hover_text(format!("Remove '{}' from editor JSON", k))
-                                        .clicked()
+                                    ui.weak(tr_str(ui_lang, *sec));
+                                    if icon_small_button(
+                                        ui,
+                                        UiIcon::Close,
+                                        egui::Color32::from_rgb(255, 115, 115),
+                                        tr_str(ui_lang, "Remove"),
+                                    )
+                                    .on_hover_text(tr_owned(
+                                        ui_lang,
+                                        &format!("Remove '{}' from editor JSON", k),
+                                    ))
+                                    .clicked()
                                     {
                                         key_to_remove = Some(k.clone());
                                     }
@@ -168,7 +208,10 @@ impl MainWindow {
                     self.flags_syntax_error = None;
                     self.sync_and_autosave_live_editor();
                     self.status_msg = Some((
-                        format!("Removed FastFlag '{}' from editor.", rm_key),
+                        tr_owned(
+                            ui_lang,
+                            &format!("Removed FastFlag '{}' from editor.", rm_key),
+                        ),
                         false,
                         Instant::now(),
                     ));

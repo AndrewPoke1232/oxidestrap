@@ -287,7 +287,7 @@ fn test_m4_item15_audio_preview_presets_custom_errors_and_ui() {
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
     let out_tab = send_key(&ctx, &mut win, egui::Key::Num4, ctrl_mods());
-    let out = click_text(&ctx, &mut win, &out_tab, "[Fonts & Sounds]");
+    let out = click_text(&ctx, &mut win, &out_tab, "Fonts & Sounds");
     let text = extract_texts(&out);
     assert!(text.contains("Play Test Audio"), "Mods Fonts & Sounds sub-tab missing Play Test Audio:\n{}", text);
 }
@@ -356,7 +356,7 @@ fn test_m4_item16_mod_pack_priority_order_conflict_winner_and_safe_mode() {
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
     let out_tab = send_key(&ctx, &mut win, egui::Key::Num4, ctrl_mods());
-    let out = click_text(&ctx, &mut win, &out_tab, "[Mod Packs]");
+    let out = click_text(&ctx, &mut win, &out_tab, "Mod Packs");
     let text = extract_texts(&out);
     assert!(text.contains("Move Up"), "Missing Move Up:\n{}", text);
     assert!(text.contains("Move Down"), "Missing Move Down:\n{}", text);
@@ -402,7 +402,7 @@ fn test_m4_item17_zip_importer_security_and_mods_tab_drag_drop() {
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
     let out_tab = send_key(&ctx, &mut win, egui::Key::Num4, ctrl_mods());
-    let out_packs = click_text(&ctx, &mut win, &out_tab, "[Mod Packs]");
+    let out_packs = click_text(&ctx, &mut win, &out_tab, "Mod Packs");
     let tab_text = extract_texts(&out_packs);
     assert!(tab_text.contains("Import .zip Pack..."), "Missing Import .zip Pack:\n{}", tab_text);
 

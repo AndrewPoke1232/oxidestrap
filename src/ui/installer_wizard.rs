@@ -14,8 +14,93 @@ use crate::config::Paths;
 use crate::installer::hardware_probe::{
     HardwareDiagnosticReport, NativeOsArch, RecommendedBinary,
 };
-use crate::installer::{Installer, ShortcutOptions};
+use crate::installer::{Installer, ProtocolRegistrationChoice, ShortcutOptions};
+use crate::ui::i18n::{effective_language, tr_str, AppLanguage};
 use crate::ui::style;
+
+pub fn installer_window_title() -> String {
+    format!("OxideStrap Installer (v{})", env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn format_installer_error_message(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("in use")
+        || lower.contains("locked")
+        || lower.contains("denied")
+        || lower.contains("sharing")
+        || lower.contains("being used by another process")
+        || lower.contains("replace")
+        || lower.contains("rename")
+    {
+        format!(
+            "Installation failed because OxideStrap.exe appears to be running or locked. Please close any running OxideStrap window or Tray icon and try again. Details: {}",
+            err
+        )
+    } else {
+        format!("Installation failed: {}", err)
+    }
+}
+
+fn is_another_oxidestrap_gui_running() -> bool {
+    if crate::launcher::gpu_driver::is_test_harness_active() {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+        };
+
+        let self_pid = GetCurrentProcessId();
+        let oxidestrap_pids = crate::launcher::process::find_pids_by_exe("OxideStrap.exe");
+        if oxidestrap_pids.iter().all(|&p| p == self_pid) {
+            return false;
+        }
+
+        struct SearchState<'a> {
+            self_pid: u32,
+            oxidestrap_pids: &'a [u32],
+            found: bool,
+        }
+
+        unsafe extern "system" fn check_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let st = &mut *(lparam as *mut SearchState<'_>);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 && pid != st.self_pid && st.oxidestrap_pids.contains(&pid) {
+                let mut buf = [0u16; 128];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    if title.starts_with("OxideStrap (v")
+                        || title.starts_with("OxideStrap - Early Testing")
+                    {
+                        st.found = true;
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+
+        let mut search = SearchState {
+            self_pid,
+            oxidestrap_pids: &oxidestrap_pids,
+            found: false,
+        };
+        EnumWindows(
+            Some(check_proc),
+            &mut search as *mut SearchState<'_> as LPARAM,
+        );
+        search.found
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 
 pub struct InstallerPayloads {
     pub x64_bytes: &'static [u8],
@@ -31,6 +116,8 @@ pub struct InstallerWizardApp {
     installed_path: Option<PathBuf>,
     extracted_path: Option<PathBuf>,
     icon_tex: Option<egui::TextureHandle>,
+    opt_register_player_protocol: bool,
+    opt_register_studio_protocol: bool,
     opt_desktop_shortcut: bool,
     opt_taskbar_shortcut: bool,
     desktop_already_exists: bool,
@@ -39,6 +126,7 @@ pub struct InstallerWizardApp {
     ui_theme: crate::config::UiTheme,
     custom_theme: Option<crate::config::CustomTheme>,
     theme_ambient_effects: bool,
+    ui_language: AppLanguage,
 }
 
 impl InstallerWizardApp {
@@ -62,13 +150,14 @@ impl InstallerWizardApp {
         let pos_x = ((screen_w - win_w) / 2.0).max(0.0);
         let pos_y = ((screen_h - win_h) / 2.0).max(0.0);
 
+        let win_title = installer_window_title();
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([win_w, win_h])
                 .with_min_inner_size([700.0, 600.0])
                 .with_position([pos_x, pos_y])
                 .with_icon(crate::assets::icon_data::get_icon_data())
-                .with_title(format!("OxideStrap Windows Installer (v{} Early Testing) - OS (x32/x64) & CPU Compatibility Checker", env!("CARGO_PKG_VERSION")))
+                .with_title(win_title.clone())
                 .with_active(true),
             vsync: true,
             ..Default::default()
@@ -78,12 +167,16 @@ impl InstallerWizardApp {
         let ui_theme = cfg.ui_theme;
         let custom_theme = cfg.active_custom_theme().cloned();
         let theme_ambient_effects = cfg.theme_ambient_effects;
+        let ui_language = effective_language(&cfg);
+        let opt_register_player_protocol = cfg.register_player_protocol;
+        let opt_register_studio_protocol = cfg.register_studio_protocol;
 
         eframe::run_native(
-            "OxideStrap Windows Installer",
+            &win_title,
             options,
             Box::new(move |cc| {
                 style::StyleManager::setup_minimal_ascii_fonts(&cc.egui_ctx);
+                style::StyleManager::ensure_fonts_for_language(&cc.egui_ctx, ui_language);
                 style::StyleManager::apply_theme_for_config(&cc.egui_ctx, &cfg);
                 Ok(Box::new(Self {
                     report,
@@ -94,6 +187,8 @@ impl InstallerWizardApp {
                     installed_path: None,
                     extracted_path: None,
                     icon_tex: None,
+                    opt_register_player_protocol,
+                    opt_register_studio_protocol,
                     opt_desktop_shortcut: true,
                     opt_taskbar_shortcut: true,
                     desktop_already_exists,
@@ -102,6 +197,7 @@ impl InstallerWizardApp {
                     ui_theme,
                     custom_theme,
                     theme_ambient_effects,
+                    ui_language,
                 }))
             }),
         )
@@ -200,8 +296,16 @@ impl InstallerWizardApp {
             overwrite_existing_desktop: overwrite_existing_shortcuts,
             overwrite_existing_taskbar: overwrite_existing_shortcuts,
         };
+        let protocol_choice = ProtocolRegistrationChoice {
+            register_player: self.opt_register_player_protocol,
+            register_studio: self.opt_register_studio_protocol,
+        };
 
-        match Installer::install_payload_bytes_with_options(&payload, shortcut_opts) {
+        match Installer::install_payload_bytes_with_protocol_choices(
+            &payload,
+            shortcut_opts,
+            protocol_choice,
+        ) {
             Ok(target_exe) => {
                 self.installed_path = Some(target_exe.clone());
                 self.desktop_already_exists = Installer::has_desktop_shortcut();
@@ -211,15 +315,40 @@ impl InstallerWizardApp {
                     RecommendedBinary::X32 => "x32 (32-Bit Native)",
                 };
                 if launch_after {
-                    let _ = std::process::Command::new(&target_exe).arg("--menu").spawn();
-                    self.status_message = Some((
-                        format!(
-                            "Installed & launched OxideStrap [{}] at: {}",
-                            arch_tag,
-                            target_exe.display()
-                        ),
-                        false,
-                    ));
+                    if is_another_oxidestrap_gui_running() {
+                        self.status_message = Some((
+                            format!(
+                                "Installed OxideStrap [{}] at: {}. An older OxideStrap window is still open -- close it and reopen OxideStrap to run the updated version.",
+                                arch_tag,
+                                target_exe.display()
+                            ),
+                            false,
+                        ));
+                    } else {
+                        match std::process::Command::new(&target_exe).arg("--menu").spawn() {
+                            Ok(_) => {
+                                self.status_message = Some((
+                                    format!(
+                                        "Installed & launched OxideStrap [{}] at: {}",
+                                        arch_tag,
+                                        target_exe.display()
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Err(spawn_err) => {
+                                self.status_message = Some((
+                                    format!(
+                                        "Installed OxideStrap [{}] at: {}, but failed to launch it: {}",
+                                        arch_tag,
+                                        target_exe.display(),
+                                        spawn_err
+                                    ),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
                 } else {
                     self.status_message = Some((
                         format!(
@@ -232,7 +361,7 @@ impl InstallerWizardApp {
                 }
             }
             Err(e) => {
-                self.status_message = Some((format!("Installation failed: {}", e), true));
+                self.status_message = Some((format_installer_error_message(&e), true));
             }
         }
     }
@@ -368,25 +497,27 @@ impl eframe::App for InstallerWizardApp {
                                 );
                                 ui.add_space(6.0);
                             }
+                            let lang = self.ui_language;
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("OXIDESTRAP WINDOWS INSTALLER")
+                                        egui::RichText::new(tr_str(lang, "OXIDESTRAP INSTALLER"))
                                             .size(17.0)
                                             .strong()
                                             .color(palette.title_color),
                                     );
                                     ui.colored_label(
                                         palette.accent_primary,
-                                        egui::RichText::new(format!("[EARLY TESTING v{} | WINDOWS x32 / x64 PROBE]", env!("CARGO_PKG_VERSION")))
+                                        egui::RichText::new(format!("[v{} | WINDOWS x32 / x64 PROBE]", env!("CARGO_PKG_VERSION")))
                                             .size(11.0)
                                             .strong(),
                                     );
                                 });
                                 ui.label(
-                                    egui::RichText::new(
+                                    egui::RichText::new(tr_str(
+                                        lang,
                                         "Automatically detects whether your Windows OS is x32 (32-bit) or x64 (64-bit), verifies CPU instruction set compatibility, and selects the right OxideStrap executable.",
-                                    )
+                                    ))
                                     .size(11.5)
                                     .color(palette.text_muted),
                                 );
@@ -394,8 +525,11 @@ impl eframe::App for InstallerWizardApp {
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
-                                    .button("Re-Scan PC")
-                                    .on_hover_text("Re-run hardware and OS architecture detection on this computer")
+                                    .button(tr_str(lang, "Re-Scan PC"))
+                                    .on_hover_text(tr_str(
+                                        lang,
+                                        "Re-run hardware and OS architecture detection on this computer",
+                                    ))
                                     .clicked()
                                 {
                                     self.report = HardwareDiagnosticReport::gather();
@@ -803,8 +937,9 @@ impl eframe::App for InstallerWizardApp {
                         ui.add_space(6.0);
 
                         // =========================================================================
-                        // SECTION 4: SHORTCUT OPTIONS & INSTALL ACTIONS
+                        // SECTION 4: ROBLOX INTEGRATION, SHORTCUT OPTIONS & INSTALL ACTIONS
                         // =========================================================================
+                        let lang = self.ui_language;
                         let target_install_path = Installer::get_target_exe_path();
                         egui::Frame::none()
                             .fill(egui::Color32::from_rgb(19, 24, 35))
@@ -814,13 +949,50 @@ impl eframe::App for InstallerWizardApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Target Install Destination: {}",
+                                        "{}: {}",
+                                        tr_str(lang, "Target Install Destination"),
                                         target_install_path.display()
                                     ))
                                     .size(11.0)
                                     .monospace()
                                     .color(egui::Color32::from_rgb(175, 190, 215)),
                                 );
+                                ui.add_space(6.0);
+
+                                // Plain-English Roblox Player vs Studio Protocol Registration Choices
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgb(15, 20, 30))
+                                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 54, 78)))
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(tr_str(
+                                                lang,
+                                                "Roblox Website Integration (Choose what OxideStrap should connect to):",
+                                            ))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(115, 215, 255)),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.checkbox(
+                                            &mut self.opt_register_player_protocol,
+                                            tr_str(
+                                                lang,
+                                                "Connect to Roblox Player (Recommended - boosts FPS & applies your settings when you click Play on the website)",
+                                            ),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.checkbox(
+                                            &mut self.opt_register_studio_protocol,
+                                            tr_str(
+                                                lang,
+                                                "Connect to Roblox Studio (Optional - applies Studio optimizations & automatic updates)",
+                                            ),
+                                        );
+                                    });
+
                                 ui.add_space(6.0);
 
                                 // Desktop & Taskbar Shortcut Selection (Either, Both, or Neither)
@@ -832,24 +1004,27 @@ impl eframe::App for InstallerWizardApp {
                                     .show(ui, |ui| {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(
-                                                egui::RichText::new("Shortcut Placement (Choose Desktop, Taskbar, or Both):")
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(egui::Color32::from_rgb(115, 215, 255)),
+                                                egui::RichText::new(tr_str(
+                                                    lang,
+                                                    "Shortcut Placement (Choose Desktop, Taskbar, or Both):",
+                                                ))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(115, 215, 255)),
                                             );
-                                            if ui.small_button("Both").clicked() {
+                                            if ui.small_button(tr_str(lang, "Both")).clicked() {
                                                 self.opt_desktop_shortcut = true;
                                                 self.opt_taskbar_shortcut = true;
                                             }
-                                            if ui.small_button("Desktop Only").clicked() {
+                                            if ui.small_button(tr_str(lang, "Desktop Only")).clicked() {
                                                 self.opt_desktop_shortcut = true;
                                                 self.opt_taskbar_shortcut = false;
                                             }
-                                            if ui.small_button("Taskbar Only").clicked() {
+                                            if ui.small_button(tr_str(lang, "Taskbar Only")).clicked() {
                                                 self.opt_desktop_shortcut = false;
                                                 self.opt_taskbar_shortcut = true;
                                             }
-                                            if ui.small_button("None").clicked() {
+                                            if ui.small_button(tr_str(lang, "None")).clicked() {
                                                 self.opt_desktop_shortcut = false;
                                                 self.opt_taskbar_shortcut = false;
                                             }
@@ -858,30 +1033,33 @@ impl eframe::App for InstallerWizardApp {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.checkbox(
                                                 &mut self.opt_desktop_shortcut,
-                                                "Send Shortcut to Desktop",
+                                                tr_str(lang, "Send Shortcut to Desktop"),
                                             );
                                             if self.desktop_already_exists {
                                                 ui.colored_label(
                                                     egui::Color32::from_rgb(255, 200, 85),
-                                                    egui::RichText::new("(Already on Desktop)").size(11.0),
+                                                    egui::RichText::new(tr_str(lang, "(Already on Desktop)")).size(11.0),
                                                 );
                                             }
                                             ui.add_space(16.0);
                                             ui.checkbox(
                                                 &mut self.opt_taskbar_shortcut,
-                                                "Pin Shortcut to Windows Taskbar",
+                                                tr_str(lang, "Pin Shortcut to Windows Taskbar"),
                                             );
                                             if self.taskbar_already_exists {
                                                 ui.colored_label(
                                                     egui::Color32::from_rgb(255, 200, 85),
-                                                    egui::RichText::new("(Already on Taskbar)").size(11.0),
+                                                    egui::RichText::new(tr_str(lang, "(Already on Taskbar)")).size(11.0),
                                                 );
                                             }
                                         });
                                         ui.label(
-                                            egui::RichText::new("Missed this option? You can also send OxideStrap to your Desktop or Taskbar anytime inside the OxideStrap menu.")
-                                                .size(10.5)
-                                                .color(egui::Color32::from_rgb(145, 160, 185)),
+                                            egui::RichText::new(tr_str(
+                                                lang,
+                                                "Missed this option? You can also send OxideStrap to your Desktop or Taskbar anytime inside the OxideStrap menu.",
+                                            ))
+                                            .size(10.5)
+                                            .color(egui::Color32::from_rgb(145, 160, 185)),
                                         );
                                     });
 
@@ -894,7 +1072,8 @@ impl eframe::App for InstallerWizardApp {
                                     };
                                     let primary_btn = egui::Button::new(
                                         egui::RichText::new(format!(
-                                            "[>] Install & Launch OxideStrap ({})",
+                                            "[>] {} ({})",
+                                            tr_str(lang, "Install & Launch OxideStrap"),
                                             sel_tag
                                         ))
                                         .size(13.0)
@@ -906,19 +1085,24 @@ impl eframe::App for InstallerWizardApp {
 
                                     if ui
                                         .add(primary_btn)
-                                        .on_hover_text(
-                                            "Install the selected OxideStrap executable to %LocalAppData%\\OxideStrap, register Roblox protocols, create selected shortcuts, and open OxideStrap",
-                                        )
+                                        .on_hover_text(tr_str(
+                                            lang,
+                                            "Install the selected OxideStrap executable to %LocalAppData%\\OxideStrap, connect your selected Roblox protocols, create selected shortcuts, and open OxideStrap",
+                                        ))
                                         .clicked()
                                     {
                                         self.request_install(true);
                                     }
 
                                     let install_only_btn = egui::Button::new(
-                                        egui::RichText::new(format!("Install Only ({})", sel_tag))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(225, 235, 250)),
+                                        egui::RichText::new(format!(
+                                            "{} ({})",
+                                            tr_str(lang, "Install Only"),
+                                            sel_tag
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(225, 235, 250)),
                                     )
                                     .fill(egui::Color32::from_rgb(35, 50, 76))
                                     .stroke(egui::Stroke::new(
@@ -929,9 +1113,10 @@ impl eframe::App for InstallerWizardApp {
 
                                     if ui
                                         .add(install_only_btn)
-                                        .on_hover_text(
-                                            "Install the selected executable and register protocols without launching the main window yet",
-                                        )
+                                        .on_hover_text(tr_str(
+                                            lang,
+                                            "Install the selected executable and connect your selected protocols without launching the main window yet",
+                                        ))
                                         .clicked()
                                     {
                                         self.request_install(false);
@@ -940,9 +1125,12 @@ impl eframe::App for InstallerWizardApp {
                                     if ui
                                         .add_sized(
                                             [145.0, 34.0],
-                                            egui::Button::new("Open Install Folder"),
+                                            egui::Button::new(tr_str(lang, "Open Install Folder")),
                                         )
-                                        .on_hover_text("Open %LocalAppData%\\OxideStrap in Windows File Explorer")
+                                        .on_hover_text(tr_str(
+                                            lang,
+                                            "Open %LocalAppData%\\OxideStrap in Windows File Explorer",
+                                        ))
                                         .clicked()
                                     {
                                         let dir = Paths::oxidestrap_dir();
@@ -1044,5 +1232,29 @@ impl eframe::App for InstallerWizardApp {
                 self.pending_shortcut_confirm_launch = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_installer_window_title_has_no_early_testing() {
+        let title = installer_window_title();
+        assert_eq!(title, format!("OxideStrap Installer (v{})", env!("CARGO_PKG_VERSION")));
+        assert!(!title.to_ascii_lowercase().contains("early testing"));
+    }
+
+    #[test]
+    fn test_format_installer_error_prompts_close_when_binary_locked() {
+        let locked_msg = format_installer_error_message(
+            "The process cannot access the file because it is being used by another process (os error 32)",
+        );
+        assert!(locked_msg.contains("close any running OxideStrap"));
+        assert!(locked_msg.contains("os error 32"));
+
+        let generic_msg = format_installer_error_message("Disk full");
+        assert_eq!(generic_msg, "Installation failed: Disk full");
     }
 }

@@ -3,9 +3,31 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use serde::de::{self, Deserialize, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
+
+static NEXT_CATALOG_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_catalog_generation() -> u64 {
+    NEXT_CATALOG_GENERATION.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+fn parse_flag_default_value(flag_name: &str, flag_type: &str, default_val_str: &str) -> Value {
+    let is_string_type = flag_type.eq_ignore_ascii_case("String")
+        || starts_with_ignore_ascii_case(flag_type, "FString")
+        || starts_with_ignore_ascii_case(flag_type, "DFString")
+        || starts_with_ignore_ascii_case(flag_type, "SFString")
+        || starts_with_ignore_ascii_case(flag_name, "FString")
+        || starts_with_ignore_ascii_case(flag_name, "DFString")
+        || starts_with_ignore_ascii_case(flag_name, "SFString");
+    if is_string_type {
+        return Value::String(default_val_str.to_string());
+    }
+    serde_json::from_str(default_val_str).unwrap_or_else(|_| json!(default_val_str))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FlagScope {
@@ -81,7 +103,7 @@ pub struct CatalogFlag {
 impl CatalogFlag {
     #[allow(dead_code)]
     pub fn parsed_default(&self) -> Value {
-        serde_json::from_str(self.default_val_str).unwrap_or(json!(self.default_val_str))
+        parse_flag_default_value(self.name, self.flag_type, self.default_val_str)
     }
 }
 
@@ -821,24 +843,46 @@ impl FlagCatalog {
         starts_with_ignore_ascii_case(name, "FFlag")
             || starts_with_ignore_ascii_case(name, "DFFlag")
             || starts_with_ignore_ascii_case(name, "SFFlag")
-            || Self::all_catalog_flags().iter().any(|f| f.name == name && f.flag_type.eq_ignore_ascii_case("bool"))
+            || Self::all_catalog_flags()
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(name) && f.flag_type.eq_ignore_ascii_case("bool"))
     }
 
     /// Classifies how a FastFlag behaves under modern Roblox Player Hyperion allowlist enforcement.
-    /// Graphics/Debug/Lighting/FPS keys tracked in `GlobalBasicSettings_13.xml` or NVAPI remain active locally,
-    /// whereas gameplay, physics, network, and replication DFFlags/FInts are frequently dropped by Player clients.
+    /// `DFIntTaskSchedulerTargetFps` is mirrored into `GlobalBasicSettings_13.xml` + GPU driver sync,
+    /// whereas gameplay, physics, RakNet, network, telemetry, and replication DFFlags/FInts are
+    /// frequently dropped by Player clients.
     pub fn classify_allowlist_status(name: &str) -> AllowlistStatus {
         let lower = name.to_ascii_lowercase();
-        if lower == "dfinttaskschedulertargetfps"
-            || lower.starts_with("fflagtaskschedulerlimittargetfps")
-            || lower == "fflagenablerefreshrateguard"
-            || lower == "fintrendertexturequalityoverride"
-            || lower == "fflagdebuggraphicsdisablevulkan"
-            || lower == "fflagdebuggraphicspreferd3d11"
-            || lower == "fflagdebuggraphicspreferd3d11fl10"
-            || lower == "fflagdebuggraphicsprefervulkan"
-        {
+        if lower == "dfinttaskschedulertargetfps" {
             return AllowlistStatus::EngineXmlBacked;
+        }
+
+        // Check Hyperion-blocked prefixes BEFORE HonoredLocal / ALL_FLAGS fallback so known
+        // network/physics/telemetry flags are never misreported as locally honored.
+        if lower.starts_with("dfintphysics")
+            || lower.starts_with("dfflagphysics")
+            || lower.starts_with("dfflagsim")
+            || lower.starts_with("dfintconnection")
+            || lower.starts_with("fintraknet")
+            || lower.starts_with("dfintraknet")
+            || lower.starts_with("dfints2physics")
+            || lower.starts_with("dfintdatasender")
+            || lower.starts_with("dfintclientpacket")
+            || lower.starts_with("dfintmaxacceptableupdatedelay")
+            || lower.starts_with("dfintlargepacket")
+            || lower.starts_with("dfintwaiton")
+            || lower.starts_with("dfintmaxphysics")
+            || lower.starts_with("fflagdebugdisabletelemetry")
+            || lower.starts_with("dfintrobloxtelemetry")
+            || lower.starts_with("dfintnetwork")
+            || lower.starts_with("fflagnetwork")
+            || lower.starts_with("dfintreplication")
+            || lower.starts_with("fintinterpol")
+            || lower.starts_with("sfint")
+            || lower.starts_with("sfflag")
+        {
+            return AllowlistStatus::MayBeDroppedByAllowlist;
         }
 
         if lower.starts_with("fflagdebug")
@@ -857,21 +901,6 @@ impl FlagCatalog {
             || lower.contains("render")
         {
             return AllowlistStatus::HonoredLocal;
-        }
-
-        if lower.starts_with("dfintphysics")
-            || lower.starts_with("dfflagphysics")
-            || lower.starts_with("dfflagsim")
-            || lower.starts_with("dfintconnection")
-            || lower.starts_with("fintraknet")
-            || lower.starts_with("dfintnetwork")
-            || lower.starts_with("fflagnetwork")
-            || lower.starts_with("dfintreplication")
-            || lower.starts_with("fintinterpol")
-            || lower.starts_with("sfint")
-            || lower.starts_with("sfflag")
-        {
-            return AllowlistStatus::MayBeDroppedByAllowlist;
         }
 
         if Self::ALL_FLAGS.iter().any(|f| f.name.eq_ignore_ascii_case(name)) {
@@ -997,7 +1026,7 @@ pub struct OnlineFlagItem {
 impl OnlineFlagItem {
     #[allow(dead_code)]
     pub fn parsed_default(&self) -> Value {
-        serde_json::from_str(&self.default_val_str).unwrap_or(json!(self.default_val_str))
+        parse_flag_default_value(&self.name, &self.flag_type, &self.default_val_str)
     }
 }
 
@@ -1067,6 +1096,8 @@ impl DynamicFlagAggregator {
 
         let built = ureq::builder()
             .tls_connector(std::sync::Arc::new(tls))
+            .max_idle_connections_per_host(8)
+            .timeout_connect(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(12))
             .user_agent("OxideStrap/1.0 (Windows NT 10.0; Win64; x64; RobloxBootstrapper)")
             .build();
@@ -1075,24 +1106,26 @@ impl DynamicFlagAggregator {
         Ok(agent.clone())
     }
 
-    /// Fetches an endpoint using a provided ureq::Agent (enables HTTP keep-alive and TLS session reuse)
-    pub fn fetch_endpoint_with_agent(agent: &ureq::Agent, url: &str) -> Result<HashMap<String, String>, String> {
-        let resp = agent
-            .get(url)
-            .call()
-            .map_err(|e| format!("CDN HTTP request failed for {}: {}", url, e))?;
+    fn fetch_endpoint_with_agent_classified(
+        agent: &ureq::Agent,
+        url: &str,
+    ) -> Result<HashMap<String, String>, (String, bool)> {
+        let resp = agent.get(url).call().map_err(|e| {
+            let is_transport = matches!(e, ureq::Error::Transport(_));
+            (format!("CDN HTTP request failed for {}: {}", url, e), is_transport)
+        })?;
 
         let body = resp
             .into_string()
-            .map_err(|e| format!("Failed to read response body: {}", e))?;
+            .map_err(|e| (format!("Failed to read response body: {}", e), true))?;
 
         let val: Value = serde_json::from_str(&body)
-            .map_err(|e| format!("Failed to parse JSON: {}", e))?;
+            .map_err(|e| (format!("Failed to parse JSON: {}", e), false))?;
 
         let settings = val
             .get("applicationSettings")
             .and_then(|v| v.as_object())
-            .ok_or_else(|| "Missing 'applicationSettings' object".to_string())?;
+            .ok_or_else(|| ("Missing 'applicationSettings' object".to_string(), false))?;
 
         let mut map = HashMap::with_capacity(settings.len());
         for (k, v) in settings {
@@ -1109,21 +1142,28 @@ impl DynamicFlagAggregator {
         Ok(map)
     }
 
+    /// Fetches an endpoint using a provided ureq::Agent (enables HTTP keep-alive and TLS session reuse)
+    pub fn fetch_endpoint_with_agent(agent: &ureq::Agent, url: &str) -> Result<HashMap<String, String>, String> {
+        Self::fetch_endpoint_with_agent_classified(agent, url).map_err(|(err, _)| err)
+    }
+
     /// Fetches a single endpoint by creating a standalone TLS agent
     pub fn fetch_endpoint(url: &str) -> Result<HashMap<String, String>, String> {
         let agent = Self::create_agent()?;
         Self::fetch_endpoint_with_agent(&agent, url)
     }
 
-    pub fn fetch_all() -> Result<Vec<OnlineFlagItem>, String> {
+    pub fn fetch_all() -> Result<(Vec<OnlineFlagItem>, Vec<String>), String> {
         let mut merged: HashMap<String, (String, bool, bool)> = HashMap::with_capacity(35000);
         let mut successful_sources = Vec::new();
+        let mut consecutive_transport_failures = 0usize;
 
         let agent = Self::create_agent()?;
 
         for ep in Self::ENDPOINTS {
-            match Self::fetch_endpoint_with_agent(&agent, ep.url) {
+            match Self::fetch_endpoint_with_agent_classified(&agent, ep.url) {
                 Ok(settings) => {
+                    consecutive_transport_failures = 0;
                     successful_sources.push(ep.name.to_string());
                     for (k, v) in settings {
                         merged
@@ -1142,8 +1182,16 @@ impl DynamicFlagAggregator {
                             .or_insert((v, ep.is_player, ep.is_studio));
                     }
                 }
-                Err(err) => {
+                Err((err, is_transport)) => {
                     eprintln!("[DynamicFlagAggregator] Warning: Endpoint {} failed: {}", ep.name, err);
+                    if is_transport {
+                        consecutive_transport_failures += 1;
+                        if consecutive_transport_failures >= 2 {
+                            break;
+                        }
+                    } else {
+                        consecutive_transport_failures = 0;
+                    }
                 }
             }
         }
@@ -1153,7 +1201,7 @@ impl DynamicFlagAggregator {
         }
 
         let items = Self::build_catalog(merged);
-        Ok(items)
+        Ok((items, successful_sources))
     }
 
     pub fn classify_scope(name: &str, in_player: bool, in_studio: bool) -> FlagScope {
@@ -1288,28 +1336,54 @@ impl OnlineFlagCatalog {
         FlagCatalog::default_local_cache_path()
     }
 
+    /// Returns true only when both core CDN sources (`PCDesktopClient` and `PCStudioApp`) succeeded
+    /// AND the new catalog has at least 50% of the entry count of any existing on-disk cache.
+    pub fn should_persist_catalog_cache(
+        new_count: usize,
+        successful_sources: &[String],
+        existing_cache_path: &Path,
+    ) -> bool {
+        let has_player = successful_sources.iter().any(|s| s == "PCDesktopClient");
+        let has_studio = successful_sources.iter().any(|s| s == "PCStudioApp");
+        if !has_player || !has_studio {
+            return false;
+        }
+        if existing_cache_path.is_file() {
+            if let Ok(existing) = CompactFlagCatalog::load_cache_from_path(existing_cache_path) {
+                let existing_count = existing.len();
+                if existing_count > 0 && new_count.saturating_mul(2) < existing_count {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Fetches all flags dynamically across all live Roblox CDN endpoints and writes them to local persistent cache
     pub fn fetch_and_cache() -> Result<Vec<OnlineFlagItem>, String> {
-        let items = DynamicFlagAggregator::fetch_all()?;
+        let (items, successful_sources) = DynamicFlagAggregator::fetch_all()?;
         let now_utc = chrono::Utc::now().to_rfc3339();
         let cache = FastFlagCatalogCache {
             version: 2,
             last_synced_utc: now_utc,
             total_count: items.len(),
-            sources: vec![
-                "PCDesktopClient".to_string(),
-                "PCStudioApp".to_string(),
-                "PCStudioBootstrapper".to_string(),
-                "PCClientBootstrapper".to_string(),
-            ],
+            sources: successful_sources,
             flags: items,
         };
 
         let cache_file = Self::cache_path();
-        let _ = Self::save_cache_to_path(&cache, &cache_file);
+        if Self::should_persist_catalog_cache(cache.total_count, &cache.sources, &cache_file) {
+            let _ = Self::save_cache_to_path(&cache, &cache_file);
+        }
         if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
             let default_cache = Self::default_local_cache_path();
-            if default_cache != cache_file {
+            if default_cache != cache_file
+                && Self::should_persist_catalog_cache(
+                    cache.total_count,
+                    &cache.sources,
+                    &default_cache,
+                )
+            {
                 let _ = Self::save_cache_to_path(&cache, &default_cache);
             }
         }
@@ -1422,10 +1496,26 @@ pub struct FastFlagFilterState {
     pub cached_category: Option<FlagCategory>,
     pub cached_scope: Option<FlagScope>,
     pub cached_catalog_len: usize,
+    pub cached_catalog_identity: u64,
     pub matching_indices: Vec<usize>,
 }
 
 impl FastFlagFilterState {
+    fn compute_slice_identity(flags: &[OnlineFlagItem]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (flags.as_ptr() as usize).hash(&mut h);
+        flags.len().hash(&mut h);
+        for idx in [0usize, flags.len() / 2, flags.len().saturating_sub(1)] {
+            if let Some(item) = flags.get(idx) {
+                item.name.hash(&mut h);
+                item.scope.as_str().hash(&mut h);
+                item.category.as_str().hash(&mut h);
+            }
+        }
+        h.finish().max(1)
+    }
+
     #[allow(dead_code)]
     pub fn update_if_needed(
         &mut self,
@@ -1435,12 +1525,14 @@ impl FastFlagFilterState {
         scope: Option<FlagScope>,
     ) {
         let q_trimmed = query.trim();
+        let identity = Self::compute_slice_identity(flags);
         let query_changed = self.cached_query != q_trimmed;
         let category_changed = self.cached_category != category;
         let scope_changed = self.cached_scope != scope;
         let len_changed = self.cached_catalog_len != flags.len();
+        let identity_changed = self.cached_catalog_identity != identity;
 
-        if !query_changed && !category_changed && !scope_changed && !len_changed {
+        if !query_changed && !category_changed && !scope_changed && !len_changed && !identity_changed {
             return;
         }
 
@@ -1448,6 +1540,7 @@ impl FastFlagFilterState {
         self.cached_category = category;
         self.cached_scope = scope;
         self.cached_catalog_len = flags.len();
+        self.cached_catalog_identity = identity;
 
         if flags.is_empty() {
             self.matching_indices.clear();
@@ -1510,8 +1603,9 @@ pub fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
 }
 
 /// Case-insensitive lookup for a flag's scope in an `OnlineFlagItem` slice.
-/// Uses an O(log N) exact-case binary search fast path when `items` is large and sorted,
-/// falling back safely to case-insensitive scan so unsorted or mixed-case inputs never miss.
+/// Uses an O(log N) exact-case fast path only when it directly hits `FlagScope::Studio`
+/// (highest precedence), otherwise performs a full case-insensitive scan so mixed-case
+/// Studio variants in ASCII-sorted slices are never missed.
 #[allow(dead_code)]
 pub fn find_online_flag_scope_ci(items: &[OnlineFlagItem], key: &str) -> Option<FlagScope> {
     if items.len() > 256 {
@@ -1519,27 +1613,6 @@ pub fn find_online_flag_scope_ci(items: &[OnlineFlagItem], key: &str) -> Option<
             if items[idx].scope == FlagScope::Studio {
                 return Some(FlagScope::Studio);
             }
-            // Also check if another case-variant exists only if not found; for unique CDN keys
-            // exact match already gives the scope, but preserve Studio precedence on collisions.
-            let mut found = Some(items[idx].scope);
-            // If adjacent items match case-insensitively, check them first
-            for item in items[..idx].iter().rev() {
-                if !item.name.eq_ignore_ascii_case(key) {
-                    break;
-                }
-                if item.scope == FlagScope::Studio {
-                    return Some(FlagScope::Studio);
-                }
-            }
-            for item in &items[idx + 1..] {
-                if !item.name.eq_ignore_ascii_case(key) {
-                    break;
-                }
-                if item.scope == FlagScope::Studio {
-                    return Some(FlagScope::Studio);
-                }
-            }
-            return found.take();
         }
     }
 
@@ -1765,8 +1838,7 @@ pub struct CompactFlagView<'a> {
 
 impl<'a> CompactFlagView<'a> {
     pub fn parsed_default(&self) -> Value {
-        serde_json::from_str(self.default_val_str)
-            .unwrap_or_else(|_| json!(self.default_val_str))
+        parse_flag_default_value(self.name, self.flag_type, self.default_val_str)
     }
 
     pub fn to_online_item(&self) -> OnlineFlagItem {
@@ -1783,8 +1855,9 @@ impl<'a> CompactFlagView<'a> {
 
 /// Arena-backed FastFlag catalog storing 29,000+ flags in ~1.7-1.9 MB across ~4 heap allocations
 /// (down from ~14.7 MB and ~117,000 String allocations) with guaranteed O(log N) case-insensitive lookup.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CompactFlagCatalog {
+    generation: u64,
     names: String,
     defaults: String,
     desc_table: Vec<String>,
@@ -1792,6 +1865,12 @@ pub struct CompactFlagCatalog {
     overflow_defaults: Vec<String>,
     overflow_descs: Vec<(u32, String)>,
     custom_types: Vec<(u32, String)>,
+}
+
+impl Default for CompactFlagCatalog {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 struct CompactCatalogBuilder {
@@ -1860,6 +1939,10 @@ impl CompactCatalogBuilder {
             (DEF_TAG_OVERFLOW_BASE + idx, DEF_SENTINEL_LEN)
         };
 
+        let Ok(raw_entry_idx) = u32::try_from(self.entries.len()) else {
+            return;
+        };
+
         let desc_idx = if let Some(&idx) = self.desc_dedup.get(description) {
             idx
         } else if self.desc_table.len() < u16::MAX as usize {
@@ -1869,13 +1952,13 @@ impl CompactCatalogBuilder {
             self.desc_dedup.insert(owned, idx);
             idx
         } else {
-            self.overflow_descs.push((name_off, description.to_string()));
+            self.overflow_descs.push((raw_entry_idx, description.to_string()));
             u16::MAX
         };
 
         let type_tag = encode_type_tag(flag_type);
         if type_tag == TYPE_TAG_CUSTOM {
-            self.custom_types.push((name_off, flag_type.to_string()));
+            self.custom_types.push((raw_entry_idx, flag_type.to_string()));
         }
 
         self.entries.push(CompactFlagEntry {
@@ -1890,11 +1973,41 @@ impl CompactCatalogBuilder {
 
     fn finish(mut self) -> CompactFlagCatalog {
         let names_ref = self.names.as_str();
-        self.entries.sort_by(|a, b| {
-            let na = &names_ref[a.name_off as usize..a.name_off as usize + a.name_len as usize];
-            let nb = &names_ref[b.name_off as usize..b.name_off as usize + b.name_len as usize];
-            cmp_ascii_case_insensitive(na, nb).then_with(|| na.cmp(nb))
-        });
+        if self.overflow_descs.is_empty() && self.custom_types.is_empty() {
+            self.entries.sort_by(|a, b| {
+                let na = &names_ref[a.name_off as usize..a.name_off as usize + a.name_len as usize];
+                let nb = &names_ref[b.name_off as usize..b.name_off as usize + b.name_len as usize];
+                cmp_ascii_case_insensitive(na, nb).then_with(|| na.cmp(nb))
+            });
+        } else {
+            // Sort by index permutation and remap overflow_descs / custom_types to post-sort
+            // dense entry indices so empty names can never collide on `name_off`.
+            let mut order: Vec<usize> = (0..self.entries.len()).collect();
+            order.sort_by(|&ia, &ib| {
+                let a = &self.entries[ia];
+                let b = &self.entries[ib];
+                let na = &names_ref[a.name_off as usize..a.name_off as usize + a.name_len as usize];
+                let nb = &names_ref[b.name_off as usize..b.name_off as usize + b.name_len as usize];
+                cmp_ascii_case_insensitive(na, nb)
+                    .then_with(|| na.cmp(nb))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            let mut old_to_new = vec![0u32; order.len()];
+            let mut sorted_entries = Vec::with_capacity(order.len());
+            for (new_idx, &old_idx) in order.iter().enumerate() {
+                old_to_new[old_idx] = new_idx as u32;
+                sorted_entries.push(self.entries[old_idx]);
+            }
+            self.entries = sorted_entries;
+            for (idx, _) in &mut self.overflow_descs {
+                *idx = old_to_new[*idx as usize];
+            }
+            self.overflow_descs.sort_by_key(|(idx, _)| *idx);
+            for (idx, _) in &mut self.custom_types {
+                *idx = old_to_new[*idx as usize];
+            }
+            self.custom_types.sort_by_key(|(idx, _)| *idx);
+        }
 
         self.names.shrink_to_fit();
         self.defaults.shrink_to_fit();
@@ -1905,6 +2018,7 @@ impl CompactCatalogBuilder {
         self.custom_types.shrink_to_fit();
 
         CompactFlagCatalog {
+            generation: next_catalog_generation(),
             names: self.names,
             defaults: self.defaults,
             desc_table: self.desc_table,
@@ -2241,7 +2355,21 @@ impl<'de> DeserializeSeed<'de> for CompactCacheEnvelopeSeed {
 #[allow(dead_code)]
 impl CompactFlagCatalog {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            generation: next_catalog_generation(),
+            names: String::new(),
+            defaults: String::new(),
+            desc_table: Vec::new(),
+            entries: Vec::new(),
+            overflow_defaults: Vec::new(),
+            overflow_descs: Vec::new(),
+            custom_types: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     #[inline]
@@ -2282,11 +2410,13 @@ impl CompactFlagCatalog {
     }
 
     #[inline]
-    fn entry_desc(&self, e: &CompactFlagEntry) -> &str {
+    fn entry_desc(&self, entry_idx: usize, e: &CompactFlagEntry) -> &str {
         if e.desc_idx == u16::MAX {
+            let key = entry_idx as u32;
             self.overflow_descs
-                .iter()
-                .find(|(off, _)| *off == e.name_off)
+                .binary_search_by_key(&key, |(idx, _)| *idx)
+                .ok()
+                .and_then(|pos| self.overflow_descs.get(pos))
                 .map(|(_, s)| s.as_str())
                 .unwrap_or("")
         } else {
@@ -2298,14 +2428,16 @@ impl CompactFlagCatalog {
     }
 
     #[inline]
-    fn entry_type(&self, e: &CompactFlagEntry) -> &str {
+    fn entry_type(&self, entry_idx: usize, e: &CompactFlagEntry) -> &str {
         let tag = unpack_type_tag(e.packed_meta);
         if let Some(s) = decode_static_type(tag) {
             s
         } else {
+            let key = entry_idx as u32;
             self.custom_types
-                .iter()
-                .find(|(off, _)| *off == e.name_off)
+                .binary_search_by_key(&key, |(idx, _)| *idx)
+                .ok()
+                .and_then(|pos| self.custom_types.get(pos))
                 .map(|(_, s)| s.as_str())
                 .unwrap_or("String")
         }
@@ -2317,9 +2449,9 @@ impl CompactFlagCatalog {
             name: self.entry_name(e),
             category: unpack_category(e.packed_meta),
             scope: unpack_scope(e.packed_meta),
-            description: self.entry_desc(e),
+            description: self.entry_desc(idx, e),
             default_val_str: self.entry_default(e),
-            flag_type: self.entry_type(e),
+            flag_type: self.entry_type(idx, e),
         })
     }
 
@@ -2494,6 +2626,7 @@ pub struct CompactFastFlagFilterState {
     pub cached_category: Option<FlagCategory>,
     pub cached_scope: Option<FlagScope>,
     pub cached_catalog_len: usize,
+    pub cached_catalog_generation: u64,
     pub filtered_indices: Option<Vec<u32>>,
 }
 
@@ -2511,8 +2644,9 @@ impl CompactFastFlagFilterState {
         let category_changed = self.cached_category != category;
         let scope_changed = self.cached_scope != scope;
         let len_changed = self.cached_catalog_len != catalog.len();
+        let gen_changed = self.cached_catalog_generation != catalog.generation();
 
-        if !query_changed && !category_changed && !scope_changed && !len_changed {
+        if !query_changed && !category_changed && !scope_changed && !len_changed && !gen_changed {
             return;
         }
 
@@ -2520,6 +2654,7 @@ impl CompactFastFlagFilterState {
         self.cached_category = category;
         self.cached_scope = scope;
         self.cached_catalog_len = catalog.len();
+        self.cached_catalog_generation = catalog.generation();
 
         if catalog.is_empty() {
             self.filtered_indices = None;
@@ -2562,7 +2697,7 @@ impl CompactFastFlagFilterState {
             if !q.is_empty() {
                 let name_hit = contains_ignore_ascii_case(catalog.entry_name(e), q);
                 let desc_hit = if e.desc_idx == u16::MAX {
-                    contains_ignore_ascii_case(catalog.entry_desc(e), q)
+                    contains_ignore_ascii_case(catalog.entry_desc(idx, e), q)
                 } else {
                     desc_hits.get(e.desc_idx as usize).copied().unwrap_or(false)
                 };
@@ -2601,6 +2736,7 @@ impl CompactFastFlagFilterState {
         self.cached_category = None;
         self.cached_scope = None;
         self.cached_catalog_len = 0;
+        self.cached_catalog_generation = 0;
         self.filtered_indices = None;
     }
 }
@@ -3050,6 +3186,184 @@ mod tests {
         let a1 = DynamicFlagAggregator::create_agent().expect("agent 1");
         let a2 = DynamicFlagAggregator::create_agent().expect("agent 2");
         let _ = (a1, a2);
+    }
+
+    #[test]
+    fn test_catalog_hardening_parsed_default_allowlist_cache_guard_and_generation() {
+        // 1. FString defaults stay Value::String without JSON coercion of "true"/"123"/"null"
+        let str_item = OnlineFlagItem {
+            name: "FStringSampleMode".to_string(),
+            category: FlagCategory::Debug,
+            scope: FlagScope::Shared,
+            description: "String flag".to_string(),
+            default_val_str: "true".to_string(),
+            flag_type: "String".to_string(),
+        };
+        assert_eq!(str_item.parsed_default(), Value::String("true".to_string()));
+
+        let str_num_item = OnlineFlagItem {
+            name: "DFStringNumericLabel".to_string(),
+            category: FlagCategory::Debug,
+            scope: FlagScope::Shared,
+            description: "Numeric string flag".to_string(),
+            default_val_str: "123".to_string(),
+            flag_type: "String".to_string(),
+        };
+        assert_eq!(str_num_item.parsed_default(), Value::String("123".to_string()));
+
+        let compact_str = CompactFlagCatalog::from_online_items(vec![str_item.clone(), str_num_item.clone()]);
+        assert_eq!(compact_str.get_view(0).unwrap().parsed_default(), Value::String("123".to_string()));
+        assert_eq!(compact_str.get_view(1).unwrap().parsed_default(), Value::String("true".to_string()));
+
+        // 2. Allowlist classification: Hyperion-blocked prefixes beat ALL_FLAGS / fflagdebug,
+        //    and EngineXmlBacked is strictly limited to DFIntTaskSchedulerTargetFps.
+        assert_eq!(
+            FlagCatalog::classify_allowlist_status("DFIntTaskSchedulerTargetFps"),
+            AllowlistStatus::EngineXmlBacked
+        );
+        assert_eq!(
+            FlagCatalog::classify_allowlist_status("FFlagDebugGraphicsPreferVulkan"),
+            AllowlistStatus::HonoredLocal
+        );
+        for blocked in [
+            "DFIntS2PhysicsSenderRate",
+            "DFIntLargePacketQueueSizeCutoffMB",
+            "DFIntRakNetLoopMs",
+            "DFIntDataSenderRate",
+            "DFIntClientPacketMaxDelayMs",
+            "DFIntMaxAcceptableUpdateDelay",
+            "DFIntWaitOnRecvFromLoopEndedMS",
+            "DFIntMaxPhysicsTimeStepHz",
+            "FFlagDebugDisableTelemetry",
+            "DFIntRobloxTelemetryBatchedReporterTimerIntervalMs",
+        ] {
+            assert_eq!(
+                FlagCatalog::classify_allowlist_status(blocked),
+                AllowlistStatus::MayBeDroppedByAllowlist,
+                "Expected {} to be classified MayBeDroppedByAllowlist",
+                blocked
+            );
+        }
+
+        // 3. Case-insensitive is_boolean_flag
+        assert!(FlagCatalog::is_boolean_flag("fflagdisablepostfx"));
+
+        // 4. find_online_flag_scope_ci mixed-case Studio precedence on >256 ASCII-sorted slice
+        let mut big_sorted: Vec<OnlineFlagItem> = (0..300)
+            .map(|i| OnlineFlagItem {
+                name: format!("FFlagBulk{:04}", i),
+                category: FlagCategory::Debug,
+                scope: FlagScope::Player,
+                description: "d".to_string(),
+                default_val_str: "False".to_string(),
+                flag_type: "Bool".to_string(),
+            })
+            .collect();
+        big_sorted.push(OnlineFlagItem {
+            name: "FFlagMixedCaseTest".to_string(),
+            category: FlagCategory::Debug,
+            scope: FlagScope::Player,
+            description: "player".to_string(),
+            default_val_str: "False".to_string(),
+            flag_type: "Bool".to_string(),
+        });
+        big_sorted.push(OnlineFlagItem {
+            name: "fflagmixedcasetest".to_string(),
+            category: FlagCategory::Debug,
+            scope: FlagScope::Studio,
+            description: "studio".to_string(),
+            default_val_str: "True".to_string(),
+            flag_type: "Bool".to_string(),
+        });
+        big_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            find_online_flag_scope_ci(&big_sorted, "FFlagMixedCaseTest"),
+            Some(FlagScope::Studio)
+        );
+
+        // 5. CompactCatalogBuilder handles multiple empty names with distinct custom types cleanly
+        let empty_named = vec![
+            OnlineFlagItem {
+                name: String::new(),
+                category: FlagCategory::Debug,
+                scope: FlagScope::Player,
+                description: "first".to_string(),
+                default_val_str: "1".to_string(),
+                flag_type: "CustomA".to_string(),
+            },
+            OnlineFlagItem {
+                name: String::new(),
+                category: FlagCategory::Debug,
+                scope: FlagScope::Studio,
+                description: "second".to_string(),
+                default_val_str: "2".to_string(),
+                flag_type: "CustomB".to_string(),
+            },
+        ];
+        let compact_empty = CompactFlagCatalog::from_online_items(empty_named);
+        assert_eq!(compact_empty.get_view(0).unwrap().flag_type, "CustomA");
+        assert_eq!(compact_empty.get_view(1).unwrap().flag_type, "CustomB");
+
+        // 6. Equal-length catalog replacement invalidates filter state cleanly
+        let cat_a = CompactFlagCatalog::from_online_items(vec![str_item.clone()]);
+        let cat_b = CompactFlagCatalog::from_online_items(vec![str_num_item.clone()]);
+        let mut cfilter = CompactFastFlagFilterState::default();
+        cfilter.update_if_needed(&cat_a, "Sample", None, None);
+        assert_eq!(cfilter.match_count(), 1);
+        cfilter.update_if_needed(&cat_b, "Sample", None, None);
+        assert_eq!(cfilter.match_count(), 0);
+
+        let slice_a = vec![str_item];
+        let slice_b = vec![str_num_item];
+        let mut lfilter = FastFlagFilterState::default();
+        lfilter.update_if_needed(&slice_a, "Sample", None, None);
+        assert_eq!(lfilter.matching_indices.len(), 1);
+        lfilter.update_if_needed(&slice_b, "Sample", None, None);
+        assert_eq!(lfilter.matching_indices.len(), 0);
+
+        // 7. Cache persistence guard requires both core sources & >= 50% existing entry count
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_cat_persist_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let existing_path = temp_dir.join("cache.json");
+        let existing_cache = FastFlagCatalogCache {
+            version: 2,
+            last_synced_utc: "2026-12-29T00:00:00Z".to_string(),
+            total_count: 100,
+            sources: vec!["PCDesktopClient".to_string(), "PCStudioApp".to_string()],
+            flags: (0..100)
+                .map(|i| OnlineFlagItem {
+                    name: format!("FFlagExist{:03}", i),
+                    category: FlagCategory::Debug,
+                    scope: FlagScope::Shared,
+                    description: "d".to_string(),
+                    default_val_str: "False".to_string(),
+                    flag_type: "Bool".to_string(),
+                })
+                .collect(),
+        };
+        OnlineFlagCatalog::save_cache_to_path(&existing_cache, &existing_path).unwrap();
+
+        assert!(!OnlineFlagCatalog::should_persist_catalog_cache(
+            100,
+            &["PCDesktopClient".to_string()],
+            &existing_path
+        ));
+        assert!(!OnlineFlagCatalog::should_persist_catalog_cache(
+            49,
+            &["PCDesktopClient".to_string(), "PCStudioApp".to_string()],
+            &existing_path
+        ));
+        assert!(OnlineFlagCatalog::should_persist_catalog_cache(
+            50,
+            &["PCDesktopClient".to_string(), "PCStudioApp".to_string()],
+            &existing_path
+        ));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
 

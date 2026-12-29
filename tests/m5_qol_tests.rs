@@ -305,7 +305,7 @@ fn m5_item18_selective_and_auto_cleaner_with_tray_and_ui() {
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
     let out_tab7 = send_key(&ctx, &mut win, egui::Key::Num7, ctrl_mods());
-    let out = click_text(&ctx, &mut win, &out_tab7, "[Cache & Storage]");
+    let out = click_text(&ctx, &mut win, &out_tab7, "Cache & Storage");
     let txt = extract_texts(&out);
     assert!(txt.contains("HTTP / Texture Cache"));
     assert!(txt.contains("Crash Dumps"));
@@ -579,19 +579,19 @@ fn m5_item21_hud_reshow_and_high_ping_alert_threshold() {
         None,
     );
 
-    // 3. Headless MainWindow: Social & Profiles -> Server HUD & Alerts (Ctrl+6), Dashboard [HIGH PING] (Ctrl+1), and Ctrl+Shift+H
+    // 3. Headless MainWindow: Social & Profiles -> Server HUD & Alerts (Ctrl+6), Dashboard HIGH PING (Ctrl+1), and Ctrl+Shift+H
     let ctx = egui::Context::default();
     StyleManager::setup_fonts(&ctx);
     let mut win = MainWindow::new();
     let out_int_tab = send_key(&ctx, &mut win, egui::Key::Num6, ctrl_mods());
-    let out_int = click_text(&ctx, &mut win, &out_int_tab, "[Server HUD & Alerts]");
+    let out_int = click_text(&ctx, &mut win, &out_int_tab, "Server HUD & Alerts");
     let txt_int = extract_texts(&out_int);
     assert!(txt_int.contains("Turn Red for High Ping Above:"));
     assert!(txt_int.contains("Show Active Server Now (Ctrl+Shift+H)"));
 
     let out_dash = send_key(&ctx, &mut win, egui::Key::Num1, ctrl_mods());
     let txt_dash = extract_texts(&out_dash);
-    assert!(txt_dash.contains("[HIGH PING]"));
+    assert!(txt_dash.contains("HIGH PING"));
 
     // MainWindow::new() clears transient active_server.json when idle; set active session before Ctrl+Shift+H
     ActiveServerState::set_in_game(

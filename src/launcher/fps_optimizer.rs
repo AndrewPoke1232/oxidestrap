@@ -49,6 +49,37 @@ pub struct HardwareFpsSpecs {
     pub gpu_is_dedicated: bool,
     pub gpu_vendor: String,
     pub max_monitor_hz: u32,
+    pub gpu_vendor_id: u32,
+    pub gpu_device_id: u32,
+    pub vulkan_api_major: u32,
+    pub vulkan_api_minor: u32,
+    pub vulkan_hw_verified: bool,
+    pub recommended_api: RenderingApi,
+    pub recommended_api_reason: String,
+}
+
+impl Default for HardwareFpsSpecs {
+    fn default() -> Self {
+        Self {
+            cpu_brand: "x86/x64 Processor".to_string(),
+            cpu_threads: 4,
+            has_avx2: false,
+            total_ram_mb: 8192,
+            avail_ram_mb: 4096,
+            gpu_name: "Standard Windows Graphics Adapter".to_string(),
+            gpu_vram_mb: 0,
+            gpu_is_dedicated: false,
+            gpu_vendor: "Generic".to_string(),
+            max_monitor_hz: 60,
+            gpu_vendor_id: 0,
+            gpu_device_id: 0,
+            vulkan_api_major: 0,
+            vulkan_api_minor: 0,
+            vulkan_hw_verified: false,
+            recommended_api: RenderingApi::Direct3D11,
+            recommended_api_reason: String::new(),
+        }
+    }
 }
 
 impl HardwareFpsSpecs {
@@ -97,25 +128,37 @@ pub enum SmartFpsMode {
     BalancedHardwareAuto,
 }
 
-/// Returns `true` when `gpu_name` identifies a software-only fallback display adapter incapable of hardware Vulkan.
+/// Returns `true` when `gpu_name` identifies a software-only or virtual fallback display adapter
+/// incapable of hardware-accelerated Vulkan.
 pub fn is_software_only_gpu_name(gpu_name: &str) -> bool {
     let lower = gpu_name.to_ascii_lowercase();
     lower.contains("microsoft basic")
         || lower.contains("remote display")
         || lower.contains("hyper-v video")
+        || lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("swiftshader")
+        || lower.contains("vmware")
+        || lower.contains("virtualbox")
+        || lower.contains("paravirtual")
 }
 
 /// Pure deterministic Vulkan runtime eligibility check (unit-testable without touching host DLLs).
+#[allow(dead_code)]
 pub fn vulkan_runtime_supported_for_specs(specs: &HardwareFpsSpecs, vulkan_dll_present: bool) -> bool {
     vulkan_dll_present && !is_software_only_gpu_name(&specs.gpu_name)
 }
 
 /// Probes whether the current machine has a hardware GPU adapter and a local `vulkan-1.dll` ICD loader.
+#[allow(dead_code)]
 pub fn probe_vulkan_runtime_available(specs: &HardwareFpsSpecs) -> bool {
     if is_software_only_gpu_name(&specs.gpu_name) {
         return false;
     }
     if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
+        return true;
+    }
+    if specs.vulkan_hw_verified {
         return true;
     }
     #[cfg(windows)]
@@ -130,6 +173,258 @@ pub fn probe_vulkan_runtime_available(specs: &HardwareFpsSpecs) -> bool {
     {
         true
     }
+}
+
+fn leading_u32(tok: &str) -> Option<u32> {
+    let digits: String = tok.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn gpu_alnum_tokens(lower: &str) -> Vec<&str> {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn is_modern_vulkan_nvidia_gpu(lower: &str) -> bool {
+    let tokens = gpu_alnum_tokens(lower);
+    // Explicitly exclude legacy mobile MX / entry GT lines
+    if tokens.iter().any(|&t| {
+        t == "gt" || (t.starts_with("mx") && t.len() >= 4 && t[2..].chars().next().map_or(false, |c| c.is_ascii_digit()))
+    }) {
+        return false;
+    }
+    // Any NVIDIA RTX (20/30/40/50 series or Turing+ Workstation RTX)
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if tok == "rtx" {
+            let next_ok = tokens.get(idx + 1).map_or(true, |&n| {
+                n.starts_with('a')
+                    || leading_u32(n).map_or(true, |num| num >= 2000)
+            });
+            if next_ok {
+                return true;
+            }
+        } else if let Some(rest) = tok.strip_prefix("rtx") {
+            if leading_u32(rest).map_or(false, |num| num >= 2000) {
+                return true;
+            }
+        }
+    }
+    // NVIDIA Turing GTX 16xx series (1630/1650/1660/Super/Ti) - excludes GTX 6xx/7xx/9xx/10xx
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if tok == "gtx" {
+            if let Some(num) = tokens.get(idx + 1).and_then(|n| leading_u32(n)) {
+                if (1600..=1699).contains(&num) {
+                    return true;
+                }
+            }
+        } else if let Some(rest) = tok.strip_prefix("gtx") {
+            if let Some(num) = leading_u32(rest) {
+                if (1600..=1699).contains(&num) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AmdVulkanClass {
+    ModernRxDiscrete,
+    ModernRdnaIgpu,
+    LegacyOrOther,
+}
+
+fn classify_amd_vulkan_gpu(lower: &str) -> AmdVulkanClass {
+    let tokens = gpu_alnum_tokens(lower);
+    const RDNA_IGPUS: &[&str] = &["660m", "680m", "740m", "760m", "780m", "880m", "890m"];
+    if tokens.iter().any(|t| RDNA_IGPUS.contains(t)) {
+        return AmdVulkanClass::ModernRdnaIgpu;
+    }
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let model = if tok == "rx" {
+            tokens.get(idx + 1).and_then(|n| leading_u32(n))
+        } else if let Some(rest) = tok.strip_prefix("rx") {
+            leading_u32(rest)
+        } else {
+            None
+        };
+        if let Some(num) = model {
+            // RDNA 1/2/3/4 discrete GPUs: RX 5000 / 6000 / 7000 / 8000 / 9000 series
+            if (5000..=9999).contains(&num) {
+                return AmdVulkanClass::ModernRxDiscrete;
+            }
+        }
+    }
+    AmdVulkanClass::LegacyOrOther
+}
+
+fn is_intel_arc_gpu(lower: &str) -> bool {
+    let tokens = gpu_alnum_tokens(lower);
+    tokens.iter().any(|&t| t == "arc")
+}
+
+/// Recommends the optimal Roblox rendering API (`Vulkan` vs `Direct3D11`) and a plain-English
+/// explanation based on verified hardware GPU architecture, VRAM, and Vulkan ICD capabilities.
+pub fn recommend_graphics_api_for_specs(specs: &HardwareFpsSpecs) -> (RenderingApi, String) {
+    let lower = specs.gpu_name.to_ascii_lowercase();
+
+    if is_software_only_gpu_name(&specs.gpu_name) || specs.gpu_vendor_id == 0x1414 {
+        return (
+            RenderingApi::Direct3D11,
+            "DirectX 11 recommended: software or virtual display adapter detected (hardware Vulkan unavailable).".to_string(),
+        );
+    }
+
+    if !specs.vulkan_hw_verified {
+        return (
+            RenderingApi::Direct3D11,
+            "DirectX 11 recommended: no verified hardware Vulkan 1.2+ driver/ICD detected.".to_string(),
+        );
+    }
+
+    let has_vk_1_2 = specs.vulkan_api_major > 1
+        || (specs.vulkan_api_major == 1 && specs.vulkan_api_minor >= 2);
+    let has_vk_1_3 = specs.vulkan_api_major > 1
+        || (specs.vulkan_api_major == 1 && specs.vulkan_api_minor >= 3);
+
+    if !has_vk_1_2 {
+        return (
+            RenderingApi::Direct3D11,
+            format!(
+                "DirectX 11 recommended: detected Vulkan {}.{} is below Vulkan 1.2.",
+                specs.vulkan_api_major, specs.vulkan_api_minor
+            ),
+        );
+    }
+
+    let is_nvidia = specs.gpu_vendor_id == 0x10DE
+        || lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("rtx")
+        || lower.contains("gtx");
+    let is_amd = specs.gpu_vendor_id == 0x1002
+        || specs.gpu_vendor_id == 0x1022
+        || lower.contains("amd")
+        || lower.contains("radeon");
+    let is_intel = specs.gpu_vendor_id == 0x8086
+        || lower.contains("intel")
+        || lower.contains("iris")
+        || is_intel_arc_gpu(&lower);
+
+    if is_nvidia {
+        if !is_modern_vulkan_nvidia_gpu(&lower) {
+            return (
+                RenderingApi::Direct3D11,
+                "DirectX 11 recommended: legacy NVIDIA GTX/GT/MX GPU runs with higher stability and frame pacing on DirectX 11.".to_string(),
+            );
+        }
+        // Allow 3840 MB threshold to account for DXGI BIOS framebuffer carveout on real 4 GB (4096 MB) cards
+        if specs.gpu_vram_mb < 3840 {
+            let reason = if specs.gpu_vram_mb < 2048 {
+                "DirectX 11 recommended: GPU reports under 2 GB VRAM (DirectX 11 has lower memory overhead)."
+            } else {
+                "DirectX 11 recommended: NVIDIA GPU has under 4 GB VRAM (DirectX 11 avoids Vulkan VRAM pressure)."
+            };
+            return (RenderingApi::Direct3D11, reason.to_string());
+        }
+        return (
+            RenderingApi::Vulkan,
+            format!(
+                "Vulkan recommended: modern NVIDIA GPU with verified hardware Vulkan {}.{} and {}.",
+                specs.vulkan_api_major,
+                specs.vulkan_api_minor,
+                specs.gpu_vram_label()
+            ),
+        );
+    }
+
+    if is_amd {
+        match classify_amd_vulkan_gpu(&lower) {
+            AmdVulkanClass::ModernRxDiscrete => {
+                if specs.gpu_vram_mb > 0 && specs.gpu_vram_mb < 2048 {
+                    return (
+                        RenderingApi::Direct3D11,
+                        "DirectX 11 recommended: GPU reports under 2 GB VRAM.".to_string(),
+                    );
+                }
+                return (
+                    RenderingApi::Vulkan,
+                    format!(
+                        "Vulkan recommended: modern AMD RDNA discrete GPU with verified hardware Vulkan {}.{}.",
+                        specs.vulkan_api_major, specs.vulkan_api_minor
+                    ),
+                );
+            }
+            AmdVulkanClass::ModernRdnaIgpu => {
+                if has_vk_1_3 {
+                    return (
+                        RenderingApi::Vulkan,
+                        format!(
+                            "Vulkan recommended: modern AMD RDNA integrated GPU with verified hardware Vulkan {}.{}.",
+                            specs.vulkan_api_major, specs.vulkan_api_minor
+                        ),
+                    );
+                }
+                return (
+                    RenderingApi::Direct3D11,
+                    format!(
+                        "DirectX 11 recommended: AMD RDNA integrated GPU needs Vulkan 1.3+ (found {}.{}).",
+                        specs.vulkan_api_major, specs.vulkan_api_minor
+                    ),
+                );
+            }
+            AmdVulkanClass::LegacyOrOther => {
+                return (
+                    RenderingApi::Direct3D11,
+                    "DirectX 11 recommended: legacy AMD GCN/Polaris/Vega GPU delivers better stability on DirectX 11.".to_string(),
+                );
+            }
+        }
+    }
+
+    if is_intel {
+        if is_intel_arc_gpu(&lower) {
+            if has_vk_1_3 {
+                return (
+                    RenderingApi::Vulkan,
+                    format!(
+                        "Vulkan recommended: Intel Arc GPU with verified hardware Vulkan {}.{}.",
+                        specs.vulkan_api_major, specs.vulkan_api_minor
+                    ),
+                );
+            }
+            return (
+                RenderingApi::Direct3D11,
+                format!(
+                    "DirectX 11 recommended: Intel Arc GPU needs Vulkan 1.3+ (found {}.{}).",
+                    specs.vulkan_api_major, specs.vulkan_api_minor
+                ),
+            );
+        }
+        return (
+            RenderingApi::Direct3D11,
+            "DirectX 11 recommended: Intel HD/UHD/Iris integrated GPU performs more reliably on DirectX 11.".to_string(),
+        );
+    }
+
+    if specs.gpu_vram_mb < 2048 {
+        return (
+            RenderingApi::Direct3D11,
+            "DirectX 11 recommended: adapter reports under 2 GB VRAM.".to_string(),
+        );
+    }
+
+    (
+        RenderingApi::Direct3D11,
+        "DirectX 11 recommended: unrecognized GPU vendor defaults to DirectX 11 for maximum compatibility.".to_string(),
+    )
 }
 
 /// Computes a deterministic VRR / zero-saturation headroom FPS cap below the display's max Hz
@@ -190,16 +485,32 @@ fn sanitize_ascii(input: &str) -> String {
 }
 
 impl SmartFpsOptimizer {
-    /// Probes the current computer's real CPU, RAM, GPU, VRAM, and Monitor Hz components.
+    /// Probes the current computer's real CPU, RAM, GPU, VRAM, Vulkan physical device, and Monitor Hz components.
     pub fn detect_hardware_specs() -> HardwareFpsSpecs {
         let cpu_features = CpuFeatures::detect();
         let cpu_threads = detect_logical_cores();
         let cpu_brand = query_cpu_brand_string();
         let (total_ram_mb, avail_ram_mb) = query_system_memory_mb();
-        let (gpu_name, gpu_vram_mb, gpu_is_dedicated, gpu_vendor) = query_best_gpu_adapter();
         let max_monitor_hz = DisplayManager::get_max_refresh_rate().max(60);
 
-        HardwareFpsSpecs {
+        let (gpu_name, gpu_vram_mb, gpu_is_dedicated, gpu_vendor, gpu_vendor_id, gpu_device_id) =
+            if let Some(dxgi) = probe_dxgi_best_gpu() {
+                (
+                    dxgi.name,
+                    dxgi.vram_mb,
+                    dxgi.is_dedicated,
+                    dxgi.vendor,
+                    dxgi.vendor_id,
+                    dxgi.device_id,
+                )
+            } else {
+                let (name, vram_mb, is_dedicated, vendor) = query_best_gpu_adapter();
+                let vendor_id = infer_pci_vendor_id(&vendor, &name);
+                (name, vram_mb, is_dedicated, vendor, vendor_id, 0)
+            };
+
+        let vk_probe = probe_vulkan_hardware_device(gpu_vendor_id, gpu_device_id);
+        let mut specs = HardwareFpsSpecs {
             cpu_brand,
             cpu_threads,
             has_avx2: cpu_features.avx2,
@@ -210,7 +521,18 @@ impl SmartFpsOptimizer {
             gpu_is_dedicated,
             gpu_vendor,
             max_monitor_hz,
-        }
+            gpu_vendor_id,
+            gpu_device_id,
+            vulkan_api_major: vk_probe.vulkan_api_major,
+            vulkan_api_minor: vk_probe.vulkan_api_minor,
+            vulkan_hw_verified: vk_probe.vulkan_verified_hw,
+            recommended_api: RenderingApi::Direct3D11,
+            recommended_api_reason: String::new(),
+        };
+        let (recommended_api, recommended_api_reason) = recommend_graphics_api_for_specs(&specs);
+        specs.recommended_api = recommended_api;
+        specs.recommended_api_reason = recommended_api_reason;
+        specs
     }
 
     /// Classifies hardware components into a realistic performance tier and builds a smart FPS plan.
@@ -464,25 +786,20 @@ impl SmartFpsOptimizer {
     }
 
     /// Computes the unified 1-click Maximum FPS + Lowest Latency plan:
-    /// Uncapped (`9999`), Vulkan (with safe Direct3D 11 fallback when no Vulkan runtime exists),
-    /// Roblox Crash Handler disabled, and ALL OS/CPU/Timer/Memory/Power/GameMode/GPU/Input/Network
-    /// optimizations enabled while keeping 100% native visuals and the 1-10 in-game Graphics slider unlocked.
+    /// Uncapped (`9999`), hardware-recommended rendering API (Vulkan on modern Vulkan-strong GPUs,
+    /// Direct3D 11 on GPUs where D3D11 delivers better FPS/stability), Roblox Crash Handler disabled,
+    /// and ALL OS/CPU/Timer/Memory/Power/GameMode/GPU/Input/Network optimizations enabled while
+    /// keeping 100% native visuals and the 1-10 in-game Graphics slider unlocked.
     pub fn compute_unified_max_fps_vulkan_plan_for_specs(
         specs: &HardwareFpsSpecs,
         config: &AppConfig,
     ) -> SmartFpsPlan {
         let base = Self::compute_plan_for_specs(specs, &config.rendering_api);
         let hz = specs.max_monitor_hz.max(60);
-        let use_vulkan = probe_vulkan_runtime_available(specs);
-        let chosen_api = if use_vulkan {
-            RenderingApi::Vulkan
-        } else {
-            RenderingApi::Direct3D11
-        };
-        let api_note = if use_vulkan {
-            "Vulkan + DXGI Layered Flip"
-        } else {
-            "Direct3D 11 (safe fallback: Vulkan runtime unavailable)"
+        let (chosen_api, api_reason) = recommend_graphics_api_for_specs(specs);
+        let api_note = match chosen_api {
+            RenderingApi::Vulkan => format!("Vulkan + DXGI Layered Flip ({})", api_reason),
+            _ => format!("Direct3D 11 ({})", api_reason),
         };
         let summary = format!(
             "Unified Max FPS & Min Latency: Uncapped (9999 FPS) on {} for your {} Hz display with 100% native visuals preserved, Roblox Crash Handler disabled, 0.5ms timer, P-core/X3D pinning, working-set protection, Best Performance power + Windows Game Mode, 1:1 raw mouse, FSO compat cleanup, GPU Ultra Low Latency/Max Perf, and Max Responsiveness tuning.",
@@ -645,6 +962,7 @@ impl SmartFpsOptimizer {
                 high_throughput_packets: staged_cfg.high_throughput_packets,
                 auto_windows_game_mode: staged_cfg.auto_windows_game_mode,
                 vulkan_dxgi_layered_present: staged_cfg.vulkan_dxgi_layered_present,
+                custom_flags: Some(staged_cfg.custom_flags.clone()),
             });
         }
 
@@ -696,6 +1014,16 @@ impl SmartFpsOptimizer {
             specs.hardware_summary_line(),
             plan.plain_english_summary
         ));
+
+        // Always scrub mixed-case FPS and FRM quality shadow duplicates from custom_flags
+        // (FFlagHandleAltEnterFullscreenManually is canonicalized in generate_flags so user "True" overrides survive).
+        staged_cfg.custom_flags.retain(|k, _| {
+            !k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps")
+                && !k.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo240")
+                && !k.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo2402")
+                && !k.eq_ignore_ascii_case("FFlagEnableRefreshRateGuard")
+                && !k.eq_ignore_ascii_case("DFIntDebugFRMQualityLevelOverride")
+        });
 
         // When switching RenderingApi (BalancedHardwareAuto or UnifiedMaxFpsVulkan), scrub contradictory
         // rendering prefer/disable flags from custom_flags so CrashDoctor reports zero conflicts.
@@ -763,7 +1091,7 @@ impl SmartFpsOptimizer {
                 config.target_fps,
                 policy,
             );
-            let _ = FastFlagManager::apply_engine_xml_boost_profile(
+            let _ = FastFlagManager::apply_engine_xml_boost_profile_xml_only(
                 config.target_fps,
                 Some(plan.boost_profile),
             );
@@ -833,26 +1161,36 @@ impl SmartFpsOptimizer {
         staged_cfg.vulkan_dxgi_layered_present = backup.vulkan_dxgi_layered_present;
         staged_cfg.smart_fps_summary = None;
 
-        staged_cfg.custom_flags.retain(|k, _| {
-            if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
-                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
-                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
-                || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
-                || k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
-            {
-                return false;
-            }
-            if !matches!(staged_cfg.rendering_api, RenderingApi::Vulkan)
-                && k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
-            {
-                return false;
-            }
-            true
-        });
+        if let Some(cf) = backup.custom_flags.clone() {
+            staged_cfg.custom_flags = cf;
+        } else {
+            staged_cfg.custom_flags.retain(|k, _| {
+                if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+                    || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+                    || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+                    || k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+                    || k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+                {
+                    return false;
+                }
+                if !matches!(staged_cfg.rendering_api, RenderingApi::Vulkan)
+                    && k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
+                {
+                    return false;
+                }
+                true
+            });
+        }
 
         let mut merged: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&FastFlagManager::strip_json_comments(&restored_boost_json))
                 .unwrap_or_default();
+        let preserve_alt_enter_true = merged.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("FFlagHandleAltEnterFullscreenManually")
+                && (v.as_bool() == Some(true)
+                    || v.as_str()
+                        .map_or(false, |s| s.eq_ignore_ascii_case("true")))
+        });
         merged.retain(|k, _| {
             !k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps")
                 && !k.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo240")
@@ -882,6 +1220,12 @@ impl SmartFpsOptimizer {
         for (k, v) in FastFlagManager::generate_flags(&staged_cfg) {
             merged.insert(k, v);
         }
+        if preserve_alt_enter_true {
+            merged.insert(
+                "FFlagHandleAltEnterFullscreenManually".to_string(),
+                serde_json::json!("True"),
+            );
+        }
         let formatted_json = FastFlagManager::format_flags_map_categorized(&merged);
 
         *config = staged_cfg;
@@ -896,7 +1240,13 @@ impl SmartFpsOptimizer {
                 .active_network_boost
                 .as_deref()
                 .and_then(NetworkBoostProfile::from_config_key);
-            let _ = FastFlagManager::apply_engine_xml_boost_profile(config.target_fps, active_opt);
+            let _ = FastFlagManager::apply_engine_xml_boost_profile_xml_only(
+                config.target_fps,
+                active_opt,
+            );
+            let _ = crate::launcher::process::configure_crash_handler_for_installed(
+                config.disable_crash_handler,
+            );
         }
 
         Ok(formatted_json)
@@ -904,20 +1254,7 @@ impl SmartFpsOptimizer {
 }
 
 fn detect_logical_cores() -> u32 {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GetNativeSystemInfo, SYSTEM_INFO};
-        let mut sys_info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
-        unsafe {
-            GetNativeSystemInfo(&mut sys_info);
-        }
-        if sys_info.dwNumberOfProcessors > 0 {
-            return sys_info.dwNumberOfProcessors;
-        }
-    }
-    std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(4)
+    (crate::launcher::perf_runtime::logical_processor_count().min(u32::MAX as usize) as u32).max(1)
 }
 
 fn query_system_memory_mb() -> (u64, u64) {
@@ -989,6 +1326,8 @@ pub fn classify_gpu_adapter(name: &str, vram_mb: u32) -> (bool, String) {
         || lower.contains("680m")
         || lower.contains("660m")
         || lower.contains("610m")
+        || lower.contains("880m")
+        || lower.contains("890m")
         || lower.contains("microsoft basic");
 
     let explicit_dgpu = lower.contains("geforce")
@@ -1010,6 +1349,707 @@ pub fn classify_gpu_adapter(name: &str, vram_mb: u32) -> (bool, String) {
     };
 
     (is_dedicated, vendor.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DxgiGpuProbe {
+    name: String,
+    vendor_id: u32,
+    device_id: u32,
+    vram_mb: u32,
+    #[allow(dead_code)]
+    shared_mb: u32,
+    is_dedicated: bool,
+    vendor: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct VulkanHardwareProbe {
+    vulkan_verified_hw: bool,
+    vulkan_api_major: u32,
+    vulkan_api_minor: u32,
+    #[allow(dead_code)]
+    vulkan_device_name: String,
+    #[allow(dead_code)]
+    vulkan_is_discrete: bool,
+    #[allow(dead_code)]
+    icd_registry_present: bool,
+}
+
+fn infer_pci_vendor_id(vendor: &str, name: &str) -> u32 {
+    let lower = name.to_ascii_lowercase();
+    if vendor.eq_ignore_ascii_case("NVIDIA")
+        || lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+    {
+        0x10DE
+    } else if vendor.eq_ignore_ascii_case("AMD")
+        || lower.contains("amd")
+        || lower.contains("radeon")
+    {
+        0x1002
+    } else if vendor.eq_ignore_ascii_case("Intel")
+        || lower.contains("intel")
+        || lower.contains("iris")
+        || is_intel_arc_gpu(&lower)
+    {
+        0x8086
+    } else if is_software_only_gpu_name(name) {
+        0x1414
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn vendor_name_from_pci_id(vendor_id: u32, name: &str) -> String {
+    match vendor_id {
+        0x10DE => "NVIDIA".to_string(),
+        0x1002 | 0x1022 => "AMD".to_string(),
+        0x8086 => "Intel".to_string(),
+        0x1414 => "Microsoft".to_string(),
+        _ => classify_gpu_adapter(name, 0).1,
+    }
+}
+
+#[inline]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_vulkan_api_version(raw: u32) -> (u32, u32) {
+    ((raw >> 22) & 0x7F, (raw >> 12) & 0x3FF)
+}
+
+#[cfg(all(windows, target_pointer_width = "32"))]
+fn query_registry_vram_mb_for_adapter_name(adapter_name: &str) -> Option<u32> {
+    let class_base =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let target_lower = adapter_name.trim().to_ascii_lowercase();
+    let mut exact_vram: Option<u32> = None;
+    let mut fuzzy_vram: Option<u32> = None;
+
+    for idx in 0..16 {
+        let subkey = format!("{}\\{:04}", class_base, idx);
+        let Some(raw_desc) = query_hklm_string(&subkey, "DriverDesc")
+            .or_else(|| query_hklm_string(&subkey, "HardwareInformation.AdapterString"))
+        else {
+            continue;
+        };
+        let clean = sanitize_ascii(&raw_desc).to_ascii_lowercase();
+        if clean.is_empty() {
+            continue;
+        }
+        let Some(vram_bytes) =
+            query_hklm_u64_or_binary(&subkey, "HardwareInformation.qwMemorySize")
+        else {
+            continue;
+        };
+        let mb = (vram_bytes / (1024 * 1024)).min(u32::MAX as u64) as u32;
+        if mb == 0 {
+            continue;
+        }
+        if clean == target_lower {
+            exact_vram = Some(exact_vram.map_or(mb, |prev| prev.max(mb)));
+        } else if !target_lower.is_empty()
+            && (clean.contains(&target_lower) || target_lower.contains(&clean))
+        {
+            fuzzy_vram = Some(fuzzy_vram.map_or(mb, |prev| prev.max(mb)));
+        }
+    }
+
+    exact_vram.or(fuzzy_vram)
+}
+
+#[cfg(windows)]
+fn probe_dxgi_best_gpu() -> Option<DxgiGpuProbe> {
+    if crate::launcher::gpu_driver::is_test_harness_active() {
+        return None;
+    }
+
+    use core::ffi::c_void;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    const IID_IDXGIFACTORY1: GUID = GUID {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+    const IID_IDXGIFACTORY6: GUID = GUID {
+        data1: 0xc1b6_694f,
+        data2: 0xff09,
+        data3: 0x44a9,
+        data4: [0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17],
+    };
+    const IID_IDXGIADAPTER1: GUID = GUID {
+        data1: 0x2903_8f61,
+        data2: 0x3839,
+        data3: 0x4626,
+        data4: [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05],
+    };
+    const DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE: u32 = 2;
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+
+    #[repr(C)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: Luid,
+        flags: u32,
+    }
+
+    struct DllGuard(HMODULE);
+    impl Drop for DllGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    struct ComPtr(*mut c_void);
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = *(self.0 as *const *const *const c_void);
+                    if !vtbl.is_null() {
+                        let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                            std::mem::transmute(*vtbl.add(2));
+                        let _ = release_fn(self.0);
+                    }
+                }
+            }
+        }
+    }
+
+    type CreateDxgiFactory1Fn =
+        unsafe extern "system" fn(riid: *const GUID, pp_factory: *mut *mut c_void) -> i32;
+    type QueryInterfaceFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+    type EnumAdapters1Fn = unsafe extern "system" fn(
+        this: *mut c_void,
+        adapter: u32,
+        pp_adapter: *mut *mut c_void,
+    ) -> i32;
+    type EnumAdapterByGpuPrefFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        adapter: u32,
+        gpu_preference: u32,
+        riid: *const GUID,
+        ppv_adapter: *mut *mut c_void,
+    ) -> i32;
+    type GetDesc1Fn =
+        unsafe extern "system" fn(this: *mut c_void, p_desc: *mut DxgiAdapterDesc1) -> i32;
+
+    unsafe {
+        let hmod = crate::launcher::gpu_driver::load_system_dll("dxgi.dll");
+        if hmod.is_null() {
+            return None;
+        }
+        // Keep `_dll` declared first so all COM guards drop before `FreeLibrary`.
+        let _dll = DllGuard(hmod);
+
+        let create_proc = GetProcAddress(hmod, b"CreateDXGIFactory1\0".as_ptr())?;
+        let create_factory1: CreateDxgiFactory1Fn = std::mem::transmute(create_proc);
+
+        let mut factory1_raw: *mut c_void = std::ptr::null_mut();
+        if create_factory1(&IID_IDXGIFACTORY1, &mut factory1_raw) < 0 || factory1_raw.is_null() {
+            return None;
+        }
+        let factory1 = ComPtr(factory1_raw);
+        let f1_vtbl = *(factory1.0 as *const *const *const c_void);
+        if f1_vtbl.is_null() {
+            return None;
+        }
+
+        let mut best_hw: Option<(u64, DxgiGpuProbe)> = None;
+        let mut best_sw: Option<DxgiGpuProbe> = None;
+
+        let mut evaluate_adapter = |adapter_raw: *mut c_void, high_perf_first: bool| {
+            let adapter = ComPtr(adapter_raw);
+            let desc: DxgiAdapterDesc1 = {
+                let a_vtbl = *(adapter.0 as *const *const *const c_void);
+                if a_vtbl.is_null() {
+                    return;
+                }
+                let get_desc1: GetDesc1Fn = std::mem::transmute(*a_vtbl.add(10));
+                let mut d: DxgiAdapterDesc1 = std::mem::zeroed();
+                if get_desc1(adapter.0, &mut d) < 0 {
+                    return;
+                }
+                d
+            };
+            let nul_pos = desc
+                .description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.description.len());
+            let name = sanitize_ascii(&String::from_utf16_lossy(&desc.description[..nul_pos]));
+            if name.is_empty() {
+                return;
+            }
+
+            let is_software = (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0
+                || desc.vendor_id == 0x1414
+                || is_software_only_gpu_name(&name);
+            let dxgi_vram_mb = ((desc.dedicated_video_memory as u64) / (1024 * 1024)) as u32;
+            #[cfg(target_pointer_width = "32")]
+            let vram_mb = query_registry_vram_mb_for_adapter_name(&name)
+                .map_or(dxgi_vram_mb, |reg_mb| dxgi_vram_mb.max(reg_mb));
+            #[cfg(not(target_pointer_width = "32"))]
+            let vram_mb = dxgi_vram_mb;
+            let shared_mb = ((desc.shared_system_memory as u64) / (1024 * 1024)) as u32;
+            let vendor = vendor_name_from_pci_id(desc.vendor_id, &name);
+            let is_dedicated = if is_software {
+                false
+            } else {
+                classify_gpu_adapter(&name, vram_mb).0 || (desc.vendor_id == 0x10DE && vram_mb >= 512)
+            };
+
+            let probe = DxgiGpuProbe {
+                name,
+                vendor_id: desc.vendor_id,
+                device_id: desc.device_id,
+                vram_mb,
+                shared_mb,
+                is_dedicated,
+                vendor,
+            };
+
+            if is_software {
+                if best_sw.is_none() {
+                    best_sw = Some(probe);
+                }
+            } else {
+                let tier_bonus = if is_dedicated { 10_000_000u64 } else { 100_000u64 };
+                let pref_bonus = if high_perf_first { 1u64 } else { 0u64 };
+                let score = tier_bonus + (vram_mb as u64) * 16 + pref_bonus;
+                if best_hw.as_ref().map_or(true, |(b_score, _)| score > *b_score) {
+                    best_hw = Some((score, probe));
+                }
+            }
+        };
+
+        // Prefer IDXGIFactory6::EnumAdapterByGpuPreference(HIGH_PERFORMANCE = 2) when available
+        let mut enumerated_any = false;
+        let qi: QueryInterfaceFn = std::mem::transmute(*f1_vtbl.add(0));
+        let mut factory6_raw: *mut c_void = std::ptr::null_mut();
+        if qi(factory1.0, &IID_IDXGIFACTORY6, &mut factory6_raw) >= 0 && !factory6_raw.is_null() {
+            let factory6 = ComPtr(factory6_raw);
+            let f6_vtbl = *(factory6.0 as *const *const *const c_void);
+            if !f6_vtbl.is_null() {
+                let enum_by_pref: EnumAdapterByGpuPrefFn = std::mem::transmute(*f6_vtbl.add(29));
+                for idx in 0..32u32 {
+                    let mut adapter_raw: *mut c_void = std::ptr::null_mut();
+                    let hr = enum_by_pref(
+                        factory6.0,
+                        idx,
+                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                        &IID_IDXGIADAPTER1,
+                        &mut adapter_raw,
+                    );
+                    if hr < 0 || adapter_raw.is_null() {
+                        break;
+                    }
+                    enumerated_any = true;
+                    evaluate_adapter(adapter_raw, idx == 0);
+                }
+            }
+        }
+
+        // Clean fallback to IDXGIFactory1::EnumAdapters1
+        if !enumerated_any {
+            let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*f1_vtbl.add(12));
+            for idx in 0..32u32 {
+                let mut adapter_raw: *mut c_void = std::ptr::null_mut();
+                let hr = enum_adapters1(factory1.0, idx, &mut adapter_raw);
+                if hr < 0 || adapter_raw.is_null() {
+                    break;
+                }
+                evaluate_adapter(adapter_raw, false);
+            }
+        }
+
+        best_hw.map(|(_, probe)| probe).or(best_sw)
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_dxgi_best_gpu() -> Option<DxgiGpuProbe> {
+    None
+}
+
+#[cfg(windows)]
+fn has_enabled_vulkan_icd_in_registry() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+    };
+
+    let check_key = |subkey: &str| -> bool {
+        let sub_w: Vec<u16> = OsStr::new(subkey)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let mut found = false;
+            let mut index = 0u32;
+            let mut name_buf = [0u16; 512];
+            let mut data_buf = [0u8; 16];
+            loop {
+                let mut name_len = name_buf.len() as u32;
+                let mut data_len = data_buf.len() as u32;
+                let mut val_type = 0u32;
+                let status = RegEnumValueW(
+                    hkey,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                );
+                if status == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                index = index.saturating_add(1);
+                if status == 0 && val_type == REG_DWORD && data_len >= 4 {
+                    let disabled = u32::from_le_bytes([
+                        data_buf[0],
+                        data_buf[1],
+                        data_buf[2],
+                        data_buf[3],
+                    ]);
+                    if disabled == 0 && name_len > 0 {
+                        let val_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                        if val_name.to_ascii_lowercase().ends_with(".json") {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if index >= 128 {
+                    break;
+                }
+            }
+            RegCloseKey(hkey);
+            found
+        }
+    };
+
+    if check_key(r"SOFTWARE\Khronos\Vulkan\Drivers") {
+        return true;
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        if check_key(r"SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn probe_vulkan_hardware_device(
+    preferred_vendor_id: u32,
+    preferred_device_id: u32,
+) -> VulkanHardwareProbe {
+    if crate::launcher::gpu_driver::is_test_harness_active() {
+        return VulkanHardwareProbe::default();
+    }
+
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
+    const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+    const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
+    const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+    const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
+
+    #[repr(C)]
+    struct VkApplicationInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        p_application_name: *const u8,
+        application_version: u32,
+        p_engine_name: *const u8,
+        engine_version: u32,
+        api_version: u32,
+    }
+
+    #[repr(C)]
+    struct VkInstanceCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        p_application_info: *const VkApplicationInfo,
+        enabled_layer_count: u32,
+        pp_enabled_layer_names: *const *const u8,
+        enabled_extension_count: u32,
+        pp_enabled_extension_names: *const *const u8,
+    }
+
+    #[repr(C, align(8))]
+    struct VkPhysicalDevicePropertiesRaw {
+        api_version: u32,
+        driver_version: u32,
+        vendor_id: u32,
+        device_id: u32,
+        device_type: u32,
+        device_name: [u8; 256],
+        pipeline_cache_uuid: [u8; 16],
+        // Covers VkPhysicalDeviceLimits + VkPhysicalDeviceSparseProperties safely with headroom
+        _tail: [u8; 1024],
+    }
+
+    type VkEnumerateInstanceVersionFn = unsafe extern "system" fn(p_api_version: *mut u32) -> i32;
+    type VkCreateInstanceFn = unsafe extern "system" fn(
+        p_create_info: *const VkInstanceCreateInfo,
+        p_allocator: *const c_void,
+        p_instance: *mut *mut c_void,
+    ) -> i32;
+    type VkDestroyInstanceFn =
+        unsafe extern "system" fn(instance: *mut c_void, p_allocator: *const c_void);
+    type VkEnumeratePhysicalDevicesFn = unsafe extern "system" fn(
+        instance: *mut c_void,
+        p_physical_device_count: *mut u32,
+        p_physical_devices: *mut *mut c_void,
+    ) -> i32;
+    type VkGetPhysicalDevicePropertiesFn = unsafe extern "system" fn(
+        physical_device: *mut c_void,
+        p_properties: *mut VkPhysicalDevicePropertiesRaw,
+    );
+
+    struct DllGuard(HMODULE);
+    impl Drop for DllGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    struct VkInstanceGuard {
+        instance: *mut c_void,
+        destroy_fn: VkDestroyInstanceFn,
+    }
+    impl Drop for VkInstanceGuard {
+        fn drop(&mut self) {
+            if !self.instance.is_null() {
+                unsafe {
+                    (self.destroy_fn)(self.instance, std::ptr::null());
+                }
+            }
+        }
+    }
+
+    let icd_registry_present = has_enabled_vulkan_icd_in_registry();
+
+    unsafe {
+        let hmod = crate::launcher::gpu_driver::load_system_dll("vulkan-1.dll");
+        if hmod.is_null() {
+            return VulkanHardwareProbe {
+                icd_registry_present,
+                ..Default::default()
+            };
+        }
+        // Keep `_dll` declared before `_instance_guard` so vkDestroyInstance runs before FreeLibrary.
+        let _dll = DllGuard(hmod);
+
+        let (Some(p_create), Some(p_destroy), Some(p_enum_devs), Some(p_get_props)) = (
+            GetProcAddress(hmod, b"vkCreateInstance\0".as_ptr()),
+            GetProcAddress(hmod, b"vkDestroyInstance\0".as_ptr()),
+            GetProcAddress(hmod, b"vkEnumeratePhysicalDevices\0".as_ptr()),
+            GetProcAddress(hmod, b"vkGetPhysicalDeviceProperties\0".as_ptr()),
+        ) else {
+            return VulkanHardwareProbe {
+                icd_registry_present,
+                ..Default::default()
+            };
+        };
+
+        let vk_create_instance: VkCreateInstanceFn = std::mem::transmute(p_create);
+        let vk_destroy_instance: VkDestroyInstanceFn = std::mem::transmute(p_destroy);
+        let vk_enum_devs: VkEnumeratePhysicalDevicesFn = std::mem::transmute(p_enum_devs);
+        let vk_get_props: VkGetPhysicalDevicePropertiesFn = std::mem::transmute(p_get_props);
+
+        let loader_ver = if let Some(p_enum_ver) =
+            GetProcAddress(hmod, b"vkEnumerateInstanceVersion\0".as_ptr())
+        {
+            let enum_ver: VkEnumerateInstanceVersionFn = std::mem::transmute(p_enum_ver);
+            let mut raw_ver: u32 = 1 << 22;
+            if enum_ver(&mut raw_ver) == 0 {
+                decode_vulkan_api_version(raw_ver)
+            } else {
+                (1, 0)
+            }
+        } else {
+            (1, 0)
+        };
+
+        let app_info = VkApplicationInfo {
+            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            p_next: std::ptr::null(),
+            p_application_name: b"OxideStrap\0".as_ptr(),
+            application_version: 1,
+            p_engine_name: b"OxideStrap\0".as_ptr(),
+            engine_version: 1,
+            api_version: 1 << 22, // Vulkan 1.0 instance succeeds on every Vulkan 1.0-1.4 ICD
+        };
+        let create_info = VkInstanceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            p_application_info: &app_info,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: std::ptr::null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: std::ptr::null(),
+        };
+
+        let mut instance: *mut c_void = std::ptr::null_mut();
+        if vk_create_instance(&create_info, std::ptr::null(), &mut instance) != 0
+            || instance.is_null()
+        {
+            return VulkanHardwareProbe {
+                icd_registry_present,
+                ..Default::default()
+            };
+        }
+        let _instance_guard = VkInstanceGuard {
+            instance,
+            destroy_fn: vk_destroy_instance,
+        };
+
+        let mut dev_count: u32 = 0;
+        if vk_enum_devs(instance, &mut dev_count, std::ptr::null_mut()) < 0 || dev_count == 0 {
+            return VulkanHardwareProbe {
+                icd_registry_present,
+                ..Default::default()
+            };
+        }
+        let capped = (dev_count as usize).min(16);
+        let mut devs = vec![std::ptr::null_mut(); capped];
+        let mut fetched = capped as u32;
+        if vk_enum_devs(instance, &mut fetched, devs.as_mut_ptr()) < 0 || fetched == 0 {
+            return VulkanHardwareProbe {
+                icd_registry_present,
+                ..Default::default()
+            };
+        }
+
+        let mut best: Option<(u64, VulkanHardwareProbe)> = None;
+        for &phys_dev in &devs[..(fetched as usize).min(devs.len())] {
+            if phys_dev.is_null() {
+                continue;
+            }
+            let mut props: VkPhysicalDevicePropertiesRaw = std::mem::zeroed();
+            vk_get_props(phys_dev, &mut props);
+
+            // Accept ONLY Discrete (2) or Integrated (1) hardware GPUs; reject CPU (4) / virtual / software
+            if props.device_type == VK_PHYSICAL_DEVICE_TYPE_CPU
+                || (props.device_type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                    && props.device_type != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+            {
+                continue;
+            }
+            if props.vendor_id == 0x1414 {
+                continue;
+            }
+
+            let nul = props
+                .device_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(props.device_name.len());
+            let dev_name = sanitize_ascii(&String::from_utf8_lossy(&props.device_name[..nul]));
+            let lower_name = dev_name.to_ascii_lowercase();
+            if is_software_only_gpu_name(&dev_name)
+                || lower_name.contains("lavapipe")
+                || lower_name.contains("llvmpipe")
+                || lower_name.contains("swiftshader")
+                || lower_name.contains("software")
+            {
+                continue;
+            }
+
+            let dev_ver = decode_vulkan_api_version(props.api_version);
+            let (eff_major, eff_minor) = if dev_ver <= loader_ver {
+                dev_ver
+            } else {
+                loader_ver
+            };
+            let is_discrete = props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+
+            let dxgi_match_bonus = if preferred_vendor_id != 0
+                && props.vendor_id == preferred_vendor_id
+                && (preferred_device_id == 0 || props.device_id == preferred_device_id)
+            {
+                1_000_000_000u64
+            } else {
+                0u64
+            };
+            let discrete_bonus = if is_discrete { 10_000_000u64 } else { 1_000_000u64 };
+            let ver_score = (eff_major as u64) * 10_000 + (eff_minor as u64) * 100;
+            let score = dxgi_match_bonus + discrete_bonus + ver_score;
+
+            let candidate = VulkanHardwareProbe {
+                vulkan_verified_hw: true,
+                vulkan_api_major: eff_major,
+                vulkan_api_minor: eff_minor,
+                vulkan_device_name: dev_name,
+                vulkan_is_discrete: is_discrete,
+                icd_registry_present,
+            };
+            if best.as_ref().map_or(true, |(b_score, _)| score > *b_score) {
+                best = Some((score, candidate));
+            }
+        }
+
+        best.map(|(_, p)| p).unwrap_or(VulkanHardwareProbe {
+            icd_registry_present,
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_vulkan_hardware_device(
+    _preferred_vendor_id: u32,
+    _preferred_device_id: u32,
+) -> VulkanHardwareProbe {
+    VulkanHardwareProbe::default()
 }
 
 fn query_best_gpu_adapter() -> (String, u32, bool, String) {
@@ -1098,9 +2138,13 @@ fn query_hklm_string(subkey: &str, value_name: &str) -> Option<String> {
         );
         RegCloseKey(hkey);
         if status == 0 && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) {
-            let len = (size as usize / 2).saturating_sub(1);
-            let s = String::from_utf16_lossy(&buf[..len]);
-            let trimmed = s.trim_matches('\0').trim();
+            let raw_len = (size as usize / 2).min(buf.len());
+            let nul_len = buf[..raw_len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(raw_len);
+            let s = String::from_utf16_lossy(&buf[..nul_len]);
+            let trimmed = s.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
@@ -1186,6 +2230,8 @@ mod tests {
             gpu_is_dedicated: false,
             gpu_vendor: "Intel".to_string(),
             max_monitor_hz: 60,
+            gpu_vendor_id: 0x8086,
+            ..Default::default()
         };
         let plan = SmartFpsOptimizer::compute_plan_for_specs(&laptop, &RenderingApi::Vulkan);
         assert_eq!(plan.tier, HardwarePerfTier::EntryOrIntegrated);
@@ -1212,6 +2258,8 @@ mod tests {
             gpu_is_dedicated: true,
             gpu_vendor: "NVIDIA".to_string(),
             max_monitor_hz: 120,
+            gpu_vendor_id: 0x10DE,
+            ..Default::default()
         };
         let plan = SmartFpsOptimizer::compute_plan_for_specs(&mid_pc, &RenderingApi::Direct3D11);
         assert_eq!(plan.tier, HardwarePerfTier::MidRangeGaming);
@@ -1234,6 +2282,11 @@ mod tests {
             gpu_is_dedicated: true,
             gpu_vendor: "NVIDIA".to_string(),
             max_monitor_hz: 240,
+            gpu_vendor_id: 0x10DE,
+            vulkan_api_major: 1,
+            vulkan_api_minor: 3,
+            vulkan_hw_verified: true,
+            ..Default::default()
         };
         let plan = SmartFpsOptimizer::compute_plan_for_specs(&enthusiast, &RenderingApi::Vulkan);
         assert_eq!(plan.tier, HardwarePerfTier::EnthusiastUncapped);
@@ -1284,6 +2337,8 @@ mod tests {
             gpu_is_dedicated: false,
             gpu_vendor: "Intel".to_string(),
             max_monitor_hz: 60,
+            gpu_vendor_id: 0x8086,
+            ..Default::default()
         };
         let mut cfg = AppConfig::default();
         cfg.target_fps = 60;
@@ -1360,6 +2415,11 @@ mod tests {
             gpu_is_dedicated: true,
             gpu_vendor: "NVIDIA".to_string(),
             max_monitor_hz: 144,
+            gpu_vendor_id: 0x10DE,
+            vulkan_api_major: 1,
+            vulkan_api_minor: 3,
+            vulkan_hw_verified: true,
+            ..Default::default()
         };
 
         let mut cfg = AppConfig::default();
@@ -1426,6 +2486,11 @@ mod tests {
             gpu_is_dedicated: true,
             gpu_vendor: "NVIDIA".to_string(),
             max_monitor_hz: 165,
+            gpu_vendor_id: 0x10DE,
+            vulkan_api_major: 1,
+            vulkan_api_minor: 3,
+            vulkan_hw_verified: true,
+            ..Default::default()
         };
 
         let mut cfg = AppConfig::default();
@@ -1533,6 +2598,8 @@ mod tests {
             gpu_is_dedicated: false,
             gpu_vendor: "Generic".to_string(),
             max_monitor_hz: 60,
+            gpu_vendor_id: 0x1414,
+            ..Default::default()
         };
         assert!(is_software_only_gpu_name(&software_gpu.gpu_name));
         assert!(!vulkan_runtime_supported_for_specs(&software_gpu, true));
@@ -1548,5 +2615,158 @@ mod tests {
         assert_eq!(plan.target_fps, UNLIMITED_FPS);
         assert_eq!(plan.rendering_api, RenderingApi::Direct3D11);
         assert!(cfg.disable_crash_handler);
+    }
+
+    #[test]
+    fn test_recommend_graphics_api_matrix_vulkan_vs_d3d11() {
+        let mk_gpu = |name: &str,
+                      vendor_id: u32,
+                      vram_mb: u32,
+                      dedicated: bool,
+                      vk_verified: bool,
+                      vk_maj: u32,
+                      vk_min: u32|
+         -> HardwareFpsSpecs {
+            HardwareFpsSpecs {
+                gpu_name: name.to_string(),
+                gpu_vendor_id: vendor_id,
+                gpu_vram_mb: vram_mb,
+                gpu_is_dedicated: dedicated,
+                vulkan_hw_verified: vk_verified,
+                vulkan_api_major: vk_maj,
+                vulkan_api_minor: vk_min,
+                ..Default::default()
+            }
+        };
+
+        // 1. NVIDIA RTX 4070 (modern Turing+) -> Vulkan
+        let rtx_4070 = mk_gpu("NVIDIA GeForce RTX 4070", 0x10DE, 12288, true, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&rtx_4070).0, RenderingApi::Vulkan);
+
+        // 2. NVIDIA GTX 1660 (Turing 16xx >= 4 GB) -> Vulkan
+        let gtx_1660 = mk_gpu("NVIDIA GeForce GTX 1660 SUPER", 0x10DE, 6144, true, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&gtx_1660).0, RenderingApi::Vulkan);
+
+        // 3. Legacy NVIDIA GTX 970 -> Direct3D11
+        let gtx_970 = mk_gpu("NVIDIA GeForce GTX 970", 0x10DE, 4096, true, true, 1, 3);
+        let (api_970, reason_970) = recommend_graphics_api_for_specs(&gtx_970);
+        assert_eq!(api_970, RenderingApi::Direct3D11);
+        assert!(!reason_970.is_empty());
+
+        // Legacy NVIDIA GT/MX -> Direct3D11
+        let mx450 = mk_gpu("NVIDIA GeForce MX450", 0x10DE, 2048, true, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&mx450).0, RenderingApi::Direct3D11);
+
+        // 4. AMD Radeon RX 7800 XT -> Vulkan
+        let rx_7800 = mk_gpu("AMD Radeon RX 7800 XT", 0x1002, 16384, true, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&rx_7800).0, RenderingApi::Vulkan);
+
+        // 5. AMD Radeon 780M RDNA3 iGPU: Vulkan 1.3 -> Vulkan; Vulkan 1.2 -> Direct3D11
+        let radeon_780m = mk_gpu("AMD Radeon 780M Graphics", 0x1002, 512, false, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&radeon_780m).0, RenderingApi::Vulkan);
+        let radeon_780m_vk12 = mk_gpu("AMD Radeon 780M Graphics", 0x1002, 512, false, true, 1, 2);
+        assert_eq!(
+            recommend_graphics_api_for_specs(&radeon_780m_vk12).0,
+            RenderingApi::Direct3D11
+        );
+
+        // 6. Legacy AMD RX 580 & Vega 8 -> Direct3D11
+        let rx_580 = mk_gpu("Radeon RX 580 Series", 0x1002, 8192, true, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&rx_580).0, RenderingApi::Direct3D11);
+        let vega_8 = mk_gpu("AMD Radeon(TM) Vega 8 Graphics", 0x1002, 512, false, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&vega_8).0, RenderingApi::Direct3D11);
+
+        // 7. Intel Arc A770 (Vulkan 1.3) -> Vulkan; Vulkan 1.2 -> Direct3D11
+        let arc_a770 = mk_gpu("Intel(R) Arc(TM) A770 Graphics", 0x8086, 16384, true, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&arc_a770).0, RenderingApi::Vulkan);
+        let arc_vk12 = mk_gpu("Intel(R) Arc(TM) A770 Graphics", 0x8086, 16384, true, true, 1, 2);
+        assert_eq!(recommend_graphics_api_for_specs(&arc_vk12).0, RenderingApi::Direct3D11);
+
+        // 8. Intel UHD Graphics 630 -> Direct3D11
+        let uhd_630 = mk_gpu("Intel(R) UHD Graphics 630", 0x8086, 128, false, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&uhd_630).0, RenderingApi::Direct3D11);
+
+        // 9. Microsoft Basic Render Driver -> Direct3D11
+        let ms_basic = mk_gpu("Microsoft Basic Render Driver", 0x1414, 0, false, true, 1, 3);
+        assert_eq!(recommend_graphics_api_for_specs(&ms_basic).0, RenderingApi::Direct3D11);
+
+        // 10. Missing Vulkan ICD or Vulkan < 1.2 on RTX 4070 -> Direct3D11
+        let rtx_no_icd = mk_gpu("NVIDIA GeForce RTX 4070", 0x10DE, 12288, true, false, 0, 0);
+        assert_eq!(recommend_graphics_api_for_specs(&rtx_no_icd).0, RenderingApi::Direct3D11);
+        let rtx_vk11 = mk_gpu("NVIDIA GeForce RTX 4070", 0x10DE, 12288, true, true, 1, 1);
+        assert_eq!(recommend_graphics_api_for_specs(&rtx_vk11).0, RenderingApi::Direct3D11);
+
+        // One-Click Smart FPS plan selects Direct3D11 on UHD 630 while staying uncapped
+        let cfg = AppConfig::default();
+        let uhd_plan = SmartFpsOptimizer::compute_unified_max_fps_vulkan_plan_for_specs(&uhd_630, &cfg);
+        assert_eq!(uhd_plan.target_fps, UNLIMITED_FPS);
+        assert_eq!(uhd_plan.rendering_api, RenderingApi::Direct3D11);
+
+        // Verify Vulkan API version bit-decoding helper
+        assert_eq!(decode_vulkan_api_version((1 << 22) | (3 << 12) | 280), (1, 3));
+        assert_eq!(decode_vulkan_api_version((1 << 22) | (2 << 12)), (1, 2));
+        assert_eq!(decode_vulkan_api_version(2 << 22), (2, 0));
+    }
+
+    #[test]
+    fn test_smart_fps_apply_and_undo_preserves_user_custom_flags() {
+        let rig = HardwareFpsSpecs {
+            cpu_brand: "AMD Ryzen 7 9800X3D".to_string(),
+            cpu_threads: 16,
+            has_avx2: true,
+            total_ram_mb: 32768,
+            avail_ram_mb: 24000,
+            gpu_name: "NVIDIA GeForce RTX 4070".to_string(),
+            gpu_vram_mb: 12288,
+            gpu_is_dedicated: true,
+            gpu_vendor: "NVIDIA".to_string(),
+            max_monitor_hz: 165,
+            gpu_vendor_id: 0x10DE,
+            vulkan_api_major: 1,
+            vulkan_api_minor: 3,
+            vulkan_hw_verified: true,
+            ..Default::default()
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 120;
+        cfg.rendering_api = RenderingApi::Direct3D11;
+        cfg.custom_flags.insert(
+            "FIntUserCustomCameraTest".to_string(),
+            serde_json::json!(42),
+        );
+        cfg.custom_flags.insert(
+            "FFlagDebugGraphicsDisableVulkan".to_string(),
+            serde_json::json!("True"),
+        );
+        let original_custom_flags = cfg.custom_flags.clone();
+
+        let initial_json = r#"{
+            "DFIntTaskSchedulerTargetFps": 120,
+            "FIntUserCustomCameraTest": 42,
+            "FFlagDebugGraphicsDisableVulkan": "True"
+        }"#;
+
+        let (_plan, applied_json) =
+            SmartFpsOptimizer::apply_unified_max_fps_vulkan_with_specs(initial_json, &mut cfg, &rig)
+                .expect("apply should succeed");
+
+        // Backup must capture exact pre-apply custom_flags
+        assert_eq!(
+            cfg.smart_fps_backup
+                .as_ref()
+                .and_then(|b| b.custom_flags.as_ref()),
+            Some(&original_custom_flags)
+        );
+        // Apply scrubbed conflicting DisableVulkan while switching to Vulkan
+        assert!(!cfg.custom_flags.contains_key("FFlagDebugGraphicsDisableVulkan"));
+
+        // Undo must restore ALL original custom_flags cleanly (both user flags & scrubbed flags)
+        let restored_json =
+            SmartFpsOptimizer::restore_previous_settings(&applied_json, &mut cfg)
+                .expect("restore should succeed");
+        assert_eq!(cfg.custom_flags, original_custom_flags);
+        assert!(restored_json.contains("\"FIntUserCustomCameraTest\": 42"));
+        assert!(cfg.smart_fps_backup.is_none());
     }
 }

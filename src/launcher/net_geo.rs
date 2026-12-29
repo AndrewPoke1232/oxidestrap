@@ -326,13 +326,41 @@ mod win_native {
     }
 }
 
-/// Runs a parallel native Win32 TTL-limited traceroute (TTLs 4..=28 — 25 hops covering even long
-/// intercontinental paths) in a single ~550ms wall-clock wave with zero external APIs.
+/// RAII guard limiting concurrent native traceroute / PTR waves to at most 1 active wave.
+#[cfg(windows)]
+struct AtomicWaveGuard(&'static std::sync::atomic::AtomicBool);
+
+#[cfg(windows)]
+impl AtomicWaveGuard {
+    fn try_acquire(flag: &'static std::sync::atomic::AtomicBool) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AtomicWaveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Runs a parallel native Win32 TTL-limited traceroute (TTLs 2..=26 — 25 hops covering local
+/// ISP edge through long intercontinental paths) in a single ~550ms wall-clock wave with zero
+/// external APIs, bounded to at most 1 concurrent wave process-wide.
 #[cfg(windows)]
 pub fn trace_route_hops(target: Ipv4Addr, hop_timeout_ms: u32) -> Vec<TraceHop> {
+    static TRACE_WAVE_ACTIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let Some(_wave_guard) = AtomicWaveGuard::try_acquire(&TRACE_WAVE_ACTIVE) else {
+        return Vec::new();
+    };
+
     let ttls: [u8; 25] = [
-        4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-        28,
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26,
     ];
     let (tx, rx) = std::sync::mpsc::channel::<Option<TraceHop>>();
     for ttl in ttls {
@@ -370,12 +398,18 @@ pub fn trace_route_hops(_target: Ipv4Addr, _hop_timeout_ms: u32) -> Vec<TraceHop
 }
 
 /// Resolves reverse-DNS PTR records in parallel for up to 6 candidate hops using native
-/// Windows `dnsapi.dll` (`DnsQuery_W`) with a strict overall wall-clock cap.
+/// Windows `dnsapi.dll` (`DnsQuery_W`) with a strict overall wall-clock cap, bounded to at most
+/// 1 concurrent wave process-wide.
 #[cfg(windows)]
 fn resolve_ptrs_parallel(ips: &[Ipv4Addr], cap_ms: u64) -> Vec<(Ipv4Addr, Option<String>)> {
     if ips.is_empty() {
         return Vec::new();
     }
+    static PTR_WAVE_ACTIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let Some(_wave_guard) = AtomicWaveGuard::try_acquire(&PTR_WAVE_ACTIVE) else {
+        return ips.iter().map(|&ip| (ip, None)).collect();
+    };
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<String>)>();
     for (idx, &ip) in ips.iter().enumerate() {
         let tx_c = tx.clone();
@@ -1345,7 +1379,7 @@ pub fn parse_ptr_metro(hostname: &str) -> Option<MetroInfo> {
         }
         if labels.len() >= 4 {
             let rtr = labels[labels.len() - 4];
-            if rtr.len() >= 5 {
+            if rtr.is_ascii() && rtr.len() >= 5 {
                 match &rtr[0..3] {
                     "pas" => return metro_by_strict_code("paris"),
                     "fft" => return metro_by_strict_code("frankfurt"),
@@ -1413,7 +1447,7 @@ pub fn parse_ptr_metro(hostname: &str) -> Option<MetroInfo> {
             return None; // Punycode, not Singtel PoP prefix
         }
         let body = lbl.strip_prefix("xn-").unwrap_or(lbl);
-        if body.len() >= 3 {
+        if body.is_ascii() && body.len() >= 3 {
             return match &body[0..3] {
                 "sin" | "sng" => metro_by_strict_code("singapore"),
                 "jkt" => metro_by_strict_code("jakarta"),
@@ -2330,5 +2364,15 @@ mod tests {
         assert!(!hop_high_conf);
         assert_eq!(hop_loc.city, "Falkenstein");
         assert_eq!(hop_loc.isp.as_deref(), Some("Hetzner"));
+    }
+
+    #[test]
+    fn test_parse_ptr_metro_non_ascii_hostnames_never_panic() {
+        // Multi-byte UTF-8 characters crossing byte index 3 on carrier rules must never panic
+        assert_eq!(parse_ptr_metro("ééa1.gw.opentransit.net"), None);
+        assert_eq!(parse_ptr_metro("İ1234.-.opentransit.net"), None);
+        assert_eq!(parse_ptr_metro("éa.ix.singtel.com"), None);
+        assert_eq!(parse_ptr_metro("xn-İx.ix.singtel.com"), None);
+        assert_eq!(parse_ptr_metro("日本語ホスト.ix.singtel.com"), None);
     }
 }

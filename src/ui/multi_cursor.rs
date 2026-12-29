@@ -10,7 +10,12 @@ impl MultiCursorEngine {
 
         for (i, &ch) in chars.iter().enumerate() {
             if ch == '\n' {
-                lines.push((line_start, line_len));
+                let trimmed_len = if line_len > 0 && chars[i - 1] == '\r' {
+                    line_len - 1
+                } else {
+                    line_len
+                };
+                lines.push((line_start, trimmed_len));
                 line_start = i + 1;
                 line_len = 0;
             } else {
@@ -35,30 +40,43 @@ impl MultiCursorEngine {
         (found_line, col)
     }
 
-    /// Inserts text simultaneously at every cursor position and advances each cursor
+    /// Inserts text simultaneously at every cursor position in a single O(N + K*M) pass
+    /// and advances each cursor.
     pub fn insert_text(text: &mut String, cursors: &mut Vec<usize>, text_to_insert: &str) {
         if cursors.is_empty() || text_to_insert.is_empty() {
             return;
         }
+        let chars: Vec<char> = text.chars().collect();
+        let orig_len = chars.len();
+        for c in cursors.iter_mut() {
+            *c = (*c).min(orig_len);
+        }
         cursors.sort_unstable();
         cursors.dedup();
 
-        let insert_chars: Vec<char> = text_to_insert.chars().collect();
-        let insert_len = insert_chars.len();
-
-        let mut chars: Vec<char> = text.chars().collect();
-        let mut offset = 0;
+        let insert_len = text_to_insert.chars().count();
+        let mut out = String::with_capacity(
+            text.len()
+                .saturating_add(text_to_insert.len().saturating_mul(cursors.len())),
+        );
+        let mut prev_pos = 0usize;
+        let mut offset = 0usize;
 
         for c in cursors.iter_mut() {
-            let actual_pos = (*c + offset).min(chars.len());
-            for (i, &ch) in insert_chars.iter().enumerate() {
-                chars.insert(actual_pos + i, ch);
+            let pos = *c;
+            for &ch in &chars[prev_pos..pos] {
+                out.push(ch);
             }
-            *c = actual_pos + insert_len;
+            out.push_str(text_to_insert);
+            prev_pos = pos;
+            *c = pos + offset + insert_len;
             offset += insert_len;
         }
+        for &ch in &chars[prev_pos..] {
+            out.push(ch);
+        }
 
-        *text = chars.into_iter().collect();
+        *text = out;
     }
 
     /// Deletes the character before each cursor (Backspace) simultaneously
@@ -66,24 +84,28 @@ impl MultiCursorEngine {
         if cursors.is_empty() {
             return;
         }
+        let mut chars: Vec<char> = text.chars().collect();
+        let orig_len = chars.len();
+        for c in cursors.iter_mut() {
+            *c = (*c).min(orig_len);
+        }
         cursors.sort_unstable();
         cursors.dedup();
 
-        let mut chars: Vec<char> = text.chars().collect();
-        let mut offset: isize = 0;
-
+        let mut removed = 0usize;
         for c in cursors.iter_mut() {
-            let actual_pos = (*c as isize + offset).max(0) as usize;
+            let actual_pos = c.saturating_sub(removed);
             if actual_pos > 0 && actual_pos <= chars.len() {
                 chars.remove(actual_pos - 1);
                 *c = actual_pos - 1;
-                offset -= 1;
+                removed += 1;
             } else {
-                *c = actual_pos;
+                *c = actual_pos.min(chars.len());
             }
         }
 
         *text = chars.into_iter().collect();
+        cursors.sort_unstable();
         cursors.dedup();
     }
 
@@ -92,40 +114,46 @@ impl MultiCursorEngine {
         if cursors.is_empty() {
             return;
         }
+        let mut chars: Vec<char> = text.chars().collect();
+        let orig_len = chars.len();
+        for c in cursors.iter_mut() {
+            *c = (*c).min(orig_len);
+        }
         cursors.sort_unstable();
         cursors.dedup();
 
-        let mut chars: Vec<char> = text.chars().collect();
-        let mut offset: isize = 0;
-
+        let mut removed = 0usize;
         for c in cursors.iter_mut() {
-            let actual_pos = (*c as isize + offset).max(0) as usize;
+            let actual_pos = c.saturating_sub(removed);
             if actual_pos < chars.len() {
                 chars.remove(actual_pos);
                 *c = actual_pos;
-                offset -= 1;
+                removed += 1;
             } else {
                 *c = actual_pos.min(chars.len());
             }
         }
 
         *text = chars.into_iter().collect();
+        cursors.sort_unstable();
         cursors.dedup();
     }
 
     /// Moves all cursors one position to the left
     pub fn move_left(text_len: usize, cursors: &mut Vec<usize>) {
         for c in cursors.iter_mut() {
-            *c = c.saturating_sub(1).min(text_len);
+            *c = (*c).min(text_len).saturating_sub(1);
         }
+        cursors.sort_unstable();
         cursors.dedup();
     }
 
     /// Moves all cursors one position to the right
     pub fn move_right(text_len: usize, cursors: &mut Vec<usize>) {
         for c in cursors.iter_mut() {
-            *c = (*c + 1).min(text_len);
+            *c = c.saturating_add(1).min(text_len);
         }
+        cursors.sort_unstable();
         cursors.dedup();
     }
 
@@ -331,5 +359,43 @@ mod tests {
 
         MultiCursorEngine::add_cursor_above(text, &mut cursors);
         assert_eq!(cursors, vec![2, 8, 14]); // line0 start is 0, 0+2 = 2
+    }
+
+    #[test]
+    fn test_multi_cursor_crlf_move_end_usize_max_move_right_and_unsorted_dedup() {
+        // 1. CRLF move_end lands BEFORE '\r', never between '\r' and '\n'
+        let crlf_text = "abc\r\ndefg\r\nhi";
+        // Line 0: "abc" (0..3), \r\n at 3,4
+        // Line 1: "defg" (5..9), \r\n at 9,10
+        // Line 2: "hi" (11..13)
+        let mut cursors = vec![1, 6, 11];
+        MultiCursorEngine::move_end(crlf_text, &mut cursors);
+        assert_eq!(cursors, vec![3, 9, 13]);
+
+        // 2. move_right with usize::MAX must saturate cleanly without overflow panic
+        let mut max_cursors = vec![usize::MAX, 2, usize::MAX];
+        MultiCursorEngine::move_right(10, &mut max_cursors);
+        assert_eq!(max_cursors, vec![3, 10]);
+
+        // 3. Unsorted duplicate cursors deduplicate cleanly in move_left and move_right
+        let mut dup_left = vec![5, 2, 5, 0, 2];
+        MultiCursorEngine::move_left(10, &mut dup_left);
+        assert_eq!(dup_left, vec![0, 1, 4]);
+
+        let mut dup_right = vec![5, 2, 5, 9, 2];
+        MultiCursorEngine::move_right(10, &mut dup_right);
+        assert_eq!(dup_right, vec![3, 6, 10]);
+
+        // 4. Out-of-bounds duplicate cursors clamp & dedup up front in insert_text & backspace
+        let mut text = "hello".to_string();
+        let mut oob = vec![999, 500, 5];
+        MultiCursorEngine::insert_text(&mut text, &mut oob, "!");
+        assert_eq!(text, "hello!");
+        assert_eq!(oob, vec![6]);
+
+        let mut oob_bs = vec![usize::MAX, 100];
+        MultiCursorEngine::backspace(&mut text, &mut oob_bs);
+        assert_eq!(text, "hello");
+        assert_eq!(oob_bs, vec![5]);
     }
 }

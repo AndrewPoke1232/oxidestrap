@@ -17,6 +17,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
@@ -41,6 +42,55 @@ const MAX_GITHUB_ISSUE_URL_LEN: usize = 5_500;
 const MAX_INBOX_UPLOAD_BYTES: usize = 62_000;
 const MAX_ACCEPTED_POW_BITS: u32 = 22;
 const MAX_POW_ITERATIONS: u64 = 8_000_000;
+
+static PANIC_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CRASH_REPORTS_ENABLED_CACHE: AtomicBool = AtomicBool::new(true);
+static REPORT_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Updates the lock-free cache of `AppConfig::enable_crash_reports` read by the Rust panic hook.
+#[allow(dead_code)]
+pub fn set_crash_reports_enabled_cache(enabled: bool) {
+    CRASH_REPORTS_ENABLED_CACHE.store(enabled, Ordering::Relaxed);
+}
+
+fn next_report_id(now: chrono::DateTime<Utc>, slug: &str, detail: &str) -> String {
+    let seq = REPORT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{}_{:03}_{}_{}_{}",
+        now.format("%Y%m%d_%H%M%S"),
+        now.timestamp_subsec_millis(),
+        slug,
+        detail,
+        seq
+    )
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn sanitize_json_value(val: &Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(sanitize_text(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_json_value).collect()),
+        Value::Object(obj) => Value::Object(
+            obj.iter()
+                .map(|(k, v)| (sanitize_text(k), sanitize_json_value(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn sanitize_flags_map(map: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    map.iter()
+        .map(|(k, v)| (sanitize_text(k), sanitize_json_value(v)))
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CrashTarget {
@@ -232,45 +282,127 @@ pub fn solve_pow_challenge(challenge_id: &str, difficulty_bits: u32) -> Option<S
 }
 
 /// Compacts a cloned `CrashReport` so the serialized `{ challenge, nonce, report }` envelope
-/// strictly fits within the Cloudflare Worker's 64 KB cap without dropping root-cause metadata.
+/// strictly fits within the Cloudflare Worker's 64 KB cap without dropping root-cause metadata
+/// or altering `active_fastflags_count`.
 pub fn build_compact_upload_report(report: &CrashReport) -> CrashReport {
+    let original_flags_count = report
+        .active_fastflags_count
+        .max(report.active_fastflags.len());
     let mut r = report.clone();
-    // Re-redact defensively before any network transmission
-    r.crash_reason = sanitize_text(&r.crash_reason);
-    r.probable_cause = sanitize_text(&r.probable_cause);
-    r.hardware_summary = sanitize_text(&r.hardware_summary);
-    r.error_highlights = r.error_highlights.iter().map(|s| sanitize_text(s)).collect();
-    r.sanitized_log_tail = r.sanitized_log_tail.iter().map(|s| sanitize_text(s)).collect();
-    r.panic_location = r.panic_location.as_deref().map(sanitize_text);
-    r.panic_message = r.panic_message.as_deref().map(sanitize_text);
-    r.panic_backtrace = r.panic_backtrace.as_deref().map(|s| {
-        let clean = sanitize_text(s);
-        clean.chars().take(5_500).collect()
-    });
+    r.active_fastflags_count = original_flags_count;
 
-    if serde_json::to_vec(&r).map_or(0, |v| v.len()) <= MAX_INBOX_UPLOAD_BYTES {
+    // Re-redact defensively before any network transmission and cap individual fields
+    r.crash_reason = truncate_chars(&sanitize_text(&r.crash_reason), 1_024);
+    r.probable_cause = truncate_chars(&sanitize_text(&r.probable_cause), 1_024);
+    r.hardware_summary = truncate_chars(&sanitize_text(&r.hardware_summary), 512);
+    r.os_version = truncate_chars(&sanitize_text(&r.os_version), 256);
+    r.cpu_pinning_strategy = truncate_chars(&sanitize_text(&r.cpu_pinning_strategy), 256);
+    r.vendor_gpu_sdks = truncate_chars(&sanitize_text(&r.vendor_gpu_sdks), 512);
+    r.runtime_flags_summary = truncate_chars(&sanitize_text(&r.runtime_flags_summary), 512);
+    r.job_id = r.job_id.as_deref().map(|s| truncate_chars(&sanitize_text(s), 128));
+    r.log_file_name = r
+        .log_file_name
+        .as_deref()
+        .map(|s| truncate_chars(&sanitize_text(s), 256));
+    r.crash_dumps_detected = r
+        .crash_dumps_detected
+        .iter()
+        .map(|s| truncate_chars(&sanitize_text(s), 256))
+        .collect();
+    r.crash_doctor_issues = r
+        .crash_doctor_issues
+        .iter()
+        .map(|s| truncate_chars(&sanitize_text(s), 512))
+        .collect();
+    r.active_fastflags = sanitize_flags_map(&r.active_fastflags);
+    r.error_highlights = r
+        .error_highlights
+        .iter()
+        .map(|s| truncate_chars(&sanitize_text(s), 1_024))
+        .collect();
+    r.sanitized_log_tail = r
+        .sanitized_log_tail
+        .iter()
+        .map(|s| truncate_chars(&sanitize_text(s), 1_024))
+        .collect();
+    r.panic_location = r
+        .panic_location
+        .as_deref()
+        .map(|s| truncate_chars(&sanitize_text(s), 512));
+    r.panic_message = r
+        .panic_message
+        .as_deref()
+        .map(|s| truncate_chars(&sanitize_text(s), 2_048));
+    r.panic_backtrace = r
+        .panic_backtrace
+        .as_deref()
+        .map(|s| truncate_chars(&sanitize_text(s), 5_500));
+
+    let serialized_len = |rep: &CrashReport| serde_json::to_vec(rep).map_or(usize::MAX, |v| v.len());
+
+    if serialized_len(&r) <= MAX_INBOX_UPLOAD_BYTES {
         return r;
     }
 
-    // Progressively trim log tail, then FastFlags, then highlights to guarantee <= 62 KB
-    for max_tail in [40usize, 15, 0] {
-        if r.sanitized_log_tail.len() > max_tail {
-            let skip = r.sanitized_log_tail.len() - max_tail;
+    // 1. Loop-trim sanitized_log_tail (keeping newest lines)
+    while !r.sanitized_log_tail.is_empty() && serialized_len(&r) > MAX_INBOX_UPLOAD_BYTES {
+        let keep = r.sanitized_log_tail.len() / 2;
+        if keep == 0 {
+            r.sanitized_log_tail.clear();
+        } else {
+            let skip = r.sanitized_log_tail.len() - keep;
             r.sanitized_log_tail = r.sanitized_log_tail.split_off(skip);
         }
-        if serde_json::to_vec(&r).map_or(0, |v| v.len()) <= MAX_INBOX_UPLOAD_BYTES {
-            return r;
+    }
+
+    // 2. Loop-trim active_fastflags (preserving r.active_fastflags_count = original count!)
+    while !r.active_fastflags.is_empty() && serialized_len(&r) > MAX_INBOX_UPLOAD_BYTES {
+        let keep = r.active_fastflags.len() / 2;
+        if keep == 0 {
+            r.active_fastflags.clear();
+        } else {
+            r.active_fastflags = r.active_fastflags.into_iter().take(keep).collect();
         }
     }
-    if r.active_fastflags.len() > 40 {
-        let trimmed: serde_json::Map<String, Value> =
-            r.active_fastflags.into_iter().take(40).collect();
-        r.active_fastflags_count = trimmed.len();
-        r.active_fastflags = trimmed;
+
+    // 3. Loop-trim error_highlights (keeping newest lines)
+    while !r.error_highlights.is_empty() && serialized_len(&r) > MAX_INBOX_UPLOAD_BYTES {
+        let keep = r.error_highlights.len() / 2;
+        if keep == 0 {
+            r.error_highlights.clear();
+        } else {
+            let skip = r.error_highlights.len() - keep;
+            r.error_highlights = r.error_highlights.split_off(skip);
+        }
     }
-    if r.error_highlights.len() > 15 {
-        let skip = r.error_highlights.len() - 15;
-        r.error_highlights = r.error_highlights.split_off(skip);
+
+    // 4. Loop-trim crash_doctor_issues
+    while !r.crash_doctor_issues.is_empty() && serialized_len(&r) > MAX_INBOX_UPLOAD_BYTES {
+        let keep = r.crash_doctor_issues.len() / 2;
+        r.crash_doctor_issues.truncate(keep);
+    }
+
+    // 5. Loop-trim panic_backtrace
+    while serialized_len(&r) > MAX_INBOX_UPLOAD_BYTES {
+        match r.panic_backtrace.as_deref() {
+            Some(bt) if !bt.is_empty() => {
+                let next_chars = bt.chars().count() / 2;
+                if next_chars < 64 {
+                    r.panic_backtrace = None;
+                } else {
+                    r.panic_backtrace = Some(truncate_chars(bt, next_chars));
+                }
+            }
+            _ => break,
+        }
+    }
+
+    // 6. Ultimate safety cap on remaining fields so serialized payload is guaranteed <= cap
+    if serialized_len(&r) > MAX_INBOX_UPLOAD_BYTES {
+        r.crash_dumps_detected.truncate(2);
+        r.panic_message = r.panic_message.as_deref().map(|s| truncate_chars(s, 512));
+        r.crash_reason = truncate_chars(&r.crash_reason, 256);
+        r.probable_cause = truncate_chars(&r.probable_cause, 256);
     }
     r
 }
@@ -416,7 +548,9 @@ impl CrashReport {
                 } else {
                     ""
                 };
-                out.push_str(&format!("  \"{}\": {}{}\n", k, v, comma));
+                let key_json =
+                    serde_json::to_string(k).unwrap_or_else(|_| format!("\"{}\"", k));
+                out.push_str(&format!("  {}: {}{}\n", key_json, v, comma));
                 shown += 1;
             }
             out.push_str("}\n```\n");
@@ -515,6 +649,7 @@ pub fn decode_windows_exit_code(code: u32) -> (String, &'static str, bool) {
         0x0000_0103 => (hex, "STILL_ACTIVE (259)", false),
         0xC000_013A => (hex, "STATUS_CONTROL_C_EXIT (User/Console Close)", false),
         0x4001_0004 => (hex, "DBG_TERMINATE_PROCESS (System/User Close)", false),
+        0x4000_0015 => (hex, "STATUS_FATAL_APP_EXIT", true),
         0xC000_0005 => (hex, "STATUS_ACCESS_VIOLATION", true),
         0xC000_00FD => (hex, "STATUS_STACK_OVERFLOW", true),
         0xC000_0409 => (hex, "STATUS_STACK_BUFFER_OVERRUN (Fail-Fast)", true),
@@ -533,58 +668,75 @@ pub fn decode_windows_exit_code(code: u32) -> (String, &'static str, bool) {
     }
 }
 
-/// Scans log text (typically last 256 KB of the session log) for fatal Roblox / GPU / anti-cheat crash signatures.
+/// Scans log text (typically last 256 KB of the session log) line-by-line (excluding
+/// `[FLog::Output]` Lua script print lines) for fatal Roblox / GPU / anti-cheat crash signatures.
 pub fn detect_log_crash_signature(log_text: &str) -> Option<String> {
-    let lower = log_text.to_ascii_lowercase();
-    if lower.contains("0xc0000005") || lower.contains("access violation") {
-        return Some("Access Violation (0xC0000005) in engine or graphics driver".to_string());
+    let mut best: Option<(u8, &'static str)> = None;
+    let mut record = |prio: u8, msg: &'static str| {
+        if best.map_or(true, |(p, _)| prio < p) {
+            best = Some((prio, msg));
+        }
+    };
+
+    for line in log_text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("[flog::output]") {
+            continue;
+        }
+        if lower.contains("0xc0000005") || lower.contains("access violation") {
+            record(1, "Access Violation (0xC0000005) in engine or graphics driver");
+        }
+        if lower.contains("0xc000001d") || lower.contains("illegal instruction") {
+            record(2, "Illegal Instruction (0xC000001D) - unsupported CPU instruction");
+        }
+        if lower.contains("dxgi_error_device_removed") || lower.contains("dxgi_error_device_reset") {
+            record(3, "Direct3D GPU Device Reset (DXGI_ERROR_DEVICE_REMOVED / RESET)");
+        }
+        if lower.contains("vk_error_device_lost") {
+            record(4, "Vulkan GPU Device Lost (VK_ERROR_DEVICE_LOST)");
+        }
+        if lower.contains("vk_error_out_of_date_khr") || lower.contains("vk_error_surface_lost_khr") {
+            record(5, "Vulkan Swapchain Desync (VK_ERROR_OUT_OF_DATE_KHR)");
+        }
+        if (lower.contains("byfron") || lower.contains("hyperion"))
+            && (lower.contains("violation")
+                || lower.contains("tamper")
+                || lower.contains("security error"))
+        {
+            record(6, "Anti-Cheat Security Violation (Byfron/Hyperion)");
+        }
+        if lower.contains("failed to initialize crash reporter")
+            || lower.contains("invaid_handler_path")
+        {
+            record(7, "Startup Crash Reporter Initialization Failure");
+        }
+        if lower.contains("std::bad_alloc") || lower.contains("out of memory") {
+            record(8, "Out of Memory (std::bad_alloc)");
+        }
+        if lower.contains("hanging past timeout") {
+            record(9, "Client Hang Past Timeout (Process Freeze)");
+        }
+        if lower.contains("roblox has crashed")
+            || lower.contains("fatal error occurred")
+            || lower.contains("unhandled exception")
+        {
+            record(10, "Fatal Engine Crash / Unhandled Exception");
+        }
+        if lower.contains("error 280")
+            || (lower.contains("disconnection notification") && lower.contains("reason: 280"))
+        {
+            record(11, "Roblox Version Mismatch (Error 280)");
+        }
     }
-    if lower.contains("0xc000001d") || lower.contains("illegal instruction") {
-        return Some("Illegal Instruction (0xC000001D) - unsupported CPU instruction".to_string());
-    }
-    if lower.contains("dxgi_error_device_removed") || lower.contains("dxgi_error_device_reset") {
-        return Some("Direct3D GPU Device Reset (DXGI_ERROR_DEVICE_REMOVED / RESET)".to_string());
-    }
-    if lower.contains("vk_error_device_lost") {
-        return Some("Vulkan GPU Device Lost (VK_ERROR_DEVICE_LOST)".to_string());
-    }
-    if lower.contains("vk_error_out_of_date_khr") || lower.contains("vk_error_surface_lost_khr") {
-        return Some("Vulkan Swapchain Desync (VK_ERROR_OUT_OF_DATE_KHR)".to_string());
-    }
-    if (lower.contains("byfron") || lower.contains("hyperion"))
-        && (lower.contains("violation")
-            || lower.contains("tamper")
-            || lower.contains("security error"))
-    {
-        return Some("Anti-Cheat Security Violation (Byfron/Hyperion)".to_string());
-    }
-    if lower.contains("failed to initialize crash reporter") || lower.contains("invaid_handler_path") {
-        return Some("Startup Crash Reporter Initialization Failure".to_string());
-    }
-    if lower.contains("std::bad_alloc") || lower.contains("out of memory") {
-        return Some("Out of Memory (std::bad_alloc)".to_string());
-    }
-    if lower.contains("hanging past timeout") {
-        return Some("Client Hang Past Timeout (Process Freeze)".to_string());
-    }
-    if lower.contains("roblox has crashed")
-        || lower.contains("fatal error occurred")
-        || lower.contains("unhandled exception")
-    {
-        return Some("Fatal Engine Crash / Unhandled Exception".to_string());
-    }
-    if lower.contains("error 280")
-        || (lower.contains("disconnection notification") && lower.contains("reason: 280"))
-    {
-        return Some("Roblox Version Mismatch (Error 280)".to_string());
-    }
-    None
+
+    best.map(|(_, msg)| msg.to_string())
 }
 
 /// Pure deterministic classifier deciding whether a completed Roblox Player/Studio session
 /// represents a real crash (vs normal close or intentional orphan cleanup) and producing an
-/// actionable probable-cause hint.
-pub fn classify_exit_and_log(
+/// actionable probable-cause hint using log tail, error highlights, and install-integrity evidence.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_exit_and_log_with_evidence(
     exit_code: Option<u32>,
     log_signature: Option<&str>,
     crash_dumps: &[String],
@@ -592,6 +744,9 @@ pub fn classify_exit_and_log(
     session_duration_secs: Option<u64>,
     rendering_api: &str,
     crash_doctor_issues: &[String],
+    error_highlights: &[String],
+    log_tail: &[String],
+    install_intact: bool,
 ) -> CrashClassification {
     let (exit_code_hex, exit_code_name, exit_is_crash) = match exit_code {
         Some(c) => {
@@ -620,20 +775,60 @@ pub fn classify_exit_and_log(
         "Normal Exit".to_string()
     };
 
+    let log_has_graphics_init = log_tail
+        .iter()
+        .chain(error_highlights.iter())
+        .any(|l| {
+            l.contains("[FLog::Graphics]")
+                || l.contains("CreateGraphicsEngine")
+                || l.contains("Vulkan:")
+        });
+    let log_has_startup_http_ssl_failure = error_highlights
+        .iter()
+        .chain(log_tail.iter())
+        .any(|l| l.contains("HttpError: Unknown"));
+    let is_early_startup = session_duration_secs.map_or(false, |s| s <= 3);
+    let ran_past_early_startup = session_duration_secs.map_or(false, |s| s > 3);
+
+    let reason_lower = crash_reason.to_ascii_lowercase();
     let probable_cause = if !is_crash {
         "Session ended normally.".to_string()
+    } else if !install_intact
+        || (is_early_startup && log_has_startup_http_ssl_failure && !log_has_graphics_init)
+    {
+        "Corrupted or incomplete Roblox/Studio installation (missing content, SSL certificates, or reflection files - crashed before graphics initialized). Reinstall or repair from Setup & Maintenance."
+            .to_string()
+    } else if reason_lower.contains("vulkan") {
+        "Graphics backend instability under Vulkan; test switching Rendering API to Direct3D 11."
+            .to_string()
+    } else if reason_lower.contains("dxgi_error") {
+        "GPU driver reset (TDR) or unstable GPU overclock/driver; check GPU driver version."
+            .to_string()
+    } else if reason_lower.contains("out of memory")
+        || reason_lower.contains("bad_alloc")
+        || exit_code == Some(0xC000_0017)
+    {
+        "System or video memory exhaustion (Out of Memory); close background apps or lower graphics quality."
+            .to_string()
+    } else if reason_lower.contains("error 280") {
+        "Outdated Roblox client version (Error 280); update or reinstall Roblox from Setup & Maintenance."
+            .to_string()
+    } else if reason_lower.contains("byfron") || reason_lower.contains("hyperion") {
+        "Anti-cheat security check triggered (Byfron/Hyperion); disable third-party overlays/hooks or test Safe Mode."
+            .to_string()
+    } else if reason_lower.contains("illegal instruction") || exit_code == Some(0xC000_001D) {
+        "Unsupported CPU instruction executed (0xC000001D); verify OS/CPU compatibility and GPU drivers."
+            .to_string()
     } else if !crash_doctor_issues.is_empty() {
         format!(
             "FastFlag conflict detected by Crash Doctor ({}). Try Auto-Repair or Safe Mode.",
             crash_doctor_issues[0]
         )
-    } else if crash_reason.to_ascii_lowercase().contains("vulkan")
-        || (rendering_api.eq_ignore_ascii_case("Vulkan") && exit_code == Some(0xC000_0005))
+    } else if rendering_api.eq_ignore_ascii_case("Vulkan")
+        && exit_code == Some(0xC000_0005)
+        && (log_has_graphics_init || ran_past_early_startup)
     {
         "Graphics backend instability under Vulkan; test switching Rendering API to Direct3D 11."
-            .to_string()
-    } else if crash_reason.to_ascii_lowercase().contains("dxgi_error") {
-        "GPU driver reset (TDR) or unstable GPU overclock/driver; check GPU driver version."
             .to_string()
     } else if session_duration_secs.map_or(false, |s| s <= 10) {
         "Immediate startup crash (<10s) - check custom FastFlags, mods, or try Launch in Safe Mode."
@@ -658,8 +853,35 @@ pub fn classify_exit_and_log(
     }
 }
 
-/// Redacts Windows usernames (`C:\Users\<name>\`), auth cookies, tickets, bearer/session tokens,
-/// and Crashpad `sentry_key` tokens so reports are safe to save locally or post on GitHub Issues.
+/// Pure deterministic classifier deciding whether a completed Roblox Player/Studio session
+/// represents a real crash (vs normal close or intentional orphan cleanup) and producing an
+/// actionable probable-cause hint.
+pub fn classify_exit_and_log(
+    exit_code: Option<u32>,
+    log_signature: Option<&str>,
+    crash_dumps: &[String],
+    was_intentional_cleanup: bool,
+    session_duration_secs: Option<u64>,
+    rendering_api: &str,
+    crash_doctor_issues: &[String],
+) -> CrashClassification {
+    classify_exit_and_log_with_evidence(
+        exit_code,
+        log_signature,
+        crash_dumps,
+        was_intentional_cleanup,
+        session_duration_secs,
+        rendering_api,
+        crash_doctor_issues,
+        &[],
+        &[],
+        true,
+    )
+}
+
+/// Redacts Windows usernames (`C:\Users\<name>\`), `%USERNAME%`/`%COMPUTERNAME%`,
+/// auth cookies, tickets, bearer/session tokens, and Crashpad `sentry_key` tokens so reports
+/// are safe to save locally or post on GitHub Issues.
 pub fn sanitize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -674,7 +896,70 @@ pub fn sanitize_text(input: &str) -> String {
     }
 
     let out = redact_windows_user_paths(&out);
-    redact_sensitive_tokens(&out)
+    let out = redact_sensitive_tokens(&out);
+    redact_env_identities(&out)
+}
+
+fn replace_token_boundary_ci(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.len() < 3 || !needle.is_ascii() || input.len() < needle.len() {
+        return input.to_string();
+    }
+    let lower_in = input.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if !lower_in.contains(&lower_needle) {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let nlen = lower_needle.len();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while let Some(rel) = lower_in[pos..].find(&lower_needle) {
+        let start = pos + rel;
+        let end = start + nlen;
+        let left_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        let right_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        if left_ok && right_ok {
+            out.push_str(&input[pos..start]);
+            out.push_str(replacement);
+            pos = end;
+        } else {
+            out.push_str(&input[pos..start + 1]);
+            pos = start + 1;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn redact_env_identities(input: &str) -> String {
+    static ENV_IDENTITIES: std::sync::OnceLock<(Option<String>, Option<String>)> =
+        std::sync::OnceLock::new();
+    let (user_opt, host_opt) = ENV_IDENTITIES.get_or_init(|| {
+        let user = std::env::var("USERNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 3 && s.is_ascii());
+        let host = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 3 && s.is_ascii());
+        (user, host)
+    });
+
+    let mut cur = input.to_string();
+    if let Some(ref user) = user_opt {
+        cur = replace_token_boundary_ci(&cur, user, "<USER>");
+    }
+    if let Some(ref host) = host_opt {
+        cur = replace_token_boundary_ci(&cur, host, "<HOST>");
+    }
+    cur
 }
 
 fn redact_windows_user_paths(input: &str) -> String {
@@ -699,15 +984,16 @@ fn redact_windows_user_paths(input: &str) -> String {
                 result.push(bytes[i] as char);
                 i += 1;
             }
-            // Consume username segment up to next slash, whitespace, quote, or punctuation delimiter
+            // Consume username segment up to next slash, quote, tab, newline, or structural punctuation
+            // (do NOT stop on space ' ' so usernames like `John Smith` are fully redacted).
             let start = i;
             while i < len {
                 let b = bytes[i];
                 if b == b'\\'
                     || b == b'/'
-                    || b == b' '
                     || b == b'\t'
                     || b == b'\n'
+                    || b == b'\r'
                     || b == b'"'
                     || b == b'\''
                     || b == b';'
@@ -730,25 +1016,165 @@ fn redact_windows_user_paths(input: &str) -> String {
     result
 }
 
+fn redact_json_secret_keys(input: &str) -> String {
+    const JSON_SECRET_KEYS: [&str; 12] = [
+        "\"authenticationticket\"",
+        "\"authticket\"",
+        "\"authorization\"",
+        "\"set-cookie\"",
+        "\"cookie\"",
+        "\"x-csrf-token\"",
+        "\"rbx-authentication-ticket\"",
+        "\"rbx-session-token\"",
+        "\"access_token\"",
+        "\"session_token\"",
+        "\"sentry_key\"",
+        "\".roblosecurity\"",
+    ];
+
+    let mut current = input.to_string();
+    let mut lower = current.to_ascii_lowercase();
+    for key_lit in JSON_SECRET_KEYS {
+        if !lower.contains(key_lit) {
+            continue;
+        }
+        let klen = key_lit.len();
+        let mut next = String::with_capacity(current.len());
+        let mut offset = 0usize;
+        while let Some(rel_pos) = lower[offset..].find(key_lit) {
+            let key_end = offset + rel_pos + klen;
+            let bytes = current.as_bytes();
+            let mut colon_idx = key_end;
+            while colon_idx < bytes.len() && (bytes[colon_idx] == b' ' || bytes[colon_idx] == b'\t')
+            {
+                colon_idx += 1;
+            }
+            if colon_idx < bytes.len() && bytes[colon_idx] == b':' {
+                let match_end = colon_idx + 1;
+                next.push_str(&current[offset..match_end]);
+                next.push_str("[REDACTED]");
+                let ab = &bytes[match_end..];
+                let mut skip = 0usize;
+                while skip < ab.len() && (ab[skip] == b' ' || ab[skip] == b'\t') {
+                    skip += 1;
+                }
+                if skip < ab.len() && ab[skip] == b'"' {
+                    skip += 1;
+                    let mut escaped = false;
+                    while skip < ab.len() && ab[skip] != b'\n' && ab[skip] != b'\r' {
+                        let c = ab[skip];
+                        skip += 1;
+                        if escaped {
+                            escaped = false;
+                        } else if c == b'\\' {
+                            escaped = true;
+                        } else if c == b'"' {
+                            break;
+                        }
+                    }
+                } else {
+                    while skip < ab.len() {
+                        let c = ab[skip];
+                        if matches!(c, b',' | b'}' | b']' | b'\n' | b'\r') {
+                            break;
+                        }
+                        skip += 1;
+                    }
+                }
+                offset = match_end + skip;
+            } else {
+                next.push_str(&current[offset..key_end]);
+                offset = key_end;
+            }
+        }
+        next.push_str(&current[offset..]);
+        current = next;
+        lower = current.to_ascii_lowercase();
+    }
+    current
+}
+
 fn redact_sensitive_tokens(input: &str) -> String {
-    const LOWER_MARKERS: [&str; 12] = [
+    // Pass 1: JSON key-value pairs with optional whitespace before `:` (e.g. `"authenticationTicket" : "..."`)
+    let mut current = redact_json_secret_keys(input);
+    let mut lower = current.to_ascii_lowercase();
+
+    // Pass 2: HTTP header / Bearer markers — redact the ENTIRE value through EOL or closing JSON quote/brace
+    // so multi-part values like `Authorization: Bearer eyJ...` and `Cookie: a=1; .ROBLOSECURITY=...` never leak.
+    const HEADER_MARKERS: [&str; 7] = [
+        "authorization:",
+        "set-cookie:",
+        "cookie:",
+        "x-csrf-token:",
+        "rbx-authentication-ticket:",
+        "rbx-session-token:",
+        "bearer ",
+    ];
+    for lower_marker in HEADER_MARKERS {
+        let Some(first_pos) = lower.find(lower_marker) else {
+            continue;
+        };
+        let marker_len = lower_marker.len();
+        let mut next = String::with_capacity(current.len());
+        let mut offset = 0usize;
+        let mut rel_pos = first_pos;
+        loop {
+            let match_end = offset + rel_pos + marker_len;
+            next.push_str(&current[offset..match_end]);
+            next.push_str("[REDACTED]");
+            let after = &current[match_end..];
+            let ab = after.as_bytes();
+            let mut skip = 0usize;
+            while skip < ab.len() && (ab[skip] == b' ' || ab[skip] == b'\t') {
+                skip += 1;
+            }
+            if skip < ab.len() && ab[skip] == b'"' {
+                skip += 1;
+                let mut escaped = false;
+                while skip < ab.len() && ab[skip] != b'\n' && ab[skip] != b'\r' {
+                    let c = ab[skip];
+                    skip += 1;
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == b'"' {
+                        break;
+                    }
+                }
+            } else {
+                while skip < ab.len() {
+                    let c = ab[skip];
+                    if matches!(c, b'\n' | b'\r' | b'"' | b'}' | b']') {
+                        break;
+                    }
+                    skip += 1;
+                }
+            }
+            offset = match_end + skip;
+            match lower[offset..].find(lower_marker) {
+                Some(p) => rel_pos = p,
+                None => break,
+            }
+        }
+        next.push_str(&current[offset..]);
+        current = next;
+        lower = current.to_ascii_lowercase();
+    }
+
+    // Pass 3: Query / key-value token markers
+    const KV_MARKERS: [&str; 9] = [
         ".roblosecurity=",
         ".roblosecurity:",
         "authenticationticket=",
-        "authenticationticket\":",
         "authticket=",
         "authticket:",
         "sentry_key=",
         "access_token=",
         "session_token=",
         "rbx_ticket=",
-        "cookie:",
-        "authorization:",
     ];
-
-    let mut current = input.to_string();
-    let mut lower = current.to_ascii_lowercase();
-    for lower_marker in LOWER_MARKERS {
+    for lower_marker in KV_MARKERS {
         let Some(first_pos) = lower.find(lower_marker) else {
             continue;
         };
@@ -769,11 +1195,17 @@ fn redact_sensitive_tokens(input: &str) -> String {
             }
             if skip < ab.len() && ab[skip] == b'"' {
                 skip += 1;
-                while skip < ab.len() && ab[skip] != b'"' && ab[skip] != b'\n' {
+                let mut escaped = false;
+                while skip < ab.len() && ab[skip] != b'\n' && ab[skip] != b'\r' {
+                    let c = ab[skip];
                     skip += 1;
-                }
-                if skip < ab.len() && ab[skip] == b'"' {
-                    skip += 1;
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == b'"' {
+                        break;
+                    }
                 }
             } else {
                 while skip < ab.len() {
@@ -781,6 +1213,7 @@ fn redact_sensitive_tokens(input: &str) -> String {
                     if c == b' '
                         || c == b'\t'
                         || c == b'\n'
+                        || c == b'\r'
                         || c == b'&'
                         || c == b';'
                         || c == b','
@@ -824,6 +1257,23 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+fn parse_pct_byte_ending_at(bytes: &[u8], pos: usize) -> Option<u8> {
+    if pos < 3 || bytes[pos - 3] != b'%' {
+        return None;
+    }
+    let hex_val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let hi = hex_val(bytes[pos - 2])?;
+    let lo = hex_val(bytes[pos - 1])?;
+    Some((hi << 4) | lo)
+}
+
 fn trim_percent_encoded_to_budget(encoded: &str, max_len: usize) -> &str {
     if encoded.len() <= max_len {
         return encoded;
@@ -836,20 +1286,57 @@ fn trim_percent_encoded_to_budget(encoded: &str, max_len: usize) -> &str {
     } else if end >= 2 && bytes[end - 2] == b'%' {
         end -= 2;
     }
+    // Avoid splitting a multi-byte UTF-8 sequence across `%XX` triplets
+    let mut cur = end;
+    let mut cont = 0usize;
+    while cont < 3 {
+        if let Some(b) = parse_pct_byte_ending_at(bytes, cur) {
+            if (b & 0xC0) == 0x80 {
+                cur -= 3;
+                cont += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if let Some(lead) = parse_pct_byte_ending_at(bytes, cur) {
+        if lead >= 0xC0 {
+            let expected = if (lead & 0xE0) == 0xC0 {
+                2
+            } else if (lead & 0xF0) == 0xE0 {
+                3
+            } else if (lead & 0xF8) == 0xF0 {
+                4
+            } else {
+                1
+            };
+            if 1 + cont < expected {
+                end = cur - 3;
+            }
+        } else if cont > 0 {
+            end = cur;
+        }
+    } else if cont > 0 {
+        end = cur;
+    }
     &encoded[..end]
 }
 
 fn read_tail_utf8_lossy(path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    if len > max_bytes {
-        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    let bounded = max_bytes.min(i64::MAX as u64);
+    if len > bounded {
+        file.seek(SeekFrom::End(-(bounded as i64))).ok()?;
     }
-    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let cap = usize::try_from(len.min(bounded))
+        .unwrap_or(1024 * 1024)
+        .min(1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(bounded).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf).into_owned();
     // Drop partial first line if we seeked into the middle of the file
-    if len > max_bytes {
+    if len > bounded {
         if let Some(nl) = text.find('\n') {
             return Some(text[nl + 1..].to_string());
         }
@@ -857,10 +1344,37 @@ fn read_tail_utf8_lossy(path: &Path, max_bytes: u64) -> Option<String> {
     Some(text)
 }
 
+fn log_matches_pid(path: &Path, lower_name: &str, pid: u32) -> bool {
+    let dec_tag = format!("_{}_", pid);
+    let hex_tag = format!("_{:x}_", pid);
+    if lower_name.contains(&dec_tag) || lower_name.contains(&hex_tag) {
+        return true;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(8192);
+    if file.take(8192).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    let dec_pid_eq = format!("pid={}", pid);
+    let dec_pid_col = format!("pid: {}", pid);
+    let proc_eq = format!("processid={}", pid);
+    let proc_col = format!("processid: {}", pid);
+    let hex_field = format!(",{:x},", pid);
+    head.contains(&dec_pid_eq)
+        || head.contains(&dec_pid_col)
+        || head.contains(&proc_eq)
+        || head.contains(&proc_col)
+        || head.contains(&hex_field)
+}
+
 fn find_matching_session_log(
     logs_dir: &Path,
     target: CrashTarget,
     min_mtime: Option<SystemTime>,
+    pid: Option<u32>,
 ) -> Option<PathBuf> {
     if !logs_dir.is_dir() {
         return None;
@@ -871,7 +1385,7 @@ fn find_matching_session_log(
         CrashTarget::OxideStrap => return None,
     };
 
-    let mut best: Option<(SystemTime, PathBuf)> = None;
+    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     if let Ok(entries) = fs::read_dir(logs_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -899,15 +1413,27 @@ fn find_matching_session_log(
                     continue;
                 }
             }
-            if best.as_ref().map_or(true, |(b_t, _)| mtime > *b_t) {
-                best = Some((mtime, path));
+            candidates.push((mtime, lower, path));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    if let Some(p) = pid.filter(|&p| p > 0) {
+        for (_, lower_name, path) in candidates.iter().take(8) {
+            if log_matches_pid(path, lower_name, p) {
+                return Some(path.clone());
             }
         }
     }
-    best.map(|(_, p)| p)
+
+    candidates.into_iter().next().map(|(_, _, p)| p)
 }
 
-fn find_recent_crash_dumps(logs_dir: &Path, min_mtime: SystemTime) -> Vec<String> {
+fn find_recent_crash_dumps(
+    logs_dir: &Path,
+    target: CrashTarget,
+    min_mtime: SystemTime,
+) -> Vec<String> {
     let candidate_dirs = [
         logs_dir.join("crashes").join("reports"),
         logs_dir.join("crashes").join("completed"),
@@ -929,6 +1455,25 @@ fn find_recent_crash_dumps(logs_dir: &Path, min_mtime: SystemTime) -> Vec<String
                 if !(ext.eq_ignore_ascii_case("dmp") || ext.eq_ignore_ascii_case("mdmp")) {
                     continue;
                 }
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("dump.dmp");
+                let lower_fname = fname.to_ascii_lowercase();
+                // Separate Player vs Studio crash dumps when filename indicates process kind
+                match target {
+                    CrashTarget::RobloxPlayer => {
+                        if lower_fname.contains("studio") && !lower_fname.contains("player") {
+                            continue;
+                        }
+                    }
+                    CrashTarget::RobloxStudio => {
+                        if lower_fname.contains("player") && !lower_fname.contains("studio") {
+                            continue;
+                        }
+                    }
+                    CrashTarget::OxideStrap => continue,
+                }
                 let Ok(meta) = entry.metadata() else {
                     continue;
                 };
@@ -936,12 +1481,8 @@ fn find_recent_crash_dumps(logs_dir: &Path, min_mtime: SystemTime) -> Vec<String
                 if mtime < min_mtime {
                     continue;
                 }
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("dump.dmp");
                 let kb = (meta.len() + 1023) / 1024;
-                let label = format!("{} ({} KB)", fname, kb);
+                let label = sanitize_text(&format!("{} ({} KB)", fname, kb));
                 if !found.iter().any(|(_, existing)| existing == &label) {
                     found.push((mtime, label));
                 }
@@ -971,7 +1512,8 @@ fn extract_error_highlights_and_tail(raw_log: &str) -> (Vec<String>, Vec<String>
             || lower.contains("assert")
             || lower.contains("out of memory")
             || lower.contains("bad_alloc")
-            || lower.contains("error 280");
+            || lower.contains("error 280")
+            || lower.contains("httperror: unknown");
         if is_interesting {
             let clean = sanitize_text(line.trim());
             if !clean.is_empty() && highlights.last().map(|s| s.as_str()) != Some(clean.as_str()) {
@@ -1062,10 +1604,27 @@ impl CrashReportManager {
     }
 
     fn capture_oxidestrap_panic(info: &std::panic::PanicHookInfo<'_>) -> Option<CrashReport> {
-        let cfg = AppConfig::load();
-        if !cfg.enable_crash_reports {
+        // Strict re-entrancy guard: if the panic hook itself panics, bail immediately
+        if PANIC_HOOK_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return None;
         }
+        struct PanicHookResetGuard;
+        impl Drop for PanicHookResetGuard {
+            fn drop(&mut self) {
+                PANIC_HOOK_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+        let _reset_guard = PanicHookResetGuard;
+
+        // Lock-free cached flag check: NEVER acquire ConfigFileLock, load AppConfig/AppState,
+        // or run heavy WMI/DXGI probes inside a panic hook.
+        if !CRASH_REPORTS_ENABLED_CACHE.load(Ordering::Relaxed) {
+            return None;
+        }
+
         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
             (*s).to_string()
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -1081,14 +1640,10 @@ impl CrashReportManager {
 
         let now = Utc::now();
         let pid = std::process::id();
-        let id = format!(
-            "{}_OxideStrap_pid{}",
-            now.format("%Y%m%d_%H%M%S"),
-            pid
-        );
+        let id = next_report_id(now, "OxideStrap", &format!("pid{}", pid));
 
         let report = CrashReport {
-            id: id.clone(),
+            id,
             captured_at_utc: now.to_rfc3339(),
             target: CrashTarget::OxideStrap,
             pid,
@@ -1105,14 +1660,14 @@ impl CrashReportManager {
             roblox_version: None,
             place_id: None,
             job_id: None,
-            os_version: os_summary_line(),
-            hardware_summary: SmartFpsOptimizer::detect_hardware_specs().hardware_summary_line(),
-            cpu_pinning_strategy: detect_cpu_topology().strategy.summary_label(),
-            vendor_gpu_sdks: vendor_sdk_summary(),
-            rendering_api: format!("{:?}", cfg.rendering_api),
-            target_fps: cfg.target_fps,
-            active_network_boost: cfg.active_network_boost.clone(),
-            runtime_flags_summary: runtime_summary_for_config(&cfg),
+            os_version: "Windows (panic capture)".to_string(),
+            hardware_summary: "Skipped during lock-free panic capture".to_string(),
+            cpu_pinning_strategy: "N/A".to_string(),
+            vendor_gpu_sdks: "Skipped during lock-free panic capture".to_string(),
+            rendering_api: "Unknown".to_string(),
+            target_fps: 0,
+            active_network_boost: None,
+            runtime_flags_summary: String::new(),
             active_fastflags_count: 0,
             active_fastflags: serde_json::Map::new(),
             crash_doctor_issues: Vec::new(),
@@ -1128,9 +1683,6 @@ impl CrashReportManager {
         };
 
         if Self::save_report_in(&Paths::crash_reports_dir(), &report).is_ok() {
-            let mut state = AppState::load_raw();
-            state.last_unread_crash_report_id = Some(id);
-            let _ = state.save();
             Some(report)
         } else {
             None
@@ -1164,6 +1716,7 @@ impl CrashReportManager {
         ctx: &CrashCaptureContext,
         config: &AppConfig,
     ) -> Option<CrashReport> {
+        set_crash_reports_enabled_cache(config.enable_crash_reports);
         if !config.enable_crash_reports || crate::launcher::gpu_driver::is_test_harness_active() {
             return None;
         }
@@ -1193,14 +1746,19 @@ impl CrashReportManager {
             .checked_sub(Duration::from_secs(5))
             .unwrap_or(ctx.session_start);
 
-        let matched_log = find_matching_session_log(logs_dir, ctx.target, Some(min_log_time));
+        let matched_log = find_matching_session_log(
+            logs_dir,
+            ctx.target,
+            Some(min_log_time),
+            Some(ctx.pid),
+        );
         let raw_log_tail = matched_log
             .as_deref()
             .and_then(|p| read_tail_utf8_lossy(p, MAX_LOG_TAIL_READ_BYTES));
         let log_sig = raw_log_tail
             .as_deref()
             .and_then(detect_log_crash_signature);
-        let dumps = find_recent_crash_dumps(logs_dir, min_dump_time);
+        let dumps = find_recent_crash_dumps(logs_dir, ctx.target, min_dump_time);
 
         let duration_secs = ctx.session_start.elapsed().ok().map(|d| d.as_secs());
         let rendering_str = format!("{:?}", config.rendering_api);
@@ -1220,40 +1778,82 @@ impl CrashReportManager {
             return None;
         }
 
-        let (active_flags, cd_issues) = load_active_fastflags_for_target(ctx.target, config);
-        let cls = if cd_issues.is_empty() {
-            initial_cls
-        } else {
-            classify_exit_and_log(
-                ctx.exit_code,
-                log_sig.as_deref(),
-                &dumps,
-                ctx.was_intentional_cleanup,
-                duration_secs,
-                &rendering_str,
-                &cd_issues,
-            )
-        };
-
         let (error_highlights, sanitized_log_tail) = raw_log_tail
             .as_deref()
             .map(extract_error_highlights_and_tail)
             .unwrap_or_default();
 
-        let roblox_version = match ctx.target {
-            CrashTarget::RobloxPlayer => RobloxUpdater::resolve_player_version_for_launch(config)
-                .map(|(v, _)| v),
-            CrashTarget::RobloxStudio => RobloxUpdater::find_local_studio().map(|s| s.version_name),
-            CrashTarget::OxideStrap => None,
+        let (active_flags, cd_issues) = load_active_fastflags_for_target(ctx.target, config);
+
+        let in_test_harness =
+            cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active();
+        let (roblox_version, resolved_version_dir): (Option<String>, Option<PathBuf>) =
+            match ctx.target {
+                CrashTarget::RobloxPlayer => {
+                    RobloxUpdater::resolve_player_version_for_launch(config)
+                        .map(|(v, d)| (Some(v), Some(d)))
+                        .unwrap_or_else(|| {
+                            if in_test_harness {
+                                (None, None)
+                            } else {
+                                let st = AppState::load_raw();
+                                (st.cached_version_guid, st.cached_version_dir)
+                            }
+                        })
+                }
+                CrashTarget::RobloxStudio => RobloxUpdater::find_local_studio()
+                    .map(|s| (Some(s.version_name), Some(s.version_dir)))
+                    .unwrap_or_else(|| {
+                        if in_test_harness {
+                            (None, None)
+                        } else {
+                            let st = AppState::load_raw();
+                            (st.cached_studio_version, st.cached_studio_dir)
+                        }
+                    }),
+                CrashTarget::OxideStrap => (None, None),
+            };
+
+        let install_intact = if in_test_harness {
+            true
+        } else if let Some(version_dir) = resolved_version_dir.or_else(|| {
+            roblox_version
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| Paths::roblox_versions_dir().join(v))
+        }) {
+            match ctx.target {
+                CrashTarget::RobloxStudio => {
+                    crate::launcher::updater::is_studio_install_intact_strict(&version_dir)
+                }
+                CrashTarget::RobloxPlayer => {
+                    crate::launcher::updater::is_player_install_intact_strict(&version_dir)
+                }
+                CrashTarget::OxideStrap => true,
+            }
+        } else {
+            true
         };
 
-        let now = Utc::now();
-        let id = format!(
-            "{}_{}_pid{}",
-            now.format("%Y%m%d_%H%M%S"),
-            ctx.target.file_slug(),
-            ctx.pid
+        let cls = classify_exit_and_log_with_evidence(
+            ctx.exit_code,
+            log_sig.as_deref(),
+            &dumps,
+            ctx.was_intentional_cleanup,
+            duration_secs,
+            &rendering_str,
+            &cd_issues,
+            &error_highlights,
+            &sanitized_log_tail,
+            install_intact,
         );
+
+        let now = Utc::now();
+        let id = next_report_id(now, ctx.target.file_slug(), &format!("pid{}", ctx.pid));
+        let sanitized_flags = sanitize_flags_map(&active_flags);
+        let sanitized_cd_issues: Vec<String> =
+            cd_issues.iter().map(|s| sanitize_text(s)).collect();
+        let sanitized_dumps: Vec<String> = dumps.iter().map(|s| sanitize_text(s)).collect();
         let report = CrashReport {
             id: id.clone(),
             captured_at_utc: now.to_rfc3339(),
@@ -1263,28 +1863,30 @@ impl CrashReportManager {
             exit_code: ctx.exit_code,
             exit_code_hex: cls.exit_code_hex,
             exit_code_name: cls.exit_code_name,
-            crash_reason: cls.crash_reason,
-            probable_cause: cls.probable_cause,
+            crash_reason: sanitize_text(&cls.crash_reason),
+            probable_cause: sanitize_text(&cls.probable_cause),
             is_manual_snapshot: false,
             safe_mode: ctx.safe_mode,
             oxidestrap_version: env!("CARGO_PKG_VERSION").to_string(),
             roblox_version,
             place_id: ctx.place_id,
-            job_id: ctx.job_id.clone(),
+            job_id: ctx.job_id.as_deref().map(sanitize_text),
             os_version: os_summary_line(),
-            hardware_summary: SmartFpsOptimizer::detect_hardware_specs().hardware_summary_line(),
+            hardware_summary: sanitize_text(
+                &SmartFpsOptimizer::detect_hardware_specs().hardware_summary_line(),
+            ),
             cpu_pinning_strategy: detect_cpu_topology().strategy.summary_label(),
             vendor_gpu_sdks: vendor_sdk_summary(),
             rendering_api: rendering_str,
             target_fps: config.target_fps,
             active_network_boost: config.active_network_boost.clone(),
             runtime_flags_summary: runtime_summary_for_config(config),
-            active_fastflags_count: active_flags.len(),
-            active_fastflags: active_flags,
-            crash_doctor_issues: cd_issues,
+            active_fastflags_count: sanitized_flags.len(),
+            active_fastflags: sanitized_flags,
+            crash_doctor_issues: sanitized_cd_issues,
             log_file_name: matched_log
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())),
-            crash_dumps_detected: dumps,
+                .and_then(|p| p.file_name().map(|n| sanitize_text(&n.to_string_lossy()))),
+            crash_dumps_detected: sanitized_dumps,
             error_highlights,
             sanitized_log_tail,
             panic_location: None,
@@ -1312,6 +1914,7 @@ impl CrashReportManager {
         target: CrashTarget,
         config: &AppConfig,
     ) -> Result<CrashReport, String> {
+        set_crash_reports_enabled_cache(config.enable_crash_reports);
         Self::capture_manual_snapshot_in(
             target,
             config,
@@ -1326,7 +1929,7 @@ impl CrashReportManager {
         logs_dir: &Path,
         reports_dir: &Path,
     ) -> Result<CrashReport, String> {
-        let matched_log = find_matching_session_log(logs_dir, target, None);
+        let matched_log = find_matching_session_log(logs_dir, target, None, None);
         let raw_log_tail = matched_log
             .as_deref()
             .and_then(|p| read_tail_utf8_lossy(p, MAX_LOG_TAIL_READ_BYTES));
@@ -1336,12 +1939,16 @@ impl CrashReportManager {
         let recent_window = SystemTime::now()
             .checked_sub(Duration::from_secs(3600))
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let dumps = find_recent_crash_dumps(logs_dir, recent_window);
+        let dumps = find_recent_crash_dumps(logs_dir, target, recent_window);
         let (error_highlights, sanitized_log_tail) = raw_log_tail
             .as_deref()
             .map(extract_error_highlights_and_tail)
             .unwrap_or_default();
         let (active_flags, cd_issues) = load_active_fastflags_for_target(target, config);
+        let sanitized_flags = sanitize_flags_map(&active_flags);
+        let sanitized_cd_issues: Vec<String> =
+            cd_issues.iter().map(|s| sanitize_text(s)).collect();
+        let sanitized_dumps: Vec<String> = dumps.iter().map(|s| sanitize_text(s)).collect();
         let roblox_version = match target {
             CrashTarget::RobloxPlayer => RobloxUpdater::resolve_player_version_for_launch(config)
                 .map(|(v, _)| v),
@@ -1350,19 +1957,18 @@ impl CrashReportManager {
         };
 
         let now = Utc::now();
-        let id = format!(
-            "{}_{}_manual",
-            now.format("%Y%m%d_%H%M%S"),
-            target.file_slug()
-        );
+        let id = next_report_id(now, target.file_slug(), "manual");
         let crash_reason = log_sig
             .clone()
             .unwrap_or_else(|| "Manual Diagnostic Snapshot".to_string());
         let probable_cause = if log_sig.is_some() {
             "Recent log contains a crash signature; inspect Key Error Lines and Crash Doctor warnings."
                 .to_string()
-        } else if !cd_issues.is_empty() {
-            format!("Crash Doctor flagged configuration issue: {}", cd_issues[0])
+        } else if !sanitized_cd_issues.is_empty() {
+            format!(
+                "Crash Doctor flagged configuration issue: {}",
+                sanitized_cd_issues[0]
+            )
         } else {
             "Manual snapshot captured for troubleshooting or freeze/hang investigation.".to_string()
         };
@@ -1376,8 +1982,8 @@ impl CrashReportManager {
             exit_code: None,
             exit_code_hex: "MANUAL".to_string(),
             exit_code_name: "Manual Snapshot".to_string(),
-            crash_reason,
-            probable_cause,
+            crash_reason: sanitize_text(&crash_reason),
+            probable_cause: sanitize_text(&probable_cause),
             is_manual_snapshot: true,
             safe_mode: false,
             oxidestrap_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1385,19 +1991,21 @@ impl CrashReportManager {
             place_id: None,
             job_id: None,
             os_version: os_summary_line(),
-            hardware_summary: SmartFpsOptimizer::detect_hardware_specs().hardware_summary_line(),
+            hardware_summary: sanitize_text(
+                &SmartFpsOptimizer::detect_hardware_specs().hardware_summary_line(),
+            ),
             cpu_pinning_strategy: detect_cpu_topology().strategy.summary_label(),
             vendor_gpu_sdks: vendor_sdk_summary(),
             rendering_api: format!("{:?}", config.rendering_api),
             target_fps: config.target_fps,
             active_network_boost: config.active_network_boost.clone(),
             runtime_flags_summary: runtime_summary_for_config(config),
-            active_fastflags_count: active_flags.len(),
-            active_fastflags: active_flags,
-            crash_doctor_issues: cd_issues,
+            active_fastflags_count: sanitized_flags.len(),
+            active_fastflags: sanitized_flags,
+            crash_doctor_issues: sanitized_cd_issues,
             log_file_name: matched_log
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())),
-            crash_dumps_detected: dumps,
+                .and_then(|p| p.file_name().map(|n| sanitize_text(&n.to_string_lossy()))),
+            crash_dumps_detected: sanitized_dumps,
             error_highlights,
             sanitized_log_tail,
             panic_location: None,
@@ -1437,105 +2045,151 @@ impl CrashReportManager {
         let agent = Self::create_inbox_agent()
             .map_err(|e| format!("Could not initialize HTTPS client for Crash Inbox: {}", e))?;
         let ua = format!("OxideStrap/{}", env!("CARGO_PKG_VERSION"));
-
-        // 1. Request short-lived IP-bound HMAC-signed PoW challenge
         let chal_url = format!("{}/v1/challenge", base);
-        let chal_resp = match agent
-            .get(&chal_url)
-            .set("User-Agent", &ua)
-            .timeout(Duration::from_secs(12))
-            .call()
-        {
-            Ok(r) => r,
-            Err(ureq::Error::Status(429, _)) => {
-                return Err("Too many crash reports sent recently from this network. Please wait a few minutes and try again.".to_string());
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                let detail = resp.into_string().unwrap_or_default();
-                return Err(format!("Crash inbox rejected challenge request (HTTP {}): {}", code, detail));
-            }
-            Err(e) => {
-                return Err(format!("Could not reach OxideStrap Crash Inbox: {}", e));
-            }
-        };
-        let chal_data: InboxChallengeResponse = chal_resp
-            .into_json()
-            .map_err(|e| format!("Invalid challenge response from Crash Inbox: {}", e))?;
-        if !chal_data.ok {
-            return Err(chal_data
-                .error
-                .unwrap_or_else(|| "Crash Inbox declined challenge.".to_string()));
-        }
-        let challenge = chal_data
-            .challenge
-            .ok_or_else(|| "Crash Inbox returned an empty challenge.".to_string())?;
-
-        // 2. Solve SHA-256 Proof-of-Work locally (~15-30ms for 16 bits in release Rust)
-        let nonce = solve_pow_challenge(&challenge.challenge_id, challenge.difficulty_bits)
-            .ok_or_else(|| {
-                format!(
-                    "Failed to solve anti-spam challenge ({} bits).",
-                    challenge.difficulty_bits
-                )
-            })?;
-
-        // 3. Compact & re-redact payload to strictly fit Worker 64 KB cap, then POST
-        let compact_report = build_compact_upload_report(report);
-        let envelope = serde_json::json!({
-            "challenge": challenge,
-            "nonce": nonce,
-            "report": compact_report,
-        });
-
         let post_url = format!("{}/v1/report", base);
-        let post_resp = match agent
-            .post(&post_url)
-            .set("User-Agent", &ua)
-            .set("Content-Type", "application/json")
-            .timeout(Duration::from_secs(15))
-            .send_json(envelope)
-        {
-            Ok(r) => r,
-            Err(ureq::Error::Status(429, _)) => {
-                return Err("Crash report rate limit reached (max 3 per 10 min / 10 per day per network).".to_string());
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                let err_msg = resp
-                    .into_json::<InboxSubmitResponse>()
-                    .ok()
-                    .and_then(|d| d.error)
-                    .unwrap_or_else(|| format!("HTTP {}", code));
-                return Err(format!("Crash Inbox rejected report ({}): {}", code, err_msg));
-            }
-            Err(e) => {
-                return Err(format!("Failed sending crash report: {}", e));
-            }
-        };
+        let compact_report = build_compact_upload_report(report);
 
-        let submit_data: InboxSubmitResponse = post_resp
-            .into_json()
-            .map_err(|e| format!("Invalid response from Crash Inbox: {}", e))?;
-        if !submit_data.ok {
-            return Err(submit_data
-                .error
-                .unwrap_or_else(|| "Crash Inbox rejected report.".to_string()));
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            // 1. Request short-lived IP-bound HMAC-signed PoW challenge
+            let chal_resp = match agent
+                .get(&chal_url)
+                .set("User-Agent", &ua)
+                .timeout(Duration::from_secs(12))
+                .call()
+            {
+                Ok(r) => r,
+                Err(ureq::Error::Status(429, _)) => {
+                    return Err("Too many crash reports sent recently from this network. Please wait a few minutes and try again.".to_string());
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let detail = resp.into_string().unwrap_or_default();
+                    let err_str = format!(
+                        "Crash inbox rejected challenge request (HTTP {}): {}",
+                        code, detail
+                    );
+                    if attempt == 0 && (500..=599).contains(&code) {
+                        last_err = err_str;
+                        std::thread::sleep(Duration::from_millis(350));
+                        continue;
+                    }
+                    return Err(err_str);
+                }
+                Err(e) => {
+                    let err_str = format!("Could not reach OxideStrap Crash Inbox: {}", e);
+                    if attempt == 0 {
+                        last_err = err_str;
+                        std::thread::sleep(Duration::from_millis(350));
+                        continue;
+                    }
+                    return Err(err_str);
+                }
+            };
+            let chal_data: InboxChallengeResponse = chal_resp
+                .into_json()
+                .map_err(|e| format!("Invalid challenge response from Crash Inbox: {}", e))?;
+            if !chal_data.ok {
+                return Err(chal_data
+                    .error
+                    .unwrap_or_else(|| "Crash Inbox declined challenge.".to_string()));
+            }
+            let challenge = chal_data
+                .challenge
+                .ok_or_else(|| "Crash Inbox returned an empty challenge.".to_string())?;
+
+            // 2. Solve SHA-256 Proof-of-Work locally (~15-30ms for 16 bits in release Rust)
+            let nonce = solve_pow_challenge(&challenge.challenge_id, challenge.difficulty_bits)
+                .ok_or_else(|| {
+                    format!(
+                        "Failed to solve anti-spam challenge ({} bits).",
+                        challenge.difficulty_bits
+                    )
+                })?;
+
+            // 3. POST compacted & re-redacted envelope
+            let envelope = serde_json::json!({
+                "challenge": challenge,
+                "nonce": nonce,
+                "report": &compact_report,
+            });
+
+            let post_resp = match agent
+                .post(&post_url)
+                .set("User-Agent", &ua)
+                .set("Content-Type", "application/json")
+                .timeout(Duration::from_secs(15))
+                .send_json(envelope)
+            {
+                Ok(r) => r,
+                Err(ureq::Error::Status(429, _)) => {
+                    return Err("Crash report rate limit reached (max 3 per 10 min / 10 per day per network).".to_string());
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let err_msg = resp
+                        .into_json::<InboxSubmitResponse>()
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| format!("HTTP {}", code));
+                    let err_lower = err_msg.to_ascii_lowercase();
+                    let is_expired_challenge = matches!(code, 400 | 401 | 403)
+                        && (err_lower.contains("expired") || err_lower.contains("challenge"));
+                    let full_err = format!("Crash Inbox rejected report ({}): {}", code, err_msg);
+                    if attempt == 0 && ((500..=599).contains(&code) || is_expired_challenge) {
+                        last_err = full_err;
+                        std::thread::sleep(Duration::from_millis(350));
+                        continue;
+                    }
+                    return Err(full_err);
+                }
+                Err(e) => {
+                    let err_str = format!("Failed sending crash report: {}", e);
+                    if attempt == 0 {
+                        last_err = err_str;
+                        std::thread::sleep(Duration::from_millis(350));
+                        continue;
+                    }
+                    return Err(err_str);
+                }
+            };
+
+            let submit_data: InboxSubmitResponse = post_resp
+                .into_json()
+                .map_err(|e| format!("Invalid response from Crash Inbox: {}", e))?;
+            if !submit_data.ok {
+                let err_msg = submit_data
+                    .error
+                    .unwrap_or_else(|| "Crash Inbox rejected report.".to_string());
+                let err_lower = err_msg.to_ascii_lowercase();
+                if attempt == 0 && (err_lower.contains("expired") || err_lower.contains("challenge")) {
+                    last_err = err_msg;
+                    std::thread::sleep(Duration::from_millis(350));
+                    continue;
+                }
+                return Err(err_msg);
+            }
+
+            let server_id = submit_data
+                .report_id
+                .ok_or_else(|| "Crash Inbox response missing report_id.".to_string())?;
+            let fingerprint = submit_data.fingerprint.unwrap_or_default();
+
+            report.uploaded_report_id = Some(server_id.clone());
+            report.uploaded_at_utc = Some(Utc::now().to_rfc3339());
+            if persist_receipt_locally && !report.id.is_empty() {
+                let _ = Self::save_report_in(&Paths::crash_reports_dir(), report);
+            }
+
+            return Ok(CrashSubmitReceipt {
+                report_id: server_id,
+                fingerprint,
+                deduplicated: submit_data.deduplicated,
+            });
         }
 
-        let server_id = submit_data
-            .report_id
-            .ok_or_else(|| "Crash Inbox response missing report_id.".to_string())?;
-        let fingerprint = submit_data.fingerprint.unwrap_or_default();
-
-        report.uploaded_report_id = Some(server_id.clone());
-        report.uploaded_at_utc = Some(Utc::now().to_rfc3339());
-        if persist_receipt_locally && !report.id.is_empty() {
-            let _ = Self::save_report_in(&Paths::crash_reports_dir(), report);
-        }
-
-        Ok(CrashSubmitReceipt {
-            report_id: server_id,
-            fingerprint,
-            deduplicated: submit_data.deduplicated,
+        Err(if last_err.is_empty() {
+            "Failed sending crash report.".to_string()
+        } else {
+            last_err
         })
     }
 
@@ -1569,19 +2223,34 @@ impl CrashReportManager {
 
     fn rotate_old_reports_in(reports_dir: &Path, keep_max: usize) {
         let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let stale_tmp_cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(300))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         if let Ok(entries) = fs::read_dir(reports_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .map_or(false, |ext| ext.eq_ignore_ascii_case("json"))
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.contains(".tmp.") {
+                    let is_stale = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .map_or(false, |mtime| mtime <= stale_tmp_cutoff);
+                    if is_stale {
+                        let _ = fs::remove_file(&p);
+                    }
+                    continue;
+                }
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .map_or(false, |ext| ext.eq_ignore_ascii_case("json"))
                 {
-                    let name = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
                     files.push((name, p));
                 }
             }
@@ -1644,10 +2313,17 @@ impl CrashReportManager {
         if let Ok(entries) = fs::read_dir(reports_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .map_or(false, |ext| ext.eq_ignore_ascii_case("json"))
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.contains(".tmp.") {
+                    let _ = fs::remove_file(&p);
+                    continue;
+                }
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .map_or(false, |ext| ext.eq_ignore_ascii_case("json"))
                     && fs::remove_file(&p).is_ok()
                 {
                     removed += 1;
@@ -1844,13 +2520,16 @@ mod tests {
             "clean log line with no secrets"
         );
 
-        // Multiple occurrences of the same marker, mixed casing, quoted JSON values, and trailing marker
-        let raw = r#"AuthTicket=AAA111 authticket=BBB222 {"authenticationTicket": "CCC 333", "ok": 1} Authorization: BearerToken999; .ROBLOSECURITY="#;
+        // Multiple occurrences of the same marker, mixed casing, JSON optional spaces before ':',
+        // full-line HTTP header redaction (Authorization: Bearer <JWT> & multi-cookie Cookie:), and trailing marker.
+        let raw = "AuthTicket=AAA111 authticket=BBB222 {\"authenticationTicket\" : \"CCC 333\", \"ok\": 1}\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\nCookie: sid=abc; .ROBLOSECURITY=SUPER_SECRET_COOKIE; theme=dark\n.ROBLOSECURITY=";
         let redacted = redact_sensitive_tokens(raw);
         assert_eq!(
             redacted,
-            r#"AuthTicket=[REDACTED] authticket=[REDACTED] {"authenticationTicket":[REDACTED], "ok": 1} Authorization:[REDACTED]; .ROBLOSECURITY=[REDACTED]"#
+            "AuthTicket=[REDACTED] authticket=[REDACTED] {\"authenticationTicket\" :[REDACTED], \"ok\": 1}\nAuthorization:[REDACTED]\nCookie:[REDACTED]\n.ROBLOSECURITY=[REDACTED]"
         );
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("SUPER_SECRET_COOKIE"));
 
         // Multi-byte UTF-8 around markers remains valid UTF-8 and preserves non-secret text
         let utf8_raw = "prefix-\u{00E9} sentry_key=deadbeef01234567&keep=1 \u{2605} Cookie:   \"quoted secret\" tail";
@@ -1859,6 +2538,89 @@ mod tests {
             utf8_out,
             "prefix-\u{00E9} sentry_key=[REDACTED]&keep=1 \u{2605} Cookie:[REDACTED] tail"
         );
+
+        // Windows username containing space (`C:\Users\John Smith\...`) is completely redacted
+        let spaced_user = sanitize_text(r"Error opening C:\Users\John Smith\AppData\Local\Roblox\logs\a.log");
+        assert!(spaced_user.contains(r"C:\Users\<USER>\AppData\Local\Roblox\logs\a.log"));
+        assert!(!spaced_user.contains("John"));
+        assert!(!spaced_user.contains("Smith"));
+    }
+
+    #[test]
+    fn test_compact_upload_report_preserves_flag_count_and_enforces_strict_budget() {
+        let mut huge = CrashReport::default();
+        huge.id = "20261229_120000_000_RobloxPlayer_pid1_0".to_string();
+        huge.target = CrashTarget::RobloxPlayer;
+        huge.crash_reason = "Huge reason ".repeat(300);
+        huge.log_file_name = Some(r"C:\Users\John Smith\AppData\Local\Roblox\logs\a.log".to_string());
+        huge.job_id = Some("Authorization: Bearer eyJsecret.jwt.token".to_string());
+        huge.crash_doctor_issues = vec![r"Cookie: a=1; .ROBLOSECURITY=LEAKED".to_string()];
+        for i in 0..180 {
+            huge.active_fastflags.insert(
+                format!("FStringFlag{:03}", i),
+                serde_json::json!(format!("C:\\Users\\John Smith\\val_{}_{}", i, "Z".repeat(400))),
+            );
+        }
+        huge.active_fastflags_count = huge.active_fastflags.len();
+        huge.error_highlights = (0..50)
+            .map(|i| format!("Err {:02}: {}", i, "E".repeat(1500)))
+            .collect();
+        huge.panic_backtrace = Some("frame\n".repeat(3000));
+
+        let compact = build_compact_upload_report(&huge);
+        assert_eq!(
+            compact.active_fastflags_count, 180,
+            "Compaction must preserve true original active_fastflags_count"
+        );
+        let bytes = serde_json::to_vec(&compact).unwrap();
+        assert!(
+            bytes.len() <= MAX_INBOX_UPLOAD_BYTES,
+            "Compacted upload payload {} exceeded cap {}",
+            bytes.len(),
+            MAX_INBOX_UPLOAD_BYTES
+        );
+        let json_str = String::from_utf8(bytes).unwrap();
+        assert!(!json_str.contains("John Smith"));
+        assert!(!json_str.contains("eyJsecret"));
+        assert!(!json_str.contains("LEAKED"));
+    }
+
+    #[test]
+    fn test_exit_code_fatal_app_exit_log_output_filter_and_utf8_percent_trim() {
+        // STATUS_FATAL_APP_EXIT (0x40000015) classified as crash
+        let (hex, name, is_crash) = decode_windows_exit_code(0x4000_0015);
+        assert_eq!(hex, "0x40000015");
+        assert_eq!(name, "STATUS_FATAL_APP_EXIT");
+        assert!(is_crash);
+
+        // [FLog::Output] Lua print lines and cross-line Byfron+violation must NOT trigger crash signature
+        let fake_log = "2026-12-29T00:00:00Z,1.0,1a,6,Info [FLog::Output] 0xC0000005 Hyperion tamper\n\
+                        2026-12-29T00:00:01Z,2.0,1a,6,Info [FLog::Engine] Byfron loaded\n\
+                        2026-12-29T00:00:02Z,3.0,1a,6,Info [FLog::Engine] No violation\n";
+        assert!(detect_log_crash_signature(fake_log).is_none());
+
+        // Concrete GPU crash signature beats warning-level CrashDoctor notes
+        let gpu_cls = classify_exit_and_log_with_evidence(
+            Some(0),
+            Some("Direct3D GPU Device Reset (DXGI_ERROR_DEVICE_REMOVED / RESET)"),
+            &[],
+            false,
+            Some(120),
+            "Direct3D11",
+            &["0 FPS Cap Warning".to_string()],
+            &[],
+            &[],
+            true,
+        );
+        assert!(gpu_cls.probable_cause.contains("GPU driver reset"));
+
+        // trim_percent_encoded_to_budget backs off past partial multi-byte UTF-8 sequences
+        let star_encoded = percent_encode_query("abc\u{2605}");
+        assert_eq!(star_encoded, "abc%E2%98%85");
+        assert_eq!(trim_percent_encoded_to_budget(&star_encoded, 12), "abc%E2%98%85");
+        assert_eq!(trim_percent_encoded_to_budget(&star_encoded, 10), "abc");
+        assert_eq!(trim_percent_encoded_to_budget(&star_encoded, 9), "abc");
+        assert_eq!(trim_percent_encoded_to_budget(&star_encoded, 6), "abc");
     }
 
     #[test]
@@ -1928,5 +2690,137 @@ mod tests {
             }
             Err(_) => {}
         }
+    }
+
+    #[test]
+    fn test_early_studio_ssl_crash_under_vulkan_diagnoses_corrupted_install_not_vulkan() {
+        // 1. Hollow/corrupted Studio crash at 0s with 0xC0000005, HttpError: Unknown, and zero [FLog::Graphics]
+        //    under Vulkan must diagnose corrupted/incomplete install rather than blaming Vulkan.
+        let ssl_highlights = vec![
+            "2026-12-29T03:00:00Z,0.296,1a2b,6,Error [FLog::Http] HttpError: Unknown/-1".to_string(),
+        ];
+        let ssl_tail = vec![
+            "2026-12-29T03:00:00Z,0.100,1a2b,6,Info [FLog::Output] Studio starting".to_string(),
+            "2026-12-29T03:00:00Z,0.296,1a2b,6,Error [FLog::Http] HttpError: Unknown/-1".to_string(),
+        ];
+        let hollow_cls = classify_exit_and_log_with_evidence(
+            Some(0xC000_0005),
+            None,
+            &[],
+            false,
+            Some(0),
+            "Vulkan",
+            &[],
+            &ssl_highlights,
+            &ssl_tail,
+            true,
+        );
+        assert!(hollow_cls.is_crash);
+        assert!(
+            hollow_cls
+                .probable_cause
+                .contains("Corrupted or incomplete Roblox/Studio installation"),
+            "Expected corrupted installation diagnosis, got: {}",
+            hollow_cls.probable_cause
+        );
+        assert!(
+            !hollow_cls.probable_cause.contains("Vulkan"),
+            "Must NOT falsely blame Vulkan when graphics never initialized: {}",
+            hollow_cls.probable_cause
+        );
+
+        // 2. Failing install_intact on disk also diagnoses corrupted/incomplete install even with empty log
+        let disk_hollow_cls = classify_exit_and_log_with_evidence(
+            Some(0xC000_0005),
+            None,
+            &[],
+            false,
+            Some(1),
+            "Vulkan",
+            &[],
+            &[],
+            &[],
+            false,
+        );
+        assert!(disk_hollow_cls.is_crash);
+        assert!(disk_hollow_cls
+            .probable_cause
+            .contains("Corrupted or incomplete Roblox/Studio installation"));
+        assert!(!disk_hollow_cls.probable_cause.contains("Vulkan"));
+
+        // 3. Real Vulkan crash WITH [FLog::Graphics] initialized (even at 1s) STILL diagnoses Vulkan
+        let vk_tail = vec![
+            "2026-12-29T03:00:00Z,0.400,1a2b,6,Info [FLog::Graphics] Vulkan: vkCreateDevice succeeded"
+                .to_string(),
+        ];
+        let real_vk_cls = classify_exit_and_log_with_evidence(
+            Some(0xC000_0005),
+            None,
+            &[],
+            false,
+            Some(1),
+            "Vulkan",
+            &[],
+            &[],
+            &vk_tail,
+            true,
+        );
+        assert!(real_vk_cls.is_crash);
+        assert!(
+            real_vk_cls
+                .probable_cause
+                .contains("Graphics backend instability under Vulkan"),
+            "Real Vulkan crash with [FLog::Graphics] must still diagnose Vulkan, got: {}",
+            real_vk_cls.probable_cause
+        );
+
+        // 4. End-to-end capture_if_crashed_in with synthetic Studio log under Vulkan confirms full wiring
+        let base = std::env::temp_dir().join(format!(
+            "test_crash_hollow_studio_vk_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let logs_dir = base.join("logs");
+        let reports_dir = base.join("reports");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&reports_dir).unwrap();
+
+        fs::write(
+            logs_dir.join("0.749_20261229_Studio_HOLLOW_last.log"),
+            "2026-12-29T03:00:00Z,0.120,1a,6,Info [FLog::Output] Starting Studio\n\
+             2026-12-29T03:00:00Z,0.296,1a,6,Error [FLog::Http] HttpError: Unknown\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.rendering_api = crate::config::RenderingApi::Vulkan;
+        let ctx = CrashCaptureContext {
+            target: CrashTarget::RobloxStudio,
+            pid: 5151,
+            exit_code: Some(0xC000_0005),
+            session_start: SystemTime::now(),
+            was_intentional_cleanup: false,
+            safe_mode: false,
+            place_id: None,
+            job_id: None,
+        };
+        let captured = CrashReportManager::capture_if_crashed_in(
+            &ctx,
+            &cfg,
+            &logs_dir,
+            &reports_dir,
+            false,
+        )
+        .expect("0s 0xC0000005 Studio crash must be captured");
+        assert!(
+            captured
+                .probable_cause
+                .contains("Corrupted or incomplete Roblox/Studio installation"),
+            "End-to-end capture must diagnose corrupted install, got: {}",
+            captured.probable_cause
+        );
+        assert!(!captured.probable_cause.contains("Vulkan"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

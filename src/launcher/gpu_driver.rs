@@ -6,6 +6,48 @@ use crate::config::{GpuLowLatencyMode, UNLIMITED_FPS};
 use crate::launcher::display::DisplayManager;
 use crate::launcher::updater::RobloxUpdater;
 
+/// Loads a Windows system/driver DLL strictly from `%SystemRoot%\System32` via
+/// `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` with an absolute
+/// `%SystemRoot%\System32\<name>` fallback for older hosts lacking KB2533623,
+/// eliminating CWD/PATH DLL search-order hijacking.
+#[cfg(windows)]
+pub(crate) unsafe fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    let name_w: Vec<u16> = OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = LoadLibraryExW(
+        name_w.as_ptr(),
+        std::ptr::null_mut(),
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    );
+    if !h.is_null() {
+        return h;
+    }
+
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let full_path = sys_root.join("System32").join(name);
+    let full_w: Vec<u16> = full_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    LoadLibraryExW(full_w.as_ptr(), std::ptr::null_mut(), 0)
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+const INTEL_IGCL_DLL_NAME: &str = "ControlLib.dll";
+#[cfg(all(windows, target_pointer_width = "32"))]
+const INTEL_IGCL_DLL_NAME: &str = "ControlLib32.dll";
+
 /// 0 = Auto (isolated mock under `cfg!(test)` or `target/.../deps/` test binaries; live otherwise)
 /// 1 = Force isolated mock mode
 /// 2 = Force live driver/registry mode
@@ -198,6 +240,29 @@ pub(crate) fn compute_gpu_sync_sig(
     format!("gpu_v6|{}|{}|{}", target_fps, max_hz.max(60), policy.sig_tag())
 }
 
+fn canonical_target_exe_sig_key(target_exe: &std::path::Path) -> String {
+    target_exe
+        .to_string_lossy()
+        .trim()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn compute_gpu_sync_sig_for_target(
+    target_fps: u32,
+    max_hz: u32,
+    policy: GpuTuningPolicy,
+    target_exe: &std::path::Path,
+) -> String {
+    format!(
+        "gpu_v6|{}|{}|{}|{}",
+        target_fps,
+        max_hz.max(60),
+        policy.sig_tag(),
+        canonical_target_exe_sig_key(target_exe)
+    )
+}
+
 fn is_gpu_sync_cache_fresh(
     state: &crate::config::AppState,
     target_fps: u32,
@@ -205,7 +270,24 @@ fn is_gpu_sync_cache_fresh(
     policy: GpuTuningPolicy,
     now_secs: u64,
 ) -> bool {
+    if now_secs.saturating_sub(state.cached_gpu_sync_at) >= GPU_SYNC_CACHE_TTL_SECS {
+        return false;
+    }
     let sig = compute_gpu_sync_sig(target_fps, max_hz, policy);
+    // Require exact global signature match so a target-scoped cache entry for an older version
+    // never falsely satisfies a global sync after a new Roblox version directory is installed.
+    state.cached_gpu_sync_sig.as_deref() == Some(sig.as_str())
+}
+
+fn is_gpu_sync_cache_fresh_for_target(
+    state: &crate::config::AppState,
+    target_fps: u32,
+    max_hz: u32,
+    policy: GpuTuningPolicy,
+    target_exe: &std::path::Path,
+    now_secs: u64,
+) -> bool {
+    let sig = compute_gpu_sync_sig_for_target(target_fps, max_hz, policy, target_exe);
     state.cached_gpu_sync_sig.as_deref() == Some(sig.as_str())
         && now_secs.saturating_sub(state.cached_gpu_sync_at) < GPU_SYNC_CACHE_TTL_SECS
 }
@@ -228,10 +310,30 @@ fn record_gpu_sync_cache(
     true
 }
 
+fn record_gpu_sync_cache_for_target(
+    state: &mut crate::config::AppState,
+    target_fps: u32,
+    max_hz: u32,
+    policy: GpuTuningPolicy,
+    target_exe: &std::path::Path,
+    now_secs: u64,
+) -> bool {
+    let sig = compute_gpu_sync_sig_for_target(target_fps, max_hz, policy, target_exe);
+    if state.cached_gpu_sync_sig.as_deref() == Some(sig.as_str())
+        && state.cached_gpu_sync_at == now_secs
+    {
+        return false;
+    }
+    state.cached_gpu_sync_sig = Some(sig);
+    state.cached_gpu_sync_at = now_secs;
+    true
+}
+
 /// Builds or updates a Windows 10/11 `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` value string.
 /// Preserves existing non-conflicting user tokens (such as `GpuPreference=...` or `AutoHDREnable=...`)
 /// while enforcing `SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;` for independent flip-model tearing
-/// in borderless/windowed Direct3D 11 even when global `DirectXUserGlobalSettings` disables windowed optimizations.
+/// in borderless/windowed Direct3D 11. Never injects `GpuPreference=2` unless the user already had a
+/// `GpuPreference` token (use `build_player_directx_gpu_pref_value(..., enforce_dgpu = true)` to enforce dGPU).
 pub fn build_directx_flip_pref_value(existing: Option<&str>) -> String {
     let mut gpu_pref: Option<String> = None;
     let mut extras: Vec<String> = Vec::new();
@@ -256,7 +358,9 @@ pub fn build_directx_flip_pref_value(existing: Option<&str>) -> String {
     let mut tokens = Vec::with_capacity(3 + extras.len());
     tokens.push("SwapEffectUpgradeEnable=1".to_string());
     tokens.push("VRROptimizeEnable=1".to_string());
-    tokens.push(gpu_pref.unwrap_or_else(|| "GpuPreference=2".to_string()));
+    if let Some(gp) = gpu_pref {
+        tokens.push(gp);
+    }
     for extra in extras {
         tokens.push(extra);
     }
@@ -264,6 +368,47 @@ pub fn build_directx_flip_pref_value(existing: Option<&str>) -> String {
     let mut out = tokens.join(";");
     out.push(';');
     out
+}
+
+/// Strips ONLY OxideStrap's DirectX Flip-Model/VRR tokens (`SwapEffectUpgradeEnable`, `VRROptimizeEnable`)
+/// from an `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` value string while preserving unrelated
+/// user tokens (`AutoHDREnable`, `GpuPreference`, etc.).
+/// Returns `None` if neither token was present, `Some("")` if no tokens remain (safe to delete value),
+/// or `Some(cleaned)` with remaining tokens preserved.
+pub fn strip_directx_flip_model_tokens(existing: &str) -> Option<String> {
+    let mut stripped_any = false;
+    let mut kept: Vec<String> = Vec::new();
+
+    for part in existing.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("swapeffectupgradeenable=") || lower.starts_with("vrroptimizeenable=") {
+            stripped_any = true;
+            continue;
+        }
+        kept.push(trimmed.to_string());
+    }
+
+    if !stripped_any {
+        return None;
+    }
+    if kept.is_empty() {
+        Some(String::new())
+    } else {
+        let mut out = kept.join(";");
+        out.push(';');
+        Some(out)
+    }
+}
+
+/// Pure bounds-safe check for Qt's serialized `window_geometry_ribbon` bytes: returns `true` iff
+/// the buffer is at least 106 bytes and `FrameGeometry` (`42..74`) equals `NormalGeometry` (`74..106`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_frameless_qt_window_geometry(buf: &[u8]) -> bool {
+    buf.len() >= 106 && buf[42..74] == buf[74..106]
 }
 
 /// Collects all local `RobloxPlayerBeta.exe` binary paths for DirectX flip-model registration.
@@ -438,7 +583,7 @@ pub fn probe_vendor_driver_apis() -> VendorGpuApiStatus {
         VendorGpuApiStatus {
             nvapi_dll_present: dll_exists(nv_dll),
             amd_adlx_dll_present: dll_exists(amd_dll),
-            intel_igcl_dll_present: dll_exists("ControlLib.dll"),
+            intel_igcl_dll_present: dll_exists(INTEL_IGCL_DLL_NAME),
         }
     }
     #[cfg(not(windows))]
@@ -488,6 +633,7 @@ fn sync_gpu_presentation_for_fps_with_policy(
     let report = sync_gpu_presentation_with_policy(target_fps, max_hz, policy);
     if !report.isolated_mock {
         let now_secs = current_unix_secs();
+        let _lock = crate::config::ConfigFileLock::acquire();
         let mut state = crate::config::AppState::load_raw();
         if record_gpu_sync_cache(&mut state, target_fps, max_hz, policy, now_secs) {
             let _ = state.save();
@@ -538,6 +684,7 @@ pub fn sync_gpu_presentation_force_with_policy(
     let report = sync_gpu_presentation_with_policy(target_fps, max_hz, policy);
     if !report.isolated_mock {
         let now_secs = current_unix_secs();
+        let _lock = crate::config::ConfigFileLock::acquire();
         let mut state = crate::config::AppState::load_raw();
         if record_gpu_sync_cache(&mut state, target_fps, max_hz, policy, now_secs) {
             let _ = state.save();
@@ -561,69 +708,111 @@ pub fn sync_gpu_presentation_for_target(
     sync_gpu_presentation_for_target_with_policy(target_fps, target_exe, is_studio, policy)
 }
 
+/// Dirty-gated target-scoped GPU presentation synchronization for launch hot paths.
+/// When `state` (or on-disk `AppState` when `None`) has an exact fresh cache hit matching
+/// `(target_fps, max_hz, policy, target_exe)` within the 12-hour TTL, returns immediately
+/// with 0 HKCU `DirectX\UserGpuPreferences` queries/writes and 0 `AppCompatFlags\Layers` /
+/// `LayoutSettings` enumerations.
+#[allow(dead_code)]
+pub fn sync_gpu_presentation_for_target_with_policy_and_state(
+    target_fps: u32,
+    target_exe: &std::path::Path,
+    is_studio: bool,
+    policy: GpuTuningPolicy,
+    state: Option<&crate::config::AppState>,
+) -> GpuPresentationSyncReport {
+    let max_hz = DisplayManager::get_max_refresh_rate().max(60);
+    let bypass_vsync = should_bypass_monitor_vsync(target_fps, max_hz);
+    let is_mock = is_gpu_driver_mock_active();
+    let now_secs = current_unix_secs();
+
+    let loaded_state = if state.is_none() && !is_mock {
+        Some(crate::config::AppState::load_raw())
+    } else {
+        None
+    };
+    let effective_state = state.or(loaded_state.as_ref());
+
+    if let Some(st) = effective_state {
+        if is_gpu_sync_cache_fresh_for_target(
+            st,
+            target_fps,
+            max_hz,
+            policy,
+            target_exe,
+            now_secs,
+        ) {
+            if let Ok(mut c) = last_synced_cache().lock() {
+                *c = Some((target_fps, max_hz, policy));
+            }
+            return GpuPresentationSyncReport {
+                target_fps,
+                max_monitor_hz: max_hz,
+                bypass_monitor_vsync: bypass_vsync,
+                directx_entries_updated: 0,
+                isolated_mock: is_mock,
+                ..Default::default()
+            };
+        }
+    }
+
+    if is_mock {
+        return sync_gpu_presentation_with_policy(target_fps, max_hz, policy);
+    }
+
+    let mut report = sync_gpu_presentation_with_policy(target_fps, max_hz, policy);
+
+    #[cfg(windows)]
+    if target_exe.is_file() {
+        let one_exe = vec![target_exe.to_path_buf()];
+        report.directx_entries_updated += if is_studio {
+            if policy.enforce_dgpu {
+                directx_prefs::apply_studio_directx_dgpu_prefs(&one_exe)
+            } else {
+                directx_prefs::remove_directx_flip_model_prefs(&one_exe)
+            }
+        } else {
+            directx_prefs::apply_player_directx_prefs(
+                &one_exe,
+                should_enable_directx_flip_vrr(false),
+                policy.enforce_dgpu,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = is_studio;
+
+    {
+        let _lock = crate::config::ConfigFileLock::acquire();
+        let mut updated_state = crate::config::AppState::load_raw();
+        if record_gpu_sync_cache_for_target(
+            &mut updated_state,
+            target_fps,
+            max_hz,
+            policy,
+            target_exe,
+            now_secs,
+        ) {
+            let _ = updated_state.save_cache_fast();
+        }
+    }
+
+    report
+}
+
 pub fn sync_gpu_presentation_for_target_with_policy(
     target_fps: u32,
     target_exe: &std::path::Path,
     is_studio: bool,
     policy: GpuTuningPolicy,
 ) -> GpuPresentationSyncReport {
-    let max_hz = DisplayManager::get_max_refresh_rate().max(60);
-    let bypass_vsync = should_bypass_monitor_vsync(target_fps, max_hz);
-
-    if is_gpu_driver_mock_active() {
-        return sync_gpu_presentation_with_policy(target_fps, max_hz, policy);
-    }
-
-    let now_secs = current_unix_secs();
-
-    let state = crate::config::AppState::load_raw();
-    if is_gpu_sync_cache_fresh(&state, target_fps, max_hz, policy, now_secs) {
-        #[cfg(windows)]
-        let dx_updated = {
-            let one_exe = vec![target_exe.to_path_buf()];
-            if is_studio {
-                let updated = if policy.enforce_dgpu {
-                    directx_prefs::apply_studio_directx_dgpu_prefs(&one_exe)
-                } else {
-                    directx_prefs::remove_directx_flip_model_prefs(&one_exe)
-                };
-                directx_prefs::repair_studio_window_frame_geometry();
-                updated
-            } else {
-                let mut updated = directx_prefs::apply_player_directx_prefs(
-                    &one_exe,
-                    should_enable_directx_flip_vrr(false),
-                    policy.enforce_dgpu,
-                );
-                if policy.clean_fso_compat {
-                    updated += clean_conflicting_fso_compat_layers_for_player();
-                }
-                updated
-            }
-        };
-        #[cfg(not(windows))]
-        let dx_updated = 0;
-
-        if let Ok(mut c) = last_synced_cache().lock() {
-            *c = Some((target_fps, max_hz, policy));
-        }
-
-        return GpuPresentationSyncReport {
-            target_fps,
-            max_monitor_hz: max_hz,
-            bypass_monitor_vsync: bypass_vsync,
-            directx_entries_updated: dx_updated,
-            isolated_mock: false,
-            ..Default::default()
-        };
-    }
-
-    let report = sync_gpu_presentation_with_policy(target_fps, max_hz, policy);
-    let mut updated_state = state;
-    if record_gpu_sync_cache(&mut updated_state, target_fps, max_hz, policy, now_secs) {
-        let _ = updated_state.save();
-    }
-    report
+    sync_gpu_presentation_for_target_with_policy_and_state(
+        target_fps,
+        target_exe,
+        is_studio,
+        policy,
+        None,
+    )
 }
 
 #[allow(dead_code)]
@@ -729,9 +918,8 @@ pub fn restore_default_gpu_presentation() {
 
     #[cfg(windows)]
     {
-        let restore_pol = GpuTuningPolicy::restore_defaults();
-        let _ = nvapi_drs::sync_roblox_nvapi_profiles(60, false, restore_pol);
-        let _ = intel_igcl::sync_roblox_intel_igcl_profiles(60, false, restore_pol);
+        let _ = nvapi_drs::restore_roblox_nvapi_profiles();
+        let _ = intel_igcl::restore_roblox_intel_igcl_profiles();
         amd_adlx::recover_stale_amd_adlx_if_idle();
         let _ = directx_prefs::remove_directx_flip_model_prefs(&collect_roblox_executable_paths());
         let _ = directx_prefs::remove_directx_flip_model_prefs(&collect_studio_executable_paths());
@@ -795,6 +983,7 @@ mod directx_prefs {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
@@ -803,6 +992,7 @@ mod directx_prefs {
 
     use super::{
         build_player_directx_gpu_pref_value, build_studio_directx_gpu_pref_value,
+        is_frameless_qt_window_geometry, strip_directx_flip_model_tokens,
         strip_disable_fso_layer_token,
     };
 
@@ -861,8 +1051,11 @@ mod directx_prefs {
                 );
                 if q == 0 && val_type == REG_SZ && byte_len >= 2 {
                     let u16_len = (byte_len as usize / 2).min(buf.len());
-                    let s = String::from_utf16_lossy(&buf[..u16_len]);
-                    Some(s.trim_matches('\0').to_string())
+                    let nul_len = buf[..u16_len]
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(u16_len);
+                    Some(String::from_utf16_lossy(&buf[..nul_len]))
                 } else {
                     None
                 }
@@ -910,6 +1103,9 @@ mod directx_prefs {
     }
 
     pub fn remove_directx_flip_model_prefs(exe_paths: &[PathBuf]) -> usize {
+        if exe_paths.is_empty() {
+            return 0;
+        }
         let subkey_w = to_wide_null(DX_GPU_PREFS_SUBKEY);
         let mut hkey: HKEY = std::ptr::null_mut();
         let status = unsafe {
@@ -917,7 +1113,7 @@ mod directx_prefs {
                 HKEY_CURRENT_USER,
                 subkey_w.as_ptr(),
                 0,
-                KEY_SET_VALUE,
+                KEY_READ | KEY_SET_VALUE,
                 &mut hkey,
             )
         };
@@ -925,19 +1121,64 @@ mod directx_prefs {
             return 0;
         }
 
-        let mut removed = 0usize;
+        let mut updated_or_removed = 0usize;
         for path in exe_paths {
             let val_name_w = to_wide_null(&path.to_string_lossy());
-            let del = unsafe { RegDeleteValueW(hkey, val_name_w.as_ptr()) };
-            if del == 0 {
-                removed += 1;
+            let existing = unsafe {
+                let mut buf = [0u16; 512];
+                let mut byte_len = (buf.len() * 2) as u32;
+                let mut val_type = 0u32;
+                let q = RegQueryValueExW(
+                    hkey,
+                    val_name_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut byte_len,
+                );
+                if q == 0 && val_type == REG_SZ && byte_len >= 2 {
+                    let u16_len = (byte_len as usize / 2).min(buf.len());
+                    let nul_len = buf[..u16_len]
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(u16_len);
+                    Some(String::from_utf16_lossy(&buf[..nul_len]))
+                } else {
+                    None
+                }
+            };
+
+            let Some(raw) = existing else {
+                continue;
+            };
+            let Some(cleaned) = strip_directx_flip_model_tokens(&raw) else {
+                continue;
+            };
+
+            let rc = if cleaned.is_empty() {
+                unsafe { RegDeleteValueW(hkey, val_name_w.as_ptr()) }
+            } else {
+                let val_w = to_wide_null(&cleaned);
+                unsafe {
+                    RegSetValueExW(
+                        hkey,
+                        val_name_w.as_ptr(),
+                        0,
+                        REG_SZ,
+                        val_w.as_ptr() as *const u8,
+                        (val_w.len() * 2) as u32,
+                    )
+                }
+            };
+            if rc == 0 {
+                updated_or_removed += 1;
             }
         }
 
         unsafe {
             RegCloseKey(hkey);
         }
-        removed
+        updated_or_removed
     }
 
     /// Checks `HKCU\Software\Roblox\RobloxStudio\LayoutSettings\window_geometry_ribbon`
@@ -976,11 +1217,11 @@ mod directx_prefs {
         };
 
         // In Qt's UTF-16 @ByteArray(...) serialized geometry (156 bytes),
-        // FrameGeometry top is at bytes 50..58 and NormalGeometry top is at bytes 82..90.
+        // FrameGeometry is at bytes 42..74 and NormalGeometry is at bytes 74..106.
         // If FrameGeometry == NormalGeometry (0-pixel non-client caption frame), delete it so Qt recreates a standard framed window.
-        if q == 0 && byte_len >= 104 {
-            let slice = &buf[..byte_len as usize];
-            if slice.len() >= 104 && slice[42..74] == slice[74..106] {
+        if q == 0 && byte_len >= 106 {
+            let slice = &buf[..(byte_len as usize).min(buf.len())];
+            if is_frameless_qt_window_geometry(slice) {
                 unsafe {
                     let _ = RegDeleteValueW(hkey, val_name_w.as_ptr());
                 }
@@ -1017,7 +1258,7 @@ mod directx_prefs {
 
         let mut conflicts = Vec::new();
         let mut idx = 0u32;
-        loop {
+        while idx < 4096 {
             let mut name_buf = [0u16; 1024];
             let mut name_len = name_buf.len() as u32;
             let mut data_buf = [0u16; 512];
@@ -1035,10 +1276,13 @@ mod directx_prefs {
                     &mut data_bytes,
                 )
             };
-            if rc != 0 {
+            if rc == ERROR_NO_MORE_ITEMS {
                 break;
             }
             idx += 1;
+            if rc == ERROR_MORE_DATA || rc != 0 {
+                continue;
+            }
             if val_type != REG_SZ || name_len == 0 || data_bytes < 2 {
                 continue;
             }
@@ -1047,9 +1291,12 @@ mod directx_prefs {
                 continue;
             }
             let u16_len = (data_bytes as usize / 2).min(data_buf.len());
-            let data = String::from_utf16_lossy(&data_buf[..u16_len]);
-            let data_trimmed = data.trim_matches('\0');
-            if strip_disable_fso_layer_token(data_trimmed).is_some() {
+            let nul_len = data_buf[..u16_len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(u16_len);
+            let data = String::from_utf16_lossy(&data_buf[..nul_len]);
+            if strip_disable_fso_layer_token(&data).is_some() {
                 conflicts.push(name);
             }
         }
@@ -1078,7 +1325,7 @@ mod directx_prefs {
 
         let mut planned_edits: Vec<(String, String)> = Vec::new();
         let mut idx = 0u32;
-        loop {
+        while idx < 4096 {
             let mut name_buf = [0u16; 1024];
             let mut name_len = name_buf.len() as u32;
             let mut data_buf = [0u16; 512];
@@ -1096,10 +1343,13 @@ mod directx_prefs {
                     &mut data_bytes,
                 )
             };
-            if rc != 0 {
+            if rc == ERROR_NO_MORE_ITEMS {
                 break;
             }
             idx += 1;
+            if rc == ERROR_MORE_DATA || rc != 0 {
+                continue;
+            }
             if val_type != REG_SZ || name_len == 0 || data_bytes < 2 {
                 continue;
             }
@@ -1108,9 +1358,12 @@ mod directx_prefs {
                 continue;
             }
             let u16_len = (data_bytes as usize / 2).min(data_buf.len());
-            let data = String::from_utf16_lossy(&data_buf[..u16_len]);
-            let data_trimmed = data.trim_matches('\0');
-            if let Some(cleaned) = strip_disable_fso_layer_token(data_trimmed) {
+            let nul_len = data_buf[..u16_len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(u16_len);
+            let data = String::from_utf16_lossy(&data_buf[..nul_len]);
+            if let Some(cleaned) = strip_disable_fso_layer_token(&data) {
                 planned_edits.push((name, cleaned));
             }
         }
@@ -1150,7 +1403,7 @@ pub(crate) mod nvapi_drs {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
     use crate::config::UNLIMITED_FPS;
 
@@ -1161,6 +1414,7 @@ pub(crate) mod nvapi_drs {
 
     // NVAPI QueryInterface function IDs
     const ID_NVAPI_INITIALIZE: u32 = 0x0150E828;
+    const ID_NVAPI_UNLOAD: u32 = 0xD22BDD7E;
     const ID_DRS_CREATE_SESSION: u32 = 0x0694D52E;
     const ID_DRS_DESTROY_SESSION: u32 = 0xDAD9CFF8;
     const ID_DRS_LOAD_SETTINGS: u32 = 0x375DBD6B;
@@ -1273,6 +1527,7 @@ pub(crate) mod nvapi_drs {
 
     type FnQueryInterface = unsafe extern "C" fn(u32) -> *const c_void;
     type FnInitialize = unsafe extern "C" fn() -> i32;
+    type FnUnload = unsafe extern "C" fn() -> i32;
     type FnCreateSession = unsafe extern "C" fn(*mut *mut c_void) -> i32;
     type FnDestroySession = unsafe extern "C" fn(*mut c_void) -> i32;
     type FnLoadSettings = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -1311,13 +1566,35 @@ pub(crate) mod nvapi_drs {
         bypass_vsync: bool,
         policy: super::GpuTuningPolicy,
     ) -> (bool, usize) {
-        let dll_w: Vec<u16> = OsStr::new(NVAPI_DLL_NAME)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        sync_roblox_nvapi_profiles_inner(target_fps, bypass_vsync, policy, false)
+    }
+
+    /// True uninstall/restore path: deletes OxideStrap's per-application DRS overrides (`VSYNCMODE_ID`,
+    /// `FRL_FPS_ID`, P-State, Shader Disk Cache, Low Latency, Vulkan-DXPresent) instead of writing
+    /// `VSYNCMODE_PASSIVE`.
+    pub fn restore_roblox_nvapi_profiles() -> (bool, usize) {
+        sync_roblox_nvapi_profiles_inner(60, false, super::GpuTuningPolicy::restore_defaults(), true)
+    }
+
+    fn sync_roblox_nvapi_profiles_inner(
+        target_fps: u32,
+        bypass_vsync: bool,
+        policy: super::GpuTuningPolicy,
+        delete_all_overrides: bool,
+    ) -> (bool, usize) {
+        struct NvApiUnloadGuard(Option<FnUnload>);
+        impl Drop for NvApiUnloadGuard {
+            fn drop(&mut self) {
+                if let Some(unload_fn) = self.0 {
+                    unsafe {
+                        let _ = unload_fn();
+                    }
+                }
+            }
+        }
 
         unsafe {
-            let h_mod = LoadLibraryW(dll_w.as_ptr());
+            let h_mod = super::load_system_dll(NVAPI_DLL_NAME);
             if h_mod.is_null() {
                 return (false, 0);
             }
@@ -1330,6 +1607,7 @@ pub(crate) mod nvapi_drs {
                 let query_interface: FnQueryInterface = std::mem::transmute(qi_raw);
 
                 let init_ptr = query_interface(ID_NVAPI_INITIALIZE);
+                let unload_ptr = query_interface(ID_NVAPI_UNLOAD);
                 let create_sess_ptr = query_interface(ID_DRS_CREATE_SESSION);
                 let destroy_sess_ptr = query_interface(ID_DRS_DESTROY_SESSION);
                 let load_ptr = query_interface(ID_DRS_LOAD_SETTINGS);
@@ -1368,6 +1646,11 @@ pub(crate) mod nvapi_drs {
                 if nv_init() != 0 {
                     return (false, 0);
                 }
+                let _unload_guard = NvApiUnloadGuard(if unload_ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, FnUnload>(unload_ptr))
+                });
 
                 let create_session: FnCreateSession = std::mem::transmute(create_sess_ptr);
                 let destroy_session: FnDestroySession = std::mem::transmute(destroy_sess_ptr);
@@ -1465,6 +1748,7 @@ pub(crate) mod nvapi_drs {
                         // Fallback: if RobloxPlayerBeta.exe is not mapped in a stripped DRS DB and we need VSync bypass,
                         // attach it to the 'Roblox' profile if available.
                         if (rc != 0 || h_profile.is_null())
+                            && !delete_all_overrides
                             && bypass_vsync
                             && exe_name.eq_ignore_ascii_case("RobloxPlayerBeta.exe")
                             && !find_prof_ptr.is_null()
@@ -1499,7 +1783,7 @@ pub(crate) mod nvapi_drs {
                             super::nvapi_allows_vsync_and_dxpresent_for_exe(exe_name);
 
                         // 1. Check & clear per-profile NVIDIA Frame Rate Limiter if it clamps below target_fps
-                        if bypass_vsync {
+                        if !delete_all_overrides && bypass_vsync {
                             *setting = std::mem::zeroed();
                             setting.version = setting_ver;
                             if get_setting(h_session, h_profile, FRL_FPS_ID, &mut *setting) == 0
@@ -1550,9 +1834,12 @@ pub(crate) mod nvapi_drs {
                             }
                         };
 
-                        // 2. VSYNCMODE_ID (0x00A879CF): enforce on Player profiles only, and actively
-                        // scrub any stale user override from RobloxStudioBeta.exe.
-                        if allow_player_present {
+                        // 2. On full restore, delete VSYNCMODE_ID and FRL_FPS_ID user overrides instead of writing PASSIVE.
+                        // Otherwise enforce VSYNCMODE_ID on Player profiles only and scrub Studio.
+                        if delete_all_overrides {
+                            sync_dword_override(VSYNCMODE_ID, false, 0);
+                            sync_dword_override(FRL_FPS_ID, false, 0);
+                        } else if allow_player_present {
                             sync_dword_override(VSYNCMODE_ID, true, desired_vsync);
                         } else {
                             sync_dword_override(VSYNCMODE_ID, false, 0);
@@ -1597,10 +1884,9 @@ pub fn intel_igcl_allows_flip_override_for_exe(exe_name: &str) -> bool {
 /// Loaded strictly inside OxideStrap's own process and freed immediately (never injected into Roblox).
 #[cfg(windows)]
 pub(crate) mod intel_igcl {
-    use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::c_void;
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
     use crate::config::UNLIMITED_FPS;
 
@@ -1701,21 +1987,21 @@ pub(crate) mod intel_igcl {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct CtlPropertyInfoFloat {
-        pub default_enable: bool,
+        pub default_enable: u8,
         pub range_info: CtlPropertyRangeInfoFloat,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct CtlPropertyInfoInt {
-        pub default_enable: bool,
+        pub default_enable: u8,
         pub range_info: CtlPropertyRangeInfoInt,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct CtlPropertyInfoUInt {
-        pub default_enable: bool,
+        pub default_enable: u8,
         pub range_info: CtlPropertyRangeInfoUInt,
     }
 
@@ -1729,7 +2015,7 @@ pub(crate) mod intel_igcl {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub union CtlPropertyInfo {
-        pub bool_type: bool,
+        pub bool_type: u8,
         pub float_type: CtlPropertyInfoFloat,
         pub int_type: CtlPropertyInfoInt,
         pub enum_type: CtlPropertyInfoEnum,
@@ -1739,28 +2025,28 @@ pub(crate) mod intel_igcl {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct CtlPropertyInt {
-        pub enable: bool,
+        pub enable: u8,
         pub value: i32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct CtlPropertyUInt {
-        pub enable: bool,
+        pub enable: u8,
         pub value: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct CtlPropertyFloat {
-        pub enable: bool,
+        pub enable: u8,
         pub value: f32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub union CtlProperty {
-        pub bool_enable: bool,
+        pub bool_enable: u8,
         pub float_type: CtlPropertyFloat,
         pub int_type: CtlPropertyInt,
         pub enum_enable_type: u32,
@@ -1782,7 +2068,7 @@ pub(crate) mod intel_igcl {
         pub value: CtlPropertyInfo,
         pub custom_value_size: i32,
         pub p_custom_value: *mut c_void,
-        pub per_app_support: bool,
+        pub per_app_support: u8,
         pub conflicting_features: i64,
         pub feature_misc_support: i16,
         pub reserved: i16,
@@ -1807,7 +2093,7 @@ pub(crate) mod intel_igcl {
         pub feature_type: i32,
         pub application_name: *const i8,
         pub application_name_length: i8,
-        pub b_set: bool,
+        pub b_set: u8,
         pub value_type: i32,
         pub value: CtlProperty,
         pub custom_value_size: i32,
@@ -1830,13 +2116,27 @@ pub(crate) mod intel_igcl {
         bypass_vsync: bool,
         policy: super::GpuTuningPolicy,
     ) -> (bool, usize) {
-        let dll_w: Vec<u16> = OsStr::new("ControlLib.dll")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        sync_roblox_intel_igcl_profiles_inner(target_fps, bypass_vsync, policy, false)
+    }
 
+    /// Resets Intel IGCL per-application overrides for BOTH Player and Studio back to application defaults.
+    pub fn restore_roblox_intel_igcl_profiles() -> (bool, usize) {
+        sync_roblox_intel_igcl_profiles_inner(
+            60,
+            false,
+            super::GpuTuningPolicy::restore_defaults(),
+            true,
+        )
+    }
+
+    fn sync_roblox_intel_igcl_profiles_inner(
+        target_fps: u32,
+        bypass_vsync: bool,
+        policy: super::GpuTuningPolicy,
+        restore_mode: bool,
+    ) -> (bool, usize) {
         unsafe {
-            let h_mod = LoadLibraryW(dll_w.as_ptr());
+            let h_mod = super::load_system_dll(super::INTEL_IGCL_DLL_NAME);
             if h_mod.is_null() {
                 return (false, 0);
             }
@@ -1923,16 +2223,23 @@ pub(crate) mod intel_igcl {
                                 let allow_flip = super::intel_igcl_allows_flip_override_for_exe(exe_str);
 
                                 for feat in supported_slice {
-                                    if !feat.per_app_support {
+                                    if feat.per_app_support == 0 {
                                         continue;
                                     }
                                     match feat.feature_type {
                                         CTL_3D_FEATURE_LOW_LATENCY
                                             if feat.value_type == CTL_PROPERTY_VALUE_TYPE_ENUM =>
                                         {
+                                            // Player-only Low Latency (matching NVAPI Studio exclusion);
+                                            // Studio always targets Off so stale overrides are scrubbed/reset.
+                                            let effective_ll_mode = if allow_flip && !restore_mode {
+                                                policy.low_latency_mode
+                                            } else {
+                                                crate::config::GpuLowLatencyMode::Off
+                                            };
                                             let mask = feat.value.enum_type.supported_types;
                                             if let Some(desired) = select_intel_igcl_low_latency_value(
-                                                policy.low_latency_mode,
+                                                effective_ll_mode,
                                                 mask,
                                             ) {
                                                 let mut gs: Ctl3dFeatureGetSet = std::mem::zeroed();
@@ -1940,12 +2247,12 @@ pub(crate) mod intel_igcl {
                                                 gs.feature_type = CTL_3D_FEATURE_LOW_LATENCY;
                                                 gs.application_name = exe_c.as_ptr() as *const i8;
                                                 gs.application_name_length = exe_len;
-                                                gs.b_set = false;
+                                                gs.b_set = 0;
                                                 gs.value_type = CTL_PROPERTY_VALUE_TYPE_ENUM;
                                                 let already_matches = ctl_getset(dev, &mut gs) == 0
                                                     && gs.value.enum_enable_type == desired;
                                                 if !already_matches {
-                                                    gs.b_set = true;
+                                                    gs.b_set = 1;
                                                     gs.value_type = CTL_PROPERTY_VALUE_TYPE_ENUM;
                                                     gs.value.enum_enable_type = desired;
                                                     if ctl_getset(dev, &mut gs) == 0 {
@@ -1955,11 +2262,11 @@ pub(crate) mod intel_igcl {
                                             }
                                         }
                                         CTL_3D_FEATURE_GAMING_FLIP_MODES
-                                            if allow_flip
+                                            if (allow_flip || restore_mode)
                                                 && feat.value_type == CTL_PROPERTY_VALUE_TYPE_ENUM =>
                                         {
                                             let mask = feat.value.enum_type.supported_types;
-                                            let desired = if bypass_vsync {
+                                            let desired = if allow_flip && !restore_mode && bypass_vsync {
                                                 if (mask
                                                     & (CTL_GAMING_FLIP_MODE_FLAG_VSYNC_OFF_IGNORE_ALLOW_LIST
                                                         as u64))
@@ -1983,12 +2290,12 @@ pub(crate) mod intel_igcl {
                                                 gs.feature_type = CTL_3D_FEATURE_GAMING_FLIP_MODES;
                                                 gs.application_name = exe_c.as_ptr() as *const i8;
                                                 gs.application_name_length = exe_len;
-                                                gs.b_set = false;
+                                                gs.b_set = 0;
                                                 gs.value_type = CTL_PROPERTY_VALUE_TYPE_ENUM;
                                                 let already_matches = ctl_getset(dev, &mut gs) == 0
                                                     && gs.value.enum_enable_type == desired;
                                                 if !already_matches {
-                                                    gs.b_set = true;
+                                                    gs.b_set = 1;
                                                     gs.value_type = CTL_PROPERTY_VALUE_TYPE_ENUM;
                                                     gs.value.enum_enable_type = desired;
                                                     if ctl_getset(dev, &mut gs) == 0 {
@@ -1997,8 +2304,8 @@ pub(crate) mod intel_igcl {
                                                 }
                                             }
                                         }
-                                        CTL_3D_FEATURE_ENDURANCE_GAMING if on_ac => {
-                                            let disable_eg = policy.max_perf;
+                                        CTL_3D_FEATURE_ENDURANCE_GAMING if on_ac || restore_mode => {
+                                            let disable_eg = !restore_mode && policy.max_perf;
                                             if feat.value_type == CTL_PROPERTY_VALUE_TYPE_CUSTOM {
                                                 let desired_control = if disable_eg {
                                                     CTL_3D_ENDURANCE_GAMING_CONTROL_TURN_OFF
@@ -2014,7 +2321,7 @@ pub(crate) mod intel_igcl {
                                                 gs.feature_type = CTL_3D_FEATURE_ENDURANCE_GAMING;
                                                 gs.application_name = exe_c.as_ptr() as *const i8;
                                                 gs.application_name_length = exe_len;
-                                                gs.b_set = false;
+                                                gs.b_set = 0;
                                                 gs.value_type = CTL_PROPERTY_VALUE_TYPE_CUSTOM;
                                                 gs.custom_value_size =
                                                     std::mem::size_of::<CtlEnduranceGaming>() as i32;
@@ -2029,7 +2336,7 @@ pub(crate) mod intel_igcl {
                                                     eg.eg_control = desired_control;
                                                     eg.eg_mode =
                                                         CTL_3D_ENDURANCE_GAMING_MODE_BETTER_PERFORMANCE;
-                                                    gs.b_set = true;
+                                                    gs.b_set = 1;
                                                     gs.value_type = CTL_PROPERTY_VALUE_TYPE_CUSTOM;
                                                     gs.custom_value_size =
                                                         std::mem::size_of::<CtlEnduranceGaming>() as i32;
@@ -2047,15 +2354,15 @@ pub(crate) mod intel_igcl {
                                                 gs.feature_type = CTL_3D_FEATURE_ENDURANCE_GAMING;
                                                 gs.application_name = exe_c.as_ptr() as *const i8;
                                                 gs.application_name_length = exe_len;
-                                                gs.b_set = false;
+                                                gs.b_set = 0;
                                                 gs.value_type = CTL_PROPERTY_VALUE_TYPE_INT32;
                                                 let already_matches = ctl_getset(dev, &mut gs) == 0
-                                                    && !gs.value.int_type.enable;
+                                                    && gs.value.int_type.enable == 0;
                                                 if !already_matches {
-                                                    gs.b_set = true;
+                                                    gs.b_set = 1;
                                                     gs.value_type = CTL_PROPERTY_VALUE_TYPE_INT32;
                                                     gs.value.int_type = CtlPropertyInt {
-                                                        enable: false,
+                                                        enable: 0,
                                                         value: 0,
                                                     };
                                                     if ctl_getset(dev, &mut gs) == 0 {
@@ -2065,7 +2372,8 @@ pub(crate) mod intel_igcl {
                                             }
                                         }
                                         CTL_3D_FEATURE_FRAME_LIMIT
-                                            if bypass_vsync
+                                            if !restore_mode
+                                                && bypass_vsync
                                                 && (feat.value_type == CTL_PROPERTY_VALUE_TYPE_INT32
                                                     || feat.value_type == CTL_PROPERTY_VALUE_TYPE_UINT32) =>
                                         {
@@ -2074,7 +2382,7 @@ pub(crate) mod intel_igcl {
                                             gs.feature_type = CTL_3D_FEATURE_FRAME_LIMIT;
                                             gs.application_name = exe_c.as_ptr() as *const i8;
                                             gs.application_name_length = exe_len;
-                                            gs.b_set = false;
+                                            gs.b_set = 0;
                                             gs.value_type = feat.value_type;
                                             if ctl_getset(dev, &mut gs) == 0 {
                                                 let effective_target = if target_fps >= UNLIMITED_FPS {
@@ -2083,20 +2391,20 @@ pub(crate) mod intel_igcl {
                                                     target_fps
                                                 };
                                                 let clamped = if feat.value_type == CTL_PROPERTY_VALUE_TYPE_INT32 {
-                                                    gs.value.int_type.enable
+                                                    gs.value.int_type.enable != 0
                                                         && gs.value.int_type.value > 0
                                                         && (gs.value.int_type.value as u32) < effective_target
                                                 } else {
-                                                    gs.value.uint_type.enable
+                                                    gs.value.uint_type.enable != 0
                                                         && gs.value.uint_type.value > 0
                                                         && gs.value.uint_type.value < effective_target
                                                 };
                                                 if clamped {
-                                                    gs.b_set = true;
+                                                    gs.b_set = 1;
                                                     if feat.value_type == CTL_PROPERTY_VALUE_TYPE_INT32 {
-                                                        gs.value.int_type.enable = false;
+                                                        gs.value.int_type.enable = 0;
                                                     } else {
-                                                        gs.value.uint_type.enable = false;
+                                                        gs.value.uint_type.enable = 0;
                                                     }
                                                     if ctl_getset(dev, &mut gs) == 0 {
                                                         updated += 1;
@@ -2145,10 +2453,9 @@ pub mod amd_adlx {
 
     #[cfg(windows)]
     mod ffi {
-        use std::ffi::{c_void, OsStr};
-        use std::os::windows::ffi::OsStrExt;
+        use std::ffi::c_void;
         use windows_sys::Win32::Foundation::FreeLibrary;
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
         use super::WFVR_ALWAYS_OFF;
         use crate::config::{AmdAdlxGpuSnapshot, AmdAdlxSessionSnapshot, UNLIMITED_FPS};
@@ -2387,11 +2694,7 @@ pub mod amd_adlx {
         unsafe fn with_adlx_session<T>(
             f: impl FnOnce(*mut IAdlxGpuList, *mut IAdlx3dSettingsServices) -> T,
         ) -> Option<T> {
-            let dll_w: Vec<u16> = OsStr::new(ADLX_DLL_NAME)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let h_mod = LoadLibraryW(dll_w.as_ptr());
+            let h_mod = crate::launcher::gpu_driver::load_system_dll(ADLX_DLL_NAME);
             if h_mod.is_null() {
                 return None;
             }
@@ -2440,16 +2743,20 @@ pub mod amd_adlx {
             out
         }
 
-        pub fn snapshot_and_apply(
+        /// Snapshots ALL 5 Radeon 3D settings (`AntiLag`, `Chill`, `WaitForVerticalRefresh`, `FRTC`,
+        /// `EnhancedSync`) BEFORE invoking any setter (preventing interdependent drivers from zeroing
+        /// `EnhancedSync` when `WaitForVerticalRefresh` changes), invokes `pre_commit` so callers can
+        /// persist the snapshot to `state.json` BEFORE mutating, and returns the actually mutated snapshot.
+        pub fn snapshot_and_apply_with_precommit(
             target_fps: u32,
             bypass_vsync: bool,
             max_perf: bool,
             low_latency_mode: crate::config::GpuLowLatencyMode,
+            pre_commit: impl FnOnce(&AmdAdlxSessionSnapshot),
         ) -> Option<AmdAdlxSessionSnapshot> {
             unsafe {
                 with_adlx_session(|gpu_list, svc| {
                     let count = ((*(*gpu_list).vtbl).size)(gpu_list).min(8);
-                    let mut snap = AmdAdlxSessionSnapshot::default();
                     let effective_target = if target_fps >= UNLIMITED_FPS {
                         i32::MAX
                     } else {
@@ -2459,6 +2766,8 @@ pub mod amd_adlx {
                     let disable_enhanced_sync =
                         bypass_vsync || low_latency_mode == crate::config::GpuLowLatencyMode::Ultra;
 
+                    // Phase 1: READ-ONLY snapshot of ALL 5 settings across all GPUs BEFORE calling any setter.
+                    let mut planned_snap = AmdAdlxSessionSnapshot::default();
                     for idx in 0..count {
                         let mut gpu: *mut c_void = std::ptr::null_mut();
                         if ((*(*gpu_list).vtbl).at)(gpu_list, idx, &mut gpu) != 0 || gpu.is_null() {
@@ -2468,9 +2777,8 @@ pub mod amd_adlx {
                             gpu_index: idx,
                             ..Default::default()
                         };
-                        let mut changed_any = false;
+                        let mut needs_change = false;
 
-                        // 1. Radeon Anti-Lag (zero visual downgrade)
                         if low_latency {
                             let mut al: *mut IAdlx3dAntiLag = std::ptr::null_mut();
                             if ((*(*svc).vtbl).get_anti_lag)(svc, gpu, &mut al) == 0 && !al.is_null() {
@@ -2481,16 +2789,13 @@ pub mod amd_adlx {
                                     && ((*(*al).vtbl).is_enabled)(al, &mut en) == 0
                                     && en == 0
                                 {
-                                    if ((*(*al).vtbl).set_enabled)(al, 1) == 0 {
-                                        gsnap.anti_lag_enabled = Some(false);
-                                        changed_any = true;
-                                    }
+                                    gsnap.anti_lag_enabled = Some(false);
+                                    needs_change = true;
                                 }
                                 ((*(*al).vtbl).release)(al);
                             }
                         }
 
-                        // 2. Radeon Chill = Off (stops idle/Studio orbit FPS throttling)
                         if max_perf {
                             let mut ch: *mut IAdlx3dChill = std::ptr::null_mut();
                             if ((*(*svc).vtbl).get_chill)(svc, gpu, &mut ch) == 0 && !ch.is_null() {
@@ -2501,16 +2806,13 @@ pub mod amd_adlx {
                                     && ((*(*ch).vtbl).is_enabled)(ch, &mut en) == 0
                                     && en != 0
                                 {
-                                    if ((*(*ch).vtbl).set_enabled)(ch, 0) == 0 {
-                                        gsnap.chill_enabled = Some(true);
-                                        changed_any = true;
-                                    }
+                                    gsnap.chill_enabled = Some(true);
+                                    needs_change = true;
                                 }
                                 ((*(*ch).vtbl).release)(ch);
                             }
                         }
 
-                        // 3. Wait for Vertical Refresh = Always Off (ONLY when target_fps > monitor Hz)
                         if bypass_vsync {
                             let mut vs: *mut IAdlx3dWaitForVerticalRefresh = std::ptr::null_mut();
                             if ((*(*svc).vtbl).get_wait_for_vertical_refresh)(svc, gpu, &mut vs) == 0
@@ -2523,16 +2825,13 @@ pub mod amd_adlx {
                                     && ((*(*vs).vtbl).get_mode)(vs, &mut mode) == 0
                                     && mode != WFVR_ALWAYS_OFF
                                 {
-                                    if ((*(*vs).vtbl).set_mode)(vs, WFVR_ALWAYS_OFF) == 0 {
-                                        gsnap.vsync_mode = Some(mode);
-                                        changed_any = true;
-                                    }
+                                    gsnap.vsync_mode = Some(mode);
+                                    needs_change = true;
                                 }
                                 ((*(*vs).vtbl).release)(vs);
                             }
                         }
 
-                        // 4. Frame Rate Target Control (ONLY disable if clamping below target_fps)
                         if bypass_vsync {
                             let mut frtc: *mut IAdlx3dFrtc = std::ptr::null_mut();
                             if ((*(*svc).vtbl).get_frame_rate_target_control)(svc, gpu, &mut frtc) == 0
@@ -2549,17 +2848,14 @@ pub mod amd_adlx {
                                     && cur_fps > 0
                                     && cur_fps < effective_target
                                 {
-                                    if ((*(*frtc).vtbl).set_enabled)(frtc, 0) == 0 {
-                                        gsnap.frtc_enabled = Some(true);
-                                        gsnap.frtc_fps = Some(cur_fps);
-                                        changed_any = true;
-                                    }
+                                    gsnap.frtc_enabled = Some(true);
+                                    gsnap.frtc_fps = Some(cur_fps);
+                                    needs_change = true;
                                 }
                                 ((*(*frtc).vtbl).release)(frtc);
                             }
                         }
 
-                        // 5. Radeon Enhanced Sync = Off (eliminates ring-buffer flip jitter during Ultra/bypass sessions)
                         if disable_enhanced_sync {
                             let mut es: *mut IAdlx3dEnhancedSync = std::ptr::null_mut();
                             if ((*(*svc).vtbl).get_enhanced_sync)(svc, gpu, &mut es) == 0
@@ -2572,21 +2868,109 @@ pub mod amd_adlx {
                                     && ((*(*es).vtbl).is_enabled)(es, &mut en) == 0
                                     && en != 0
                                 {
-                                    if ((*(*es).vtbl).set_enabled)(es, 0) == 0 {
-                                        gsnap.enhanced_sync_enabled = Some(true);
-                                        changed_any = true;
-                                    }
+                                    gsnap.enhanced_sync_enabled = Some(true);
+                                    needs_change = true;
+                                }
+                                ((*(*es).vtbl).release)(es);
+                            }
+                        }
+
+                        if needs_change {
+                            planned_snap.gpus.push(gsnap);
+                        }
+                        release_iface(gpu);
+                    }
+
+                    if planned_snap.gpus.is_empty() {
+                        return AmdAdlxSessionSnapshot::default();
+                    }
+
+                    // Phase 2: Crash-safe pre-commit of the full read snapshot BEFORE calling any setter.
+                    pre_commit(&planned_snap);
+
+                    // Phase 3: Apply planned mutations and record actually changed fields.
+                    let mut applied_snap = AmdAdlxSessionSnapshot::default();
+                    for planned in &planned_snap.gpus {
+                        let mut gpu: *mut c_void = std::ptr::null_mut();
+                        if ((*(*gpu_list).vtbl).at)(gpu_list, planned.gpu_index, &mut gpu) != 0
+                            || gpu.is_null()
+                        {
+                            continue;
+                        }
+                        let mut actual = AmdAdlxGpuSnapshot {
+                            gpu_index: planned.gpu_index,
+                            ..Default::default()
+                        };
+                        let mut changed_any = false;
+
+                        if let Some(orig_al) = planned.anti_lag_enabled {
+                            let mut al: *mut IAdlx3dAntiLag = std::ptr::null_mut();
+                            if ((*(*svc).vtbl).get_anti_lag)(svc, gpu, &mut al) == 0 && !al.is_null() {
+                                if ((*(*al).vtbl).set_enabled)(al, 1) == 0 {
+                                    actual.anti_lag_enabled = Some(orig_al);
+                                    changed_any = true;
+                                }
+                                ((*(*al).vtbl).release)(al);
+                            }
+                        }
+
+                        if let Some(orig_chill) = planned.chill_enabled {
+                            let mut ch: *mut IAdlx3dChill = std::ptr::null_mut();
+                            if ((*(*svc).vtbl).get_chill)(svc, gpu, &mut ch) == 0 && !ch.is_null() {
+                                if ((*(*ch).vtbl).set_enabled)(ch, 0) == 0 {
+                                    actual.chill_enabled = Some(orig_chill);
+                                    changed_any = true;
+                                }
+                                ((*(*ch).vtbl).release)(ch);
+                            }
+                        }
+
+                        if let Some(orig_vsync) = planned.vsync_mode {
+                            let mut vs: *mut IAdlx3dWaitForVerticalRefresh = std::ptr::null_mut();
+                            if ((*(*svc).vtbl).get_wait_for_vertical_refresh)(svc, gpu, &mut vs) == 0
+                                && !vs.is_null()
+                            {
+                                if ((*(*vs).vtbl).set_mode)(vs, WFVR_ALWAYS_OFF) == 0 {
+                                    actual.vsync_mode = Some(orig_vsync);
+                                    changed_any = true;
+                                }
+                                ((*(*vs).vtbl).release)(vs);
+                            }
+                        }
+
+                        if let Some(orig_frtc) = planned.frtc_enabled {
+                            let mut frtc: *mut IAdlx3dFrtc = std::ptr::null_mut();
+                            if ((*(*svc).vtbl).get_frame_rate_target_control)(svc, gpu, &mut frtc) == 0
+                                && !frtc.is_null()
+                            {
+                                if ((*(*frtc).vtbl).set_enabled)(frtc, 0) == 0 {
+                                    actual.frtc_enabled = Some(orig_frtc);
+                                    actual.frtc_fps = planned.frtc_fps;
+                                    changed_any = true;
+                                }
+                                ((*(*frtc).vtbl).release)(frtc);
+                            }
+                        }
+
+                        if let Some(orig_es) = planned.enhanced_sync_enabled {
+                            let mut es: *mut IAdlx3dEnhancedSync = std::ptr::null_mut();
+                            if ((*(*svc).vtbl).get_enhanced_sync)(svc, gpu, &mut es) == 0
+                                && !es.is_null()
+                            {
+                                if ((*(*es).vtbl).set_enabled)(es, 0) == 0 {
+                                    actual.enhanced_sync_enabled = Some(orig_es);
+                                    changed_any = true;
                                 }
                                 ((*(*es).vtbl).release)(es);
                             }
                         }
 
                         if changed_any {
-                            snap.gpus.push(gsnap);
+                            applied_snap.gpus.push(actual);
                         }
                         release_iface(gpu);
                     }
-                    snap
+                    applied_snap
                 })
                 .filter(|s| !s.gpus.is_empty())
             }
@@ -2683,19 +3067,33 @@ pub mod amd_adlx {
 
             #[cfg(windows)]
             {
+                let _lock = crate::config::ConfigFileLock::acquire();
                 let mut state = AppState::load_raw();
                 if state.saved_amd_adlx_snapshot.is_some() {
                     return Self { active: true };
                 }
-                if let Some(snap) = ffi::snapshot_and_apply(
+                let mut pre_committed = false;
+                let applied = ffi::snapshot_and_apply_with_precommit(
                     config.target_fps,
                     bypass_vsync,
                     config.gpu_driver_max_perf_enabled,
                     low_latency_mode,
-                ) {
-                    state.saved_amd_adlx_snapshot = Some(snap);
-                    let _ = state.save();
+                    |planned| {
+                        state.saved_amd_adlx_snapshot = Some(planned.clone());
+                        let _ = state.save();
+                        pre_committed = true;
+                    },
+                );
+                if let Some(actual_snap) = applied {
+                    if state.saved_amd_adlx_snapshot.as_ref() != Some(&actual_snap) {
+                        state.saved_amd_adlx_snapshot = Some(actual_snap);
+                        let _ = state.save();
+                    }
                     return Self { active: true };
+                } else if pre_committed {
+                    // Roll back pre-committed snapshot when all ADLX setters failed
+                    state.saved_amd_adlx_snapshot = None;
+                    let _ = state.save();
                 }
             }
             Self { active: false }
@@ -2725,6 +3123,7 @@ pub mod amd_adlx {
         if any_alive {
             return;
         }
+        let _lock = crate::config::ConfigFileLock::acquire();
         let mut state = AppState::load_raw();
         if let Some(snap) = clear_amd_adlx_recovery_state_if_idle(&mut state, false) {
             #[cfg(windows)]
@@ -2765,20 +3164,85 @@ mod tests {
 
     #[test]
     fn test_build_directx_flip_pref_value_preserves_user_tokens() {
+        // Without enforce_dgpu, must NOT invent GpuPreference=2 when user had no existing GpuPreference
         assert_eq!(
             build_directx_flip_pref_value(None),
-            "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;GpuPreference=2;"
+            "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;"
         );
-
         assert_eq!(
             build_directx_flip_pref_value(Some("SwapEffectUpgradeEnable=0;")),
-            "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;GpuPreference=2;"
+            "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;"
         );
-
         assert_eq!(
-            build_directx_flip_pref_value(Some("GpuPreference=1;AutoHDREnable=1;SwapEffectUpgradeEnable=0;")),
+            build_directx_flip_pref_value(Some("AutoHDREnable=1;")),
+            "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;AutoHDREnable=1;"
+        );
+        assert_eq!(
+            build_directx_flip_pref_value(Some(
+                "GpuPreference=1;AutoHDREnable=1;SwapEffectUpgradeEnable=0;"
+            )),
             "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;GpuPreference=1;AutoHDREnable=1;"
         );
+
+        // build_player_directx_gpu_pref_value with enforce_dgpu = false must NOT inject GpuPreference=2
+        assert_eq!(
+            build_player_directx_gpu_pref_value(None, true, false),
+            "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;"
+        );
+        assert_eq!(
+            build_player_directx_gpu_pref_value(Some("AutoHDREnable=1;"), true, false),
+            "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;AutoHDREnable=1;"
+        );
+        // When enforce_dgpu = true, GpuPreference=2 IS injected
+        assert_eq!(
+            build_player_directx_gpu_pref_value(None, true, true),
+            "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;GpuPreference=2;"
+        );
+    }
+
+    #[test]
+    fn test_strip_directx_flip_model_tokens_preserves_autohdr_and_gpu_pref() {
+        // Preserves user AutoHDREnable & GpuPreference while stripping only OxideStrap tokens
+        assert_eq!(
+            strip_directx_flip_model_tokens(
+                "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;GpuPreference=1;AutoHDREnable=1;"
+            ),
+            Some("GpuPreference=1;AutoHDREnable=1;".to_string())
+        );
+        assert_eq!(
+            strip_directx_flip_model_tokens("SwapEffectUpgradeEnable=1;AutoHDREnable=1;"),
+            Some("AutoHDREnable=1;".to_string())
+        );
+        // Deletes value cleanly (returns Some("")) only when no user tokens remain
+        assert_eq!(
+            strip_directx_flip_model_tokens("SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;"),
+            Some(String::new())
+        );
+        // Untouched entries return None so registry is never unnecessarily rewritten
+        assert_eq!(
+            strip_directx_flip_model_tokens("GpuPreference=2;AutoHDREnable=1;"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_window_geometry_ribbon_short_buffers_never_panic() {
+        // 104-byte and 105-byte buffers previously caused slice[74..106] OOB panic under `>= 104`
+        assert!(!is_frameless_qt_window_geometry(&[0u8; 0]));
+        assert!(!is_frameless_qt_window_geometry(&[0u8; 104]));
+        assert!(!is_frameless_qt_window_geometry(&[0u8; 105]));
+
+        // 106-byte buffer with equal 42..74 and 74..106 detects frameless Qt geometry cleanly
+        let mut frameless = [0u8; 106];
+        for i in 0..32 {
+            frameless[42 + i] = (i as u8).wrapping_add(7);
+            frameless[74 + i] = (i as u8).wrapping_add(7);
+        }
+        assert!(is_frameless_qt_window_geometry(&frameless));
+
+        // Differing NormalGeometry vs FrameGeometry returns false (healthy framed window)
+        frameless[82] ^= 0xFF;
+        assert!(!is_frameless_qt_window_geometry(&frameless));
     }
 
     #[cfg(windows)]
@@ -3072,5 +3536,92 @@ mod tests {
         assert_eq!(rep_cached.target_fps, 240);
         assert_eq!(rep_cached.max_monitor_hz, rep_force.max_monitor_hz);
         assert_eq!(rep_cached.bypass_monitor_vsync, rep_force.bypass_monitor_vsync);
+    }
+
+    #[test]
+    fn test_target_scoped_gpu_sync_sig_and_dirty_gated_short_circuit() {
+        let _proc = crate::launcher::process::ProcessTestGuard::acquire();
+        set_gpu_driver_test_mode(true);
+        let cfg = crate::config::AppConfig::default();
+        let policy = GpuTuningPolicy::from_config(&cfg);
+        let max_hz = DisplayManager::get_max_refresh_rate().max(60);
+        let now = current_unix_secs();
+
+        let exe_v1 = std::path::Path::new(r"C:\Users\Test\AppData\Local\Roblox\Versions\version-111\RobloxPlayerBeta.exe");
+        let exe_v1_mixed = std::path::Path::new("c:/users/test/appdata/local/roblox/versions/version-111/robloxplayerbeta.exe");
+        let exe_v2 = std::path::Path::new(r"C:\Users\Test\AppData\Local\Roblox\Versions\version-222\RobloxPlayerBeta.exe");
+        let exe_studio = std::path::Path::new(r"C:\Users\Test\AppData\Local\Roblox\Versions\version-333\RobloxStudioBeta.exe");
+
+        // Canonicalization: slashes and ASCII casing normalize identically
+        assert_eq!(
+            compute_gpu_sync_sig_for_target(240, max_hz, policy, exe_v1),
+            compute_gpu_sync_sig_for_target(240, max_hz, policy, exe_v1_mixed)
+        );
+        assert_ne!(
+            compute_gpu_sync_sig_for_target(240, max_hz, policy, exe_v1),
+            compute_gpu_sync_sig_for_target(240, max_hz, policy, exe_v2)
+        );
+        assert_ne!(
+            compute_gpu_sync_sig_for_target(240, max_hz, policy, exe_v1),
+            compute_gpu_sync_sig_for_target(240, max_hz, policy, exe_studio)
+        );
+
+        let mut st = crate::config::AppState::default();
+        assert!(record_gpu_sync_cache_for_target(&mut st, 240, max_hz, policy, exe_v1, now));
+        assert!(is_gpu_sync_cache_fresh_for_target(&st, 240, max_hz, policy, exe_v1_mixed, now + 60));
+        assert!(
+            !is_gpu_sync_cache_fresh(&st, 240, max_hz, policy, now + 60),
+            "Target-scoped cache signature must not falsely satisfy global sync"
+        );
+        assert!(!is_gpu_sync_cache_fresh_for_target(&st, 240, max_hz, policy, exe_v2, now + 60));
+        assert!(!is_gpu_sync_cache_fresh_for_target(&st, 240, max_hz, policy, exe_studio, now + 60));
+        assert!(!is_gpu_sync_cache_fresh_for_target(
+            &st,
+            240,
+            max_hz,
+            policy,
+            exe_v1,
+            now + GPU_SYNC_CACHE_TTL_SECS
+        ));
+
+        // Clear mock report store; a fresh exact state hit MUST short-circuit without running full sync!
+        if let Ok(mut m) = mock_report_store().lock() {
+            *m = None;
+        }
+        let hit = sync_gpu_presentation_for_target_with_policy_and_state(
+            240,
+            exe_v1_mixed,
+            false,
+            policy,
+            Some(&st),
+        );
+        assert_eq!(hit.target_fps, 240);
+        assert_eq!(hit.directx_entries_updated, 0);
+        assert!(
+            get_last_mock_sync_report().is_none(),
+            "Fresh target-scoped cache hit must short-circuit before full sync / registry work"
+        );
+
+        // Switching to a new Roblox version exe_v2 MUST miss and run full sync!
+        let miss_v2 = sync_gpu_presentation_for_target_with_policy_and_state(
+            240,
+            exe_v2,
+            false,
+            policy,
+            Some(&st),
+        );
+        assert_eq!(miss_v2.target_fps, 240);
+        assert!(
+            get_last_mock_sync_report().is_some(),
+            "New target_exe must miss cache and invoke full sync"
+        );
+
+        // Legacy wrapper delegates cleanly to _and_state(..., None)
+        if let Ok(mut m) = mock_report_store().lock() {
+            *m = None;
+        }
+        let delegated = sync_gpu_presentation_for_target_with_policy(360, exe_studio, true, policy);
+        assert_eq!(delegated.target_fps, 360);
+        assert!(get_last_mock_sync_report().is_some());
     }
 }

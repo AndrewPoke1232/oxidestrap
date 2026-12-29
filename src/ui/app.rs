@@ -25,6 +25,16 @@ pub enum PendingShortcutPrompt {
     },
 }
 
+/// RAII guard that resets a background worker's `AtomicBool` to `false` on scope exit
+/// (including unwinds/panics), so UI buttons can never wedge permanently.
+pub(crate) struct ResetBoolOnDrop(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ResetBoolOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(windows)]
 pub fn pick_json_file() -> Option<PathBuf> {
     use std::ffi::OsString;
@@ -340,9 +350,9 @@ pub struct MainWindow {
     autocomplete_dismissed_token: Option<String>,
     autocomplete_click_suppressed: bool,
     fps_slider_dragging: bool,
-    last_watcher_check: Instant,
-    last_state_refresh: Instant,
-    last_ui_ping_poll: Instant,
+    last_watcher_check: Option<Instant>,
+    last_state_refresh: Option<Instant>,
+    last_ui_ping_poll: Option<Instant>,
     ui_ping_poll_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Async installer state
     install_task_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -425,7 +435,7 @@ pub struct MainWindow {
     dev_console_scroll_to_row: Option<usize>,
     // Recent Game Servers selection, live ping probe & closed-server auto-removal state
     pub(in crate::ui) selected_server_history: std::collections::HashSet<String>,
-    last_history_ping_poll: Instant,
+    last_history_ping_poll: Option<Instant>,
     pub(in crate::ui) history_probe_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     history_probe_results: std::sync::Arc<std::sync::Mutex<Option<Vec<(String, Option<u32>, Option<String>, bool)>>>>,
     pub(in crate::ui) removed_closed_servers_log: Vec<(String, Instant)>,
@@ -450,9 +460,11 @@ pub struct MainWindow {
         Result<std::sync::Arc<crate::fastflags::manager::FlagSyncDiffReport>, String>,
     )>,
     cached_titlebar_tier: Option<(u32, u32, bool, bool, usize)>,
-    last_user_activity: Instant,
+    boot_instant: Instant,
+    startup_ws_trimmed: bool,
+    last_interaction_at: Instant,
     last_ws_trim_at: Option<Instant>,
-    last_orphan_sweep: Instant,
+    last_orphan_sweep: Option<Instant>,
     last_evicted_tab: ActiveTab,
     last_evicted_mods_subtab: crate::ui::tabs::ModsSubTab,
     last_evicted_social_subtab: crate::ui::tabs::SocialProfilesSubTab,
@@ -460,6 +472,8 @@ pub struct MainWindow {
     is_closing: bool,
     pending_startup_update_checks: bool,
     startup_warm_slot: Option<std::sync::Arc<std::sync::Mutex<Option<StartupWarmData>>>>,
+    pub(in crate::ui) user_mutated_config_or_flags: bool,
+    pub(in crate::ui) user_mutated_state: bool,
     shortcut_probe_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shortcut_probe_results: std::sync::Arc<std::sync::Mutex<Option<(bool, bool)>>>,
     // Quick-join, profiles, Bloxstrap migration & modular mod packs state
@@ -472,7 +486,7 @@ pub struct MainWindow {
     pub(in crate::ui) mod_packs_cache: (
         Vec<crate::mods::asset_manager::ModPackInfo>,
         Vec<crate::mods::asset_manager::ModConflict>,
-        Instant,
+        Option<Instant>,
     ),
     pub(in crate::ui) cursor_preview_cache: Option<(
         String,
@@ -499,12 +513,47 @@ pub struct MainWindow {
         crate::launcher::perf_runtime::TimerJitterResult,
         crate::launcher::perf_runtime::MousePollResult,
     )>,
-    hud_live_preview: crate::ui::overlay_hud::EmbeddedHudPreviewState,
+    hud_live_preview: crate::ui::overlay_hud::NativeHudCardCache,
     hud_preview_sample_idx: usize,
     hud_preview_started_at: Instant,
+    pub(in crate::ui) session_effect_seed: u64,
+    last_display_power_gen: u64,
+    cached_main_hwnd: isize,
+    cached_window_visibility: crate::launcher::process::WindowVisibilityState,
+    last_visibility_probe: Option<Instant>,
+    last_visible_time_secs: f64,
+    is_window_visible_this_frame: bool,
+    is_focused_this_frame: bool,
+    has_pointer_this_frame: bool,
+    dashboard_hud_cards: Vec<crate::ui::overlay_hud::NativeHudCardCache>,
+    pub(in crate::ui) show_first_install_modal: bool,
+    first_install_connect_player: bool,
+    first_install_connect_studio: bool,
+    first_install_desktop_shortcut: bool,
+    first_install_taskbar_shortcut: bool,
 }
 
 impl MainWindow {
+    fn init_session_effect_seed() -> u64 {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return 0x517C_C1B7_2722_0A95;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xA5A5_5A5A_1234_5678);
+        let pid = std::process::id() as u64;
+        let inst_jitter = Instant::now().elapsed().as_nanos() as u64;
+        let mixed = crate::config::CustomTheme::next_deterministic_seed(
+            nanos ^ pid.rotate_left(32) ^ inst_jitter.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        if mixed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            mixed
+        }
+    }
+
     #[allow(dead_code)]
     pub fn log_mirror(&self) -> &crate::launcher::log_watcher::LogMirror {
         &self.log_mirror
@@ -524,6 +573,7 @@ impl MainWindow {
             gpu_is_dedicated: false,
             gpu_vendor: "Generic".to_string(),
             max_monitor_hz: 60,
+            ..Default::default()
         }
     }
 
@@ -569,10 +619,13 @@ impl MainWindow {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return;
         }
+        if is_syncing.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let flags_clone = std::sync::Arc::clone(online_flags);
         let syncing_clone = std::sync::Arc::clone(is_syncing);
         std::thread::spawn(move || {
-            syncing_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _guard = ResetBoolOnDrop(syncing_clone);
             let mut need_fetch = true;
             if let Some(cached) = crate::fastflags::catalog::CompactFlagCatalog::load_cached() {
                 if cached.len() > 100 {
@@ -589,7 +642,6 @@ impl MainWindow {
                     }
                 }
             }
-            syncing_clone.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -612,7 +664,10 @@ impl MainWindow {
         let is_registered = Installer::is_installed();
         let mut is_studio_registered = Installer::is_studio_registered();
         let mut model_assoc_status = Installer::model_file_association_status();
-        if !crate::launcher::gpu_driver::is_test_harness_active() && is_registered {
+        if !crate::launcher::gpu_driver::is_test_harness_active()
+            && is_registered
+            && config.register_studio_protocol
+        {
             let target_exe = Installer::get_target_exe_path();
             if !is_studio_registered
                 && crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe).is_ok()
@@ -689,25 +744,35 @@ impl MainWindow {
         );
         win.model_assoc_status = model_assoc_status;
         if !crate::launcher::gpu_driver::is_test_harness_active() {
-            std::thread::spawn(|| {
+            std::thread::spawn(move || {
                 crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
                 crate::launcher::perf_runtime::recover_stale_mouse_accel_if_idle();
                 crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
                 crate::launcher::gpu_driver::amd_adlx::recover_stale_amd_adlx_if_idle();
+                let fresh_cfg = AppConfig::load();
+                let _ = crate::launcher::process::configure_crash_handler_for_installed(
+                    fresh_cfg.disable_crash_handler,
+                );
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(
+                    fresh_cfg.target_fps,
+                );
+                if !crate::launcher::process::is_roblox_running() {
+                    let active_profile = fresh_cfg
+                        .active_network_boost
+                        .as_deref()
+                        .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
+                    let _ = FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
+                        fresh_cfg.target_fps,
+                        active_profile,
+                        false,
+                    );
+                }
+                if !crate::launcher::process::is_roblox_studio_running() {
+                    FastFlagManager::sync_to_installed_studio(&fresh_cfg);
+                }
+                let _ = AssetModManager::apply_font_theme_to_installed(&fresh_cfg);
+                let _ = AssetModManager::apply_sound_theme_to_installed(&fresh_cfg);
             });
-            let _ = crate::launcher::process::configure_crash_handler_for_installed(win.config.disable_crash_handler);
-            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(win.config.target_fps);
-            if !win.cached_roblox_running {
-                let active_profile = win
-                    .config
-                    .active_network_boost
-                    .as_deref()
-                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
-                let _ = FastFlagManager::apply_engine_xml_boost_profile(win.config.target_fps, active_profile);
-                FastFlagManager::sync_to_installed_studio(&win.config);
-            }
-            let _ = AssetModManager::apply_font_theme_to_installed(&win.config);
-            let _ = AssetModManager::apply_sound_theme_to_installed(&win.config);
             if win.config.auto_alert_roblox_update {
                 win.start_update_check();
                 win.start_studio_update_check();
@@ -903,6 +968,11 @@ impl MainWindow {
             && !crate::launcher::gpu_driver::is_test_harness_active()
             && !state.vc_runtime_prompt_dismissed
             && !crate::launcher::os_compat::is_vc_runtime_installed();
+        let show_first_install_modal = !is_registered
+            && !state.first_install_prompt_completed
+            && !crate::launcher::gpu_driver::is_test_harness_active();
+        let last_display_power_gen = crate::launcher::process::start_display_power_on_watcher()
+            .load(std::sync::atomic::Ordering::Relaxed);
         Self {
             config,
             last_saved_config,
@@ -954,9 +1024,9 @@ impl MainWindow {
             autocomplete_dismissed_token: None,
             autocomplete_click_suppressed: false,
             fps_slider_dragging: false,
-            last_watcher_check: Instant::now() - Duration::from_secs(5),
-            last_state_refresh: Instant::now(),
-            last_ui_ping_poll: Instant::now() - Duration::from_secs(5),
+            last_watcher_check: None,
+            last_state_refresh: Some(Instant::now()),
+            last_ui_ping_poll: None,
             ui_ping_poll_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_task_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_progress_pct: std::sync::Arc::new(std::sync::Mutex::new(0.0)),
@@ -1040,7 +1110,7 @@ impl MainWindow {
             dev_console_error_cursor: None,
             dev_console_scroll_to_row: None,
             selected_server_history: std::collections::HashSet::new(),
-            last_history_ping_poll: Instant::now() - Duration::from_secs(60),
+            last_history_ping_poll: None,
             history_probe_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             history_probe_results: std::sync::Arc::new(std::sync::Mutex::new(None)),
             removed_closed_servers_log: Vec::new(),
@@ -1059,15 +1129,19 @@ impl MainWindow {
             flags_cached_network_boost: None,
             cached_studio_player_diff: None,
             cached_titlebar_tier: None,
-            last_user_activity: Instant::now(),
+            boot_instant: Instant::now(),
+            startup_ws_trimmed: false,
+            last_interaction_at: Instant::now(),
             last_ws_trim_at: None,
-            last_orphan_sweep: Instant::now() - Duration::from_secs(60),
+            last_orphan_sweep: None,
             last_evicted_tab: initial_tab,
             last_evicted_mods_subtab: initial_mods_subtab,
             last_evicted_social_subtab: qol.social_sub_tab,
             is_closing: false,
             pending_startup_update_checks,
             startup_warm_slot: None,
+            user_mutated_config_or_flags: false,
+            user_mutated_state: false,
             shortcut_probe_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shortcut_probe_results: std::sync::Arc::new(std::sync::Mutex::new(None)),
             quick_join_place_input: String::new(),
@@ -1084,11 +1158,7 @@ impl MainWindow {
             } else {
                 crate::profiles::ProfileManager::detect_bloxstrap()
             },
-            mod_packs_cache: (
-                Vec::new(),
-                Vec::new(),
-                Instant::now() - Duration::from_secs(60),
-            ),
+            mod_packs_cache: (Vec::new(), Vec::new(), None),
             cursor_preview_cache: None,
             cursor_maker_preview: None,
             audio_preview: crate::mods::audio_preview::AudioPreviewPlayer::default(),
@@ -1096,9 +1166,24 @@ impl MainWindow {
             cached_perf_diag: None,
             latency_bench_rx: None,
             latency_bench_result: None,
-            hud_live_preview: crate::ui::overlay_hud::EmbeddedHudPreviewState::default(),
+            hud_live_preview: crate::ui::overlay_hud::NativeHudCardCache::default(),
             hud_preview_sample_idx: 0,
             hud_preview_started_at: Instant::now(),
+            session_effect_seed: Self::init_session_effect_seed(),
+            last_display_power_gen,
+            cached_main_hwnd: 0,
+            cached_window_visibility: crate::launcher::process::WindowVisibilityState::Visible,
+            last_visibility_probe: None,
+            last_visible_time_secs: 0.0,
+            is_window_visible_this_frame: true,
+            is_focused_this_frame: true,
+            has_pointer_this_frame: false,
+            dashboard_hud_cards: Vec::new(),
+            show_first_install_modal,
+            first_install_connect_player: true,
+            first_install_connect_studio: true,
+            first_install_desktop_shortcut: true,
+            first_install_taskbar_shortcut: true,
         }
     }
 
@@ -1238,7 +1323,7 @@ impl MainWindow {
                 let is_registered = Installer::is_installed();
                 let mut is_studio_registered = Installer::is_studio_registered();
                 let mut model_assoc_status = Installer::model_file_association_status();
-                if is_registered {
+                if is_registered && cfg_bg.register_studio_protocol {
                     let target_exe = Installer::get_target_exe_path();
                     if !is_studio_registered
                         && crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe).is_ok()
@@ -1300,20 +1385,32 @@ impl MainWindow {
                     }
                 }
 
-                // Heavy system/driver/mod maintenance runs off the UI startup critical path
+                // Heavy system/driver/mod maintenance runs off the UI startup critical path.
+                // Reload fresh config and re-check running Roblox processes right before writing XML/mods.
                 crate::launcher::process::clean_orphan_roblox_zombies();
-                let _ = crate::launcher::process::configure_crash_handler_for_installed(cfg_bg.disable_crash_handler);
-                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(cfg_bg.target_fps);
-                if !cached_roblox_running {
-                    let active_profile = cfg_bg
+                let fresh_cfg = AppConfig::load();
+                let _ = crate::launcher::process::configure_crash_handler_for_installed(
+                    fresh_cfg.disable_crash_handler,
+                );
+                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(
+                    fresh_cfg.target_fps,
+                );
+                if !crate::launcher::process::is_roblox_running() {
+                    let active_profile = fresh_cfg
                         .active_network_boost
                         .as_deref()
                         .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
-                    let _ = FastFlagManager::apply_engine_xml_boost_profile(cfg_bg.target_fps, active_profile);
-                    FastFlagManager::sync_to_installed_studio(&cfg_bg);
+                    let _ = FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
+                        fresh_cfg.target_fps,
+                        active_profile,
+                        false,
+                    );
                 }
-                let _ = AssetModManager::apply_font_theme_to_installed(&cfg_bg);
-                let _ = AssetModManager::apply_sound_theme_to_installed(&cfg_bg);
+                if !crate::launcher::process::is_roblox_studio_running() {
+                    FastFlagManager::sync_to_installed_studio(&fresh_cfg);
+                }
+                let _ = AssetModManager::apply_font_theme_to_installed(&fresh_cfg);
+                let _ = AssetModManager::apply_sound_theme_to_installed(&fresh_cfg);
             });
         }
 
@@ -1338,7 +1435,7 @@ impl MainWindow {
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_icon(crate::assets::icon_data::get_icon_data())
-                .with_title(format!("OxideStrap - Early Testing & Early Access (v{})", env!("CARGO_PKG_VERSION")))
+                .with_title(format!("OxideStrap (v{})", env!("CARGO_PKG_VERSION")))
                 .with_active(true),
             vsync: true,
             ..Default::default()
@@ -1420,6 +1517,9 @@ impl MainWindow {
         if self.editing_studio_flags == to_studio {
             return;
         }
+        if self.qol.flags_live_autosave_since.take().is_some() {
+            self.sync_and_autosave_live_editor();
+        }
         // Stash current editor state before switching
         let current_tuple = (
             self.flags_editor_text.clone(),
@@ -1481,6 +1581,7 @@ impl MainWindow {
     }
 
     pub(in crate::ui) fn record_active_flags_mutation(&mut self, next_text: String) {
+        self.user_mutated_config_or_flags = true;
         let prev = self.flags_editor_text.clone();
         self.active_undo_history_mut().ensure_baseline(&prev);
         self.flags_editor_text = next_text;
@@ -1579,16 +1680,66 @@ impl MainWindow {
 
     pub(crate) fn should_request_theme_animation_repaint(
         is_minimized: bool,
-        is_focused: bool,
-        has_pointer: bool,
+        is_window_visible: bool,
         in_test_harness: bool,
         needs_theme_repaint: bool,
         themes_tab_animating: bool,
     ) -> bool {
         !is_minimized
-            && (is_focused || has_pointer)
+            && is_window_visible
             && !in_test_harness
             && (needs_theme_repaint || themes_tab_animating)
+    }
+
+    pub(in crate::ui) fn adaptive_theme_animation_interval(
+        current_tab: ActiveTab,
+        ui_theme: crate::config::UiTheme,
+        has_custom_animated_gif: bool,
+        is_focused: bool,
+        has_pointer: bool,
+        since_last_interaction: Duration,
+    ) -> Duration {
+        let actively_interacting =
+            is_focused && (has_pointer || since_last_interaction < Duration::from_secs(2));
+        if actively_interacting || current_tab == ActiveTab::Themes {
+            Duration::from_millis(33)
+        } else if crate::ui::themes::ThemePalette::prefers_calm_fps(ui_theme)
+            && !has_custom_animated_gif
+        {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(42)
+        }
+    }
+
+    fn adaptive_hud_repaint_interval(&self) -> Option<Duration> {
+        if !self.is_window_visible_this_frame {
+            return None;
+        }
+        let actively_interacting = self.is_focused_this_frame
+            && (self.has_pointer_this_frame
+                || self.last_interaction_at.elapsed() < Duration::from_secs(2));
+        if actively_interacting {
+            Some(Duration::from_millis(33))
+        } else {
+            Some(Duration::from_millis(42))
+        }
+    }
+
+    pub(in crate::ui) fn should_run_startup_ws_trim(
+        in_test_harness: bool,
+        startup_ws_trimmed: bool,
+        uptime: Duration,
+    ) -> bool {
+        !in_test_harness && !startup_ws_trimmed && uptime >= Duration::from_secs(4)
+    }
+
+    pub(in crate::ui) fn should_trim_ws_on_themes_exit(
+        in_test_harness: bool,
+        since_last_trim: Option<Duration>,
+    ) -> bool {
+        !in_test_harness
+            && since_last_trim.map_or(true, |elapsed| elapsed >= Duration::from_secs(15))
     }
 
     pub(in crate::ui) fn should_keep_log_mirror_active(
@@ -1696,7 +1847,68 @@ impl MainWindow {
             .collect()
     }
 
+    pub(crate) fn is_safe_https_url(url: &str) -> bool {
+        let trimmed = url.trim();
+        trimmed
+            .get(..8)
+            .map_or(false, |prefix| prefix.eq_ignore_ascii_case("https://"))
+            && trimmed.len() > 8
+            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    }
+
+    pub(crate) fn format_dev_console_timestamp(ts: &str) -> &str {
+        if ts.is_ascii() && ts.contains('T') {
+            ts.get(11..19).unwrap_or(ts)
+        } else {
+            ts
+        }
+    }
+
+    pub(crate) fn format_autocomplete_default_hint(default_val: &str) -> String {
+        if default_val.chars().count() > 8 {
+            let prefix: String = default_val.chars().take(5).collect();
+            format!("{}...", prefix)
+        } else {
+            default_val.to_string()
+        }
+    }
+
+    /// Saves `self.config` and updates `self.last_saved_config` ONLY on `Ok(())`,
+    /// surfacing disk errors in `self.status_msg`.
+    pub(in crate::ui) fn save_config_checked(&mut self) -> bool {
+        self.user_mutated_config_or_flags = true;
+        match self.config.save() {
+            Ok(()) => {
+                self.last_saved_config = self.config.clone();
+                true
+            }
+            Err(e) => {
+                self.status_msg = Some((
+                    format!("Failed to save config: {}", e),
+                    true,
+                    Instant::now(),
+                ));
+                false
+            }
+        }
+    }
+
+    /// Persists `self.config` when Auto-Save is enabled; when Auto-Save is OFF,
+    /// leaves `self.last_saved_config` untouched so manual Save stays armed.
+    pub(in crate::ui) fn save_config_if_autosave(&mut self) -> bool {
+        self.user_mutated_config_or_flags = true;
+        if self.config.autosave_enabled {
+            self.save_config_checked()
+        } else {
+            false
+        }
+    }
+
     pub(in crate::ui) fn save_settings(&mut self) {
+        self.user_mutated_config_or_flags = true;
+        self.qol.flags_live_autosave_since = None;
+        self.qol.channel_dirty_since = None;
+        self.qol.cursor_rename_dirty_since = None;
         let prev_saved = self.last_saved_config.clone();
         crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
         let _ = crate::launcher::process::configure_crash_handler_for_installed(self.config.disable_crash_handler);
@@ -1707,6 +1919,7 @@ impl MainWindow {
             self.last_saved_config = self.config.clone();
             self.status_msg = Some(("Settings successfully saved!".to_string(), false, Instant::now()));
 
+            let fastflag_cfg_changed = Self::has_fastflag_config_changed(&self.config, &prev_saved);
             if self.flags_editor_text != self.flags_editor_last_clean_text {
                 // The user explicitly edited the raw FastFlags JSON editor: save to the active profile (Player or Studio)
                 if let Ok((_, target_path)) = self.save_active_editor_flags() {
@@ -1715,7 +1928,7 @@ impl MainWindow {
                     self.last_saved_config = self.config.clone();
                     self.refresh_flags_disk_timestamp();
                 }
-            } else if !self.editing_studio_flags && Self::has_fastflag_config_changed(&self.config, &prev_saved) {
+            } else if !self.editing_studio_flags && fastflag_cfg_changed {
                 // FastFlag presets were changed for Player: update live Player flags editor and apply to Roblox version
                 if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config) {
                     let _ = FastFlagManager::apply_to_version(path, &self.config);
@@ -1736,12 +1949,33 @@ impl MainWindow {
                 self.flags_syntax_error = None;
                 self.refresh_flags_disk_timestamp();
             }
-            let active_profile = self
-                .config
-                .active_network_boost
-                .as_deref()
-                .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
-            let _ = FastFlagManager::apply_engine_xml_boost_profile(self.config.target_fps, active_profile);
+
+            if self.editing_studio_flags && fastflag_cfg_changed {
+                // Player preset controls changed while the Studio FastFlags editor tab is open:
+                // still regenerate/apply Player flags and refresh player_flags_stash.
+                if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config) {
+                    let _ = FastFlagManager::apply_to_version(path, &self.config);
+                } else {
+                    let _ = FastFlagManager::sync_authoritative_mirrors_only(&self.config);
+                }
+                let (pretty, path_opt) = FastFlagManager::get_live_flags_json(&self.config, None);
+                self.player_undo_history.record(&pretty);
+                self.player_flags_stash = Some((pretty.clone(), pretty, path_opt));
+            }
+
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(self.config.target_fps);
+            if !self.cached_roblox_running {
+                let active_profile = self
+                    .config
+                    .active_network_boost
+                    .as_deref()
+                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
+                let _ = FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
+                    self.config.target_fps,
+                    active_profile,
+                    false,
+                );
+            }
             let _ = AssetModManager::apply_font_theme_to_installed(&self.config);
             let _ = AssetModManager::apply_sound_theme_to_installed(&self.config);
             let _ = AssetModManager::apply_cursor_theme_to_installed(&self.config);
@@ -1771,13 +2005,13 @@ impl MainWindow {
     }
 
     pub fn refresh_after_config_replace(&mut self) {
+        self.user_mutated_config_or_flags = true;
         self.config.roblox_channel = RobloxUpdater::normalize_channel_name(&self.config.roblox_channel);
         crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
         let _ = crate::launcher::process::configure_crash_handler_for_installed(
             self.config.disable_crash_handler,
         );
-        let _ = self.config.save();
-        self.last_saved_config = self.config.clone();
+        self.save_config_checked();
 
         if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config) {
             let _ = FastFlagManager::apply_profile_to_version(path, &self.config);
@@ -1817,17 +2051,24 @@ impl MainWindow {
             self.flags_syntax_error = None;
             self.refresh_flags_disk_timestamp();
         }
-        let active_profile = self
-            .config
-            .active_network_boost
-            .as_deref()
-            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
-        let _ = FastFlagManager::apply_engine_xml_boost_profile(self.config.target_fps, active_profile);
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(self.config.target_fps);
+        if !self.cached_roblox_running {
+            let active_profile = self
+                .config
+                .active_network_boost
+                .as_deref()
+                .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
+            let _ = FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
+                self.config.target_fps,
+                active_profile,
+                false,
+            );
+        }
         let _ = AssetModManager::apply_font_theme_to_installed(&self.config);
         let _ = AssetModManager::apply_sound_theme_to_installed(&self.config);
         let _ = AssetModManager::apply_cursor_theme_to_installed(&self.config);
         let _ = AssetModManager::sync_studio_cursor_overlay_to_installed(&self.config);
-        self.mod_packs_cache.2 = Instant::now() - Duration::from_secs(60);
+        self.mod_packs_cache.2 = None;
     }
 
     pub(in crate::ui) fn reload_studio_flags_after_import(&mut self) {
@@ -1862,6 +2103,8 @@ impl MainWindow {
             self.qol.geometry_dirty_since = None;
         }
 
+        // Only update the 5 ergonomics fields on last_saved_config so check_autosave()
+        // NEVER skips pending FastFlags/XML/mod updates.
         self.last_saved_config.window_x = self.config.window_x;
         self.last_saved_config.window_y = self.config.window_y;
         self.last_saved_config.window_width = self.config.window_width;
@@ -1869,14 +2112,18 @@ impl MainWindow {
         self.last_saved_config.last_active_tab = self.config.last_active_tab.clone();
 
         if write_disk {
-            if self.config.autosave_enabled {
-                if !self.fps_slider_dragging {
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
-                }
-            } else {
-                let _ = self.last_saved_config.save();
-            }
+            let _lock = crate::config::ConfigFileLock::acquire();
+            let mut disk_cfg = match AppConfig::try_load_unlocked() {
+                Ok(cfg) => cfg,
+                Err(_) if !Paths::config_file().exists() => self.last_saved_config.clone(),
+                Err(_) => return,
+            };
+            disk_cfg.window_x = self.config.window_x;
+            disk_cfg.window_y = self.config.window_y;
+            disk_cfg.window_width = self.config.window_width;
+            disk_cfg.window_height = self.config.window_height;
+            disk_cfg.last_active_tab = self.config.last_active_tab.clone();
+            let _ = disk_cfg.save_unlocked();
         }
     }
 
@@ -1899,26 +2146,24 @@ impl MainWindow {
     }
 
     fn flush_pending_autosave_on_exit(&mut self) {
-        self.persist_window_ergonomics(true);
-        if !self.config.autosave_enabled {
-            return;
-        }
-        let editor_dirty = self.flags_editor_text != self.flags_editor_last_clean_text;
-        let config_dirty = self.config != self.last_saved_config;
-        if !editor_dirty && !config_dirty {
-            return;
-        }
-        if editor_dirty {
-            if let Ok((_, target_path)) = self.save_active_editor_flags() {
-                self.flags_disk_path = Some(target_path);
-                self.flags_editor_last_clean_text = self.flags_editor_text.clone();
-                self.last_saved_config = self.config.clone();
+        self.fps_slider_dragging = false;
+        self.qol.channel_dirty_since = None;
+        self.qol.cursor_rename_dirty_since = None;
+        self.qol.flags_live_autosave_since = None;
+        if self.config.autosave_enabled {
+            self.run_autosave_if_dirty();
+            if self.flags_editor_text != self.flags_editor_last_clean_text {
+                if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                    self.flags_disk_path = Some(target_path);
+                    self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                    self.last_saved_config = self.config.clone();
+                }
+            }
+            if self.config != self.last_saved_config {
+                self.save_config_checked();
             }
         }
-        if self.config != self.last_saved_config {
-            let _ = self.config.save();
-            self.last_saved_config = self.config.clone();
-        }
+        self.persist_window_ergonomics(true);
     }
 
     fn begin_fast_close(&mut self, ctx: &egui::Context) {
@@ -1939,13 +2184,21 @@ impl MainWindow {
             .and_then(|slot| slot.try_lock().ok().and_then(|mut guard| guard.take()));
         if let Some(warm) = warm_opt {
             self.startup_warm_slot = None;
-            self.state = warm.state;
-            self.state_disk_cache = None;
+            if !self.user_mutated_state {
+                self.state = warm.state;
+                self.state_disk_cache = None;
+            }
             self.cached_roblox_running = warm.cached_roblox_running;
             self.cached_studio_running = warm.cached_studio_running;
             self.is_registered = warm.is_registered;
             self.is_studio_registered = warm.is_studio_registered;
             self.model_assoc_status = warm.model_assoc_status;
+            if !self.is_registered
+                && !self.state.first_install_prompt_completed
+                && !crate::launcher::gpu_driver::is_test_harness_active()
+            {
+                self.show_first_install_modal = true;
+            }
             if warm.installed_version.is_some() {
                 self.installed_version = warm.installed_version;
             }
@@ -1961,30 +2214,37 @@ impl MainWindow {
             self.os_info = warm.os_info;
             self.cached_discord_pipe_available = warm.discord_pipe_available;
             self.cached_active_sessions = warm.active_sessions;
-            if !self.editing_studio_flags && self.flags_editor_text == self.flags_editor_last_clean_text {
-                let (mut text, path) = warm.flags_editor;
-                Self::apply_startup_config_reconcile(&mut self.config, &mut text, &path);
-                self.flags_editor_text = text.clone();
-                self.flags_editor_last_clean_text = text.clone();
-                self.flags_disk_path = path.clone();
-                self.player_undo_history.reset(text);
-                self.player_flags_stash = Some((
-                    self.flags_editor_text.clone(),
-                    self.flags_editor_last_clean_text.clone(),
-                    path,
-                ));
+            if !self.user_mutated_config_or_flags {
+                if !self.editing_studio_flags
+                    && self.flags_editor_text == self.flags_editor_last_clean_text
+                {
+                    let (mut text, path) = warm.flags_editor;
+                    Self::apply_startup_config_reconcile(&mut self.config, &mut text, &path);
+                    self.last_saved_config = self.config.clone();
+                    self.flags_editor_text = text.clone();
+                    self.flags_editor_last_clean_text = text.clone();
+                    self.flags_disk_path = path.clone();
+                    self.player_undo_history.reset(text);
+                    self.player_flags_stash = Some((
+                        self.flags_editor_text.clone(),
+                        self.flags_editor_last_clean_text.clone(),
+                        path,
+                    ));
+                }
+                let (studio_text, studio_path) = warm.studio_flags;
+                if self.editing_studio_flags
+                    && self.flags_editor_text == self.flags_editor_last_clean_text
+                {
+                    self.flags_editor_text = studio_text.clone();
+                    self.flags_editor_last_clean_text = studio_text.clone();
+                    self.flags_disk_path = studio_path.clone();
+                    self.studio_undo_history.reset(studio_text.clone());
+                } else if !self.studio_undo_history.can_undo() && !self.studio_undo_history.can_redo() {
+                    self.studio_undo_history.reset(studio_text.clone());
+                }
+                self.studio_flags_stash = Some((studio_text.clone(), studio_text, studio_path));
+                self.refresh_flags_disk_timestamp();
             }
-            let (studio_text, studio_path) = warm.studio_flags;
-            if self.editing_studio_flags && self.flags_editor_text == self.flags_editor_last_clean_text {
-                self.flags_editor_text = studio_text.clone();
-                self.flags_editor_last_clean_text = studio_text.clone();
-                self.flags_disk_path = studio_path.clone();
-                self.studio_undo_history.reset(studio_text.clone());
-            } else if !self.studio_undo_history.can_undo() && !self.studio_undo_history.can_redo() {
-                self.studio_undo_history.reset(studio_text.clone());
-            }
-            self.studio_flags_stash = Some((studio_text.clone(), studio_text, studio_path));
-            self.refresh_flags_disk_timestamp();
         }
 
         if let Ok(mut guard) = self.shortcut_probe_results.try_lock() {
@@ -2005,12 +2265,12 @@ impl MainWindow {
         let active_flag = std::sync::Arc::clone(&self.shortcut_probe_active);
         let result_slot = std::sync::Arc::clone(&self.shortcut_probe_results);
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             let desk = Installer::has_desktop_shortcut();
             let task = Installer::has_taskbar_shortcut();
             if let Ok(mut guard) = result_slot.lock() {
                 *guard = Some((desk, task));
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -2018,7 +2278,19 @@ impl MainWindow {
         if self.is_closing {
             return;
         }
+        if self.fps_slider_dragging
+            || self.qol.channel_dirty_since.is_some()
+            || self.qol.cursor_rename_dirty_since.is_some()
+            || self.qol.flags_live_autosave_since.is_some()
+        {
+            return;
+        }
+        self.run_autosave_if_dirty();
+    }
+
+    fn run_autosave_if_dirty(&mut self) {
         if self.config.autosave_enabled && !self.fps_slider_dragging && self.config != self.last_saved_config {
+            self.user_mutated_config_or_flags = true;
             let prev_saved = self.last_saved_config.clone();
             crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
             if self.config.disable_crash_handler != prev_saved.disable_crash_handler {
@@ -2027,6 +2299,7 @@ impl MainWindow {
             if let Ok(()) = self.config.save() {
                 self.last_saved_config = self.config.clone();
 
+                let fastflag_cfg_changed = Self::has_fastflag_config_changed(&self.config, &prev_saved);
                 if self.flags_editor_text != self.flags_editor_last_clean_text {
                     if let Ok((_, target_path)) = self.save_active_editor_flags() {
                         self.flags_disk_path = Some(target_path);
@@ -2034,7 +2307,7 @@ impl MainWindow {
                         self.last_saved_config = self.config.clone();
                         self.refresh_flags_disk_timestamp();
                     }
-                } else if !self.editing_studio_flags && Self::has_fastflag_config_changed(&self.config, &prev_saved) {
+                } else if !self.editing_studio_flags && fastflag_cfg_changed {
                     if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config) {
                         let _ = FastFlagManager::apply_to_version(path, &self.config);
                     } else {
@@ -2055,15 +2328,33 @@ impl MainWindow {
                     self.refresh_flags_disk_timestamp();
                 }
 
+                if self.editing_studio_flags && fastflag_cfg_changed {
+                    if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config) {
+                        let _ = FastFlagManager::apply_to_version(path, &self.config);
+                    } else {
+                        let _ = FastFlagManager::sync_authoritative_mirrors_only(&self.config);
+                    }
+                    let (pretty, path_opt) = FastFlagManager::get_live_flags_json(&self.config, None);
+                    self.player_undo_history.record(&pretty);
+                    self.player_flags_stash = Some((pretty.clone(), pretty, path_opt));
+                }
+
                 if self.config.target_fps != prev_saved.target_fps
                     || self.config.active_network_boost != prev_saved.active_network_boost
                 {
-                    let active_profile = self
-                        .config
-                        .active_network_boost
-                        .as_deref()
-                        .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
-                    let _ = FastFlagManager::apply_engine_xml_boost_profile(self.config.target_fps, active_profile);
+                    let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(self.config.target_fps);
+                    if !self.cached_roblox_running {
+                        let active_profile = self
+                            .config
+                            .active_network_boost
+                            .as_deref()
+                            .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
+                        let _ = FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
+                            self.config.target_fps,
+                            active_profile,
+                            false,
+                        );
+                    }
                 }
                 if self.config.font_theme != prev_saved.font_theme || self.config.custom_font_path != prev_saved.custom_font_path {
                     let _ = AssetModManager::apply_font_theme_to_installed(&self.config);
@@ -2071,12 +2362,21 @@ impl MainWindow {
                 if self.config.sound_theme != prev_saved.sound_theme || self.config.custom_sound_path != prev_saved.custom_sound_path {
                     let _ = AssetModManager::apply_sound_theme_to_installed(&self.config);
                 }
+                if self.config.monitor_hz_cursor_overlay != prev_saved.monitor_hz_cursor_overlay
+                    || self.config.apply_mods_to_studio != prev_saved.apply_mods_to_studio
+                    || self.config.cursor_theme != prev_saved.cursor_theme
+                    || self.config.custom_cursor_path != prev_saved.custom_cursor_path
+                    || self.config.active_custom_cursor_theme_id != prev_saved.active_custom_cursor_theme_id
+                    || self.config.custom_cursor_themes != prev_saved.custom_cursor_themes
+                {
+                    let _ = AssetModManager::sync_studio_cursor_overlay_to_installed(&self.config);
+                }
             }
         }
     }
 
     fn sync_online_flags(&mut self) {
-        if self.is_syncing_online_flags.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.is_syncing_online_flags.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         self.online_flags_load_requested = true;
@@ -2084,13 +2384,12 @@ impl MainWindow {
         let syncing_clone = std::sync::Arc::clone(&self.is_syncing_online_flags);
         self.status_msg = Some(("Fetching all available FastFlags from Roblox CDN...".to_string(), false, Instant::now()));
         std::thread::spawn(move || {
-            syncing_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _guard = ResetBoolOnDrop(syncing_clone);
             if let Ok(fetched) = crate::fastflags::catalog::CompactFlagCatalog::fetch_and_cache() {
                 if let Ok(mut lock) = flags_clone.write() {
                     *lock = fetched;
                 }
             }
-            syncing_clone.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -2239,7 +2538,11 @@ impl MainWindow {
     }
 
     pub fn check_external_flags_disk_update(&mut self, ctx: &egui::Context) {
-        if self.editing_studio_flags || self.fps_slider_dragging {
+        if self.editing_studio_flags
+            || self.fps_slider_dragging
+            || self.flags_editor_text != self.flags_editor_last_clean_text
+            || AppState::state_file_may_have_auto_profile_restore()
+        {
             return;
         }
         let Some(path) = Self::resolve_flags_watch_path(
@@ -2304,7 +2607,6 @@ impl MainWindow {
             FastFlagManager::generate_flags_pretty_json(&self.config)
         };
         self.record_active_flags_mutation(pretty);
-        self.flags_editor_last_clean_text = self.flags_editor_text.clone();
         self.flags_syntax_error = None;
         if self.config.autosave_enabled {
             if let Ok((_, target_path)) = self.save_active_editor_flags() {
@@ -3385,11 +3687,7 @@ impl MainWindow {
                                         name_color,
                                     );
 
-                                    let val_hint = if flag.default_val_str.len() > 8 {
-                                        format!("{}...", &flag.default_val_str[..5])
-                                    } else {
-                                        flag.default_val_str.to_string()
-                                    };
+                                    let val_hint = Self::format_autocomplete_default_hint(flag.default_val_str);
                                     ui.painter().text(
                                         egui::pos2(rect.max.x - 6.0, rect.center().y),
                                         egui::Align2::RIGHT_CENTER,
@@ -3479,10 +3777,9 @@ impl MainWindow {
     }
 
     fn start_install_task(&self) {
-        if self.install_task_active.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.install_task_active.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        self.install_task_active.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut p) = self.install_progress_pct.lock() {
             *p = 0.05;
         }
@@ -3500,6 +3797,7 @@ impl MainWindow {
         let channel = RobloxUpdater::normalize_channel_name(&self.config.roblox_channel);
 
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             let res = RobloxUpdater::install_latest_for_channel(&channel, |pct, msg| {
                 if let Ok(mut p) = pct_arc.lock() {
                     *p = pct;
@@ -3511,21 +3809,20 @@ impl MainWindow {
             if let Ok(mut r) = res_arc.lock() {
                 *r = Some(res.map(|(guid, _)| guid));
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
     pub(in crate::ui) fn start_update_check(&self) {
-        if self.update_check_active.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.update_check_active.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        self.update_check_active.store(true, std::sync::atomic::Ordering::SeqCst);
         let active_flag = self.update_check_active.clone();
         let res_arc = self.update_check_result.clone();
         let auto_alert = self.config.auto_alert_roblox_update;
         let installed = self.installed_version.clone();
         let channel = RobloxUpdater::normalize_channel_name(&self.config.roblox_channel);
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             let res = RobloxUpdater::fetch_latest_version_for_channel(&channel);
             if let Ok(ref remote) = res {
                 let latest_guid = &remote.client_version_upload;
@@ -3534,10 +3831,14 @@ impl MainWindow {
                     None => true,
                 };
                 if is_newer && auto_alert {
-                    let mut state = AppState::load();
-                    if state.last_notified_roblox_version.as_deref() != Some(latest_guid) {
-                        state.last_notified_roblox_version = Some(latest_guid.clone());
-                        let _ = state.save();
+                    let mut should_notify = false;
+                    let _ = AppState::update_atomic(|state| {
+                        if state.last_notified_roblox_version.as_deref() != Some(latest_guid) {
+                            state.last_notified_roblox_version = Some(latest_guid.clone());
+                            should_notify = true;
+                        }
+                    });
+                    if should_notify {
                         crate::launcher::notification::OsNotifier::send_notification(
                             "Roblox Update Available",
                             &format!(
@@ -3551,19 +3852,16 @@ impl MainWindow {
             if let Ok(mut r) = res_arc.lock() {
                 *r = Some(res.map(|r| r.client_version_upload));
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
     fn start_studio_install_task(&self) {
         if self
             .studio_install_active
-            .load(std::sync::atomic::Ordering::SeqCst)
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             return;
         }
-        self.studio_install_active
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut p) = self.studio_install_pct.lock() {
             *p = 0.05;
         }
@@ -3580,6 +3878,7 @@ impl MainWindow {
         let res_arc = self.studio_install_result.clone();
 
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             let res = RobloxStudioUpdater::install_latest_studio(|pct, msg| {
                 if let Ok(mut p) = pct_arc.lock() {
                     *p = pct;
@@ -3591,25 +3890,23 @@ impl MainWindow {
             if let Ok(mut r) = res_arc.lock() {
                 *r = Some(res.map(|(guid, _)| guid));
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
     fn start_studio_update_check(&self) {
         if self
             .studio_update_check_active
-            .load(std::sync::atomic::Ordering::SeqCst)
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             return;
         }
-        self.studio_update_check_active
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         let active_flag = self.studio_update_check_active.clone();
         let res_arc = self.studio_update_check_result.clone();
         let auto_alert = self.config.auto_alert_roblox_update;
         let installed = self.installed_studio_version.clone();
 
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             let res = RobloxStudioUpdater::fetch_latest_studio_version();
             if let Ok(ref remote) = res {
                 let latest_guid = &remote.client_version_upload;
@@ -3618,10 +3915,14 @@ impl MainWindow {
                     None => false,
                 };
                 if is_newer && auto_alert {
-                    let mut state = AppState::load();
-                    if state.last_notified_studio_version.as_deref() != Some(latest_guid) {
-                        state.last_notified_studio_version = Some(latest_guid.clone());
-                        let _ = state.save();
+                    let mut should_notify = false;
+                    let _ = AppState::update_atomic(|state| {
+                        if state.last_notified_studio_version.as_deref() != Some(latest_guid) {
+                            state.last_notified_studio_version = Some(latest_guid.clone());
+                            should_notify = true;
+                        }
+                    });
+                    if should_notify {
                         crate::launcher::notification::OsNotifier::send_notification(
                             "Roblox Studio Update Available",
                             &format!(
@@ -3635,7 +3936,6 @@ impl MainWindow {
             if let Ok(mut r) = res_arc.lock() {
                 *r = Some(res.map(|r| r.client_version_upload));
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -3787,8 +4087,7 @@ impl MainWindow {
                     self.config.disable_crash_handler,
                 );
                 self.cached_perf_diag = None;
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_checked();
                 self.refresh_flags_disk_timestamp();
 
                 let fps_str = if plan.target_fps >= crate::config::UNLIMITED_FPS {
@@ -3856,8 +4155,7 @@ impl MainWindow {
                     self.config.disable_crash_handler,
                 );
                 self.cached_perf_diag = None;
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_checked();
                 self.refresh_flags_disk_timestamp();
                 self.status_msg = Some((
                     "Restored your previous FPS & Graphics settings!".to_string(),
@@ -3871,9 +4169,94 @@ impl MainWindow {
         }
     }
 
+    fn render_gpu_recommendation_strip(
+        &self,
+        ui: &mut egui::Ui,
+        palette: &crate::ui::themes::ThemePalette,
+        ui_lang: crate::ui::i18n::AppLanguage,
+        show_reason_inline: bool,
+    ) {
+        use crate::ui::i18n::tr_str;
+        use crate::ui::icons::{paint_ui_icon, UiIcon};
+
+        let specs = &self.cached_hw_specs;
+        let (rec_badge, rec_color) = match specs.recommended_api {
+            RenderingApi::Vulkan => (tr_str(ui_lang, "Recommended: Vulkan"), palette.accent_primary),
+            _ => (
+                tr_str(ui_lang, "Recommended: DirectX 11"),
+                palette.accent_secondary,
+            ),
+        };
+        let vk_suffix = if specs.vulkan_hw_verified && specs.vulkan_api_major > 0 {
+            format!(" | Vulkan {}.{}", specs.vulkan_api_major, specs.vulkan_api_minor)
+        } else {
+            String::new()
+        };
+        let gpu_line = format!(
+            "GPU: {} ({}){}",
+            specs.gpu_name,
+            specs.gpu_vram_label(),
+            vk_suffix
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            if ui.is_rect_visible(icon_rect) {
+                paint_ui_icon(ui.painter(), icon_rect, UiIcon::CpuGpu, palette.accent_primary);
+            }
+            ui.label(
+                egui::RichText::new(gpu_line)
+                    .size(10.8)
+                    .monospace()
+                    .color(palette.text_primary),
+            );
+            let rec_icon = crate::ui::icons::icon_for_rendering_api(&specs.recommended_api);
+            let rec_icon_color =
+                crate::ui::icons::color_for_rendering_api(&specs.recommended_api, palette);
+            let pill = egui::Frame::none()
+                .fill(palette.pill_bg)
+                .stroke(egui::Stroke::new(1.0_f32, rec_color))
+                .rounding(4.0)
+                .inner_margin(egui::Margin::symmetric(6.0, 1.5));
+            let pill_resp = pill
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (badge_icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        if ui.is_rect_visible(badge_icon_rect) {
+                            paint_ui_icon(ui.painter(), badge_icon_rect, rec_icon, rec_icon_color);
+                        }
+                        ui.label(
+                            egui::RichText::new(rec_badge)
+                                .size(10.5)
+                                .strong()
+                                .color(rec_color),
+                        );
+                    });
+                })
+                .response;
+            if !specs.recommended_api_reason.is_empty() {
+                if show_reason_inline {
+                    ui.label(
+                        egui::RichText::new(&specs.recommended_api_reason)
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
+                } else {
+                    pill_resp.on_hover_text(&specs.recommended_api_reason);
+                }
+            }
+        });
+    }
+
     fn render_smart_fps_card(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::tr_str;
+        use crate::ui::icons::{paint_ui_icon, UiIcon};
+
         let mut do_unified = false;
         let mut do_restore = false;
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
         let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let is_default_midnight = self.config.active_custom_theme().is_none()
             && self.config.ui_theme == crate::config::UiTheme::OxideMidnight;
@@ -3887,6 +4270,16 @@ impl MainWindow {
         } else {
             palette.accent_primary
         };
+        let rec_api_short = match self.cached_hw_specs.recommended_api {
+            RenderingApi::Vulkan => "Vulkan",
+            _ => "DirectX 11",
+        };
+        let active_api_short = match self.config.rendering_api {
+            RenderingApi::Vulkan => "Vulkan",
+            RenderingApi::Direct3D11 => "DirectX 11",
+            RenderingApi::Direct3D10 => "DirectX 10",
+            RenderingApi::Automatic => rec_api_short,
+        };
 
         egui::Frame::none()
             .fill(palette.hero_card_bg)
@@ -3895,35 +4288,66 @@ impl MainWindow {
             .inner_margin(egui::Margin::symmetric(12.0, 9.0))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                    if ui.is_rect_visible(icon_rect) {
+                        paint_ui_icon(ui.painter(), icon_rect, UiIcon::Lightning, headline_color);
+                    }
                     ui.label(
-                        egui::RichText::new("1-Click Smart FPS Maximizer & Unlocker (All-In-One Max FPS + Lowest Latency)")
-                            .strong()
-                            .size(13.0)
-                            .color(headline_color),
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "1-Click Smart FPS Maximizer & Unlocker (All-In-One Max FPS + Lowest Latency)",
+                        ))
+                        .strong()
+                        .size(13.0)
+                        .color(headline_color),
                     );
                     if self.config.smart_fps_backup.is_some() {
-                        ui.colored_label(
-                            palette.accent_secondary,
-                            egui::RichText::new("[ACTIVE - MAX FPS + VULKAN + LOW LATENCY]")
+                        let api_icon =
+                            crate::ui::icons::icon_for_rendering_api(&self.config.rendering_api);
+                        let api_color = crate::ui::icons::color_for_rendering_api(
+                            &self.config.rendering_api,
+                            &palette,
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (api_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(13.0, 13.0),
+                                egui::Sense::hover(),
+                            );
+                            if ui.is_rect_visible(api_rect) {
+                                paint_ui_icon(ui.painter(), api_rect, api_icon, api_color);
+                            }
+                            ui.colored_label(
+                                palette.accent_secondary,
+                                egui::RichText::new(format!(
+                                    "ACTIVE - MAX FPS + {} + LOW LATENCY",
+                                    active_api_short.to_ascii_uppercase()
+                                ))
                                 .size(11.0)
                                 .strong(),
-                        );
+                            );
+                        });
                     }
                 });
 
                 ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new(
-                        "One click unlocks Uncapped FPS (9999), switches to Vulkan (with automatic D3D11 safety fallback), disables Roblox Crash Handler, and enables every OS/CPU/Timer/Memory/Power/Game Mode/GPU/Input/Network optimization while preserving 100% native visuals and your 1-10 in-game Graphics slider.",
-                    )
+                    egui::RichText::new(tr_str(
+                        ui_lang,
+                        "One click unlocks Uncapped FPS (9999), automatically chooses Vulkan or DirectX 11 based on your detected GPU, disables Roblox Crash Handler, and enables every OS/CPU/Timer/Memory/Power/Game Mode/GPU/Input/Network optimization while preserving 100% native visuals and your 1-10 in-game Graphics slider.",
+                    ))
                     .size(11.0)
                     .color(palette.text_muted),
                 );
 
                 ui.add_space(4.0);
+                self.render_gpu_recommendation_strip(ui, &palette, ui_lang, true);
+                ui.add_space(2.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "Detected PC Components: {}",
+                        "{}: {}",
+                        tr_str(ui_lang, "Detected PC Components"),
                         self.cached_hw_specs.hardware_summary_line()
                     ))
                     .size(10.5)
@@ -3932,21 +4356,28 @@ impl MainWindow {
                 );
 
                 ui.add_space(6.0);
+                let cta_max_w = ui.available_width().min(360.0);
+                let restore_max_w = ui.available_width().min(190.0);
                 ui.horizontal_wrapped(|ui| {
                     let unified_btn = egui::Button::new(
-                        egui::RichText::new("[Maximize FPS & Minimize Latency] Uncapped + Vulkan + All Optimizations")
-                            .size(12.5)
-                            .strong()
-                            .color(egui::Color32::from_rgb(16, 16, 22)),
+                        egui::RichText::new(format!(
+                            "{} (Uncapped + {} + All Optimizations)",
+                            tr_str(ui_lang, "Maximize FPS & Minimize Latency"),
+                            rec_api_short
+                        ))
+                        .size(12.5)
+                        .strong()
+                        .color(egui::Color32::from_rgb(16, 16, 22)),
                     )
                     .fill(cta_fill)
-                    .min_size(egui::vec2(465.0, 32.0));
+                    .min_size(egui::vec2(cta_max_w, 32.0));
 
                     if ui
                         .add(unified_btn)
-                        .on_hover_text(
-                            "Applies ALL optimizations in one click: Uncapped 9999 FPS (FastFlags + GlobalBasicSettings XML), Vulkan + NVIDIA DXGI Layered Swapchain Flip (safe D3D11 fallback if Vulkan unavailable), Disable Roblox Crash Handler, 0.5ms kernel timer, P-Core/X3D V-Cache pinning, Working-Set memory protection, Best Performance power + Windows Game Mode, 3-vendor GPU Ultra Low Latency & Max Perf, session 1:1 raw mouse linearity, FSO compat cleanup, and Max Responsiveness engine tuning (100% Native Visuals, 1-click Undo).",
-                        )
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Applies ALL optimizations in one click: Uncapped 9999 FPS (FastFlags + GlobalBasicSettings XML), GPU-detected Vulkan or DirectX 11 backend selection, Disable Roblox Crash Handler, 0.5ms kernel timer, P-Core/X3D V-Cache pinning, Working-Set memory protection, Best Performance power + Windows Game Mode, 3-vendor GPU Ultra Low Latency & Max Perf, session 1:1 raw mouse linearity, FSO compat cleanup, and Max Responsiveness engine tuning (100% Native Visuals, 1-click Undo).",
+                        ))
                         .clicked()
                     {
                         do_unified = true;
@@ -3954,11 +4385,14 @@ impl MainWindow {
 
                     if self.config.smart_fps_backup.is_some() {
                         if ui
-                            .add_sized(
-                                [205.0, 32.0],
-                                egui::Button::new("Undo / Restore Previous Settings"),
+                            .add(
+                                egui::Button::new(tr_str(ui_lang, "Undo / Restore Previous Settings"))
+                                    .min_size(egui::vec2(restore_max_w, 32.0)),
                             )
-                            .on_hover_text("Revert back to the exact FPS, Rendering API, Crash Handler, and optimization settings you had before clicking Maximize FPS")
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Revert back to the exact FPS, Rendering API, Crash Handler, and optimization settings you had before clicking Maximize FPS",
+                            ))
                             .clicked()
                         {
                             do_restore = true;
@@ -3970,7 +4404,12 @@ impl MainWindow {
                     ui.add_space(5.0);
                     ui.colored_label(
                         egui::Color32::from_rgb(145, 240, 180),
-                        egui::RichText::new(format!("Applied Smart Tuning: {}", summary)).size(10.5),
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            tr_str(ui_lang, "Applied Smart Tuning"),
+                            summary
+                        ))
+                        .size(10.5),
                     );
                 }
             });
@@ -3983,8 +4422,12 @@ impl MainWindow {
     }
 
     fn render_smart_fps_compact_bar(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::tr_str;
+        use crate::ui::icons::{icon_small_button, paint_ui_icon, UiIcon};
+
         let mut do_unified = false;
         let mut do_restore = false;
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
         let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let is_default_midnight = self.config.active_custom_theme().is_none()
             && self.config.ui_theme == crate::config::UiTheme::OxideMidnight;
@@ -3998,6 +4441,10 @@ impl MainWindow {
         } else {
             palette.accent_primary
         };
+        let rec_api_short = match self.cached_hw_specs.recommended_api {
+            RenderingApi::Vulkan => "Vulkan",
+            _ => "DirectX 11",
+        };
 
         egui::Frame::none()
             .fill(palette.hero_card_bg)
@@ -4006,8 +4453,13 @@ impl MainWindow {
             .inner_margin(egui::Margin::symmetric(10.0, 7.0))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    if ui.is_rect_visible(icon_rect) {
+                        paint_ui_icon(ui.painter(), icon_rect, UiIcon::Lightning, headline_color);
+                    }
                     ui.label(
-                        egui::RichText::new("1-Click Smart FPS Maximizer")
+                        egui::RichText::new(tr_str(ui_lang, "1-Click Smart FPS Maximizer"))
                             .strong()
                             .size(12.5)
                             .color(headline_color),
@@ -4015,13 +4467,13 @@ impl MainWindow {
                     if self.config.smart_fps_backup.is_some() {
                         ui.colored_label(
                             palette.accent_secondary,
-                            egui::RichText::new("[ACTIVE: MAX FPS + LOW LATENCY]")
+                            egui::RichText::new(tr_str(ui_lang, "ACTIVE: MAX FPS + LOW LATENCY"))
                                 .size(11.0)
                                 .strong(),
                         );
                     }
                     let unified_btn = egui::Button::new(
-                        egui::RichText::new("[Maximize FPS & Minimize Latency]")
+                        egui::RichText::new(tr_str(ui_lang, "Maximize FPS & Minimize Latency"))
                             .size(12.0)
                             .strong()
                             .color(egui::Color32::from_rgb(16, 16, 22)),
@@ -4029,30 +4481,43 @@ impl MainWindow {
                     .fill(cta_fill);
                     if ui
                         .add(unified_btn)
-                        .on_hover_text(
-                            "One-click Uncapped FPS + Vulkan/D3D11 + OS/CPU/GPU/Input latency optimizations (100% native visuals, 1-click Undo).",
-                        )
+                        .on_hover_text(format!(
+                            "One-click Uncapped FPS + smart GPU-detected {} selection + OS/CPU/GPU/Input latency optimizations (100% native visuals, 1-click Undo).",
+                            rec_api_short
+                        ))
                         .clicked()
                     {
                         do_unified = true;
                     }
                     if self.config.smart_fps_backup.is_some()
                         && ui
-                            .button("Undo / Restore")
-                            .on_hover_text("Restore your previous FPS, Rendering API, and optimization settings")
+                            .button(tr_str(ui_lang, "Undo / Restore"))
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Restore your previous FPS, Rendering API, and optimization settings",
+                            ))
                             .clicked()
                     {
                         do_restore = true;
                     }
-                    if ui
-                        .small_button("Tune Performance ->")
-                        .on_hover_text("Open Performance & FastFlags for full hardware summary, FPS, GPU, and latency settings")
-                        .clicked()
+                    if icon_small_button(
+                        ui,
+                        UiIcon::Sliders,
+                        palette.accent_primary,
+                        tr_str(ui_lang, "Tune Performance"),
+                    )
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Open Performance & FastFlags for full hardware summary, FPS, GPU, and latency settings",
+                    ))
+                    .clicked()
                     {
                         self.current_tab = ActiveTab::FastFlags;
                         self.qol.perf_sub_tab = crate::ui::tabs::PerformanceSubTab::VisualTuning;
                     }
                 });
+                ui.add_space(4.0);
+                self.render_gpu_recommendation_strip(ui, &palette, ui_lang, false);
             });
 
         if do_unified {
@@ -4231,37 +4696,35 @@ impl MainWindow {
     }
 
     pub(in crate::ui) fn start_launcher_update_check(&self) {
-        if self.launcher_update_active.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.launcher_update_active.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        self.launcher_update_active.store(true, std::sync::atomic::Ordering::SeqCst);
         let active_flag = self.launcher_update_active.clone();
         let res_arc = self.launcher_update_result.clone();
         let repo = self.config.github_repo.clone();
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             let res = OxideStrapUpdater::check_for_updates_for_repo(&repo);
             if let Ok(mut r) = res_arc.lock() {
                 *r = Some(res);
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
     fn start_self_update_task(&mut self) {
-        if self.self_update_active.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.self_update_active.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        self.self_update_active.store(true, std::sync::atomic::Ordering::SeqCst);
         let active_flag = self.self_update_active.clone();
         let res_arc = self.self_update_result.clone();
         let repo = self.config.github_repo.clone();
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             // Re-queries GitHub right before downloading and verifies size + SHA-256 before installing anything
             let res = OxideStrapUpdater::download_and_apply_verified_update(&repo);
             if let Ok(mut guard) = res_arc.lock() {
                 *guard = Some(res);
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -4322,14 +4785,12 @@ impl MainWindow {
             self.status_msg = Some(("Please enter a valid Roblox Player version hash (e.g. version-xxxxxxxxxxxxxxxx).".to_string(), true, Instant::now()));
             return;
         }
-        if self.install_task_active.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.install_task_active.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         self.config.pinned_player_version = Some(trimmed.clone());
-        let _ = self.config.save();
-        self.last_saved_config = self.config.clone();
+        self.save_config_checked();
 
-        self.install_task_active.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut p) = self.install_progress_pct.lock() {
             *p = 0.05;
         }
@@ -4347,6 +4808,7 @@ impl MainWindow {
         let guid_clone = trimmed.clone();
 
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             let res = RobloxUpdater::download_and_install(&guid_clone, |pct, msg| {
                 if let Ok(mut p) = pct_arc.lock() {
                     *p = pct;
@@ -4358,7 +4820,6 @@ impl MainWindow {
             if let Ok(mut r) = res_arc.lock() {
                 *r = Some(res.map(|_| guid_clone));
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -4398,6 +4859,7 @@ impl MainWindow {
         let results_arc = std::sync::Arc::clone(&self.history_probe_results);
 
         std::thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(active_flag);
             let mut batch_results = Vec::with_capacity(entries_snapshot.len());
             for entry in entries_snapshot {
                 let key = entry.entry_key();
@@ -4431,7 +4893,6 @@ impl MainWindow {
             if let Ok(mut guard) = results_arc.lock() {
                 *guard = Some(batch_results);
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -4486,13 +4947,24 @@ impl MainWindow {
         if !self.evaluate_prelaunch_crash_guard() {
             return;
         }
-        let _ = self.config.save();
-        if self.config.autosave_enabled {
-            let _ = self.save_active_editor_flags();
+        if self.config != self.last_saved_config {
+            self.save_config_checked();
         }
-        self.spawn_loader();
+        if self.config.autosave_enabled
+            && !self.editing_studio_flags
+            && self.flags_editor_text != self.flags_editor_last_clean_text
+        {
+            if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                self.flags_disk_path = Some(target_path);
+                self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                self.last_saved_config = self.config.clone();
+                self.refresh_flags_disk_timestamp();
+            }
+        }
+        // Crash guard already ran cleanly above; pass --skip-crash-guard to avoid duplicate scan
+        self.spawn_loader_with_args(&["--splash", "--skip-crash-guard"]);
         self.cached_roblox_running = true;
-        self.last_state_refresh = Instant::now() - Duration::from_secs(10);
+        self.last_state_refresh = None;
     }
 
     pub(in crate::ui) fn launch_roblox_safe_mode(&mut self) {
@@ -4508,7 +4980,7 @@ impl MainWindow {
         match crate::ui::splash::SplashApp::spawn_safe_mode_loader_process() {
             Ok(_) => {
                 self.cached_roblox_running = true;
-                self.last_state_refresh = Instant::now() - Duration::from_secs(10);
+                self.last_state_refresh = None;
                 self.status_msg = Some((
                     "Roblox Safe Mode launcher started (zero custom FastFlags, mods disabled)!".to_string(),
                     false,
@@ -4526,9 +4998,19 @@ impl MainWindow {
     }
 
     pub(in crate::ui) fn launch_roblox_studio(&mut self, place: Option<&std::path::Path>) {
-        let _ = self.config.save();
-        if self.config.autosave_enabled {
-            let _ = self.save_active_editor_flags();
+        if self.config != self.last_saved_config {
+            self.save_config_checked();
+        }
+        if self.config.autosave_enabled
+            && self.editing_studio_flags
+            && self.flags_editor_text != self.flags_editor_last_clean_text
+        {
+            if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                self.flags_disk_path = Some(target_path);
+                self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                self.last_saved_config = self.config.clone();
+                self.refresh_flags_disk_timestamp();
+            }
         }
         if crate::launcher::gpu_driver::is_test_harness_active() {
             self.cached_studio_running = true;
@@ -4725,9 +5207,14 @@ impl eframe::App for MainWindow {
         self.update_ui(ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            crate::ui::aurora_volumetric::destroy_gl_aurora(gl);
+        }
         crate::ui::hide_current_process_windows();
-        self.flush_pending_autosave_on_exit();
+        if !self.is_closing {
+            self.flush_pending_autosave_on_exit();
+        }
         self.audio_preview.stop();
         self.log_mirror.signal_stop();
     }
@@ -4749,7 +5236,13 @@ impl MainWindow {
         if let Some(os_max) = ctx.input(|i| i.viewport().maximized) {
             self.is_maximized = os_max;
         }
+        if self.config != self.last_saved_config
+            || self.flags_editor_text != self.flags_editor_last_clean_text
+        {
+            self.user_mutated_config_or_flags = true;
+        }
         self.poll_startup_warm_and_shortcuts();
+        self.poll_history_join_check_result();
         self.handle_global_shortcuts(ctx);
         let active_ui_lang = crate::ui::i18n::effective_language(&self.config);
         crate::ui::style::StyleManager::ensure_fonts_for_language(ctx, active_ui_lang);
@@ -4779,10 +5272,14 @@ impl MainWindow {
             match res {
                 Ok(guid) => {
                     self.installed_studio_version = Some(guid.clone());
-                    let mut state = AppState::load();
-                    state.last_notified_studio_version = None;
-                    let _ = state.save();
-                    self.state = state;
+                    if let Ok(updated) = AppState::update_atomic(|state| {
+                        state.last_notified_studio_version = None;
+                        state.clone()
+                    }) {
+                        self.state = updated;
+                        self.state_disk_cache = None;
+                        self.user_mutated_state = true;
+                    }
                     self.invalidate_version_and_pack_caches();
                     if let Some(studio_info) = RobloxUpdater::find_local_studio() {
                         let _ = FastFlagManager::apply_to_studio_version(
@@ -4853,10 +5350,14 @@ impl MainWindow {
             match res {
                 Ok(guid) => {
                     self.installed_version = Some(guid.clone());
-                    let mut state = AppState::load();
-                    state.last_notified_roblox_version = None;
-                    let _ = state.save();
-                    self.state = state;
+                    if let Ok(updated) = AppState::update_atomic(|state| {
+                        state.last_notified_roblox_version = None;
+                        state.clone()
+                    }) {
+                        self.state = updated;
+                        self.state_disk_cache = None;
+                        self.user_mutated_state = true;
+                    }
                     self.invalidate_version_and_pack_caches();
                     if let Some((_, ref path)) = RobloxUpdater::resolve_player_version_for_launch(&self.config)
                         .or_else(RobloxUpdater::get_installed_version_fast)
@@ -4907,7 +5408,7 @@ impl MainWindow {
                             false,
                             Instant::now(),
                         ));
-                        if info.download_url.is_none() && was_manual {
+                        if info.download_url.is_none() && was_manual && Self::is_safe_https_url(&info.html_url) {
                             let _ = open::that(&info.html_url);
                         }
 
@@ -4967,7 +5468,10 @@ impl MainWindow {
             self.update_prompt = None;
             match res {
                 Ok(updated_path) => {
+                    // Flush autosave ONCE and hide the old window BEFORE spawning the new binary
+                    // so the new process never races config writes or triggers single-instance exit.
                     self.flush_pending_autosave_on_exit();
+                    crate::ui::hide_current_process_windows();
                     let mut cmd = std::process::Command::new(&updated_path);
                     #[cfg(windows)]
                     {
@@ -4975,9 +5479,13 @@ impl MainWindow {
                         cmd.creation_flags(0x0000_0020); // NORMAL_PRIORITY_CLASS
                     }
                     if cmd.spawn().is_ok() {
-                        self.begin_fast_close(ctx);
+                        self.is_closing = true;
+                        self.audio_preview.stop();
+                        self.log_mirror.signal_stop();
+                        crate::ui::drive_fast_close_frame(ctx);
                         return;
                     } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         self.status_msg = Some((
                             format!(
                                 "Self-update complete ({})! Restart OxideStrap to run the new version.",
@@ -5044,18 +5552,32 @@ impl MainWindow {
         }
 
         let (is_minimized, is_focused, has_pointer, has_user_input) = ctx.input(|i| {
+            let interacted = i.pointer.any_pressed()
+                || i.pointer.any_down()
+                || i.pointer.delta().length_sq() > 0.01
+                || i.raw_scroll_delta.length_sq() > 0.01
+                || i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::PointerMoved(_)
+                            | egui::Event::MouseWheel { .. }
+                    )
+                });
             (
                 i.viewport().minimized == Some(true),
                 i.viewport().focused.unwrap_or(true),
                 i.pointer.has_pointer(),
-                !i.events.is_empty()
-                    || i.pointer.any_down()
-                    || i.pointer.delta().length_sq() > 0.01,
+                interacted,
             )
         });
         if has_user_input {
-            self.last_user_activity = Instant::now();
+            self.last_interaction_at = Instant::now();
         }
+        self.is_focused_this_frame = is_focused;
+        self.has_pointer_this_frame = has_pointer;
         let prev_minimized_id = egui::Id::new("oxidestrap_prev_minimized_state");
         let was_minimized = ctx.data_mut(|d| {
             let prev = d.get_temp::<bool>(prev_minimized_id).unwrap_or(false);
@@ -5064,11 +5586,44 @@ impl MainWindow {
             }
             prev
         });
+
+        let in_test_harness = crate::launcher::gpu_driver::is_test_harness_active();
+        let cur_display_gen = crate::launcher::process::start_display_power_on_watcher()
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if cur_display_gen != self.last_display_power_gen {
+            self.last_display_power_gen = cur_display_gen;
+            self.session_effect_seed =
+                crate::config::CustomTheme::next_deterministic_seed(self.session_effect_seed);
+        }
+        if self.cached_main_hwnd == 0 && !in_test_harness {
+            self.cached_main_hwnd = crate::launcher::process::find_current_process_main_hwnd();
+        }
+        if is_minimized != was_minimized
+            || self
+                .last_visibility_probe
+                .map_or(true, |t| t.elapsed() >= Duration::from_millis(150))
+        {
+            self.last_visibility_probe = Some(Instant::now());
+            self.cached_window_visibility = if is_minimized {
+                crate::launcher::process::WindowVisibilityState::FullyOccluded
+            } else if self.cached_main_hwnd != 0 {
+                crate::launcher::process::probe_hwnd_visibility(self.cached_main_hwnd)
+            } else {
+                crate::launcher::process::WindowVisibilityState::Visible
+            };
+        }
+        let is_window_visible = !is_minimized
+            && self.cached_window_visibility
+                == crate::launcher::process::WindowVisibilityState::Visible;
+        self.is_window_visible_this_frame = is_window_visible;
+
         if is_minimized && !was_minimized {
             crate::ui::theme_media::clear_context_texture_cache(ctx);
             crate::ui::theme_media::clear_global_media_cache();
             self.cursor_preview_cache = None;
             self.cursor_maker_preview = None;
+            self.hud_live_preview.clear();
+            self.dashboard_hud_cards.clear();
             if !self.dev_console_cached_entries.is_empty() {
                 self.dev_console_cached_entries.clear();
                 self.dev_console_cached_entries.shrink_to_fit();
@@ -5091,11 +5646,28 @@ impl MainWindow {
             crate::launcher::process::restore_current_process_normal_qos();
         }
 
+        // One-time post-warmup trim releases unused OpenGL shader compiler pages (e.g. nvgpucomp64.dll) to Standby
+        if Self::should_run_startup_ws_trim(
+            in_test_harness,
+            self.startup_ws_trimmed,
+            self.boot_instant.elapsed(),
+        ) {
+            self.startup_ws_trimmed = true;
+            crate::launcher::process::trim_current_process_working_set();
+            self.last_ws_trim_at = Some(Instant::now());
+        }
+
         // Tab-exit memory eviction & lazy FastFlags catalog activation
         if self.last_evicted_tab != self.current_tab
             || self.last_evicted_mods_subtab != self.qol.mods_sub_tab
             || self.last_evicted_social_subtab != self.qol.social_sub_tab
         {
+            if self.last_evicted_tab == ActiveTab::Dashboard
+                && self.current_tab != ActiveTab::Dashboard
+                && !self.dashboard_hud_cards.is_empty()
+            {
+                self.dashboard_hud_cards.clear();
+            }
             if self.last_evicted_tab == ActiveTab::Themes && self.current_tab != ActiveTab::Themes {
                 let active_media = self
                     .config
@@ -5103,6 +5675,13 @@ impl MainWindow {
                     .and_then(|ct| ct.background_media.as_deref())
                     .map(std::path::PathBuf::from);
                 crate::ui::theme_media::evict_unused_theme_media(active_media.as_deref());
+                if Self::should_trim_ws_on_themes_exit(
+                    in_test_harness,
+                    self.last_ws_trim_at.map(|t| t.elapsed()),
+                ) {
+                    crate::launcher::process::trim_current_process_working_set();
+                    self.last_ws_trim_at = Some(Instant::now());
+                }
             }
             if (self.last_evicted_tab == ActiveTab::Mods
                 && self.last_evicted_mods_subtab == crate::ui::tabs::ModsSubTab::Cursors)
@@ -5262,10 +5841,10 @@ impl MainWindow {
 
             if auto_check_pref != self.config.auto_check_launcher_updates {
                 self.config.auto_check_launcher_updates = auto_check_pref;
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.config.auto_update_oxidestrap = auto_check_pref;
+                self.save_config_if_autosave();
             }
-            if do_notes {
+            if do_notes && Self::is_safe_https_url(&info.html_url) {
                 let _ = open::that(&info.html_url);
             }
             if do_update {
@@ -5274,8 +5853,7 @@ impl MainWindow {
                 self.update_prompt = None;
             } else if do_skip {
                 self.config.skipped_launcher_version = Some(info.tag_name.clone());
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_checked();
                 self.update_prompt = None;
                 self.status_msg = Some((
                     format!("Skipped OxideStrap {}. You can still update anytime from Support & Donate / About.", info.tag_name),
@@ -5426,7 +6004,11 @@ impl MainWindow {
                         Ok(msg) => {
                             self.vc_runtime_status = Some(msg.clone());
                             self.state.vc_runtime_prompt_dismissed = true;
-                            let _ = self.state.save();
+                            self.user_mutated_state = true;
+                            let _ = AppState::update_atomic(|state| {
+                                state.vc_runtime_prompt_dismissed = true;
+                            });
+                            self.state_disk_cache = None;
                             self.status_msg = Some((msg, false, Instant::now()));
                             self.show_vc_runtime_modal = false;
                         }
@@ -5483,27 +6065,35 @@ impl MainWindow {
                                     )
                                     .clicked()
                                 {
-                                    self.vc_runtime_status = None;
-                                    self.vc_runtime_installing
-                                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                                    let flag = std::sync::Arc::clone(&self.vc_runtime_installing);
-                                    let slot = std::sync::Arc::clone(&self.vc_runtime_result);
-                                    let ctx_clone = ctx.clone();
-                                    std::thread::spawn(move || {
-                                        let res =
-                                            crate::launcher::os_compat::install_vc_redist_headlessly();
-                                        if let Ok(mut g) = slot.lock() {
-                                            *g = Some(res);
-                                        }
-                                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
-                                        ctx_clone.request_repaint();
-                                    });
+                                    if !self
+                                        .vc_runtime_installing
+                                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                                    {
+                                        self.vc_runtime_status = None;
+                                        let flag = std::sync::Arc::clone(&self.vc_runtime_installing);
+                                        let slot = std::sync::Arc::clone(&self.vc_runtime_result);
+                                        let ctx_clone = ctx.clone();
+                                        std::thread::spawn(move || {
+                                            let _guard = ResetBoolOnDrop(flag);
+                                            let res =
+                                                crate::launcher::os_compat::install_vc_redist_headlessly();
+                                            if let Ok(mut g) = slot.lock() {
+                                                *g = Some(res);
+                                            }
+                                            drop(_guard);
+                                            ctx_clone.request_repaint();
+                                        });
+                                    }
                                 }
                                 ui.add_space(8.0);
                                 if ui.button("No, Skip").clicked() {
                                     self.show_vc_runtime_modal = false;
                                     self.state.vc_runtime_prompt_dismissed = true;
-                                    let _ = self.state.save();
+                                    self.user_mutated_state = true;
+                                    let _ = AppState::update_atomic(|state| {
+                                        state.vc_runtime_prompt_dismissed = true;
+                                    });
+                                    self.state_disk_cache = None;
                                 }
                             });
                         }
@@ -5600,8 +6190,7 @@ impl MainWindow {
                                 &mut self.config,
                                 &mut player_flags,
                             );
-                            let _ = self.config.save();
-                            self.last_saved_config = self.config.clone();
+                            self.save_config_checked();
                             if let Ok((_, target_path)) = FastFlagManager::save_from_json(
                                 &player_flags,
                                 &mut self.config,
@@ -5625,7 +6214,7 @@ impl MainWindow {
                             self.crash_doctor_guard_issues = None;
                             self.spawn_loader();
                             self.cached_roblox_running = true;
-                            self.last_state_refresh = Instant::now() - Duration::from_secs(10);
+                            self.last_state_refresh = None;
                             self.status_msg = Some((
                                 format!(
                                     "Crash Doctor repaired {} issue(s); launching Roblox...",
@@ -5643,13 +6232,18 @@ impl MainWindow {
                             .clicked()
                         {
                             self.crash_doctor_guard_issues = None;
-                            let _ = self.config.save();
-                            if self.config.autosave_enabled {
-                                let _ = self.save_active_editor_flags();
+                            self.save_config_checked();
+                            if self.config.autosave_enabled && !self.editing_studio_flags {
+                                if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                                    self.flags_disk_path = Some(target_path);
+                                    self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                                    self.last_saved_config = self.config.clone();
+                                    self.refresh_flags_disk_timestamp();
+                                }
                             }
                             self.spawn_loader_with_args(&["--splash", "--skip-crash-guard"]);
                             self.cached_roblox_running = true;
-                            self.last_state_refresh = Instant::now() - Duration::from_secs(10);
+                            self.last_state_refresh = None;
                         }
                         if ui.button("Cancel").clicked() {
                             self.crash_doctor_guard_issues = None;
@@ -5715,9 +6309,12 @@ impl MainWindow {
                             } else {
                                 for (k, val) in &added {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.colored_label(
+                                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                                        crate::ui::icons::paint_ui_icon(
+                                            ui.painter(),
+                                            r,
+                                            crate::ui::icons::UiIcon::Plus,
                                             egui::Color32::from_rgb(80, 235, 145),
-                                            egui::RichText::new("[+]").monospace().strong(),
                                         );
                                         ui.monospace(k);
                                         ui.weak("=");
@@ -5729,9 +6326,12 @@ impl MainWindow {
                                 }
                                 for ch in &modified {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.colored_label(
+                                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                                        crate::ui::icons::paint_ui_icon(
+                                            ui.painter(),
+                                            r,
+                                            crate::ui::icons::UiIcon::Edit,
                                             egui::Color32::from_rgb(255, 200, 85),
-                                            egui::RichText::new("[~]").monospace().strong(),
                                         );
                                         ui.monospace(&ch.key);
                                         ui.weak(":");
@@ -5748,9 +6348,12 @@ impl MainWindow {
                                 }
                                 for (k, val) in &removed {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.colored_label(
+                                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                                        crate::ui::icons::paint_ui_icon(
+                                            ui.painter(),
+                                            r,
+                                            crate::ui::icons::UiIcon::Minus,
                                             egui::Color32::from_rgb(255, 115, 115),
-                                            egui::RichText::new("[-]").monospace().strong(),
                                         );
                                         ui.monospace(k);
                                         ui.weak("=");
@@ -5809,8 +6412,11 @@ impl MainWindow {
             Duration::from_millis(4000)
         };
 
-        if self.last_state_refresh.elapsed() >= refresh_interval {
-            self.last_state_refresh = Instant::now();
+        if self
+            .last_state_refresh
+            .map_or(true, |t| t.elapsed() >= refresh_interval)
+        {
+            self.last_state_refresh = Some(Instant::now());
             let in_test_harness = crate::launcher::gpu_driver::is_test_harness_active();
             let was_running = self.cached_roblox_running;
             let (player_pids, studio_pids, crash_pids) =
@@ -5819,9 +6425,11 @@ impl MainWindow {
             self.cached_studio_running = !studio_pids.is_empty();
             if !in_test_harness
                 && (!crash_pids.is_empty()
-                    || self.last_orphan_sweep.elapsed() >= Duration::from_secs(12))
+                    || self
+                        .last_orphan_sweep
+                        .map_or(true, |t| t.elapsed() >= Duration::from_secs(12)))
             {
-                self.last_orphan_sweep = Instant::now();
+                self.last_orphan_sweep = Some(Instant::now());
                 let _ = crate::launcher::process::clean_orphan_roblox_zombies();
             }
             self.state
@@ -5877,7 +6485,8 @@ impl MainWindow {
             || self.studio_update_check_active.load(std::sync::atomic::Ordering::Relaxed)
             || self.launcher_update_active.load(std::sync::atomic::Ordering::Relaxed)
             || self.self_update_active.load(std::sync::atomic::Ordering::Relaxed)
-            || self.is_syncing_online_flags.load(std::sync::atomic::Ordering::Relaxed);
+            || self.is_syncing_online_flags.load(std::sync::atomic::Ordering::Relaxed)
+            || self.qol.history_join_check_active.load(std::sync::atomic::Ordering::Relaxed);
 
         let next_idle_wake = if any_bg_task_active {
             Duration::from_millis(120)
@@ -5890,10 +6499,10 @@ impl MainWindow {
             Duration::from_millis(200)
         } else if self.status_msg.as_ref().map_or(false, |(_, _, t)| t.elapsed() < Duration::from_secs(6)) {
             Duration::from_millis(500)
-        } else if pending_ping_resolution && !is_minimized {
+        } else if pending_ping_resolution && is_window_visible {
             Duration::from_millis(500)
         } else if self.cached_roblox_running || self.cached_studio_running {
-            if !is_focused && !has_pointer && !is_minimized {
+            if !is_window_visible {
                 Duration::from_millis(4000)
             } else {
                 Duration::from_millis(1000)
@@ -5912,10 +6521,12 @@ impl MainWindow {
             // is still waiting on its initial ping measurement, with an in-flight guard and IP match
             // check so probes never overlap or stamp stale pings after a server hop.
             if !crate::launcher::gpu_driver::is_test_harness_active()
-                && self.last_ui_ping_poll.elapsed() >= Duration::from_millis(2500)
+                && self
+                    .last_ui_ping_poll
+                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(2500))
                 && !self.ui_ping_poll_active.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
-                self.last_ui_ping_poll = Instant::now();
+                self.last_ui_ping_poll = Some(Instant::now());
                 let targets: Vec<(u32, String)> = self
                     .cached_active_sessions
                     .iter()
@@ -5932,6 +6543,7 @@ impl MainWindow {
                 } else {
                     let poll_flag = std::sync::Arc::clone(&self.ui_ping_poll_active);
                     std::thread::spawn(move || {
+                        let _guard = ResetBoolOnDrop(poll_flag);
                         for (target_pid, target_ip) in targets {
                             if let Some(rtt) =
                                 crate::launcher::server_tracker::ServerTracker::measure_ping(&target_ip)
@@ -5943,7 +6555,6 @@ impl MainWindow {
                                 );
                             }
                         }
-                        poll_flag.store(false, std::sync::atomic::Ordering::SeqCst);
                     });
                 }
             }
@@ -5956,9 +6567,9 @@ impl MainWindow {
             self.cached_roblox_running,
             self.cached_studio_running,
             crate::launcher::gpu_driver::is_test_harness_active(),
-            self.last_watcher_check.elapsed(),
+            self.last_watcher_check.map_or(Duration::MAX, |t| t.elapsed()),
         ) {
-            self.last_watcher_check = Instant::now();
+            self.last_watcher_check = Some(Instant::now());
             if self.cached_roblox_running {
                 let pids = crate::launcher::process::get_cached_roblox_pids();
                 for pid in pids {
@@ -6056,24 +6667,25 @@ impl MainWindow {
                 is_minimized,
                 is_focused,
                 !self.state.server_history.is_empty(),
-                self.last_history_ping_poll.elapsed(),
+                self.last_history_ping_poll
+                    .map_or(Duration::MAX, |t| t.elapsed()),
                 crate::launcher::gpu_driver::is_test_harness_active(),
             ) {
-                self.last_history_ping_poll = Instant::now();
+                self.last_history_ping_poll = Some(Instant::now());
                 self.spawn_server_history_probe();
             }
 
         // Sync egui visuals, UI scale, and compact density without serializing CustomTheme JSON every frame
         let theme_sig_poll_id = egui::Id::new("oxidestrap_theme_sig_last_poll");
-        let (last_sig_poll, last_custom_id) = ctx.data_mut(|d| {
-            d.get_temp::<(Instant, Option<String>)>(theme_sig_poll_id)
-                .unwrap_or_else(|| (Instant::now() - Duration::from_secs(5), None))
-        });
+        let cached_sig_poll =
+            ctx.data_mut(|d| d.get_temp::<(Instant, Option<String>)>(theme_sig_poll_id));
         let should_recompute_theme_sig = self.active_ui_theme != self.config.ui_theme
             || self.qol.active_theme_visual_sig.is_empty()
-            || last_custom_id != self.config.active_custom_theme_id
-            || self.current_tab == ActiveTab::Themes
-            || last_sig_poll.elapsed() >= Duration::from_millis(500);
+            || cached_sig_poll.as_ref().map_or(true, |(last_t, last_custom_id)| {
+                last_custom_id != &self.config.active_custom_theme_id
+                    || last_t.elapsed() >= Duration::from_millis(500)
+            })
+            || self.current_tab == ActiveTab::Themes;
         if should_recompute_theme_sig {
             ctx.data_mut(|d| {
                 d.insert_temp(
@@ -6146,15 +6758,25 @@ impl MainWindow {
         }
         let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let ui_time_secs = ctx.input(|i| i.time);
+        if is_window_visible {
+            self.last_visible_time_secs = ui_time_secs;
+        }
+        let frame_anim_time = if is_window_visible {
+            ui_time_secs
+        } else {
+            self.last_visible_time_secs
+        };
 
         // --- Custom Framed Window Rendering ---
         // Paint the outer window background, active theme ambient artwork (or custom GIF/image), and unclipped 1px border across all four edges and corners.
-        let needs_theme_repaint = crate::ui::style::StyleManager::paint_window_outer_frame_for_config(
-            ctx,
-            self.is_maximized,
-            &self.config,
-            ui_time_secs,
-        );
+        let needs_theme_repaint =
+            crate::ui::style::StyleManager::paint_window_outer_frame_for_config_with_seed(
+                ctx,
+                self.is_maximized,
+                &self.config,
+                frame_anim_time,
+                self.session_effect_seed,
+            );
         let themes_tab_animating = self.current_tab == ActiveTab::Themes
             && (self.config.theme_ambient_effects
                 || self
@@ -6169,60 +6791,181 @@ impl MainWindow {
                     .iter()
                     .filter_map(|t| t.background_media.as_deref())
                     .any(|p| crate::ui::theme_media::is_media_path_animated(std::path::Path::new(p))));
+        let active_custom_has_animated_gif = self
+            .config
+            .active_custom_theme()
+            .and_then(|t| t.background_media.as_deref())
+            .map_or(false, |p| {
+                crate::ui::theme_media::is_media_path_animated(std::path::Path::new(p))
+            });
         if Self::should_request_theme_animation_repaint(
             is_minimized,
-            is_focused,
-            has_pointer,
-            crate::launcher::gpu_driver::is_test_harness_active(),
+            is_window_visible,
+            in_test_harness,
             needs_theme_repaint,
             themes_tab_animating,
         ) {
-            let ambient_interval = if self.current_tab == ActiveTab::Themes
-                || self.last_user_activity.elapsed() < Duration::from_secs(3)
-            {
-                Duration::from_millis(33)
-            } else {
-                Duration::from_millis(75)
-            };
-            ctx.request_repaint_after(ambient_interval);
+            let anim_interval = Self::adaptive_theme_animation_interval(
+                self.current_tab,
+                self.config.ui_theme,
+                active_custom_has_animated_gif,
+                is_focused,
+                has_pointer,
+                self.last_interaction_at.elapsed(),
+            );
+            ctx.request_repaint_after(anim_interval);
+        } else if !is_minimized
+            && !is_window_visible
+            && !in_test_harness
+            && (needs_theme_repaint || themes_tab_animating)
+        {
+            // 100% occluded behind opaque windows: near-0% CPU/GPU probe so uncovering snaps back <= 300ms
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+
+        let compact = self.config.compact_density;
+        let ui_lang = active_ui_lang;
+
+        // Guard micro/narrow viewports (< 460px) to TopTabs so CentralPanel never starves
+        let effective_layout = if ctx.screen_rect().width() < 460.0 {
+            crate::config::WindowLayout::TopTabs
+        } else {
+            self.config.window_layout
+        };
+        let has_chrome_shell = matches!(
+            effective_layout,
+            crate::config::WindowLayout::LeftSidebar | crate::config::WindowLayout::SlimIconDock
+        );
+        let chrome_fill = egui::Color32::from_rgba_unmultiplied(
+            theme_palette.card_bg.r(),
+            theme_palette.card_bg.g(),
+            theme_palette.card_bg.b(),
+            188,
+        );
+        let inset_px = if self.is_maximized { 0.0 } else { 1.0 };
+        let inner_corner_r = if self.is_maximized {
+            0.0
+        } else {
+            (crate::ui::style::StyleManager::WINDOW_ROUNDING - 0.5).max(0.0)
+        };
+
+        // --- Full-Width Custom Titlebar Top Panel ---
+        // Rendered BEFORE SidePanel::left and CentralPanel so the titlebar always spans full width
+        // with matching top corner rounding (9.5 inside 1px inset when windowed) and zero corner alpha leaks.
+        let titlebar_rounding = if self.is_maximized {
+            egui::Rounding::ZERO
+        } else {
+            egui::Rounding {
+                nw: inner_corner_r,
+                ne: inner_corner_r,
+                sw: 0.0,
+                se: 0.0,
+            }
+        };
+        let titlebar_frame = if has_chrome_shell {
+            egui::Frame::none()
+                .fill(chrome_fill)
+                .rounding(titlebar_rounding)
+                .outer_margin(egui::Margin {
+                    left: inset_px,
+                    right: inset_px,
+                    top: inset_px,
+                    bottom: 0.0,
+                })
+                .inner_margin(egui::Margin {
+                    left: (if compact { 8.0 } else { 12.0 }) - inset_px,
+                    right: (if compact { 8.0 } else { 12.0 }) - inset_px,
+                    top: (if compact { 8.0 } else { 12.0 }) - inset_px,
+                    bottom: if compact { 5.0 } else { 7.0 },
+                })
+        } else {
+            egui::Frame::none()
+                .rounding(titlebar_rounding)
+                .inner_margin(egui::Margin {
+                    left: if compact { 8.0 } else { 12.0 },
+                    right: if compact { 8.0 } else { 12.0 },
+                    top: if compact { 8.0 } else { 12.0 },
+                    bottom: 0.0,
+                })
+        };
+        let titlebar_resp = egui::TopBottomPanel::top("main_titlebar")
+            .frame(titlebar_frame)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                self.render_custom_titlebar(ui, ctx, &theme_palette);
+                if !has_chrome_shell {
+                    ui.add_space(if compact { 4.0 } else { 6.0 });
+                    ui.separator();
+                }
+            });
+        if has_chrome_shell {
+            let tr = titlebar_resp.response.rect;
+            ctx.layer_painter(titlebar_resp.response.layer_id).hline(
+                (tr.left() + inset_px)..=(tr.right() - inset_px),
+                tr.bottom() - 0.5,
+                egui::Stroke::new(1.0_f32, theme_palette.card_border),
+            );
         }
 
         // --- Docked Bottom Status Bar Panel ---
         // Pinned to the bottom of the window using TopBottomPanel::bottom.
-        // It has matching bottom corner rounding (sw: 10.0, se: 10.0) and a transparent background
-        // so no sharp square background can clip or poke outside the window's rounded corners.
+        // Matches the left sidebar frosted fill in rail layouts with inner-radius bottom corners
+        // so zero pixels poke outside the window's rounded frame.
         let bottom_rounding = if self.is_maximized {
             egui::Rounding::ZERO
         } else {
             egui::Rounding {
                 nw: 0.0,
                 ne: 0.0,
-                sw: 10.0,
-                se: 10.0,
+                sw: inner_corner_r,
+                se: inner_corner_r,
             }
         };
 
-        let compact = self.config.compact_density;
-        let bottom_frame = egui::Frame::none()
-            .rounding(bottom_rounding)
-            .inner_margin(egui::Margin {
-                left: if compact { 10.0 } else { 14.0 },
-                right: if compact { 10.0 } else { 14.0 },
-                top: if compact { 1.5 } else { 3.0 },
-                bottom: if compact { 5.0 } else { 8.0 },
-            });
+        let bottom_frame = if has_chrome_shell {
+            egui::Frame::none()
+                .fill(chrome_fill)
+                .rounding(bottom_rounding)
+                .outer_margin(egui::Margin {
+                    left: inset_px,
+                    right: inset_px,
+                    top: 0.0,
+                    bottom: inset_px,
+                })
+                .inner_margin(egui::Margin {
+                    left: (if compact { 10.0 } else { 14.0 }) - inset_px,
+                    right: (if compact { 10.0 } else { 14.0 }) - inset_px,
+                    top: if compact { 4.5 } else { 6.0 },
+                    bottom: (if compact { 5.0 } else { 8.0 }) - inset_px,
+                })
+        } else {
+            egui::Frame::none()
+                .rounding(bottom_rounding)
+                .inner_margin(egui::Margin {
+                    left: if compact { 10.0 } else { 14.0 },
+                    right: if compact { 10.0 } else { 14.0 },
+                    top: if compact { 1.5 } else { 3.0 },
+                    bottom: if compact { 5.0 } else { 8.0 },
+                })
+        };
 
-        egui::TopBottomPanel::bottom("main_status_bar")
+        let status_bar_resp = egui::TopBottomPanel::bottom("main_status_bar")
             .frame(bottom_frame)
             .show_separator_line(false)
             .show(ctx, |ui| {
-                ui.separator();
-                ui.add_space(3.0);
+                if !has_chrome_shell {
+                    ui.separator();
+                    ui.add_space(3.0);
+                }
 
                 // Reserve the exact width of the right-hand system info first, then give the status message only
                 // the space that is left. Long messages/errors truncate with "..." (full text on hover) instead of
                 // ever overlapping the "Native Rust (...)" info on the right.
-                let auto_status = if self.config.autosave_enabled { "Auto-Save: ON" } else { "Auto-Save: OFF" };
+                let auto_status = if self.config.autosave_enabled {
+                    crate::ui::i18n::tr_str(active_ui_lang, "Auto-Save: ON")
+                } else {
+                    crate::ui::i18n::tr_str(active_ui_lang, "Auto-Save: OFF")
+                };
                 let arch_tag = match std::env::consts::ARCH {
                     "x86_64" => "x64",
                     "x86" => "x32",
@@ -6248,8 +6991,15 @@ impl MainWindow {
                         if is_err { egui::Color32::RED } else { egui::Color32::GREEN },
                     )
                 } else {
-                    let reg_text = if self.is_registered { "Registered as Default Launcher" } else { "Not Registered" };
-                    (format!("Status: {}", reg_text), ui.visuals().text_color())
+                    let raw_status = if self.is_registered {
+                        "Status: Registered as Default Launcher"
+                    } else {
+                        "Status: Not Registered"
+                    };
+                    (
+                        crate::ui::i18n::tr_owned(active_ui_lang, raw_status),
+                        ui.visuals().text_color(),
+                    )
                 };
 
                 ui.horizontal(|ui| {
@@ -6275,106 +7025,372 @@ impl MainWindow {
                     });
                 });
             });
+        if has_chrome_shell {
+            let br = status_bar_resp.response.rect;
+            ctx.layer_painter(status_bar_resp.response.layer_id).hline(
+                (br.left() + inset_px)..=(br.right() - inset_px),
+                br.top() + 0.5,
+                egui::Stroke::new(1.0_f32, theme_palette.card_border),
+            );
+        }
 
-        // --- Main Central Panel ---
-        // Consumes the remaining height above the status bar cleanly without overflow or clipping.
-        let central_rounding = if self.is_maximized {
-            egui::Rounding::ZERO
+        let (dev_err_count, dev_warn_count) = self.log_mirror.error_and_warning_counts();
+        let dev_base = crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabDevConsole);
+        let dev_tab_label = match (dev_err_count, dev_warn_count) {
+            (0, 0) => dev_base.to_string(),
+            (e, 0) => format!("{} [{}E]", dev_base, e),
+            (0, w) => format!("{} [{}W]", dev_base, w),
+            (e, w) => format!("{} [{}E {}W]", dev_base, e, w),
+        };
+        let dev_alert_color = if dev_err_count > 0 {
+            Some(if ctx.style().visuals.dark_mode {
+                egui::Color32::from_rgb(255, 130, 130)
+            } else {
+                egui::Color32::from_rgb(190, 35, 35)
+            })
+        } else if dev_warn_count > 0 {
+            Some(if ctx.style().visuals.dark_mode {
+                egui::Color32::from_rgb(255, 210, 105)
+            } else {
+                egui::Color32::from_rgb(165, 105, 0)
+            })
         } else {
-            egui::Rounding {
-                nw: 10.0,
-                ne: 10.0,
-                sw: 0.0,
-                se: 0.0,
-            }
+            None
+        };
+        let dev_text_override = if self.current_tab != ActiveTab::DeveloperConsole {
+            dev_alert_color
+        } else {
+            None
         };
 
+        let nav_tabs: [(
+            ActiveTab,
+            crate::ui::icons::UiIcon,
+            &str,
+            Option<egui::Color32>,
+            Option<egui::Color32>,
+        ); 8] = [
+            (
+                ActiveTab::Dashboard,
+                crate::ui::icons::UiIcon::Dashboard,
+                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabDashboard),
+                None,
+                None,
+            ),
+            (
+                ActiveTab::FastFlags,
+                crate::ui::icons::UiIcon::Performance,
+                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabFastFlags),
+                None,
+                None,
+            ),
+            (
+                ActiveTab::DeveloperConsole,
+                crate::ui::icons::UiIcon::Console,
+                dev_tab_label.as_str(),
+                dev_text_override,
+                dev_alert_color,
+            ),
+            (
+                ActiveTab::Mods,
+                crate::ui::icons::UiIcon::Mods,
+                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabModsAudio),
+                None,
+                None,
+            ),
+            (
+                ActiveTab::Themes,
+                crate::ui::icons::UiIcon::Themes,
+                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabThemes),
+                None,
+                None,
+            ),
+            (
+                ActiveTab::Integrations,
+                crate::ui::icons::UiIcon::Social,
+                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSocialProfiles),
+                None,
+                None,
+            ),
+            (
+                ActiveTab::Installation,
+                crate::ui::icons::UiIcon::Setup,
+                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSetupMaintenance),
+                None,
+                None,
+            ),
+            (
+                ActiveTab::AboutDonate,
+                crate::ui::icons::UiIcon::Settings,
+                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSettingsAbout),
+                None,
+                None,
+            ),
+        ];
+
+        // --- Optional Left Sidebar (Layout 2, default) or Slim Icon Dock (Layout 3) ---
+        if effective_layout == crate::config::WindowLayout::LeftSidebar {
+            let rail_w = if compact { 186.0 } else { 202.0 };
+            let sidebar_frame = egui::Frame::none()
+                .fill(chrome_fill)
+                .rounding(egui::Rounding::ZERO)
+                .outer_margin(egui::Margin {
+                    left: inset_px,
+                    right: 0.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                })
+                .inner_margin(egui::Margin {
+                    left: if compact { 6.0 } else { 8.0 },
+                    right: if compact { 6.0 } else { 8.0 },
+                    top: if compact { 4.0 } else { 6.0 },
+                    bottom: if compact { 6.0 } else { 8.0 },
+                });
+            let mut launch_player = false;
+            let mut launch_studio = false;
+            let side_resp = egui::SidePanel::left("main_left_sidebar")
+                .resizable(false)
+                .exact_width(rail_w)
+                .frame(sidebar_frame)
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 3.0 };
+                    // Dashboard MUST be the very first text rendered inside the sidebar.
+                    for &(tab, icon, label, text_override, _) in &nav_tabs {
+                        if crate::ui::icons::icon_sidebar_tab(
+                            ui,
+                            &theme_palette,
+                            self.current_tab == tab,
+                            icon,
+                            label,
+                            text_override,
+                            compact,
+                        )
+                        .clicked()
+                        {
+                            self.current_tab = tab;
+                        }
+                    }
+
+                    let full_footer_h = if compact { 64.0 } else { 72.0 };
+                    let single_footer_h = if compact { 32.0 } else { 36.0 };
+                    let rem_h = ui.available_height();
+                    if rem_h >= single_footer_h {
+                        let show_studio_btn = rem_h >= full_footer_h;
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            let btn_w = ui.available_width();
+                            if show_studio_btn {
+                                let studio_h = if compact { 25.0 } else { 28.0 };
+                                if Self::render_sidebar_action_button(
+                                    ui,
+                                    &theme_palette,
+                                    crate::ui::icons::UiIcon::Code,
+                                    crate::ui::i18n::tr_str(ui_lang, "Open Studio"),
+                                    false,
+                                    egui::vec2(btn_w, studio_h),
+                                )
+                                .on_hover_text(crate::ui::i18n::tr_str(
+                                    ui_lang,
+                                    "Launch Roblox Studio with pre-injected FastFlags",
+                                ))
+                                .clicked()
+                                {
+                                    launch_studio = true;
+                                }
+                                ui.add_space(4.0);
+                            }
+                            let play_h = if compact { 26.0 } else { 29.0 };
+                            if Self::render_sidebar_action_button(
+                                ui,
+                                &theme_palette,
+                                crate::ui::icons::UiIcon::Play,
+                                crate::ui::i18n::tr_str(ui_lang, "Play Roblox"),
+                                true,
+                                egui::vec2(btn_w, play_h),
+                            )
+                            .on_hover_text(crate::ui::i18n::tr_str(
+                                ui_lang,
+                                "Launch Roblox Client with your active FastFlags and mods",
+                            ))
+                            .clicked()
+                            {
+                                launch_player = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.separator();
+                        });
+                    }
+                });
+            let sr = side_resp.response.rect;
+            ctx.layer_painter(side_resp.response.layer_id).vline(
+                sr.right() - 0.5,
+                sr.y_range(),
+                egui::Stroke::new(1.0_f32, theme_palette.card_border),
+            );
+            if launch_player {
+                self.launch_roblox();
+            } else if launch_studio {
+                self.launch_roblox_studio(None);
+            }
+        } else if effective_layout == crate::config::WindowLayout::SlimIconDock {
+            let dock_frame = egui::Frame::none()
+                .fill(chrome_fill)
+                .rounding(egui::Rounding::ZERO)
+                .outer_margin(egui::Margin {
+                    left: inset_px,
+                    right: 0.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                })
+                .inner_margin(egui::Margin {
+                    left: 5.0,
+                    right: 5.0,
+                    top: if compact { 5.0 } else { 7.0 },
+                    bottom: if compact { 6.0 } else { 8.0 },
+                });
+            let mut launch_player = false;
+            let side_resp = egui::SidePanel::left("main_slim_icon_dock")
+                .resizable(false)
+                .exact_width(54.0)
+                .frame(dock_frame)
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = if compact { 3.0 } else { 5.0 };
+                    ui.vertical_centered(|ui| {
+                        for &(tab, icon, label, _, dot_color) in &nav_tabs {
+                            if crate::ui::icons::icon_dock_button(
+                                ui,
+                                &theme_palette,
+                                self.current_tab == tab,
+                                icon,
+                                dot_color,
+                            )
+                            .on_hover_text(label)
+                            .clicked()
+                            {
+                                self.current_tab = tab;
+                            }
+                        }
+                    });
+
+                    if ui.available_height() >= 38.0 {
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                            let play_btn_size = egui::vec2(36.0, 32.0);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(play_btn_size, egui::Sense::click());
+                            if ui.is_rect_visible(rect) {
+                                let base = theme_palette.accent_primary;
+                                let alpha = if resp.is_pointer_button_down_on() {
+                                    235
+                                } else if resp.hovered() {
+                                    255
+                                } else {
+                                    215
+                                };
+                                let fill = egui::Color32::from_rgba_unmultiplied(
+                                    base.r(),
+                                    base.g(),
+                                    base.b(),
+                                    alpha,
+                                );
+                                let lum = 0.299 * base.r() as f32
+                                    + 0.587 * base.g() as f32
+                                    + 0.114 * base.b() as f32;
+                                let icon_fg = if lum > 135.0 {
+                                    egui::Color32::from_rgb(14, 16, 22)
+                                } else {
+                                    egui::Color32::WHITE
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    egui::Rounding::same(7.0),
+                                    fill,
+                                    egui::Stroke::new(1.0_f32, base),
+                                );
+                                let icon_rect = egui::Rect::from_center_size(
+                                    rect.center(),
+                                    egui::vec2(15.0, 15.0),
+                                );
+                                crate::ui::icons::paint_ui_icon(
+                                    ui.painter(),
+                                    icon_rect,
+                                    crate::ui::icons::UiIcon::Play,
+                                    icon_fg,
+                                );
+                            }
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(crate::ui::i18n::tr_str(ui_lang, "Play Roblox"))
+                                .clicked()
+                            {
+                                launch_player = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.separator();
+                        });
+                    }
+                });
+            let sr = side_resp.response.rect;
+            ctx.layer_painter(side_resp.response.layer_id).vline(
+                sr.right() - 0.5,
+                sr.y_range(),
+                egui::Stroke::new(1.0_f32, theme_palette.card_border),
+            );
+            if launch_player {
+                self.launch_roblox();
+            }
+        }
+
+        // --- Main Central Panel ---
+        // Sandwiched between TopBottomPanel::top("main_titlebar") and TopBottomPanel::bottom("main_status_bar").
+        // Top margin in sidebar/dock layouts aligns the tab heading cleanly with the first sidebar tab baseline.
         let central_frame = egui::Frame::none()
-            .rounding(central_rounding)
+            .rounding(egui::Rounding::ZERO)
             .inner_margin(egui::Margin {
                 left: if compact { 8.0 } else { 12.0 },
                 right: if compact { 8.0 } else { 12.0 },
-                top: if compact { 8.0 } else { 12.0 },
+                top: if effective_layout == crate::config::WindowLayout::TopTabs {
+                    if compact { 4.0 } else { 6.0 }
+                } else if compact {
+                    11.0
+                } else {
+                    15.0
+                },
                 bottom: if compact { 2.0 } else { 4.0 },
             });
 
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
-            // --- Custom Title Bar (Window-wide dragging handled after widget pass via handle_anywhere_window_drag) ---
-            self.render_custom_titlebar(ui, ctx, &theme_palette);
+            if effective_layout == crate::config::WindowLayout::TopTabs {
+                // Classic Top Tabs bar (Layout 1) + narrow viewport fallback
+                ui.horizontal_wrapped(|ui| {
+                    use crate::ui::icons::icon_selectable_tab;
+                    for &(tab, icon, label, text_override, _) in &nav_tabs {
+                        let tab_palette = if let Some(override_col) = text_override {
+                            let mut p = theme_palette;
+                            p.text_primary = override_col;
+                            p.text_muted = override_col;
+                            p
+                        } else {
+                            theme_palette
+                        };
+                        if icon_selectable_tab(
+                            ui,
+                            &tab_palette,
+                            self.current_tab == tab,
+                            icon,
+                            label,
+                        )
+                        .clicked()
+                        {
+                            self.current_tab = tab;
+                        }
+                    }
+                });
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // Tab bar (localized via active display language / Windows auto-sync)
-            let ui_lang = crate::ui::i18n::effective_language(&self.config);
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(
-                    &mut self.current_tab,
-                    ActiveTab::Dashboard,
-                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabDashboard),
-                );
-                ui.selectable_value(
-                    &mut self.current_tab,
-                    ActiveTab::FastFlags,
-                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabFastFlags),
-                );
-                let (dev_err_count, dev_warn_count) = self.log_mirror.error_and_warning_counts();
-                let dev_base = crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabDevConsole);
-                let dev_tab_label = match (dev_err_count, dev_warn_count) {
-                    (0, 0) => dev_base.to_string(),
-                    (e, 0) => format!("{} [{}E]", dev_base, e),
-                    (0, w) => format!("{} [{}W]", dev_base, w),
-                    (e, w) => format!("{} [{}E {}W]", dev_base, e, w),
-                };
-                let dev_tab_rich = if dev_err_count > 0 && self.current_tab != ActiveTab::DeveloperConsole {
-                    let err_color = if ui.visuals().dark_mode {
-                        egui::Color32::from_rgb(255, 130, 130)
-                    } else {
-                        egui::Color32::from_rgb(190, 35, 35)
-                    };
-                    egui::RichText::new(dev_tab_label).color(err_color)
-                } else if dev_warn_count > 0 && self.current_tab != ActiveTab::DeveloperConsole {
-                    let warn_color = if ui.visuals().dark_mode {
-                        egui::Color32::from_rgb(255, 210, 105)
-                    } else {
-                        egui::Color32::from_rgb(165, 105, 0)
-                    };
-                    egui::RichText::new(dev_tab_label).color(warn_color)
-                } else {
-                    egui::RichText::new(dev_tab_label)
-                };
-                ui.selectable_value(&mut self.current_tab, ActiveTab::DeveloperConsole, dev_tab_rich);
-                ui.selectable_value(
-                    &mut self.current_tab,
-                    ActiveTab::Mods,
-                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabModsAudio),
-                );
-                ui.selectable_value(
-                    &mut self.current_tab,
-                    ActiveTab::Themes,
-                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabThemes),
-                );
-                ui.selectable_value(
-                    &mut self.current_tab,
-                    ActiveTab::Integrations,
-                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSocialProfiles),
-                );
-                ui.selectable_value(
-                    &mut self.current_tab,
-                    ActiveTab::Installation,
-                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSetupMaintenance),
-                );
-                ui.selectable_value(
-                    &mut self.current_tab,
-                    ActiveTab::AboutDonate,
-                    crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabSettingsAbout),
-                );
-            });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+            }
 
             if self.is_closing {
                 return;
@@ -6421,12 +7437,16 @@ impl MainWindow {
         }
 
         self.render_command_palette_and_shortcuts_modals(ctx);
+        if self.show_first_install_modal {
+            self.render_first_install_protocol_modal(ctx, &theme_palette);
+        }
 
         let modal_blocking = self.qol.command_palette_open
             || self.qol.shortcuts_modal_open
             || self.pending_shortcut_prompt.is_some()
             || self.show_os_warning_modal
             || self.show_vc_runtime_modal
+            || self.show_first_install_modal
             || self.crash_doctor_guard_issues.is_some()
             || self.pending_import_diff.is_some()
             || self.update_prompt.is_some();
@@ -6437,12 +7457,207 @@ impl MainWindow {
             modal_blocking,
         );
 
+        // Flush debounced text edits once their 350ms quiet window expires (even after tab switch)
+        if self
+            .qol
+            .flags_live_autosave_since
+            .map_or(false, |t| t.elapsed() >= Duration::from_millis(350))
+        {
+            self.qol.flags_live_autosave_since = None;
+            self.sync_and_autosave_live_editor();
+        }
+        if self
+            .qol
+            .channel_dirty_since
+            .map_or(false, |t| t.elapsed() >= Duration::from_millis(350))
+        {
+            self.qol.channel_dirty_since = None;
+            self.save_config_if_autosave();
+        }
+        if self
+            .qol
+            .cursor_rename_dirty_since
+            .map_or(false, |t| t.elapsed() >= Duration::from_millis(350))
+        {
+            self.qol.cursor_rename_dirty_since = None;
+            self.qol.cursor_config_dirty = true;
+        }
+
         // Trigger autosave if enabled and modifications occurred
         self.check_autosave();
     }
 }
 
 impl MainWindow {
+    fn render_first_install_protocol_modal(
+        &mut self,
+        ctx: &egui::Context,
+        theme_palette: &crate::ui::themes::ThemePalette,
+    ) {
+        use crate::installer::ProtocolRegistrationChoice;
+        use crate::ui::i18n::{effective_language, tr_str};
+        use crate::ui::icons::{icon_button_colored, icon_heading, UiIcon};
+
+        let ui_lang = effective_language(&self.config);
+        let mut do_connect = false;
+        let mut do_skip = false;
+
+        egui::Window::new(tr_str(ui_lang, "Connect OxideStrap to Roblox?"))
+            .collapsible(false)
+            .resizable(false)
+            .frame(crate::ui::style::StyleManager::card_frame(theme_palette))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.set_max_width(470.0);
+                icon_heading(
+                    ui,
+                    theme_palette,
+                    UiIcon::Link,
+                    tr_str(ui_lang, "Connect OxideStrap to Roblox?"),
+                );
+                ui.add_space(6.0);
+                ui.label(tr_str(
+                    ui_lang,
+                    "When you click Play on the Roblox website or open Roblox Studio, OxideStrap can automatically apply your FPS boost, custom mods, and updates. You can also add quick Desktop and Taskbar shortcuts below.",
+                ));
+                ui.add_space(10.0);
+
+                crate::ui::style::StyleManager::inset_frame(theme_palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Roblox Integration"))
+                            .strong()
+                            .color(theme_palette.accent_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.first_install_connect_player,
+                        tr_str(ui_lang, "Connect to Roblox Player (Recommended)"),
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.first_install_connect_studio,
+                        tr_str(ui_lang, "Connect to Roblox Studio (Optional)"),
+                    );
+                });
+
+                ui.add_space(8.0);
+
+                crate::ui::style::StyleManager::inset_frame(theme_palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Shortcuts"))
+                            .strong()
+                            .color(theme_palette.accent_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.first_install_desktop_shortcut,
+                        tr_str(ui_lang, "Create Desktop Shortcut"),
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.first_install_taskbar_shortcut,
+                        tr_str(ui_lang, "Pin OxideStrap to Taskbar"),
+                    );
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if icon_button_colored(
+                        ui,
+                        UiIcon::Check,
+                        egui::Color32::from_rgb(80, 235, 145),
+                        tr_str(ui_lang, "Yes, Connect & Optimize"),
+                        theme_palette.text_primary,
+                    )
+                    .clicked()
+                    {
+                        do_connect = true;
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .button(tr_str(ui_lang, "Skip for Now"))
+                        .clicked()
+                    {
+                        do_skip = true;
+                    }
+                });
+            });
+
+        if do_connect {
+            let choice = ProtocolRegistrationChoice {
+                register_player: self.first_install_connect_player,
+                register_studio: self.first_install_connect_studio,
+            };
+            let any_selected = choice.register_player
+                || choice.register_studio
+                || self.first_install_desktop_shortcut
+                || self.first_install_taskbar_shortcut;
+            let mut err_msg: Option<String> = None;
+            if !crate::launcher::gpu_driver::is_test_harness_active() && any_selected {
+                if let Err(e) = Installer::install_with_protocol_choices(
+                    self.first_install_desktop_shortcut,
+                    self.first_install_taskbar_shortcut,
+                    choice,
+                ) {
+                    err_msg = Some(e);
+                }
+            }
+            self.config.register_player_protocol = choice.register_player;
+            self.config.register_studio_protocol = choice.register_studio;
+            if crate::launcher::gpu_driver::is_test_harness_active() {
+                self.is_registered = choice.register_player;
+                self.is_studio_registered = choice.register_studio;
+                if self.first_install_desktop_shortcut {
+                    self.cached_desktop_shortcut_exists = true;
+                }
+                if self.first_install_taskbar_shortcut {
+                    self.cached_taskbar_shortcut_exists = true;
+                }
+            } else {
+                self.is_registered = Installer::is_installed();
+                self.is_studio_registered = Installer::is_studio_registered();
+                self.model_assoc_status = Installer::model_file_association_status();
+                self.cached_desktop_shortcut_exists = Installer::has_desktop_shortcut();
+                self.cached_taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
+            }
+            let mark_installed = any_selected && err_msg.is_none();
+            if mark_installed {
+                self.state.is_installed = true;
+            }
+            self.state.first_install_prompt_completed = true;
+            self.user_mutated_state = true;
+            self.save_config_checked();
+            let _ = AppState::update_atomic(|state| {
+                if mark_installed {
+                    state.is_installed = true;
+                }
+                state.first_install_prompt_completed = true;
+            });
+            self.state_disk_cache = None;
+            self.show_first_install_modal = false;
+            if let Some(err) = err_msg {
+                self.status_msg = Some((err, true, Instant::now()));
+            } else {
+                self.status_msg = Some((
+                    tr_str(ui_lang, "Connected OxideStrap to Roblox!").to_string(),
+                    false,
+                    Instant::now(),
+                ));
+            }
+        } else if do_skip {
+            self.state.first_install_prompt_completed = true;
+            self.user_mutated_state = true;
+            let _ = AppState::update_atomic(|state| {
+                state.first_install_prompt_completed = true;
+            });
+            self.state_disk_cache = None;
+            self.show_first_install_modal = false;
+        }
+    }
+
     fn render_custom_titlebar(
         &mut self,
         ui: &mut egui::Ui,
@@ -6488,18 +7703,21 @@ impl MainWindow {
         let body_font = egui::TextStyle::Body.resolve(ui.style());
         let badge_font = egui::FontId::proportional(10.5);
 
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
+        let tray_label = crate::ui::i18n::tr_str(ui_lang, "Tray");
+        let revert_label = crate::ui::i18n::tr_str(ui_lang, "Revert");
         let title_w = painter
             .layout_no_wrap("OXIDESTRAP".to_string(), title_font, egui::Color32::WHITE)
             .size()
             .x;
         let tray_w = painter
-            .layout_no_wrap("Tray".to_string(), button_font.clone(), egui::Color32::WHITE)
+            .layout_no_wrap(tray_label.to_string(), button_font.clone(), egui::Color32::WHITE)
             .size()
             .x
             + 2.0 * btn_pad_x;
         let revert_w = if show_dirty_manual {
             painter
-                .layout_no_wrap("Revert".to_string(), button_font.clone(), egui::Color32::WHITE)
+                .layout_no_wrap(revert_label.to_string(), button_font.clone(), egui::Color32::WHITE)
                 .size()
                 .x
                 + 2.0 * btn_pad_x
@@ -6566,11 +7784,15 @@ impl MainWindow {
 
         let candidates = [
             TitlebarTier {
-                badge_text: Some(format!("EARLY TESTING v{} | {}", ver, arch_label)),
+                badge_text: Some(format!("v{} | {}", ver, arch_label)),
                 badge_pad_x: 6.0,
-                search_label: "Ctrl+K Search",
-                save_label: if show_dirty_manual { "Save Settings *" } else { "Save Settings" },
-                autosave_label: "Auto-Save",
+                search_label: crate::ui::i18n::tr_str(ui_lang, "Ctrl+K Search"),
+                save_label: if show_dirty_manual {
+                    crate::ui::i18n::tr_str(ui_lang, "Save Settings *")
+                } else {
+                    crate::ui::i18n::tr_str(ui_lang, "Save Settings")
+                },
+                autosave_label: crate::ui::i18n::tr_str(ui_lang, "Auto-Save"),
                 item_spacing_x: base_spacing_x,
                 ctrl_gap: 4.0,
                 tray_gap: 10.0,
@@ -6582,8 +7804,12 @@ impl MainWindow {
                 badge_text: Some(format!("v{} | {}", ver, arch_label)),
                 badge_pad_x: 4.0,
                 search_label: "Ctrl+K",
-                save_label: if show_dirty_manual { "Save Settings *" } else { "Save Settings" },
-                autosave_label: "Auto-Save",
+                save_label: if show_dirty_manual {
+                    crate::ui::i18n::tr_str(ui_lang, "Save Settings *")
+                } else {
+                    crate::ui::i18n::tr_str(ui_lang, "Save Settings")
+                },
+                autosave_label: crate::ui::i18n::tr_str(ui_lang, "Auto-Save"),
                 item_spacing_x: base_spacing_x.min(6.0),
                 ctrl_gap: 2.0,
                 tray_gap: 4.0,
@@ -6595,8 +7821,12 @@ impl MainWindow {
                 badge_text: Some(format!("v{}", ver)),
                 badge_pad_x: 4.0,
                 search_label: "Ctrl+K",
-                save_label: if show_dirty_manual { "Save *" } else { "Save" },
-                autosave_label: "Auto-Save",
+                save_label: if show_dirty_manual {
+                    crate::ui::i18n::tr_str(ui_lang, "Save *")
+                } else {
+                    crate::ui::i18n::tr_str(ui_lang, "Save")
+                },
+                autosave_label: crate::ui::i18n::tr_str(ui_lang, "Auto-Save"),
                 item_spacing_x: base_spacing_x.min(5.0),
                 ctrl_gap: 2.0,
                 tray_gap: 3.0,
@@ -6608,8 +7838,12 @@ impl MainWindow {
                 badge_text: None,
                 badge_pad_x: 0.0,
                 search_label: "Ctrl+K",
-                save_label: if show_dirty_manual { "Save *" } else { "Save" },
-                autosave_label: "Auto",
+                save_label: if show_dirty_manual {
+                    crate::ui::i18n::tr_str(ui_lang, "Save *")
+                } else {
+                    crate::ui::i18n::tr_str(ui_lang, "Save")
+                },
+                autosave_label: crate::ui::i18n::tr_str(ui_lang, "Auto"),
                 item_spacing_x: base_spacing_x.min(4.0),
                 ctrl_gap: 1.0,
                 tray_gap: 2.0,
@@ -6622,7 +7856,7 @@ impl MainWindow {
         let mut selected = None;
         let tb_cache_key = (
             avail_w.to_bits(),
-            self.active_ui_scale.to_bits(),
+            self.active_ui_scale.to_bits() ^ ((ui_lang.as_index() as u32) << 24),
             show_dirty_manual,
             self.active_compact_density,
         );
@@ -6695,8 +7929,12 @@ impl MainWindow {
                 },
                 badge_pad_x: 4.0,
                 search_label: "Ctrl+K",
-                save_label: if show_dirty_manual { "Save Settings *" } else { "Save Settings" },
-                autosave_label: "Auto-Save",
+                save_label: if show_dirty_manual {
+                    crate::ui::i18n::tr_str(ui_lang, "Save Settings *")
+                } else {
+                    crate::ui::i18n::tr_str(ui_lang, "Save Settings")
+                },
+                autosave_label: crate::ui::i18n::tr_str(ui_lang, "Auto-Save"),
                 item_spacing_x: base_spacing_x.min(5.0),
                 ctrl_gap: 2.0,
                 tray_gap: 4.0,
@@ -6732,8 +7970,11 @@ impl MainWindow {
             }
             if show_dirty_manual {
                 if ui
-                    .small_button("Revert")
-                    .on_hover_text("Discard unsaved UI and FastFlag changes back to last saved state")
+                    .small_button(revert_label)
+                    .on_hover_text(crate::ui::i18n::tr_str(
+                        ui_lang,
+                        "Discard unsaved UI and FastFlag changes back to last saved state",
+                    ))
                     .clicked()
                 {
                     this.revert_unsaved_changes(ctx);
@@ -6805,8 +8046,11 @@ impl MainWindow {
 
                 ui.add_space(tier.ctrl_gap);
                 if ui
-                    .small_button("Tray")
-                    .on_hover_text("Start System Tray Companion & minimize OxideStrap")
+                    .small_button(tray_label)
+                    .on_hover_text(crate::ui::i18n::tr_str(
+                        ui_lang,
+                        "Start System Tray Companion & minimize OxideStrap",
+                    ))
                     .clicked()
                 {
                     let _ = crate::tray::TrayCompanion::spawn_background_tray();
@@ -6837,6 +8081,7 @@ impl MainWindow {
         }
     }
 
+    #[allow(dead_code)]
     pub(in crate::ui) fn session_join_uri(
         session: &crate::launcher::server_tracker::RobloxSession,
     ) -> Option<String> {
@@ -6846,6 +8091,7 @@ impl MainWindow {
             .map(|p| crate::tray::TrayCompanion::format_join_uri(p, session.job_id.as_deref()))
     }
 
+    #[allow(dead_code)]
     pub(in crate::ui) fn perform_session_focus(&mut self, pid: u32) {
         if crate::launcher::process::focus_window_by_pid(pid) {
             self.status_msg = Some((
@@ -6862,12 +8108,13 @@ impl MainWindow {
         }
     }
 
+    #[allow(dead_code)]
     pub(in crate::ui) fn perform_session_close(&mut self, pid: u32) {
         let had_restore = AppState::load_raw().auto_profile_restore.is_some();
         let killed = crate::launcher::process::close_session_by_pid(pid);
         self.cached_active_sessions.retain(|s| s.pid != pid);
         self.cached_roblox_running = crate::launcher::process::is_roblox_running();
-        self.last_state_refresh = Instant::now() - Duration::from_secs(10);
+        self.last_state_refresh = None;
         self.state_disk_cache = None;
         self.state
             .refresh_in_place_with_running(&mut self.state_disk_cache, self.cached_roblox_running);
@@ -6890,53 +8137,142 @@ impl MainWindow {
         }
     }
 
-    fn render_session_action_buttons(
-        &mut self,
+    fn render_sidebar_action_button(
         ui: &mut egui::Ui,
-        session: &crate::launcher::server_tracker::RobloxSession,
-    ) {
-        let join_uri = Self::session_join_uri(session);
-        ui.push_id(session.pid, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(14.0);
-                if ui
-                    .small_button("Focus Window")
-                    .on_hover_text("Restore and bring this Roblox client window to the foreground")
-                    .clicked()
-                {
-                    self.perform_session_focus(session.pid);
-                }
-                if ui
-                    .add_enabled(join_uri.is_some(), egui::Button::new("Copy Server Link").small())
-                    .on_hover_text("Copy direct roblox:// join link for this session")
-                    .clicked()
-                {
-                    if let Some(uri) = join_uri {
-                        ui.output_mut(|o| o.copied_text = uri);
-                        self.status_msg = Some((
-                            format!("Copied server join link for PID {}.", session.pid),
-                            false,
-                            Instant::now(),
-                        ));
-                    }
-                }
-                if ui
-                    .small_button(
-                        egui::RichText::new("Close This Session")
-                            .color(egui::Color32::from_rgb(255, 115, 115)),
-                    )
-                    .on_hover_text("Terminate only this Roblox client PID without closing other instances")
-                    .clicked()
-                {
-                    self.perform_session_close(session.pid);
-                }
-            });
-        });
+        palette: &crate::ui::themes::ThemePalette,
+        icon: crate::ui::icons::UiIcon,
+        label: &str,
+        accent: bool,
+        size: egui::Vec2,
+    ) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        if ui.is_rect_visible(rect) {
+            let (fill, stroke, icon_color, text_color) = if accent {
+                let base = palette.accent_primary;
+                let alpha = if response.is_pointer_button_down_on() {
+                    235
+                } else if response.hovered() {
+                    255
+                } else {
+                    220
+                };
+                let lum = 0.299 * base.r() as f32
+                    + 0.587 * base.g() as f32
+                    + 0.114 * base.b() as f32;
+                let fg = if lum > 135.0 {
+                    egui::Color32::from_rgb(14, 16, 22)
+                } else {
+                    egui::Color32::WHITE
+                };
+                (
+                    egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha),
+                    egui::Stroke::new(1.0_f32, base),
+                    fg,
+                    fg,
+                )
+            } else {
+                let (bg, border) = if response.is_pointer_button_down_on() {
+                    (palette.button_active_fill, palette.button_active_stroke)
+                } else if response.hovered() {
+                    (palette.button_hover_fill, palette.button_hover_stroke)
+                } else {
+                    (palette.button_fill, palette.button_stroke)
+                };
+                (
+                    bg,
+                    egui::Stroke::new(1.0_f32, border),
+                    palette.accent_secondary,
+                    palette.text_primary,
+                )
+            };
+
+            let painter = ui.painter();
+            painter.rect(rect, egui::Rounding::same(6.0), fill, stroke);
+
+            let font_id = egui::FontId::proportional(12.0);
+            let galley = painter.layout_no_wrap(label.to_string(), font_id, text_color);
+            let icon_size = 13.0_f32;
+            let gap = 6.0_f32;
+            let content_w = icon_size + gap + galley.size().x;
+            let start_x = (rect.center().x - content_w * 0.5).max(rect.left() + 8.0);
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(start_x + icon_size * 0.5, rect.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            crate::ui::icons::paint_ui_icon(painter, icon_rect, icon, icon_color);
+            let text_pos = egui::pos2(
+                icon_rect.right() + gap,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            painter.galley(text_pos, galley, text_color);
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    fn render_dashboard_action_button(
+        ui: &mut egui::Ui,
+        palette: &crate::ui::themes::ThemePalette,
+        icon: crate::ui::icons::UiIcon,
+        icon_color: egui::Color32,
+        label: &str,
+        text_color: egui::Color32,
+        min_size: egui::Vec2,
+    ) -> egui::Response {
+        let font_id = egui::FontId::proportional(13.5);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font_id, text_color);
+        let icon_size = 14.5_f32;
+        let gap = 7.0_f32;
+        let pad_x = 12.0_f32;
+        let desired_w = (pad_x * 2.0 + icon_size + gap + galley.size().x).max(min_size.x);
+        let desired_h = (galley.size().y + 14.0).max(min_size.y);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(desired_w, desired_h), egui::Sense::click());
+        if ui.is_rect_visible(rect) {
+            let (fill, stroke) = if response.is_pointer_button_down_on() {
+                (palette.button_active_fill, palette.button_active_stroke)
+            } else if response.hovered() {
+                (palette.button_hover_fill, palette.button_hover_stroke)
+            } else {
+                (palette.button_fill, palette.button_stroke)
+            };
+            let painter = ui.painter();
+            painter.rect(
+                rect,
+                egui::Rounding::same(6.0),
+                fill,
+                egui::Stroke::new(1.0_f32, stroke),
+            );
+            let content_w = icon_size + gap + galley.size().x;
+            let start_x = (rect.center().x - content_w * 0.5).max(rect.left() + pad_x);
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(start_x + icon_size * 0.5, rect.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            crate::ui::icons::paint_ui_icon(painter, icon_rect, icon, icon_color);
+            let text_pos = egui::pos2(
+                icon_rect.right() + gap,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            painter.galley(text_pos, galley, text_color);
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.heading("System & Launch Overview");
+        use crate::ui::i18n::{effective_language, tr, tr_owned, tr_str, UiKey};
+        use crate::ui::icons::{icon_heading, UiIcon};
+
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
+        icon_heading(
+            ui,
+            &theme_palette,
+            UiIcon::Dashboard,
+            tr_str(ui_lang, "System & Launch Overview"),
+        );
         ui.add_space(6.0);
 
         self.render_dashboard_unread_crash_banner(ui);
@@ -6944,76 +8280,111 @@ impl MainWindow {
         self.render_smart_fps_compact_bar(ui);
         ui.add_space(10.0);
 
-        // Primary Launch & Process Controls right at the top of Dashboard
-        let ui_lang = crate::ui::i18n::effective_language(&self.config);
-        let action_btn_size = egui::vec2(236.0, 36.0);
-        let action_font = 14.0_f32;
+        // Primary Launch & Process Controls right at the top of Dashboard (symmetrical icons + responsive width)
+        let avail_w = ui.available_width();
+        let btn_min_w = if avail_w >= 460.0 {
+            ((avail_w - 8.0) * 0.5).clamp(178.0, 218.0)
+        } else {
+            avail_w.clamp(165.0, 218.0)
+        };
+        let action_min_size = egui::vec2(btn_min_w, 35.0);
         ui.horizontal_wrapped(|ui| {
-            let launch_btn = egui::Button::new(
-                egui::RichText::new(crate::ui::i18n::tr(
-                    ui_lang,
-                    crate::ui::i18n::UiKey::LaunchRobloxClient,
-                ))
-                .size(action_font),
-            );
-            if ui.add_sized(action_btn_size, launch_btn).clicked() {
+            let play_green = egui::Color32::from_rgb(80, 235, 145);
+            if Self::render_dashboard_action_button(
+                ui,
+                &theme_palette,
+                UiIcon::Play,
+                play_green,
+                tr(ui_lang, UiKey::LaunchRobloxClient),
+                theme_palette.text_primary,
+                action_min_size,
+            )
+            .clicked()
+            {
                 self.launch_roblox();
             }
 
-            let safe_btn = egui::Button::new(
-                egui::RichText::new(crate::ui::i18n::tr(
-                    ui_lang,
-                    crate::ui::i18n::UiKey::LaunchSafeMode,
-                ))
-                .size(action_font)
-                .color(egui::Color32::from_rgb(255, 210, 100)),
-            );
-            if ui
-                .add_sized(action_btn_size, safe_btn)
-                .on_hover_text(
-                    "Launch Roblox with zero custom FastFlags and no asset mods without overwriting your saved settings or mods",
-                )
-                .clicked()
+            let safe_gold = egui::Color32::from_rgb(255, 210, 100);
+            if Self::render_dashboard_action_button(
+                ui,
+                &theme_palette,
+                UiIcon::Shield,
+                safe_gold,
+                tr(ui_lang, UiKey::LaunchSafeMode),
+                safe_gold,
+                action_min_size,
+            )
+            .on_hover_text(tr_str(
+                ui_lang,
+                "Launch Roblox with zero custom FastFlags and no asset mods without overwriting your saved settings or mods",
+            ))
+            .clicked()
             {
                 self.launch_roblox_safe_mode();
             }
 
-            let studio_btn = egui::Button::new(
-                egui::RichText::new(crate::ui::i18n::tr(
-                    ui_lang,
-                    crate::ui::i18n::UiKey::LaunchRobloxStudio,
-                ))
-                .size(action_font),
-            );
-            if ui
-                .add_sized(action_btn_size, studio_btn)
-                .on_hover_text("Launch Roblox Studio with pre-injected FastFlags")
-                .clicked()
+            if Self::render_dashboard_action_button(
+                ui,
+                &theme_palette,
+                UiIcon::Code,
+                theme_palette.accent_secondary,
+                tr(ui_lang, UiKey::LaunchRobloxStudio),
+                theme_palette.text_primary,
+                action_min_size,
+            )
+            .on_hover_text(tr_str(
+                ui_lang,
+                "Launch Roblox Studio with pre-injected FastFlags",
+            ))
+            .clicked()
             {
                 self.launch_roblox_studio(None);
             }
 
-            let open_place_btn = egui::Button::new(egui::RichText::new("Open Place / Model in Studio...").size(action_font));
-            if ui
-                .add_sized(action_btn_size, open_place_btn)
-                .on_hover_text("Select or drag & drop a Roblox Place (.rbxl / .rbxlx) or Model (.rbxm / .rbxmx) file to open directly in Roblox Studio")
-                .clicked()
+            if Self::render_dashboard_action_button(
+                ui,
+                &theme_palette,
+                UiIcon::ExternalLink,
+                theme_palette.accent_primary,
+                tr_str(ui_lang, "Open Place / Model in Studio..."),
+                theme_palette.text_primary,
+                action_min_size,
+            )
+            .on_hover_text(tr_str(
+                ui_lang,
+                "Select or drag & drop a Roblox Place (.rbxl / .rbxlx) or Model (.rbxm / .rbxmx) file to open directly in Roblox Studio",
+            ))
+            .clicked()
             {
                 if let Some(place_file) = pick_place_file() {
                     self.launch_roblox_studio(Some(&place_file));
                 }
             }
 
-            let kill_text = if self.cached_roblox_running {
-                egui::RichText::new("Force Close Roblox").color(egui::Color32::from_rgb(255, 90, 90)).size(action_font)
+            let (kill_label, kill_icon_col, kill_text_col) = if self.cached_roblox_running {
+                let red = egui::Color32::from_rgb(255, 95, 95);
+                (tr_str(ui_lang, "Force Close Roblox"), red, red)
             } else {
-                egui::RichText::new("Kill Orphan Roblox Processes").size(action_font)
+                (
+                    tr_str(ui_lang, "Kill Orphan Roblox Processes"),
+                    theme_palette.text_muted,
+                    theme_palette.text_primary,
+                )
             };
-            let kill_btn = egui::Button::new(kill_text);
-            if ui
-                .add_sized(action_btn_size, kill_btn)
-                .on_hover_text("Safely terminate all lingering, stuck, or orphan RobloxPlayerBeta and RobloxCrashHandler processes")
-                .clicked()
+            if Self::render_dashboard_action_button(
+                ui,
+                &theme_palette,
+                UiIcon::Close,
+                kill_icon_col,
+                kill_label,
+                kill_text_col,
+                action_min_size,
+            )
+            .on_hover_text(tr_str(
+                ui_lang,
+                "Safely terminate all lingering, stuck, or orphan RobloxPlayerBeta and RobloxCrashHandler processes",
+            ))
+            .clicked()
             {
                 let killed = crate::launcher::process::kill_roblox_processes();
                 if killed > 0 {
@@ -7024,13 +8395,14 @@ impl MainWindow {
                     ));
                 } else {
                     self.status_msg = Some((
-                        "No active or orphan Roblox processes found.".to_string(),
+                        tr_str(ui_lang, "No active or orphan Roblox processes found.").to_string(),
                         false,
                         Instant::now(),
                     ));
                 }
                 self.cached_roblox_running = false;
                 self.cached_active_sessions.clear();
+                self.dashboard_hud_cards.clear();
             }
         });
 
@@ -7053,8 +8425,7 @@ impl MainWindow {
         ui.add_space(10.0);
 
         // Compact System & Build Health Summary (all deployment, update, rollback & shortcut controls live in Setup & Maintenance)
-        ui.group(|ui| {
-            let dash_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
             let studio_info_opt = self.cached_local_studio_info();
             if let Some(ref info) = studio_info_opt {
                 self.installed_studio_version = Some(info.version_name.clone());
@@ -7065,115 +8436,188 @@ impl MainWindow {
                 .min_col_width(170.0)
                 .spacing([18.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label("Default Protocol Handler:");
+                    ui.label(tr_str(ui_lang, "Default Protocol Handler:"));
                     ui.horizontal_wrapped(|ui| {
                         if self.is_registered {
-                            ui.colored_label(egui::Color32::GREEN, "OxideStrap Active");
+                            ui.colored_label(
+                                egui::Color32::GREEN,
+                                tr_str(ui_lang, "OxideStrap Active"),
+                            );
                         } else {
-                            ui.colored_label(egui::Color32::YELLOW, "Not Registered");
-                            if ui.small_button("Open Protocols & Shortcuts ->").clicked() {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                tr_str(ui_lang, "Not Registered"),
+                            );
+                            if ui
+                                .small_button(tr_str(ui_lang, "Open Protocols & Shortcuts ->"))
+                                .clicked()
+                            {
                                 self.current_tab = ActiveTab::Installation;
-                                self.qol.setup_sub_tab = crate::ui::tabs::SetupSubTab::ProtocolsShortcuts;
+                                self.qol.setup_sub_tab =
+                                    crate::ui::tabs::SetupSubTab::ProtocolsShortcuts;
                             }
                         }
                     });
                     ui.end_row();
 
-                    ui.label("Installed Roblox Build:");
+                    ui.label(tr_str(ui_lang, "Installed Roblox Build:"));
                     ui.horizontal_wrapped(|ui| {
                         if let Some(ref ver) = self.installed_version {
                             ui.label(egui::RichText::new(ver).monospace());
-                            if ui.small_button("Copy").on_hover_text("Copy Roblox Player build version GUID").clicked() {
+                            if ui
+                                .small_button(tr_str(ui_lang, "Copy"))
+                                .on_hover_text(tr_str(
+                                    ui_lang,
+                                    "Copy Roblox Player build version GUID",
+                                ))
+                                .clicked()
+                            {
                                 let copied = ver.clone();
                                 ui.output_mut(|o| o.copied_text = copied.clone());
-                                self.status_msg = Some((format!("Copied Player build ID: {}", copied), false, Instant::now()));
+                                self.status_msg = Some((
+                                    format!("Copied Player build ID: {}", copied),
+                                    false,
+                                    Instant::now(),
+                                ));
                             }
                         } else {
-                            ui.colored_label(egui::Color32::GRAY, "No local version detected");
+                            ui.colored_label(
+                                egui::Color32::GRAY,
+                                tr_str(ui_lang, "No local version detected"),
+                            );
                         }
                         if let Some(Ok(ref latest_hash)) = self.roblox_update_checked {
                             if self.installed_version.as_deref() != Some(latest_hash.as_str()) {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(255, 200, 80),
-                                    format!("Update available ({})", latest_hash),
+                                    tr_owned(
+                                        ui_lang,
+                                        &format!("Update available ({})", latest_hash),
+                                    ),
                                 );
-                                if ui.small_button("Manage Updates ->").clicked() {
+                                if ui
+                                    .small_button(tr_str(ui_lang, "Manage Updates ->"))
+                                    .clicked()
+                                {
                                     self.current_tab = ActiveTab::Installation;
-                                    self.qol.setup_sub_tab = crate::ui::tabs::SetupSubTab::UpdatesInstall;
+                                    self.qol.setup_sub_tab =
+                                        crate::ui::tabs::SetupSubTab::UpdatesInstall;
                                 }
                             }
                         }
                         if let Some(ref pinned) = self.config.pinned_player_version {
                             if !pinned.trim().is_empty() {
                                 ui.colored_label(
-                                    egui::Color32::from_rgb(0, 210, 255),
-                                    format!("[Pinned: {}]", pinned.trim()),
+                                    theme_palette.accent_primary,
+                                    tr_owned(ui_lang, &format!("[Pinned: {}]", pinned.trim())),
                                 );
                             }
                         }
                     });
                     ui.end_row();
 
-                    ui.label("Roblox Studio Status:");
+                    ui.label(tr_str(ui_lang, "Roblox Studio Status:"));
                     ui.horizontal_wrapped(|ui| {
                         if let Some(ref studio_info) = studio_info_opt {
                             let studio_state = if self.cached_studio_running {
-                                format!("Running | Installed ({})", studio_info.version_name)
+                                format!(
+                                    "{} | {} ({})",
+                                    tr_str(ui_lang, "Running"),
+                                    tr_str(ui_lang, "Installed"),
+                                    studio_info.version_name
+                                )
                             } else {
-                                format!("Installed ({})", studio_info.version_name)
+                                format!(
+                                    "{} ({})",
+                                    tr_str(ui_lang, "Installed"),
+                                    studio_info.version_name
+                                )
                             };
                             ui.colored_label(egui::Color32::from_rgb(80, 220, 120), studio_state);
-                            if ui.small_button("Copy").on_hover_text("Copy Roblox Studio build version GUID").clicked() {
+                            if ui
+                                .small_button(tr_str(ui_lang, "Copy"))
+                                .on_hover_text(tr_str(
+                                    ui_lang,
+                                    "Copy Roblox Studio build version GUID",
+                                ))
+                                .clicked()
+                            {
                                 let copied = studio_info.version_name.clone();
                                 ui.output_mut(|o| o.copied_text = copied.clone());
-                                self.status_msg = Some((format!("Copied Studio build ID: {}", copied), false, Instant::now()));
+                                self.status_msg = Some((
+                                    format!("Copied Studio build ID: {}", copied),
+                                    false,
+                                    Instant::now(),
+                                ));
                             }
                         } else {
-                            ui.colored_label(egui::Color32::from_rgb(140, 145, 160), "Not installed locally");
+                            ui.colored_label(
+                                theme_palette.text_muted,
+                                tr_str(ui_lang, "Not installed locally"),
+                            );
                         }
                         if let Some(Ok(ref latest_studio)) = self.studio_update_checked {
-                            let local_ver = studio_info_opt.as_ref().map(|s| s.version_name.as_str());
+                            let local_ver =
+                                studio_info_opt.as_ref().map(|s| s.version_name.as_str());
                             if local_ver != Some(latest_studio.as_str()) {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(255, 200, 80),
-                                    format!("Studio update available ({})", latest_studio),
+                                    tr_owned(
+                                        ui_lang,
+                                        &format!("Studio update available ({})", latest_studio),
+                                    ),
                                 );
-                                if ui.small_button("Update Studio ->").clicked() {
+                                if ui
+                                    .small_button(tr_str(ui_lang, "Update Studio ->"))
+                                    .clicked()
+                                {
                                     self.current_tab = ActiveTab::Installation;
-                                    self.qol.setup_sub_tab = crate::ui::tabs::SetupSubTab::UpdatesInstall;
+                                    self.qol.setup_sub_tab =
+                                        crate::ui::tabs::SetupSubTab::UpdatesInstall;
                                 }
                             }
                         }
                     });
                     ui.end_row();
 
-                    ui.label("Target FPS / Profile:");
+                    ui.label(tr_str(ui_lang, "Target FPS / Profile:"));
                     ui.horizontal_wrapped(|ui| {
                         let fps_lbl = if self.config.target_fps >= crate::config::UNLIMITED_FPS {
-                            format!("Uncapped ({} FPS)", self.config.target_fps)
+                            format!(
+                                "{} ({} FPS)",
+                                tr_str(ui_lang, "Uncapped"),
+                                self.config.target_fps
+                            )
                         } else {
                             format!("{} FPS", self.config.target_fps)
                         };
                         ui.label(fps_lbl);
                         ui.weak("|");
                         ui.colored_label(
-                            dash_palette.accent_secondary,
-                            format!(
-                                "Profile: {}",
-                                self.config
-                                    .active_profile_name
-                                    .as_deref()
-                                    .unwrap_or("Default")
+                            theme_palette.accent_secondary,
+                            tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Profile: {}",
+                                    self.config
+                                        .active_profile_name
+                                        .as_deref()
+                                        .unwrap_or("Default")
+                                ),
                             ),
                         );
-                        if ui.small_button("Switch Profile ->").clicked() {
+                        if ui
+                            .small_button(tr_str(ui_lang, "Switch Profile ->"))
+                            .clicked()
+                        {
                             self.current_tab = ActiveTab::Integrations;
-                            self.qol.social_sub_tab = crate::ui::tabs::SocialProfilesSubTab::ProfilesBackups;
+                            self.qol.social_sub_tab =
+                                crate::ui::tabs::SocialProfilesSubTab::ProfilesBackups;
                         }
                     });
                     ui.end_row();
 
-                    ui.label("System:");
+                    ui.label(tr_str(ui_lang, "System:"));
                     ui.horizontal_wrapped(|ui| {
                         let arch_detail = match std::env::consts::ARCH {
                             "x86_64" => "x86_64 (64-bit)",
@@ -7181,12 +8625,15 @@ impl MainWindow {
                             "aarch64" => "ARM64",
                             other => other,
                         };
-                        ui.colored_label(dash_palette.accent_primary, arch_detail);
+                        ui.colored_label(theme_palette.accent_primary, arch_detail);
                         ui.weak("|");
                         if self.os_info.is_roblox_supported() {
                             ui.colored_label(egui::Color32::GREEN, self.os_info.badge_text());
                         } else {
-                            ui.colored_label(egui::Color32::from_rgb(255, 180, 50), self.os_info.badge_text());
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 180, 50),
+                                self.os_info.badge_text(),
+                            );
                         }
                     });
                     ui.end_row();
@@ -7197,12 +8644,18 @@ impl MainWindow {
         let is_installing = self.install_task_active.load(std::sync::atomic::Ordering::SeqCst);
         if is_installing {
             ui.add_space(8.0);
-            ui.group(|ui| {
+            crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
                 let pct = *self.install_progress_pct.lock().unwrap_or_else(|e| e.into_inner());
                 let msg = self.install_status_msg.lock().map(|m| m.clone()).unwrap_or_default();
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(egui::RichText::new("Downloading & Installing Roblox Client...").strong());
+                    ui.label(
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "Downloading & Installing Roblox Client...",
+                        ))
+                        .strong(),
+                    );
                 });
                 ui.add_space(4.0);
                 ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
@@ -7215,12 +8668,18 @@ impl MainWindow {
         let is_installing_studio = self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst);
         if is_installing_studio {
             ui.add_space(8.0);
-            ui.group(|ui| {
+            crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
                 let pct = *self.studio_install_pct.lock().unwrap_or_else(|e| e.into_inner());
                 let msg = self.studio_install_msg.lock().map(|m| m.clone()).unwrap_or_default();
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(egui::RichText::new("Downloading & Installing Roblox Studio...").strong());
+                    ui.label(
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "Downloading & Installing Roblox Studio...",
+                        ))
+                        .strong(),
+                    );
                 });
                 ui.add_space(4.0);
                 ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
@@ -7229,321 +8688,181 @@ impl MainWindow {
             });
         }
 
-        // Show Active / Last Detected Game Server Information
+        // Active Game Server Status: pure info-only Live Server HUD card(s) with ZERO buttons
         let roblox_running = self.cached_roblox_running;
         let active_sessions = self.cached_active_sessions.clone();
 
         ui.add_space(10.0);
-        if !roblox_running || (active_sessions.is_empty() && self.state.server_status == crate::config::ServerStatus::NotRunning) {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Game Server:").strong());
-                    ui.colored_label(egui::Color32::from_rgb(140, 145, 160), "Not connected (Roblox not running)");
-                });
-            });
-        } else if active_sessions.len() >= 2 {
-            // Multi-account / Multi-instance session deck
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("Active Game Sessions ({})", active_sessions.len())).strong());
-                    ui.colored_label(egui::Color32::from_rgb(0, 210, 255), "| Multi-Instance Active");
-                });
-                ui.add_space(6.0);
 
-                for (idx, session) in active_sessions.iter().enumerate() {
-                    if idx > 0 {
-                        ui.separator();
-                    }
-                    ui.horizontal(|ui| {
-                        let user_tag = if let Some(ref name) = session.username {
-                            format!("@{} (PID {})", name, session.pid)
-                        } else {
-                            format!("Account (PID {})", session.pid)
-                        };
-                        ui.label(egui::RichText::new(user_tag).strong());
-
-                        ui.label("|");
-
-                        match session.status {
-                            crate::config::ServerStatus::InGame => {
-                                ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "In Game");
-                            }
-                            crate::config::ServerStatus::Connecting => {
-                                ui.colored_label(egui::Color32::from_rgb(255, 200, 100), "Connecting...");
-                            }
-                            crate::config::ServerStatus::InMenu => {
-                                ui.colored_label(egui::Color32::from_rgb(100, 180, 255), "In Menu");
-                            }
-                            crate::config::ServerStatus::NotRunning => {
-                                ui.colored_label(egui::Color32::GRAY, "Not Running");
-                            }
-                        }
-
-                        if session.status == crate::config::ServerStatus::InGame {
-                            if let Some(ref loc) = session.server_location {
-                                ui.label("|");
-                                ui.colored_label(egui::Color32::from_rgb(0, 210, 255), loc);
-                            }
-
-                            if let Some(ping_ms) = session.ping_ms {
-                                ui.label("|");
-                                let high_ping = crate::ui::overlay_hud::is_high_ping_alert(
-                                    Some(ping_ms),
-                                    self.config.high_ping_alert_threshold_ms,
-                                );
-                                let ping_color = if high_ping {
-                                    egui::Color32::from_rgb(255, 75, 75)
-                                } else if ping_ms < 60 {
-                                    egui::Color32::from_rgb(80, 220, 120)
-                                } else if ping_ms < 120 {
-                                    egui::Color32::from_rgb(255, 215, 0)
-                                } else {
-                                    egui::Color32::from_rgb(255, 100, 100)
-                                };
-                                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot_rect.center(), 3.5, ping_color);
-                                ui.colored_label(ping_color, egui::RichText::new(format!("{} ms", ping_ms)).size(11.0).strong());
-                                if high_ping {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(255, 95, 95),
-                                        egui::RichText::new("[HIGH PING]").size(10.5).strong(),
-                                    );
-                                }
-                            } else {
-                                ui.label("|");
-                                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot_rect.center(), 3.5, egui::Color32::from_rgb(140, 145, 160));
-                                ui.colored_label(egui::Color32::from_rgb(140, 145, 160), egui::RichText::new("Measuring...").size(11.0));
-                            }
-                        }
-                    });
-
-                    if session.status == crate::config::ServerStatus::InGame {
-                        ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            if let Some(ref ip) = session.server_ip {
-                                let ip_disp = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
+        let mut ingame_cards: Vec<(Option<String>, String, String)> = Vec::new();
+        if roblox_running {
+            for session in &active_sessions {
+                if session.status == crate::config::ServerStatus::InGame {
+                    let loc = session
+                        .server_location
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let ip_opt = session
+                        .server_ip
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if loc.is_some() || ip_opt.is_some() {
+                        let loc_text = loc.unwrap_or("Connected to Roblox Game Server");
+                        let ip_disp = ip_opt
+                            .map(|ip| {
+                                crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
                                     ip,
                                     self.config.hide_server_ip,
-                                );
-                                ui.label(egui::RichText::new(format!("Server IP: {}", ip_disp)).size(10.5).weak());
-                            }
-                            if let Some(ref jid) = session.job_id {
-                                ui.label("|");
-                                ui.label(egui::RichText::new(format!("Job ID: {}", jid)).size(10.5).weak());
-                            }
-                            if let Some(uptime_txt) = self.cached_session_uptime_text(session.pid) {
-                                ui.label("|");
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(130, 210, 255),
-                                    egui::RichText::new(format!("Uptime: {}", uptime_txt)).size(10.5),
-                                );
-                            }
-                        });
+                                )
+                            })
+                            .unwrap_or_else(|| "Unavailable".to_string());
+                        let ping_str = session
+                            .ping_ms
+                            .map(|p| format!(" ({} ms)", p))
+                            .unwrap_or_default();
+                        let user_tag = session.username.as_ref().map(|n| format!("@{}", n));
+                        ingame_cards.push((
+                            user_tag,
+                            "OxideStrap - Connected to Server".to_string(),
+                            format!("{}\nServer IP: {}{}", loc_text, ip_disp, ping_str),
+                        ));
                     }
-                    self.render_session_action_buttons(ui, session);
                 }
-            });
-        } else {
-            // Exactly 1 active session or fallback to AppState
-            let single_session = active_sessions.first();
-            let status = single_session.map(|s| s.status).unwrap_or(self.state.server_status);
-            let username = single_session.and_then(|s| s.username.clone());
-            let session_uptime = single_session.and_then(|s| self.cached_session_uptime_text(s.pid));
-            let active_place_id = single_session
-                .and_then(|s| s.place_id)
-                .or(self.state.last_place_id);
-            let (location, server_ip, ping_ms) = if self.cached_roblox_running && status == crate::config::ServerStatus::InGame {
-                let loc = single_session.and_then(|s| s.server_location.clone()).or_else(|| self.state.last_server_location.clone());
-                let ip = single_session.and_then(|s| s.server_ip.clone()).or_else(|| self.state.last_server_ip.clone());
-                let ping = single_session.and_then(|s| s.ping_ms).or(self.state.last_server_ping);
-                (loc, ip, ping)
-            } else {
-                (None, None, None)
-            };
+            }
 
-            match status {
-                crate::config::ServerStatus::InMenu => {
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Game Server:").strong());
-                            ui.colored_label(egui::Color32::from_rgb(100, 180, 255), "Roblox Main Menu (In Menu)");
-                            if let Some(ref name) = username {
-                                ui.label("|");
-                                ui.colored_label(egui::Color32::from_rgb(180, 190, 210), format!("@{}", name));
-                            }
-                        });
-                        if let Some(sess) = single_session.filter(|s| s.pid != 0) {
-                            self.render_session_action_buttons(ui, sess);
-                        }
-                    });
-                }
-                crate::config::ServerStatus::Connecting => {
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Game Server:").strong());
-                            ui.colored_label(egui::Color32::from_rgb(255, 200, 100), "Joining Game / Connecting...");
-                            if let Some(ref name) = username {
-                                ui.label("|");
-                                ui.colored_label(egui::Color32::from_rgb(180, 190, 210), format!("@{}", name));
-                            }
-                        });
-                        if let Some(sess) = single_session.filter(|s| s.pid != 0) {
-                            self.render_session_action_buttons(ui, sess);
-                        }
-                    });
-                }
-                crate::config::ServerStatus::InGame => {
-                    if let Some(ref loc) = location {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Game Server:").strong());
-                                ui.colored_label(egui::Color32::from_rgb(0, 210, 255), loc);
-                                if let Some(ref name) = username {
-                                    ui.label("|");
-                                    ui.colored_label(egui::Color32::from_rgb(180, 190, 210), format!("@{}", name));
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(ref ip) = server_ip {
-                                    let ip_disp = crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
-                                        ip,
-                                        self.config.hide_server_ip,
-                                    );
-                                    ui.label(egui::RichText::new(format!("Public Server IPv4: {}", ip_disp)).size(11.0).weak());
-                                    if !self.config.hide_server_ip
-                                        && ui.small_button("Copy IP").on_hover_text("Copy active server IPv4 address").clicked()
-                                    {
-                                        ui.output_mut(|o| o.copied_text = ip.clone());
-                                        self.status_msg = Some(("Copied server IPv4 to clipboard.".to_string(), false, Instant::now()));
-                                    }
-                                    ui.add_space(6.0);
-                                }
-                                if let Some(ref jid) = single_session.and_then(|s| s.job_id.clone()).or_else(|| self.state.last_job_id.clone()) {
-                                    ui.label(egui::RichText::new(format!("Job ID: {}", jid)).size(10.5).weak());
-                                    ui.add_space(6.0);
-                                }
-                                if let Some(ref uptime_txt) = session_uptime {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(130, 210, 255),
-                                        egui::RichText::new(format!("Uptime: {}", uptime_txt)).size(10.5),
-                                    );
-                                    ui.add_space(6.0);
-                                }
-                                if let Some(pid) = active_place_id {
-                                    if ui
-                                        .small_button("Web Page")
-                                        .on_hover_text("Open this experience's page on roblox.com")
-                                        .clicked()
-                                    {
-                                        let _ = open::that(format!("https://www.roblox.com/games/{}", pid));
-                                    }
-                                    ui.add_space(6.0);
-                                }
-                                if let Some(ping) = ping_ms {
-                                    let high_ping = crate::ui::overlay_hud::is_high_ping_alert(
-                                        Some(ping),
-                                        self.config.high_ping_alert_threshold_ms,
-                                    );
-                                    let ping_color = if high_ping {
-                                        egui::Color32::from_rgb(255, 75, 75)
-                                    } else if ping < 60 {
-                                        egui::Color32::from_rgb(80, 220, 120)
-                                    } else if ping < 120 {
-                                        egui::Color32::from_rgb(255, 215, 0)
-                                    } else {
-                                        egui::Color32::from_rgb(255, 100, 100)
-                                    };
-                                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                    ui.painter().circle_filled(dot_rect.center(), 3.5, ping_color);
-                                    ui.colored_label(ping_color, egui::RichText::new(format!("Server Ping: {} ms", ping)).size(11.0).strong());
-                                    if high_ping {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(255, 95, 95),
-                                            egui::RichText::new("[HIGH PING]").size(10.5).strong(),
-                                        );
-                                    }
-                                } else {
-                                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                    ui.painter().circle_filled(dot_rect.center(), 3.5, egui::Color32::from_rgb(140, 145, 160));
-                                    ui.colored_label(egui::Color32::from_rgb(140, 145, 160), egui::RichText::new("Server Ping: Measuring...").size(11.0));
-                                }
-                            });
-                            if let Some(sess) = single_session.filter(|s| s.pid != 0) {
-                                self.render_session_action_buttons(ui, sess);
-                            }
-                        });
-                    } else {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Game Server:").strong());
-                                ui.colored_label(egui::Color32::from_rgb(255, 200, 100), "Joining Game / Connecting...");
-                                if let Some(ref name) = username {
-                                    ui.label("|");
-                                    ui.colored_label(egui::Color32::from_rgb(180, 190, 210), format!("@{}", name));
-                                }
-                            });
-                            if let Some(sess) = single_session.filter(|s| s.pid != 0) {
-                                self.render_session_action_buttons(ui, sess);
-                            }
-                        });
-                    }
-                }
-                crate::config::ServerStatus::NotRunning => {
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Game Server:").strong());
-                            ui.colored_label(egui::Color32::from_rgb(140, 145, 160), "Not connected (Roblox not running)");
-                        });
-                    });
+            if ingame_cards.is_empty()
+                && active_sessions.is_empty()
+                && self.state.server_status == crate::config::ServerStatus::InGame
+            {
+                let loc = self
+                    .state
+                    .last_server_location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ip_opt = self
+                    .state
+                    .last_server_ip
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if loc.is_some() || ip_opt.is_some() {
+                    let loc_text = loc.unwrap_or("Connected to Roblox Game Server");
+                    let ip_disp = ip_opt
+                        .map(|ip| {
+                            crate::launcher::server_tracker::ServerTracker::format_server_ip_display(
+                                ip,
+                                self.config.hide_server_ip,
+                            )
+                        })
+                        .unwrap_or_else(|| "Unavailable".to_string());
+                    let ping_str = self
+                        .state
+                        .last_server_ping
+                        .map(|p| format!(" ({} ms)", p))
+                        .unwrap_or_default();
+                    ingame_cards.push((
+                        None,
+                        "OxideStrap - Connected to Server".to_string(),
+                        format!("{}\nServer IP: {}{}", loc_text, ip_disp, ping_str),
+                    ));
                 }
             }
         }
 
-        // 1-Click Instant Rejoin & Direct Server Share Link (Job ID Reconnect)
-        let active_server_job = self.cached_active_sessions.iter().find_map(|s| {
-            if let (Some(place), Some(ref job)) = (s.place_id, &s.job_id) {
-                Some((place, job.clone()))
+        if !ingame_cards.is_empty() {
+            if self.dashboard_hud_cards.len() != ingame_cards.len() {
+                self.dashboard_hud_cards.resize_with(
+                    ingame_cards.len(),
+                    crate::ui::overlay_hud::NativeHudCardCache::default,
+                );
+            }
+            let live_opts = crate::ui::overlay_hud::OverlayOptions::from_config(&self.config)
+                .with_session_seed(self.session_effect_seed);
+            let anim_secs = self.hud_preview_started_at.elapsed().as_secs_f32();
+            let show_multi_user_tag = active_sessions.len() >= 2;
+
+            for (idx, (user_tag_opt, title, msg)) in ingame_cards.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(6.0);
+                }
+                if show_multi_user_tag {
+                    if let Some(ref user_tag) = user_tag_opt {
+                        ui.label(
+                            egui::RichText::new(user_tag)
+                                .size(11.0)
+                                .strong()
+                                .color(theme_palette.accent_secondary),
+                        );
+                    }
+                }
+                self.dashboard_hud_cards[idx].render_dashboard_info_card_native(
+                    ui,
+                    title,
+                    msg,
+                    &live_opts,
+                    anim_secs,
+                );
+            }
+
+            let card_anim = self.config.overlay_show_map
+                || self.config.theme_ambient_effects
+                || self.config.active_custom_theme().is_some();
+            if card_anim && !crate::launcher::gpu_driver::is_test_harness_active() {
+                if let Some(interval) = self.adaptive_hud_repaint_interval() {
+                    ui.ctx().request_repaint_after(interval);
+                }
+            }
+        } else {
+            if !self.dashboard_hud_cards.is_empty() {
+                self.dashboard_hud_cards.clear();
+            }
+            let single_session = active_sessions.first();
+            let status = if !roblox_running {
+                crate::config::ServerStatus::NotRunning
+            } else {
+                single_session
+                    .map(|s| s.status)
+                    .unwrap_or(self.state.server_status)
+            };
+            let username = if roblox_running {
+                single_session.and_then(|s| s.username.as_deref())
             } else {
                 None
-            }
-        }).or_else(|| {
-            if let (Some(place), Some(ref job)) = (self.state.last_place_id, &self.state.last_job_id) {
-                Some((place, job.clone()))
-            } else {
-                None
-            }
-        });
-
-        if let Some((place_id, ref job_id)) = active_server_job {
-            let direct_link = format!("roblox://experiences/start?placeId={}&gameInstanceId={}", place_id, job_id);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button(egui::RichText::new("Rejoin Last Server").size(12.5).strong())
-                    .on_hover_text(format!("Directly reconnect to server instance:\nPlace ID: {}\nJob ID: {}", place_id, job_id))
-                    .clicked()
-                {
-                    let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
-                    let mut cmd = std::process::Command::new(current_exe);
-                    cmd.arg(&direct_link);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0000_0020); // NORMAL_PRIORITY_CLASS
+            };
+            crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Game Server:")).strong(),
+                    );
+                    match status {
+                        crate::config::ServerStatus::InMenu => {
+                            ui.colored_label(
+                                theme_palette.accent_secondary,
+                                tr_str(ui_lang, "Roblox Main Menu (In Menu)"),
+                            );
+                        }
+                        crate::config::ServerStatus::Connecting
+                        | crate::config::ServerStatus::InGame => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 200, 100),
+                                tr_str(ui_lang, "Joining Game / Connecting..."),
+                            );
+                        }
+                        crate::config::ServerStatus::NotRunning => {
+                            ui.colored_label(
+                                theme_palette.text_muted,
+                                tr_str(ui_lang, "Not connected (Roblox not running)"),
+                            );
+                        }
                     }
-                    if cmd.spawn().is_err() {
-                        let _ = open::that(&direct_link);
+                    if let Some(name) = username {
+                        ui.label("|");
+                        ui.colored_label(theme_palette.text_muted, format!("@{}", name));
                     }
-                    self.status_msg = Some(("Reconnecting to server...".to_string(), false, Instant::now()));
-                }
-
-                if ui.button(egui::RichText::new("Copy Direct Server Link").size(12.5))
-                    .on_hover_text("Copy direct roblox:// join link to clipboard to share the exact server with friends")
-                    .clicked()
-                {
-                    ui.output_mut(|o| o.copied_text = direct_link);
-                    self.status_msg = Some(("Direct server link copied to clipboard!".to_string(), false, Instant::now()));
-                }
+                });
             });
         }
 
@@ -7559,22 +8878,23 @@ impl MainWindow {
         use crate::ui::tabs::FlagSyncFilterMode;
 
         let mut player_mutated = false;
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
 
         ui.add_space(6.0);
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(15, 20, 32))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 74, 112)))
-            .rounding(6.0)
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        crate::ui::style::StyleManager::card_frame(&theme_palette)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Studio <-> Player FastFlag Sync & Diff")
-                            .strong()
-                            .size(13.0)
-                            .color(egui::Color32::from_rgb(0, 215, 255)),
+                    crate::ui::icons::icon_heading(
+                        ui,
+                        &theme_palette,
+                        crate::ui::icons::UiIcon::ArrowSwap,
+                        crate::ui::i18n::tr_str(ui_lang, "Studio <-> Player FastFlag Sync & Diff"),
                     );
-                    ui.weak("Compare live Player & Studio FastFlags side-by-side and copy compatible flags selectively.");
+                    ui.weak(crate::ui::i18n::tr_str(
+                        ui_lang,
+                        "Compare live Player & Studio FastFlags side-by-side and copy compatible flags selectively.",
+                    ));
                 });
 
                 let diff_report = match self.cached_live_player_studio_diff() {
@@ -7927,37 +9247,53 @@ impl MainWindow {
     }
 
     fn render_fastflags_unified_search_bar(&mut self, ui: &mut egui::Ui) -> (String, bool) {
+        use crate::ui::i18n::{effective_language, tr_str};
+        use crate::ui::icons::{paint_ui_icon, UiIcon};
+
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let mut search_summary_rect_slot = false;
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(18, 24, 36))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 72, 108)))
-            .rounding(7.0)
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Unified FastFlags Search:")
-                            .strong()
-                            .size(12.5)
-                            .color(egui::Color32::from_rgb(0, 215, 255)),
+        crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                if ui.is_rect_visible(icon_rect) {
+                    paint_ui_icon(
+                        ui.painter(),
+                        icon_rect,
+                        UiIcon::Search,
+                        theme_palette.accent_primary,
                     );
-                    let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.flags_unified_search)
-                            .id(egui::Id::new("flags_unified_search_input"))
-                            .hint_text("Search FastFlags (visual toggles, presets, catalog flags, e.g. Vulkan, FPS, Wireframe)...")
-                            .desired_width(340.0),
-                    );
-                    self.flags_unified_search_id = Some(search_resp.id);
-                    if self.qol.focus_tab_search_requested {
-                        self.qol.focus_tab_search_requested = false;
-                        search_resp.request_focus();
-                    }
-                    if !self.flags_unified_search.is_empty() && ui.small_button("Clear").clicked() {
-                        self.flags_unified_search.clear();
-                    }
-                });
-                search_summary_rect_slot = !self.flags_unified_search.trim().is_empty();
+                }
+                ui.label(
+                    egui::RichText::new(tr_str(ui_lang, "Unified FastFlags Search:"))
+                        .strong()
+                        .size(12.5)
+                        .color(theme_palette.accent_primary),
+                );
+                let search_w = ui.available_width().clamp(180.0, 340.0);
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.flags_unified_search)
+                        .id(egui::Id::new("flags_unified_search_input"))
+                        .hint_text(tr_str(
+                            ui_lang,
+                            "Search FastFlags (visual toggles, presets, catalog flags, e.g. Vulkan, FPS, Wireframe)...",
+                        ))
+                        .desired_width(search_w),
+                );
+                self.flags_unified_search_id = Some(search_resp.id);
+                if self.qol.focus_tab_search_requested {
+                    self.qol.focus_tab_search_requested = false;
+                    search_resp.request_focus();
+                }
+                if !self.flags_unified_search.is_empty()
+                    && ui.small_button(tr_str(ui_lang, "Clear")).clicked()
+                {
+                    self.flags_unified_search.clear();
+                }
             });
+            search_summary_rect_slot = !self.flags_unified_search.trim().is_empty();
+        });
         (self.flags_unified_search.trim().to_string(), search_summary_rect_slot)
     }
 
@@ -7966,172 +9302,240 @@ impl MainWindow {
         ui: &mut egui::Ui,
         show_section_jumps: bool,
     ) -> bool {
+        use crate::ui::i18n::{effective_language, tr_str};
+        use crate::ui::icons::{icon_small_button, UiIcon};
+
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let mut suppress_preset_diff_sync = false;
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(18, 22, 34))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 56, 82)))
-            .rounding(7.0)
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("FastFlags Profile Target:").strong().size(12.5));
-                    ui.add_space(6.0);
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(tr_str(ui_lang, "FastFlags Profile Target:"))
+                        .strong()
+                        .size(12.5),
+                );
+                ui.add_space(6.0);
 
-                    let player_selected = !self.editing_studio_flags;
-                    let player_btn = egui::Button::new(
-                        egui::RichText::new("[Player] Roblox Player FastFlags (RobloxPlayerBeta.exe)")
-                            .size(12.5)
-                            .strong()
-                            .color(if player_selected {
-                                egui::Color32::from_rgb(0, 220, 255)
-                            } else {
-                                egui::Color32::from_rgb(175, 185, 205)
-                            }),
-                    )
-                    .stroke(egui::Stroke::new(
-                        if player_selected { 1.5_f32 } else { 1.0_f32 },
-                        if player_selected {
-                            egui::Color32::from_rgb(0, 200, 255)
-                        } else {
-                            egui::Color32::from_rgb(45, 52, 68)
-                        },
-                    ));
-                    if ui.add(player_btn).clicked() {
-                        self.switch_fastflags_profile_target(false);
-                    }
+                let player_selected = !self.editing_studio_flags;
+                let player_btn = egui::Button::new(
+                    egui::RichText::new(tr_str(
+                        ui_lang,
+                        "Roblox Player FastFlags (RobloxPlayerBeta.exe)",
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(if player_selected {
+                        theme_palette.accent_primary
+                    } else {
+                        theme_palette.text_muted
+                    }),
+                )
+                .stroke(egui::Stroke::new(
+                    if player_selected { 1.5_f32 } else { 1.0_f32 },
+                    if player_selected {
+                        theme_palette.selection_stroke
+                    } else {
+                        theme_palette.card_border
+                    },
+                ));
+                if ui.add(player_btn).clicked() {
+                    self.switch_fastflags_profile_target(false);
+                }
 
-                    let studio_selected = self.editing_studio_flags;
-                    let studio_btn = egui::Button::new(
-                        egui::RichText::new("[Studio] Roblox Studio FastFlags (Independent Profile)")
-                            .size(12.5)
-                            .strong()
-                            .color(if studio_selected {
-                                egui::Color32::from_rgb(255, 195, 85)
-                            } else {
-                                egui::Color32::from_rgb(175, 185, 205)
-                            }),
-                    )
-                    .stroke(egui::Stroke::new(
-                        if studio_selected { 1.5_f32 } else { 1.0_f32 },
-                        if studio_selected {
-                            egui::Color32::from_rgb(255, 180, 55)
-                        } else {
-                            egui::Color32::from_rgb(45, 52, 68)
-                        },
-                    ));
-                    if ui.add(studio_btn).clicked() {
-                        self.switch_fastflags_profile_target(true);
-                    }
+                let studio_selected = self.editing_studio_flags;
+                let studio_btn = egui::Button::new(
+                    egui::RichText::new(tr_str(
+                        ui_lang,
+                        "Roblox Studio FastFlags (Independent Profile)",
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(if studio_selected {
+                        egui::Color32::from_rgb(255, 195, 85)
+                    } else {
+                        theme_palette.text_muted
+                    }),
+                )
+                .stroke(egui::Stroke::new(
+                    if studio_selected { 1.5_f32 } else { 1.0_f32 },
+                    if studio_selected {
+                        egui::Color32::from_rgb(255, 180, 55)
+                    } else {
+                        theme_palette.card_border
+                    },
+                ));
+                if ui.add(studio_btn).clicked() {
+                    self.switch_fastflags_profile_target(true);
+                }
 
-                    let sync_open = self.qol.studio_sync_open;
-                    let sync_btn = egui::Button::new(
-                        egui::RichText::new("Studio <-> Player Sync & Diff")
-                            .size(12.0)
-                            .strong()
-                            .color(if sync_open {
-                                egui::Color32::from_rgb(80, 235, 165)
-                            } else {
-                                egui::Color32::from_rgb(185, 215, 255)
-                            }),
-                    )
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        if sync_open {
+                let sync_open = self.qol.studio_sync_open;
+                let sync_btn = egui::Button::new(
+                    egui::RichText::new(tr_str(ui_lang, "Studio <-> Player Sync & Diff"))
+                        .size(12.0)
+                        .strong()
+                        .color(if sync_open {
                             egui::Color32::from_rgb(80, 235, 165)
                         } else {
-                            egui::Color32::from_rgb(55, 75, 110)
-                        },
-                    ));
-                    if ui
-                        .add(sync_btn)
-                        .on_hover_text("Side-by-side comparison and selective bidirectional copy between Player and Studio FastFlags")
-                        .clicked()
-                    {
-                        self.qol.studio_sync_open = !self.qol.studio_sync_open;
-                    }
-                });
-
-                ui.add_space(4.0);
-                if self.editing_studio_flags {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 205, 110),
-                        "Editing Independent Roblox Studio FastFlags (studio_flags.json & Roblox Studio ClientAppSettings.json). Changes here apply ONLY to Roblox Studio and never alter your Roblox Player flags.",
-                    );
-                } else {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(130, 205, 255),
-                        "Editing Roblox Player FastFlags (RobloxPlayerBeta.exe ClientAppSettings.json). Changes here apply ONLY to Roblox Player.",
-                    );
-                }
-
-                if self.qol.studio_sync_open {
-                    if self.render_studio_player_sync_panel(ui) {
-                        suppress_preset_diff_sync = true;
-                    }
-                }
-
-                if show_section_jumps {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("Quick Jump Sections:")
-                                .strong()
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(175, 190, 215)),
-                        );
-                        if !self.editing_studio_flags {
-                            if ui.small_button("[1. FPS & Refresh]").clicked() {
-                                self.flags_collapse_visual_presets = false;
-                                self.flags_pending_section_scroll = Some(1);
-                            }
-                            if ui.small_button("[2. Rendering & Lighting]").clicked() {
-                                self.flags_collapse_visual_presets = false;
-                                self.flags_pending_section_scroll = Some(2);
-                            }
-                            if ui.small_button("[3. Graphics & Textures]").clicked() {
-                                self.flags_collapse_visual_presets = false;
-                                self.flags_pending_section_scroll = Some(3);
-                            }
-                            if ui.small_button("[4. Network & Hit-Reg]").clicked() {
-                                self.flags_collapse_visual_presets = false;
-                                self.flags_pending_section_scroll = Some(4);
-                            }
-                            if ui.small_button("[5. UI & Avatar]").clicked() {
-                                self.flags_collapse_visual_presets = false;
-                                self.flags_pending_section_scroll = Some(5);
-                            }
-                        }
-                        if ui
-                            .button(
-                                egui::RichText::new("[6. Jump to Live JSON Editor]")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(0, 215, 255)),
-                            )
-                            .clicked()
-                        {
-                            self.qol.perf_sub_tab = crate::ui::tabs::PerformanceSubTab::FastFlagsEditor;
-                            self.flags_pending_section_scroll = Some(6);
-                        }
-
-                        if !self.editing_studio_flags {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let collapse_label = if self.flags_collapse_visual_presets {
-                                    "[+] Expand Visual Preset Cards"
-                                } else {
-                                    "[-] Collapse Visual Preset Cards"
-                                };
-                                if ui.small_button(collapse_label).clicked() {
-                                    self.flags_collapse_visual_presets = !self.flags_collapse_visual_presets;
-                                }
-                            });
-                        }
-                    });
+                            theme_palette.accent_secondary
+                        }),
+                )
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if sync_open {
+                        egui::Color32::from_rgb(80, 235, 165)
+                    } else {
+                        theme_palette.card_border
+                    },
+                ));
+                if ui
+                    .add(sync_btn)
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Side-by-side comparison and selective bidirectional copy between Player and Studio FastFlags",
+                    ))
+                    .clicked()
+                {
+                    self.qol.studio_sync_open = !self.qol.studio_sync_open;
                 }
             });
+
+            ui.add_space(4.0);
+            if self.editing_studio_flags {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 205, 110),
+                    tr_str(
+                        ui_lang,
+                        "Editing Independent Roblox Studio FastFlags (studio_flags.json & Roblox Studio ClientAppSettings.json). Changes here apply ONLY to Roblox Studio and never alter your Roblox Player flags.",
+                    ),
+                );
+            } else {
+                ui.colored_label(
+                    theme_palette.accent_secondary,
+                    tr_str(
+                        ui_lang,
+                        "Editing Roblox Player FastFlags (RobloxPlayerBeta.exe ClientAppSettings.json). Changes here apply ONLY to Roblox Player.",
+                    ),
+                );
+            }
+
+            if self.qol.studio_sync_open {
+                if self.render_studio_player_sync_panel(ui) {
+                    suppress_preset_diff_sync = true;
+                }
+            }
+
+            if show_section_jumps {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Quick Jump Sections:"))
+                            .strong()
+                            .size(11.5)
+                            .color(theme_palette.text_muted),
+                    );
+                    if !self.editing_studio_flags {
+                        if icon_small_button(
+                            ui,
+                            UiIcon::Lightning,
+                            theme_palette.accent_primary,
+                            tr_str(ui_lang, "FPS & Refresh"),
+                        )
+                        .clicked()
+                        {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(1);
+                        }
+                        if icon_small_button(
+                            ui,
+                            UiIcon::Eye,
+                            theme_palette.accent_primary,
+                            tr_str(ui_lang, "Rendering & Lighting"),
+                        )
+                        .clicked()
+                        {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(2);
+                        }
+                        if icon_small_button(
+                            ui,
+                            UiIcon::Layers,
+                            theme_palette.accent_primary,
+                            tr_str(ui_lang, "Graphics & Textures"),
+                        )
+                        .clicked()
+                        {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(3);
+                        }
+                        if icon_small_button(
+                            ui,
+                            UiIcon::Wifi,
+                            theme_palette.accent_primary,
+                            tr_str(ui_lang, "Network & Hit-Reg"),
+                        )
+                        .clicked()
+                        {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(4);
+                        }
+                        if icon_small_button(
+                            ui,
+                            UiIcon::Shield,
+                            theme_palette.accent_primary,
+                            tr_str(ui_lang, "UI & Avatar"),
+                        )
+                        .clicked()
+                        {
+                            self.flags_collapse_visual_presets = false;
+                            self.flags_pending_section_scroll = Some(5);
+                        }
+                    }
+                    if icon_small_button(
+                        ui,
+                        UiIcon::CpuGpu,
+                        theme_palette.accent_primary,
+                        tr_str(ui_lang, "Jump to Live JSON Editor"),
+                    )
+                    .clicked()
+                    {
+                        self.qol.perf_sub_tab =
+                            crate::ui::tabs::PerformanceSubTab::FastFlagsEditor;
+                        self.flags_pending_section_scroll = Some(6);
+                    }
+
+                    if !self.editing_studio_flags {
+                        ui.separator();
+                        let (collapse_icon, collapse_label) =
+                            if self.flags_collapse_visual_presets {
+                                (
+                                    UiIcon::Plus,
+                                    tr_str(ui_lang, "Expand Visual Preset Cards"),
+                                )
+                            } else {
+                                (
+                                    UiIcon::Minus,
+                                    tr_str(ui_lang, "Collapse Visual Preset Cards"),
+                                )
+                            };
+                        if icon_small_button(
+                            ui,
+                            collapse_icon,
+                            theme_palette.accent_secondary,
+                            collapse_label,
+                        )
+                        .clicked()
+                        {
+                            self.flags_collapse_visual_presets =
+                                !self.flags_collapse_visual_presets;
+                        }
+                    }
+                });
+            }
+        });
         suppress_preset_diff_sync
     }
 
@@ -8146,6 +9550,7 @@ impl MainWindow {
                 || self.pending_shortcut_prompt.is_some()
                 || self.show_os_warning_modal
                 || self.show_vc_runtime_modal
+                || self.show_first_install_modal
                 || self.crash_doctor_guard_issues.is_some()
                 || self.pending_import_diff.is_some()
                 || self.update_prompt.is_some();
@@ -8218,18 +9623,42 @@ impl MainWindow {
             }
         }
 
-        ui.heading("Performance & FastFlags");
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
+        crate::ui::icons::icon_heading(
+            ui,
+            &theme_palette,
+            crate::ui::icons::UiIcon::Performance,
+            crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TabFastFlags),
+        );
         ui.add_space(4.0);
-        ui.label("Tune FPS, graphics, Windows/GPU/input latency, and Roblox Player & Studio FastFlags in one organized hub.");
+        ui.label(crate::ui::i18n::tr_str(
+            ui_lang,
+            "Tune FPS, graphics, Windows/GPU/input latency, and Roblox Player & Studio FastFlags in one organized hub.",
+        ));
         ui.add_space(6.0);
 
         crate::ui::tabs::render_subtab_bar(
             ui,
+            &theme_palette,
             &mut self.qol.perf_sub_tab,
             &[
-                (PerformanceSubTab::VisualTuning, "[FPS & Visual Tuning]"),
-                (PerformanceSubTab::OsGpuLatency, "[OS, GPU & Latency]"),
-                (PerformanceSubTab::FastFlagsEditor, "[FastFlags Editor & Sync]"),
+                (
+                    PerformanceSubTab::VisualTuning,
+                    crate::ui::icons::UiIcon::Sliders,
+                    crate::ui::i18n::tr_str(ui_lang, "Visual & FPS Tuning"),
+                ),
+                (
+                    PerformanceSubTab::OsGpuLatency,
+                    crate::ui::icons::UiIcon::CpuGpu,
+                    crate::ui::i18n::tr_str(ui_lang, "OS, GPU & Latency"),
+                ),
+                (
+                    PerformanceSubTab::FastFlagsEditor,
+                    crate::ui::icons::UiIcon::Code,
+                    crate::ui::i18n::tr_str(ui_lang, "FastFlags Editor & Sync"),
+                ),
             ],
         );
         ui.add_space(10.0);
@@ -8481,11 +9910,12 @@ impl MainWindow {
 
         // --- Target Application Profile Switcher (Roblox Player vs Roblox Studio) ---
         let suppress_preset_diff_sync = self.render_fastflags_profile_switcher(ui, true);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
 
         ui.add_space(10.0);
 
         if self.editing_studio_flags {
-            ui.group(|ui| {
+            crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("Roblox Studio Dedicated FastFlag Presets (RobloxStudioBeta.exe)")
                         .strong()
@@ -8674,7 +10104,7 @@ impl MainWindow {
         let show_visual_sections = !self.editing_studio_flags && (has_search || !self.flags_collapse_visual_presets);
         if show_visual_sections {
         if has_search && visual_sections_match_count == 0 {
-            ui.group(|ui| {
+            crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
                 ui.colored_label(
                     egui::Color32::from_rgb(255, 195, 110),
                     format!("No visual toggles or sections match '{}'.", query_snapshot),
@@ -8683,12 +10113,18 @@ impl MainWindow {
             ui.add_space(10.0);
         }
 
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
+
         if sec1_match {
-        let sec1_resp = ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("[Section 1] Framerate Limiter & Display Refresh Rate (FPS)")
-                    .strong()
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        let sec1_resp = crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            crate::ui::icons::icon_heading(
+                ui,
+                &theme_palette,
+                crate::ui::icons::UiIcon::Lightning,
+                crate::ui::i18n::tr_str(
+                    ui_lang,
+                    "Framerate Limiter & Display Refresh Rate (FPS)",
+                ),
             );
             if sec1_presets_match {
                 ui.horizontal_wrapped(|ui| {
@@ -8792,20 +10228,63 @@ impl MainWindow {
         }
 
         if sec2_match {
-        let sec2_resp = ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("[Section 2] Graphics Rendering API & Lighting Engine")
-                    .strong()
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        let sec2_resp = crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            crate::ui::icons::icon_heading(
+                ui,
+                &theme_palette,
+                crate::ui::icons::UiIcon::Eye,
+                crate::ui::i18n::tr_str(ui_lang, "Graphics Rendering API & Lighting Engine"),
             );
             if sec2_render_match {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Graphics Rendering Backend:").size(12.0).strong());
-                ui.radio_value(&mut self.config.rendering_api, RenderingApi::Automatic, "Automatic (Roblox Default)");
-                ui.radio_value(&mut self.config.rendering_api, RenderingApi::Direct3D11, "Direct3D 11 (Recommended for Stability)");
-                ui.radio_value(&mut self.config.rendering_api, RenderingApi::Direct3D10, "Direct3D 10 (Legacy Compatibility)");
-                ui.radio_value(&mut self.config.rendering_api, RenderingApi::Vulkan, "Vulkan (High Throughput)")
-                    .on_hover_text("High peak throughput, but Roblox's Vulkan backend can stall white after long unfocus/minimize (OxideStrap watcher auto-recovers swapchains). Switch to Direct3D 11 for maximum stability.");
+                self.render_gpu_recommendation_strip(ui, &theme_palette, ui_lang, true);
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(crate::ui::i18n::tr_str(
+                        ui_lang,
+                        "Graphics Rendering Backend:",
+                    ))
+                    .size(12.0)
+                    .strong(),
+                );
+                let backend_rows: [(RenderingApi, &str, Option<&str>); 4] = [
+                    (RenderingApi::Automatic, "Automatic (Roblox Default)", None),
+                    (
+                        RenderingApi::Direct3D11,
+                        "Direct3D 11 (Recommended for Stability)",
+                        None,
+                    ),
+                    (
+                        RenderingApi::Direct3D10,
+                        "Direct3D 10 (Legacy Compatibility)",
+                        None,
+                    ),
+                    (
+                        RenderingApi::Vulkan,
+                        "Vulkan (High Throughput)",
+                        Some("High peak throughput, but Roblox's Vulkan backend can stall white after long unfocus/minimize (OxideStrap watcher auto-recovers swapchains). Switch to Direct3D 11 for maximum stability."),
+                    ),
+                ];
+                for (api_val, api_label, hover_opt) in backend_rows {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                        if ui.is_rect_visible(icon_rect) {
+                            crate::ui::icons::paint_ui_icon(
+                                ui.painter(),
+                                icon_rect,
+                                crate::ui::icons::icon_for_rendering_api(&api_val),
+                                crate::ui::icons::color_for_rendering_api(&api_val, &theme_palette),
+                            );
+                        }
+                        let resp =
+                            ui.radio_value(&mut self.config.rendering_api, api_val, api_label);
+                        if let Some(hover) = hover_opt {
+                            resp.on_hover_text(hover);
+                        }
+                    });
+                }
                 if self.config.rendering_api == RenderingApi::Vulkan {
                     ui.colored_label(
                         egui::Color32::from_rgb(245, 180, 60),
@@ -8835,11 +10314,12 @@ impl MainWindow {
         }
 
         if sec3_match {
-        let sec3_resp = ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("[Section 3] Performance, Textures & Anti-Aliasing")
-                    .strong()
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        let sec3_resp = crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            crate::ui::icons::icon_heading(
+                ui,
+                &theme_palette,
+                crate::ui::icons::UiIcon::Layers,
+                crate::ui::i18n::tr_str(ui_lang, "Performance, Textures & Anti-Aliasing"),
             );
             if sec3_texture_match {
                 ui.add_space(4.0);
@@ -8888,22 +10368,21 @@ impl MainWindow {
         }
 
         if sec4_match {
-        let sec4_resp = ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("[Section 4] Player-Favored Engine, Replication & Latency Tuning (1-Click)")
-                    .strong()
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        let sec4_resp = crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            crate::ui::icons::icon_heading(
+                ui,
+                &theme_palette,
+                crate::ui::icons::UiIcon::Wifi,
+                crate::ui::i18n::tr_str(
+                    ui_lang,
+                    "Player-Favored Engine, Replication & Latency Tuning (1-Click)",
+                ),
             );
             ui.add_space(4.0);
 
             // Simple One-Click Player-Favored Engine & Network Boosters (100% Real Roblox C++ Engine Tweaks)
             if sec4_boosters_match {
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(16, 24, 38))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 68, 105)))
-                .rounding(6.0)
-                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                .show(ui, |ui| {
+            crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
                     let active_boost = if self.editing_studio_flags {
                         self.player_flags_stash
                             .as_ref()
@@ -8921,21 +10400,24 @@ impl MainWindow {
 
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            egui::RichText::new("Player-Favored 1-Click Roblox Engine & Response Boosters (Zero Fake Flags):")
-                                .strong()
-                                .size(12.0)
-                                .color(egui::Color32::from_rgb(95, 215, 255)),
+                            egui::RichText::new(crate::ui::i18n::tr_str(
+                                ui_lang,
+                                "Player-Favored 1-Click Roblox Engine & Response Boosters (Zero Fake Flags):",
+                            ))
+                            .strong()
+                            .size(12.0)
+                            .color(theme_palette.accent_primary),
                         );
                         if let Some(profile) = active_boost {
                             let badge_label = match profile {
                                 crate::fastflags::manager::NetworkBoostProfile::CompetitiveHitReg => {
-                                    "Active: [Fast] Competitive Hit-Reg & Low Latency (18 Tweaks)"
+                                    "Active: Competitive Hit-Reg & Low Latency (18 Tweaks)"
                                 }
                                 crate::fastflags::manager::NetworkBoostProfile::MaxResponsiveness => {
-                                    "Active: [Max] Max Responsiveness & Zero Delay (28 Tweaks)"
+                                    "Active: Max Responsiveness & Zero Delay (28 Tweaks)"
                                 }
                                 crate::fastflags::manager::NetworkBoostProfile::SmoothAntiJitter => {
-                                    "Active: [Smooth] Smooth Anti-Jitter & Frame Pacing (16 Tweaks)"
+                                    "Active: Smooth Anti-Jitter & Frame Pacing (16 Tweaks)"
                                 }
                                 crate::fastflags::manager::NetworkBoostProfile::VanillaDefault => {
                                     "Active: Vanilla Default"
@@ -8943,7 +10425,7 @@ impl MainWindow {
                             };
                             ui.colored_label(
                                 egui::Color32::from_rgb(80, 235, 145),
-                                egui::RichText::new(format!("[{}]", badge_label)).size(11.0).strong(),
+                                egui::RichText::new(badge_label).size(11.0).strong(),
                             );
                         }
                     });
@@ -8956,48 +10438,73 @@ impl MainWindow {
 
                     let mut chosen_boost: Option<crate::fastflags::manager::NetworkBoostProfile> = None;
                     ui.horizontal_wrapped(|ui| {
+                        use crate::ui::icons::{icon_button_colored, UiIcon};
                         let is_comp = active_boost == Some(crate::fastflags::manager::NetworkBoostProfile::CompetitiveHitReg);
-                        let comp_btn = egui::Button::new(
-                            egui::RichText::new("[Fast] Competitive Hit-Reg & Low Latency (18 Engine Tweaks)")
-                                .strong()
-                                .color(if is_comp { egui::Color32::from_rgb(90, 240, 160) } else { egui::Color32::from_rgb(230, 240, 255) }),
-                        );
-                        if ui.add(comp_btn)
-                            .on_hover_text("Applies 18 binary-verified Roblox C++ Engine tweaks: 60 Hz physics send, 10x physics & 5x RemoteEvent bandwidth ceiling, 1396 MTU, 10ms RakNet socket poll, fast NAK loss recovery, warm worker pool, and telemetry backoff. Preserves your Rendering API (Vulkan / D3D11) and full in-game Graphics Quality (1-10)!")
-                            .clicked()
+                        let comp_col = if is_comp {
+                            egui::Color32::from_rgb(90, 240, 160)
+                        } else {
+                            theme_palette.text_primary
+                        };
+                        if icon_button_colored(
+                            ui,
+                            UiIcon::Lightning,
+                            if is_comp { comp_col } else { theme_palette.accent_primary },
+                            "Competitive Hit-Reg & Low Latency (18 Engine Tweaks)",
+                            comp_col,
+                        )
+                        .on_hover_text("Applies 18 binary-verified Roblox C++ Engine tweaks: 60 Hz physics send, 10x physics & 5x RemoteEvent bandwidth ceiling, 1396 MTU, 10ms RakNet socket poll, fast NAK loss recovery, warm worker pool, and telemetry backoff. Preserves your Rendering API (Vulkan / D3D11) and full in-game Graphics Quality (1-10)!")
+                        .clicked()
                         {
                             chosen_boost = Some(crate::fastflags::manager::NetworkBoostProfile::CompetitiveHitReg);
                         }
 
                         let is_max = active_boost == Some(crate::fastflags::manager::NetworkBoostProfile::MaxResponsiveness);
-                        let max_btn = egui::Button::new(
-                            egui::RichText::new("[Max] Max Responsiveness & Zero Delay (28 Engine Tweaks)")
-                                .strong()
-                                .color(if is_max { egui::Color32::from_rgb(0, 220, 255) } else { egui::Color32::from_rgb(230, 240, 255) }),
-                        );
-                        if ui.add(max_btn)
-                            .on_hover_text("Applies 28 maximum-response Roblox C++ Engine tweaks: 60 Hz physics & DataSender tick, 20x sender bandwidth uplift, 1ms RakNet recvfrom & loop poll, 5ms NAK recovery, 512-slot resend ring, 8-thread parallel packet cache, zero packet backlog, warm scheduler threads, telemetry suppression, plus HighQoS P-core & 1.0ms timer. Strictly preserves Vulkan / D3D11 and 100% max in-game Graphics Quality!")
-                            .clicked()
+                        let max_col = if is_max {
+                            theme_palette.accent_primary
+                        } else {
+                            theme_palette.text_primary
+                        };
+                        if icon_button_colored(
+                            ui,
+                            UiIcon::Sparkles,
+                            theme_palette.accent_primary,
+                            "Max Responsiveness & Zero Delay (28 Engine Tweaks)",
+                            max_col,
+                        )
+                        .on_hover_text("Applies 28 maximum-response Roblox C++ Engine tweaks: 60 Hz physics & DataSender tick, 20x sender bandwidth uplift, 1ms RakNet recvfrom & loop poll, 5ms NAK recovery, 512-slot resend ring, 8-thread parallel packet cache, zero packet backlog, warm scheduler threads, telemetry suppression, plus HighQoS P-core & 1.0ms timer. Strictly preserves Vulkan / D3D11 and 100% max in-game Graphics Quality!")
+                        .clicked()
                         {
                             chosen_boost = Some(crate::fastflags::manager::NetworkBoostProfile::MaxResponsiveness);
                         }
 
                         let is_smooth = active_boost == Some(crate::fastflags::manager::NetworkBoostProfile::SmoothAntiJitter);
-                        let smooth_btn = egui::Button::new(
-                            egui::RichText::new("[Smooth] Smooth Anti-Jitter & Frame Pacing (16 Engine Tweaks)")
-                                .strong()
-                                .color(if is_smooth { egui::Color32::from_rgb(255, 210, 95) } else { egui::Color32::from_rgb(230, 240, 255) }),
-                        );
-                        if ui.add(smooth_btn)
-                            .on_hover_text("Applies 16 anti-stutter & Wi-Fi stabilization Roblox C++ Engine tweaks: 1000 MB replication stream buffer, 15-step packet burst absorption, 50% healthy packet cushion, and RakNet clock-drift lock. Preserves your Rendering API (Vulkan / D3D11) and full in-game Graphics Quality!")
-                            .clicked()
+                        let smooth_col = if is_smooth {
+                            egui::Color32::from_rgb(255, 210, 95)
+                        } else {
+                            theme_palette.text_primary
+                        };
+                        if icon_button_colored(
+                            ui,
+                            UiIcon::Wifi,
+                            if is_smooth { smooth_col } else { theme_palette.accent_secondary },
+                            "Smooth Anti-Jitter & Frame Pacing (16 Engine Tweaks)",
+                            smooth_col,
+                        )
+                        .on_hover_text("Applies 16 anti-stutter & Wi-Fi stabilization Roblox C++ Engine tweaks: 1000 MB replication stream buffer, 15-step packet burst absorption, 50% healthy packet cushion, and RakNet clock-drift lock. Preserves your Rendering API (Vulkan / D3D11) and full in-game Graphics Quality!")
+                        .clicked()
                         {
                             chosen_boost = Some(crate::fastflags::manager::NetworkBoostProfile::SmoothAntiJitter);
                         }
 
-                        if ui.button("[Reset] Reset to Vanilla Engine")
-                            .on_hover_text("Removes all 1-click engine & network booster flags, scrubs any legacy fake flags, and restores default Roblox replication behavior while keeping your Rendering API and FPS settings.")
-                            .clicked()
+                        if icon_button_colored(
+                            ui,
+                            UiIcon::Refresh,
+                            theme_palette.text_muted,
+                            "Reset to Vanilla Engine",
+                            theme_palette.text_primary,
+                        )
+                        .on_hover_text("Removes all 1-click engine & network booster flags, scrubs any legacy fake flags, and restores default Roblox replication behavior while keeping your Rendering API and FPS settings.")
+                        .clicked()
                         {
                             chosen_boost = Some(crate::fastflags::manager::NetworkBoostProfile::VanillaDefault);
                         }
@@ -9030,19 +10537,26 @@ impl MainWindow {
                                 }
 
                                 // Always persist explicit 1-Click Booster selection immediately to ClientAppSettings.json,
-                                // GlobalBasicSettings_13.xml, and config.json so closing OxideStrap never loses it.
-                                let preserved_config = self.config.clone();
+                                // GlobalBasicSettings_13.xml (when Roblox is idle), and config.json so closing OxideStrap never loses it.
+                                let mut preserved_config = self.config.clone();
                                 if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                                    preserved_config.custom_flags = self.config.custom_flags.clone();
                                     self.config = preserved_config;
                                     self.flags_disk_path = Some(target_path);
                                     self.flags_editor_last_clean_text = self.flags_editor_text.clone();
                                 }
-                                let active_opt = profile
-                                    .as_config_key()
-                                    .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
-                                let _ = FastFlagManager::apply_engine_xml_boost_profile(self.config.target_fps, active_opt);
-                                let _ = self.config.save();
-                                self.last_saved_config = self.config.clone();
+                                let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(self.config.target_fps);
+                                if !self.cached_roblox_running {
+                                    let active_opt = profile
+                                        .as_config_key()
+                                        .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key);
+                                    let _ = FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
+                                        self.config.target_fps,
+                                        active_opt,
+                                        false,
+                                    );
+                                }
+                                self.save_config_checked();
                                 self.refresh_flags_disk_timestamp();
 
                                 let msg = match profile {
@@ -9106,11 +10620,12 @@ impl MainWindow {
         }
 
         if sec5_match {
-        let sec5_resp = ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("[Section 5] Interface & Avatar Tuning")
-                    .strong()
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        let sec5_resp = crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            crate::ui::icons::icon_heading(
+                ui,
+                &theme_palette,
+                crate::ui::icons::UiIcon::Shield,
+                crate::ui::i18n::tr_str(ui_lang, "Interface & Avatar Tuning"),
             );
             ui.add_space(4.0);
 
@@ -9276,9 +10791,17 @@ impl MainWindow {
         let _ = self.render_fastflags_profile_switcher(ui, false);
         ui.add_space(10.0);
 
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
         // --- Live FastFlags Code Editor Section ---
         let editor_header_resp = ui.horizontal(|ui| {
-            ui.heading("[Section 6] Live FastFlags Code Editor");
+            crate::ui::icons::icon_heading(
+                ui,
+                &theme_palette,
+                crate::ui::icons::UiIcon::CpuGpu,
+                crate::ui::i18n::tr_str(ui_lang, "Live FastFlags Code Editor"),
+            );
             let target_badge = if self.editing_studio_flags {
                 "(Roblox Studio - studio_flags.json & Studio ClientAppSettings.json)"
             } else {
@@ -9287,7 +10810,7 @@ impl MainWindow {
             let target_color = if self.editing_studio_flags {
                 egui::Color32::from_rgb(255, 200, 85)
             } else {
-                egui::Color32::from_rgb(0, 210, 255)
+                theme_palette.accent_primary
             };
             ui.label(
                 egui::RichText::new(target_badge)
@@ -9366,9 +10889,26 @@ impl MainWindow {
         // Crash Doctor Diagnostic Analyzer (cached across frames)
         let diag = self.cached_crash_doctor_report();
         if !diag.is_healthy {
-            ui.group(|ui| {
+            crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("[!] Crash Doctor Alert:").strong().color(egui::Color32::from_rgb(255, 90, 90)));
+                    let (warn_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    if ui.is_rect_visible(warn_rect) {
+                        crate::ui::icons::paint_ui_icon(
+                            ui.painter(),
+                            warn_rect,
+                            crate::ui::icons::UiIcon::Warning,
+                            egui::Color32::from_rgb(255, 90, 90),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(crate::ui::i18n::tr_str(
+                            ui_lang,
+                            "Crash Doctor Alert:",
+                        ))
+                        .strong()
+                        .color(egui::Color32::from_rgb(255, 90, 90)),
+                    );
                     ui.colored_label(egui::Color32::from_rgb(255, 175, 75), format!("{} issue(s) detected that may cause Roblox crashes", diag.issues.len()));
                     if ui.small_button("Copy Diagnostic Report").on_hover_text("Copy sanitized environment & Crash Doctor diagnostics to clipboard").clicked() {
                         let report = self.build_sanitized_diagnostic_report();
@@ -9518,7 +11058,8 @@ impl MainWindow {
                 self.refresh_flags_disk_timestamp();
                 self.flags_syntax_error = None;
                 if !self.editing_studio_flags {
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&self.flags_editor_text) {
+                    let cleaned = FastFlagManager::strip_json_comments(&self.flags_editor_text);
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&cleaned) {
                         FastFlagManager::sync_config_from_flags_map(&parsed, &mut self.config);
                     }
                 }
@@ -10163,12 +11704,7 @@ impl MainWindow {
         let total_organized_flags: usize = self.flags_cached_section_counts.iter().map(|(_, c, _)| *c).sum();
         if total_organized_flags > 0 {
             let mut section_to_focus: Option<crate::fastflags::manager::FlagSection> = None;
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(20, 24, 34))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 56, 78)))
-                .rounding(egui::Rounding::same(5.0))
-                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                .show(ui, |ui| {
+            crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(format!("Organized JSON Sections ({} flags):", total_organized_flags))
@@ -10754,15 +12290,32 @@ impl MainWindow {
             }
         }
 
-        // Real-time live validation & auto-save on modification
+        // Real-time live validation & debounced auto-save on modification
         let text_actually_changed = editor_response.changed()
             || self.flags_editor_text.len() != pre_edit_baseline
             || self.flags_cached_hash != pre_edit_hash
             || self.flags_cached_len != pre_edit_len;
         if text_actually_changed {
+            self.user_mutated_config_or_flags = true;
             let after_text_edit = self.flags_editor_text.clone();
             self.active_undo_history_mut().record(&after_text_edit);
             self.autocomplete_click_suppressed = false;
+            let stripped = FastFlagManager::strip_json_comments(&self.flags_editor_text);
+            match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&stripped) {
+                Ok(_) => self.flags_syntax_error = None,
+                Err(e) => self.flags_syntax_error = Some(e.to_string()),
+            }
+            self.qol.flags_live_autosave_since = Some(Instant::now());
+            ui.ctx().request_repaint_after(Duration::from_millis(360));
+        }
+        if self.qol.flags_live_autosave_since.is_some()
+            && (editor_response.lost_focus()
+                || self
+                    .qol
+                    .flags_live_autosave_since
+                    .map_or(false, |t| t.elapsed() >= Duration::from_millis(350)))
+        {
+            self.qol.flags_live_autosave_since = None;
             self.sync_and_autosave_live_editor();
         }
     }
@@ -10819,22 +12372,41 @@ impl MainWindow {
     }
 
     fn render_developer_console(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::{effective_language, tr, tr_str, UiKey};
+        use crate::ui::icons::{icon_button, paint_ui_icon, UiIcon};
+
         self.refresh_crash_reports_cache(false);
         let crash_count = self.qol.cached_crash_reports.0.len();
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
 
-        ui.heading("Console & Crashes");
+        crate::ui::icons::icon_heading(
+            ui,
+            &theme_palette,
+            UiIcon::Console,
+            tr(ui_lang, UiKey::TabDevConsole),
+        );
         ui.add_space(4.0);
         let crash_label = if crash_count > 0 {
-            format!("[Crash Reports & Settings ({})]", crash_count)
+            format!(
+                "{} ({})",
+                tr_str(ui_lang, "Crash Reports & Settings"),
+                crash_count
+            )
         } else {
-            "[Crash Reports & Settings]".to_string()
+            tr_str(ui_lang, "Crash Reports & Settings").to_string()
         };
         let switched = crate::ui::tabs::render_subtab_bar(
             ui,
+            &theme_palette,
             &mut self.qol.dev_console_show_crash_reports,
             &[
-                (false, "[Live Log Stream]"),
-                (true, crash_label.as_str()),
+                (
+                    false,
+                    UiIcon::Terminal,
+                    tr_str(ui_lang, "Live Log Console"),
+                ),
+                (true, UiIcon::BugReport, crash_label.as_str()),
             ],
         );
         if switched && self.qol.dev_console_show_crash_reports {
@@ -10854,12 +12426,7 @@ impl MainWindow {
         let is_paused = self.log_mirror.is_paused();
 
         // 1. Target Process Selector Bar (Eliminates any confusion between Roblox Player Beta & Roblox Studio)
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(19, 23, 33))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 55, 78)))
-            .rounding(egui::Rounding::same(6.0))
-            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-            .show(ui, |ui| {
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("Log Stream Target:")
@@ -11060,7 +12627,20 @@ impl MainWindow {
 
                     ui.label("|");
                     if is_paused {
-                        ui.colored_label(egui::Color32::from_rgb(255, 185, 55), "[||] Stream Paused");
+                        let (p_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        if ui.is_rect_visible(p_rect) {
+                            paint_ui_icon(
+                                ui.painter(),
+                                p_rect,
+                                UiIcon::Pause,
+                                egui::Color32::from_rgb(255, 185, 55),
+                            );
+                        }
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 185, 55),
+                            tr_str(ui_lang, "Stream Paused"),
+                        );
                     } else if source_type == crate::launcher::log_watcher::LogSourceType::Studio && self.cached_studio_running {
                         ui.colored_label(
                             egui::Color32::from_rgb(65, 225, 255),
@@ -11227,10 +12807,26 @@ impl MainWindow {
             }
 
             if is_paused {
-                if ui.button("[>] Resume").on_hover_text("Resume live log stream").clicked() {
+                if icon_button(
+                    ui,
+                    &theme_palette,
+                    UiIcon::Play,
+                    tr_str(ui_lang, "Resume"),
+                )
+                .on_hover_text(tr_str(ui_lang, "Resume live log stream"))
+                .clicked()
+                {
                     self.log_mirror.resume();
                 }
-            } else if ui.button("[||] Pause").on_hover_text("Temporarily freeze log stream").clicked() {
+            } else if icon_button(
+                ui,
+                &theme_palette,
+                UiIcon::Pause,
+                tr_str(ui_lang, "Pause"),
+            )
+            .on_hover_text(tr_str(ui_lang, "Temporarily freeze log stream"))
+            .clicked()
+            {
                 self.log_mirror.pause();
             }
 
@@ -11316,11 +12912,7 @@ impl MainWindow {
         ui.add_space(6.0);
 
         // Virtualized Terminal Log View Box (renders only visible viewport rows instead of 2,000+ rows per frame)
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(12, 14, 20))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(34, 38, 50)))
-            .rounding(6.0)
-            .inner_margin(8.0)
+        crate::ui::style::StyleManager::inset_frame(&theme_palette)
             .show(ui, |ui| {
                 let viewport_h = ui.available_height().max(200.0);
                 let wrap_lines = self.qol.wrap_log_lines;
@@ -11366,11 +12958,8 @@ impl MainWindow {
                                     ui.set_height(h);
                                 }
                                 if !entry.timestamp.is_empty() {
-                                    let time_display = if entry.timestamp.len() >= 19 && entry.timestamp.contains('T') {
-                                        &entry.timestamp[11..19]
-                                    } else {
-                                        &entry.timestamp
-                                    };
+                                    let time_display =
+                                        Self::format_dev_console_timestamp(&entry.timestamp);
                                     ui.colored_label(
                                         egui::Color32::from_rgb(110, 120, 140),
                                         egui::RichText::new(time_display).size(10.5).monospace(),
@@ -11441,8 +13030,49 @@ impl MainWindow {
                         ui.add_space(20.0);
                     });
                 } else if wrap_lines {
+                    const WRAP_LINES_MAX_VISIBLE: usize = 300;
+                    let show_all = self.qol.dev_console_wrap_show_all;
+                    let mut start_idx = if !show_all && total_rows > WRAP_LINES_MAX_VISIBLE {
+                        total_rows - WRAP_LINES_MAX_VISIBLE
+                    } else {
+                        0
+                    };
+                    if let Some(target_row) = pending_scroll_row {
+                        if target_row < start_idx {
+                            start_idx = target_row;
+                        }
+                    }
                     scroll.show(ui, |ui| {
-                        for (row_idx, entry) in self.dev_console_cached_entries.iter().enumerate() {
+                        if start_idx > 0 {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(160, 175, 200),
+                                    format!(
+                                        "Showing latest {} of {} rows in Wrap Lines mode (turn off Wrap Lines for full virtualized history).",
+                                        total_rows - start_idx,
+                                        total_rows
+                                    ),
+                                );
+                                if ui.small_button("Show all").clicked() {
+                                    self.qol.dev_console_wrap_show_all = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                        } else if show_all && total_rows > WRAP_LINES_MAX_VISIBLE {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak(format!("Showing all {} wrapped rows.", total_rows));
+                                if ui.small_button("Limit to 300").clicked() {
+                                    self.qol.dev_console_wrap_show_all = false;
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        for (row_idx, entry) in self
+                            .dev_console_cached_entries
+                            .iter()
+                            .enumerate()
+                            .skip(start_idx)
+                        {
                             render_log_entry_row(
                                 ui,
                                 entry,
@@ -11478,22 +13108,43 @@ impl MainWindow {
     }
 
     fn render_mods(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::{effective_language, tr, tr_str, UiKey};
+        use crate::ui::icons::UiIcon;
         use crate::ui::tabs::ModsSubTab;
 
         self.handle_mods_tab_dropped_files(ui.ctx());
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
 
-        ui.heading("Mods & Assets");
+        crate::ui::icons::icon_heading(
+            ui,
+            &theme_palette,
+            UiIcon::Mods,
+            tr(ui_lang, UiKey::TabModsAudio),
+        );
         ui.add_space(4.0);
-        ui.label("Customize in-game mouse cursors, fonts, sounds, and priority-ordered .zip mod packs with automatic vanilla restore.");
+        ui.label(tr_str(
+            ui_lang,
+            "Customize in-game mouse cursors, fonts, sounds, and priority-ordered .zip mod packs with automatic vanilla restore.",
+        ));
         ui.add_space(6.0);
 
         crate::ui::tabs::render_subtab_bar(
             ui,
+            &theme_palette,
             &mut self.qol.mods_sub_tab,
             &[
-                (ModsSubTab::Cursors, "[Cursors]"),
-                (ModsSubTab::FontsSounds, "[Fonts & Sounds]"),
-                (ModsSubTab::ModPacks, "[Mod Packs]"),
+                (ModsSubTab::Cursors, UiIcon::Cursor, tr_str(ui_lang, "Cursors")),
+                (
+                    ModsSubTab::FontsSounds,
+                    UiIcon::Music,
+                    tr_str(ui_lang, "Fonts & Sounds"),
+                ),
+                (
+                    ModsSubTab::ModPacks,
+                    UiIcon::Package,
+                    tr_str(ui_lang, "Mod Packs"),
+                ),
             ],
         );
         ui.add_space(10.0);
@@ -11513,13 +13164,14 @@ impl MainWindow {
 
     fn render_mods_fonts_and_sounds(&mut self, ui: &mut egui::Ui) {
         crate::ui::style::StyleManager::ensure_preview_fonts_loaded(ui.ctx(), &self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let prev_font_theme = self.config.font_theme.clone();
         let prev_custom_path = self.config.custom_font_path.clone();
         let prev_sound_theme = self.config.sound_theme.clone();
         let prev_sound_path = self.config.custom_sound_path.clone();
 
         // --- Custom In-Game Font Theme Section ---
-        ui.group(|ui| {
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
             ui.label(egui::RichText::new("Custom In-Game Font Theme").strong().size(13.5));
             ui.add_space(4.0);
             ui.label("Replace Roblox's default UI fonts (Builder Sans & Source Sans Pro) across the entire client, chat, leaderboards, menus, and experiences.");
@@ -11569,7 +13221,22 @@ impl MainWindow {
                         ui.monospace(egui::RichText::new(path).size(10.5).color(egui::Color32::from_rgb(0, 210, 255)));
                     });
                 } else {
-                    ui.colored_label(egui::Color32::YELLOW, "[!] Please click 'Browse Custom Font File' above to select a .ttf or .otf font.");
+                    ui.horizontal_wrapped(|ui| {
+                        let (w_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        if ui.is_rect_visible(w_rect) {
+                            crate::ui::icons::paint_ui_icon(
+                                ui.painter(),
+                                w_rect,
+                                crate::ui::icons::UiIcon::Warning,
+                                egui::Color32::YELLOW,
+                            );
+                        }
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Please click 'Browse Custom Font File' above to select a .ttf or .otf font.",
+                        );
+                    });
                 }
             }
 
@@ -11599,7 +13266,7 @@ impl MainWindow {
             });
 
             ui.add_space(4.0);
-            ui.group(|ui| {
+            crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Sample Preview:").size(11.5).weak());
                     let font_name = match self.config.font_theme {
@@ -11646,8 +13313,7 @@ impl MainWindow {
 
         // Detect font theme change and apply immediately to installed client
         if self.config.font_theme != prev_font_theme || self.config.custom_font_path != prev_custom_path {
-            let _ = self.config.save();
-            self.last_saved_config = self.config.clone();
+            self.save_config_if_autosave();
 
             crate::ui::style::StyleManager::apply_preview_font(ui.ctx(), &self.config);
             self.active_preview_theme = Some(self.config.font_theme.clone());
@@ -11676,7 +13342,7 @@ impl MainWindow {
         ui.add_space(14.0);
 
         // --- Custom In-Game Sound Theme Section ---
-        ui.group(|ui| {
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
             ui.label(egui::RichText::new("Custom In-Game Sound Theme").strong().size(13.5));
             ui.add_space(4.0);
             ui.label("Replace the character damage / death sound (ouch.ogg) with classic nostalgia, Minecraft audio, or a custom file.");
@@ -11751,7 +13417,22 @@ impl MainWindow {
                         ui.monospace(egui::RichText::new(path).size(10.5).color(egui::Color32::from_rgb(0, 210, 255)));
                     });
                 } else {
-                    ui.colored_label(egui::Color32::YELLOW, "[!] Please click 'Browse Custom Sound File' above to select an audio file.");
+                    ui.horizontal_wrapped(|ui| {
+                        let (w_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        if ui.is_rect_visible(w_rect) {
+                            crate::ui::icons::paint_ui_icon(
+                                ui.painter(),
+                                w_rect,
+                                crate::ui::icons::UiIcon::Warning,
+                                egui::Color32::YELLOW,
+                            );
+                        }
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Please click 'Browse Custom Sound File' above to select an audio file.",
+                        );
+                    });
                 }
             }
 
@@ -11782,8 +13463,7 @@ impl MainWindow {
         // Detect sound theme change and apply immediately to installed client
         if self.config.sound_theme != prev_sound_theme || self.config.custom_sound_path != prev_sound_path {
             self.audio_preview.stop();
-            let _ = self.config.save();
-            self.last_saved_config = self.config.clone();
+            self.save_config_if_autosave();
 
             let theme_name = match self.config.sound_theme {
                 SoundTheme::Default => "Vanilla Modern Puff",
@@ -11809,20 +13489,46 @@ impl MainWindow {
     }
 
     fn render_integrations(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::{effective_language, tr, tr_str, UiKey};
+        use crate::ui::icons::UiIcon;
         use crate::ui::tabs::SocialProfilesSubTab;
 
-        ui.heading("Social & Profiles");
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
+        crate::ui::icons::icon_heading(
+            ui,
+            &theme_palette,
+            UiIcon::Social,
+            tr(ui_lang, UiKey::TabSocialProfiles),
+        );
         ui.add_space(4.0);
-        ui.label("Manage Discord Rich Presence, live Game Server HUD alerts, and saved configuration profiles & portable backups.");
+        ui.label(tr_str(
+            ui_lang,
+            "Manage Discord Rich Presence, live Game Server HUD alerts, and saved configuration profiles & portable backups.",
+        ));
         ui.add_space(6.0);
 
         crate::ui::tabs::render_subtab_bar(
             ui,
+            &theme_palette,
             &mut self.qol.social_sub_tab,
             &[
-                (SocialProfilesSubTab::DiscordRpc, "[Discord RPC]"),
-                (SocialProfilesSubTab::ServerHud, "[Server HUD & Alerts]"),
-                (SocialProfilesSubTab::ProfilesBackups, "[Profiles & Backups]"),
+                (
+                    SocialProfilesSubTab::DiscordRpc,
+                    UiIcon::ChatBubble,
+                    tr_str(ui_lang, "Discord Rich Presence"),
+                ),
+                (
+                    SocialProfilesSubTab::ServerHud,
+                    UiIcon::Globe,
+                    tr_str(ui_lang, "Server HUD & Alerts"),
+                ),
+                (
+                    SocialProfilesSubTab::ProfilesBackups,
+                    UiIcon::Users,
+                    tr_str(ui_lang, "Profiles & Backups"),
+                ),
             ],
         );
         ui.add_space(10.0);
@@ -11841,12 +13547,13 @@ impl MainWindow {
     }
 
     fn render_social_discord_rpc(&mut self, ui: &mut egui::Ui) {
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
 
         ui.checkbox(&mut self.config.enable_discord_rpc, "Enable Discord Rich Presence");
         ui.label(egui::RichText::new("Automatically connects to Discord to display your active experience, Place ID, and playtime with zero setup required.").weak());
 
         ui.add_space(8.0);
-        ui.group(|ui| {
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
             let studio_rpc_active = self.cached_studio_running && self.config.discord_enable_studio_rpc;
             let (status_text, status_color) = if !self.config.enable_discord_rpc {
                 ("Disabled", egui::Color32::from_rgb(160, 165, 180))
@@ -11865,7 +13572,7 @@ impl MainWindow {
                 }
             };
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if let Some(ref tex) = self.icon_tex {
                     ui.image((tex.id(), egui::vec2(22.0, 22.0)));
                 }
@@ -11901,12 +13608,13 @@ impl MainWindow {
                 )
                 .on_hover_text("Displays Discord Rich Presence while editing places in Roblox Studio.");
                 ui.add_enabled_ui(self.config.discord_enable_studio_rpc, |ui| {
-                    ui.horizontal(|ui| {
+                    let detail_w = ui.available_width().clamp(150.0, 220.0);
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Studio Presence Detail:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.config.discord_studio_detail)
                                 .hint_text("Editing in Roblox Studio")
-                                .desired_width(220.0),
+                                .desired_width(detail_w),
                         );
                         if ui.button("Reset").clicked() {
                             self.config.discord_studio_detail.clear();
@@ -11918,9 +13626,13 @@ impl MainWindow {
             ui.add_space(6.0);
             ui.collapsing("Advanced Developer Override (Optional)", |ui| {
                 ui.label(egui::RichText::new("Only required if you registered your own custom Discord Developer application:").size(10.5).weak());
-                ui.horizontal(|ui| {
+                let client_id_w = ui.available_width().clamp(140.0, 180.0);
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Client ID:");
-                    ui.add(egui::TextEdit::singleline(&mut self.config.discord_client_id).desired_width(180.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.discord_client_id)
+                            .desired_width(client_id_w),
+                    );
                     if ui.button("Reset Default").clicked() {
                         self.config.discord_client_id = crate::rpc::discord::DiscordRpc::DEFAULT_CLIENT_ID.to_string();
                     }
@@ -12007,103 +13719,86 @@ impl MainWindow {
             sample_loc, sample_ip, sample_ping
         );
 
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
         // 1. Real-Time Live Server HUD Preview Card (always visible, updates instantly as settings change)
-        egui::Frame::group(ui.style())
-            .fill(egui::Color32::from_rgb(13, 18, 28))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 74, 110)))
-            .rounding(egui::Rounding::same(6.0))
-            .inner_margin(egui::Margin::same(10.0))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr(lang, UiKey::HudLivePreviewTitle))
-                            .size(13.5)
-                            .strong()
-                            .color(egui::Color32::from_rgb(0, 215, 255)),
-                    );
-                    ui.label(
-                        egui::RichText::new(tr(lang, UiKey::HudLivePreviewSubtitle))
-                            .size(11.0)
-                            .weak(),
-                    );
-                });
-                ui.add_space(4.0);
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                crate::ui::icons::icon_heading(
+                    ui,
+                    &theme_palette,
+                    crate::ui::icons::UiIcon::Globe,
+                    tr(lang, UiKey::HudLivePreviewTitle),
+                );
+                ui.label(
+                    egui::RichText::new(tr(lang, UiKey::HudLivePreviewSubtitle))
+                        .size(11.0)
+                        .weak(),
+                );
+            });
+            ui.add_space(4.0);
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(tr(lang, UiKey::HudSampleServerLabel)).size(11.0).weak());
-                    for (idx, (chip_label, _, _, _)) in SAMPLE_SERVERS.iter().enumerate() {
-                        if ui
-                            .selectable_label(sample_idx == idx, *chip_label)
-                            .clicked()
-                        {
-                            self.hud_preview_sample_idx = idx;
-                        }
-                    }
-                });
-
-                if !self.config.enable_server_notification
-                    || !self.config.server_notify_top_right_overlay
-                {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(tr(lang, UiKey::HudOffPreviewHint))
-                            .size(10.8)
-                            .color(egui::Color32::from_rgb(240, 195, 90)),
-                    );
-                }
-
-                ui.add_space(6.0);
-                let live_opts =
-                    crate::ui::overlay_hud::OverlayOptions::from_config(&self.config);
-                let anim_secs = self.hud_preview_started_at.elapsed().as_secs_f32();
-                if let Some((tex_id, native_size)) = self.hud_live_preview.render_live_frame(
-                    ui.ctx(),
-                    preview_title,
-                    &preview_message,
-                    &live_opts,
-                    anim_secs,
-                ) {
-                    let avail_w = (ui.available_width() - 16.0).max(240.0);
-                    let scale = (avail_w / native_size.x).min(1.0);
-                    let draw_size = native_size * scale;
-
-                    egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(8, 11, 18))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgb(30, 44, 66),
-                        ))
-                        .rounding(egui::Rounding::same(6.0))
-                        .inner_margin(egui::Margin::symmetric(8.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.vertical_centered(|ui| {
-                                ui.image((tex_id, draw_size));
-                            });
-                        });
-
-                    if self.config.overlay_show_map {
-                        ui.ctx()
-                            .request_repaint_after(Duration::from_millis(33));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(lang, UiKey::HudSampleServerLabel))
+                        .size(11.0)
+                        .weak(),
+                );
+                for (idx, (chip_label, _, _, _)) in SAMPLE_SERVERS.iter().enumerate() {
+                    if ui.selectable_label(sample_idx == idx, *chip_label).clicked() {
+                        self.hud_preview_sample_idx = idx;
                     }
                 }
             });
 
+            if !self.config.enable_server_notification
+                || !self.config.server_notify_top_right_overlay
+            {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(tr(lang, UiKey::HudOffPreviewHint))
+                        .size(10.8)
+                        .color(egui::Color32::from_rgb(240, 195, 90)),
+                );
+            }
+
+            ui.add_space(6.0);
+            let live_opts = crate::ui::overlay_hud::OverlayOptions::from_config(&self.config)
+                .with_session_seed(self.session_effect_seed);
+            let anim_secs = self.hud_preview_started_at.elapsed().as_secs_f32();
+            crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    self.hud_live_preview.render_live_preview_native(
+                        ui,
+                        preview_title,
+                        &preview_message,
+                        &live_opts,
+                        anim_secs,
+                    );
+                });
+            });
+
+            let hud_preview_anim = self.config.overlay_show_map
+                || self.config.theme_ambient_effects
+                || self.config.active_custom_theme().is_some();
+            if hud_preview_anim && !crate::launcher::gpu_driver::is_test_harness_active() {
+                if let Some(interval) = self.adaptive_hud_repaint_interval() {
+                    ui.ctx().request_repaint_after(interval);
+                }
+            }
+        });
+
         ui.add_space(8.0);
 
         // 2. Full Plain-English Server HUD & Alerts Customization Controls
-        egui::Frame::group(ui.style())
-            .fill(egui::Color32::from_rgb(16, 22, 34))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 74, 110)))
-            .rounding(egui::Rounding::same(6.0))
-            .inner_margin(egui::Margin::same(10.0))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(tr(lang, UiKey::HudSettingsTitle))
-                        .size(13.5)
-                        .strong()
-                        .color(egui::Color32::from_rgb(0, 215, 255)),
-                );
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            crate::ui::icons::icon_heading(
+                ui,
+                &theme_palette,
+                crate::ui::icons::UiIcon::Sliders,
+                tr(lang, UiKey::HudSettingsTitle),
+            );
                 ui.add_space(4.0);
 
                 let mut notif_changed = false;
@@ -12535,8 +14230,7 @@ impl MainWindow {
                 });
 
                 if notif_changed {
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
+                    self.save_config_if_autosave();
                 }
 
                 ui.add_space(10.0);
@@ -12602,8 +14296,7 @@ impl MainWindow {
                         self.config.overlay_beacon_pulse_speed = 1.0;
                         self.config.overlay_beacon_scale = 1.0;
                         self.config.high_ping_alert_threshold_ms = 150;
-                        let _ = self.config.save();
-                        self.last_saved_config = self.config.clone();
+                        self.save_config_if_autosave();
                         self.status_msg = Some((
                             "Reset Server HUD settings to defaults.".to_string(),
                             false,
@@ -12615,20 +14308,29 @@ impl MainWindow {
     }
 
     fn render_performance_os_gpu_latency(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::{effective_language, tr_str};
+        use crate::ui::icons::{icon_heading, UiIcon};
+
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
         ui.label(
-            egui::RichText::new("Zero-downgrade Windows OS, CPU, memory, timer, GPU driver, and input-pipeline optimizations applied strictly while Roblox Player or Studio runs.")
-                .weak()
-                .size(11.5),
+            egui::RichText::new(tr_str(
+                ui_lang,
+                "Zero-downgrade Windows OS, CPU, memory, timer, GPU driver, and input-pipeline optimizations applied strictly while Roblox Player or Studio runs.",
+            ))
+            .weak()
+            .size(11.5),
         );
         ui.add_space(8.0);
 
         // Card 1: CPU, Process & Memory Pacing
-        ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("CPU, Process & Memory Pacing")
-                    .strong()
-                    .size(13.0)
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::CpuGpu,
+                tr_str(ui_lang, "CPU, Process & Memory Pacing"),
             );
             ui.add_space(4.0);
 
@@ -12650,8 +14352,7 @@ impl MainWindow {
             ui.add_space(6.0);
             if ui.checkbox(&mut self.config.disable_crash_handler, "Disable Roblox Crash Handler (RobloxCrashHandler.exe)").changed() {
                 let _ = crate::launcher::process::configure_crash_handler_for_installed(self.config.disable_crash_handler);
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_if_autosave();
             }
             ui.label(egui::RichText::new("Neutralizes RobloxCrashHandler.exe on launch to prevent lingering headless zombie processes in Task Manager, suppress crash dialogs, and block telemetry.").size(11.0).weak());
         });
@@ -12659,12 +14360,12 @@ impl MainWindow {
         ui.add_space(10.0);
 
         // Card 2: Timers, Power & Input Linearity
-        ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("Timers, Power & Input Linearity")
-                    .strong()
-                    .size(13.0)
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::Lightning,
+                tr_str(ui_lang, "Timers, Power & Input Linearity"),
             );
             ui.add_space(4.0);
 
@@ -12687,8 +14388,7 @@ impl MainWindow {
                 )
                 .changed()
             {
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_if_autosave();
             }
             ui.label(egui::RichText::new("Ensures Windows Game Mode (AutoGameModeEnabled=1) is active during Roblox Player and Studio sessions to suppress background Windows preemptions for tighter 1% low frametimes, restoring your prior setting on exit.").size(11.0).weak());
 
@@ -12700,8 +14400,7 @@ impl MainWindow {
                 )
                 .changed()
             {
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_if_autosave();
             }
             ui.label(egui::RichText::new("Temporarily turns off Windows Enhance Pointer Precision (SPI_SETMOUSE) strictly while Roblox Player or Studio runs, restoring your exact prior mouse settings on exit (crash-safe).").size(11.0).weak());
         });
@@ -12709,13 +14408,15 @@ impl MainWindow {
         ui.add_space(10.0);
 
         // Card 3: GPU & Display Pipeline
-        ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("GPU & Display Pipeline")
-                    .strong()
-                    .size(13.0)
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::Eye,
+                tr_str(ui_lang, "GPU & Display Pipeline"),
             );
+            ui.add_space(4.0);
+            self.render_gpu_recommendation_strip(ui, &theme_palette, ui_lang, true);
             ui.add_space(4.0);
 
             let mut gpu_policy_changed = false;
@@ -12787,8 +14488,7 @@ impl MainWindow {
             ui.label(egui::RichText::new("Strips ONLY DISABLEDXMAXIMIZEDWINDOWEDMODE from HKCU AppCompatFlags\\Layers for RobloxPlayerBeta.exe so Windows 11 Independent Flip stays active (preserves unrelated flags and never touches Studio).").size(11.0).weak());
 
             if gpu_policy_changed {
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_if_autosave();
                 self.cached_perf_diag = None;
                 if !crate::launcher::gpu_driver::is_test_harness_active() {
                     let policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(&self.config);
@@ -12833,23 +14533,24 @@ impl MainWindow {
         let mut start_latency_bench = false;
         let mut refresh_diag_manual = false;
         if let Some((ref topo, ref timer, ref apis, ref audit, _)) = self.cached_perf_diag {
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(18, 22, 34))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 86)))
-                .rounding(6.0)
-                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("Live Zero-Downgrade Runtime Diagnostics (Read-Only)")
-                                .strong()
-                                .size(12.0)
-                                .color(egui::Color32::from_rgb(120, 215, 255)),
-                        );
-                        if ui.small_button("Refresh Diagnostics").clicked() {
-                            refresh_diag_manual = true;
-                        }
-                    });
+            crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "Live Zero-Downgrade Runtime Diagnostics (Read-Only)",
+                        ))
+                        .strong()
+                        .size(12.0)
+                        .color(theme_palette.accent_primary),
+                    );
+                    if ui
+                        .small_button(tr_str(ui_lang, "Refresh Diagnostics"))
+                        .clicked()
+                    {
+                        refresh_diag_manual = true;
+                    }
+                });
                     ui.add_space(4.0);
                     ui.monospace(
                         egui::RichText::new(format!(
@@ -13097,22 +14798,119 @@ impl MainWindow {
         }
     }
 
+    fn render_plain_auto_update_toggles(
+        &mut self,
+        ui: &mut egui::Ui,
+        ui_lang: crate::ui::i18n::AppLanguage,
+    ) {
+        use crate::ui::i18n::tr_str;
+
+        let mut changed = false;
+        if ui
+            .checkbox(
+                &mut self.config.auto_update_oxidestrap,
+                tr_str(ui_lang, "Automatically update OxideStrap"),
+            )
+            .on_hover_text(tr_str(
+                ui_lang,
+                "Automatically checks GitHub Releases for newer verified OxideStrap updates.",
+            ))
+            .changed()
+        {
+            self.config.auto_check_launcher_updates = self.config.auto_update_oxidestrap;
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut self.config.auto_update_roblox_player,
+                tr_str(ui_lang, "Automatically update Roblox Player"),
+            )
+            .on_hover_text(tr_str(
+                ui_lang,
+                "Checks for and downloads newer official Roblox Player builds automatically on launch.",
+            ))
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut self.config.auto_update_roblox_studio,
+                tr_str(ui_lang, "Automatically update Roblox Studio"),
+            )
+            .on_hover_text(tr_str(
+                ui_lang,
+                "Checks for and downloads newer official Roblox Studio builds automatically on launch.",
+            ))
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut self.config.splash_auto_launch_after_update,
+                tr_str(ui_lang, "Launch automatically after it's done"),
+            )
+            .on_hover_text(tr_str(
+                ui_lang,
+                "Automatically opens Roblox after the Splash Window finishes downloading an update.",
+            ))
+            .changed()
+        {
+            changed = true;
+        }
+
+        if changed {
+            self.save_config_if_autosave();
+        }
+    }
+
     fn render_installation(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::{effective_language, tr, tr_str, UiKey};
+        use crate::ui::icons::UiIcon;
         use crate::ui::tabs::SetupSubTab;
 
-        ui.heading("Setup & Maintenance");
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
+        crate::ui::icons::icon_heading(
+            ui,
+            &theme_palette,
+            UiIcon::Setup,
+            tr(ui_lang, UiKey::TabSetupMaintenance),
+        );
         ui.add_space(4.0);
-        ui.label("Manage Roblox Player & Studio installations, updates, version rollbacks, Windows protocols, shortcuts, and storage cleanup.");
+        ui.label(tr_str(
+            ui_lang,
+            "Manage Roblox Player & Studio installations, updates, version rollbacks, Windows protocols, shortcuts, and storage cleanup.",
+        ));
         ui.add_space(6.0);
 
         crate::ui::tabs::render_subtab_bar(
             ui,
+            &theme_palette,
             &mut self.qol.setup_sub_tab,
             &[
-                (SetupSubTab::UpdatesInstall, "[Updates & Install]"),
-                (SetupSubTab::VersionsRollback, "[Versions & Rollback]"),
-                (SetupSubTab::ProtocolsShortcuts, "[Protocols & Shortcuts]"),
-                (SetupSubTab::CacheStorage, "[Cache & Storage]"),
+                (
+                    SetupSubTab::UpdatesInstall,
+                    UiIcon::Download,
+                    tr_str(ui_lang, "Updates & Install"),
+                ),
+                (
+                    SetupSubTab::VersionsRollback,
+                    UiIcon::History,
+                    tr_str(ui_lang, "Versions & Rollback"),
+                ),
+                (
+                    SetupSubTab::ProtocolsShortcuts,
+                    UiIcon::Link,
+                    tr_str(ui_lang, "Protocols & Shortcuts"),
+                ),
+                (
+                    SetupSubTab::CacheStorage,
+                    UiIcon::FolderClean,
+                    tr_str(ui_lang, "Cache & Storage"),
+                ),
             ],
         );
         ui.add_space(10.0);
@@ -13126,142 +14924,155 @@ impl MainWindow {
     }
 
     fn render_setup_protocols_and_shortcuts(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Installation & Protocol Registration");
-        ui.add_space(8.0);
+        use crate::ui::icons::{icon_heading, UiIcon};
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
 
-        if self.is_registered {
-            if self.is_studio_registered {
-                ui.colored_label(
-                    egui::Color32::GREEN,
-                    "OxideStrap is registered for roblox-player:// (Play) and roblox-studio:// (Website Edit).",
-                );
-            } else {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 205, 80),
-                    "OxideStrap handles roblox-player://, while roblox-studio:// (Website Edit) is pointing elsewhere.",
-                );
-            }
-            ui.add_space(4.0);
-            match &self.model_assoc_status {
-                crate::installer::registry::ModelAssociationStatus::Registered => {
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::Link,
+                "Installation & Protocol Registration",
+            );
+            ui.add_space(6.0);
+
+            if self.is_registered {
+                if self.is_studio_registered {
                     ui.colored_label(
                         egui::Color32::GREEN,
-                        "Model files (.rbxm / .rbxmx) open directly in Roblox Studio via OxideStrap.",
+                        "OxideStrap is registered for roblox-player:// (Play) and roblox-studio:// (Website Edit).",
                     );
-                }
-                crate::installer::registry::ModelAssociationStatus::OverriddenByUserChoice(prog_id) => {
+                } else {
                     ui.colored_label(
                         egui::Color32::from_rgb(255, 205, 80),
-                        format!(
-                            "Model files (.rbxm) are currently overridden by Windows Default Apps ({}). Right-click a .rbxm file -> Open with -> Choose another app -> OxideStrap -> Always.",
-                            prog_id
-                        ),
+                        "OxideStrap handles roblox-player://, while roblox-studio:// (Website Edit) is pointing elsewhere.",
                     );
                 }
-                crate::installer::registry::ModelAssociationStatus::NotRegistered => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 205, 80),
-                        "Model files (.rbxm / .rbxmx) are not bound to OxideStrap yet.",
-                    );
-                }
-            }
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if !self.is_studio_registered
-                    && ui.button("Bind Website Edit (roblox-studio://) to OxideStrap").clicked()
-                {
-                    let target_exe = Installer::get_target_exe_path();
-                    match crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe) {
-                        Ok(_) => {
-                            self.is_studio_registered = Installer::is_studio_registered();
-                            self.model_assoc_status = Installer::model_file_association_status();
-                            self.status_msg = Some((
-                                "Registered roblox-studio:// Website Edit and .rbxm / .rbxmx handlers to OxideStrap!".to_string(),
-                                false,
-                                Instant::now(),
-                            ));
-                        }
-                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                ui.add_space(4.0);
+                match &self.model_assoc_status {
+                    crate::installer::registry::ModelAssociationStatus::Registered => {
+                        ui.colored_label(
+                            egui::Color32::GREEN,
+                            "Model files (.rbxm / .rbxmx) open directly in Roblox Studio via OxideStrap.",
+                        );
+                    }
+                    crate::installer::registry::ModelAssociationStatus::OverriddenByUserChoice(prog_id) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 205, 80),
+                            format!(
+                                "Model files (.rbxm) are currently overridden by Windows Default Apps ({}). Right-click a .rbxm file -> Open with -> Choose another app -> OxideStrap -> Always.",
+                                prog_id
+                            ),
+                        );
+                    }
+                    crate::installer::registry::ModelAssociationStatus::NotRegistered => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 205, 80),
+                            "Model files (.rbxm / .rbxmx) are not bound to OxideStrap yet.",
+                        );
                     }
                 }
-                if !matches!(
-                    self.model_assoc_status,
-                    crate::installer::registry::ModelAssociationStatus::Registered
-                ) && ui.button("Bind .rbxm / .rbxmx Model Files to OxideStrap").clicked()
-                {
-                    let target_exe = Installer::get_target_exe_path();
-                    match crate::installer::registry::RegistryManager::register_model_file_associations(&target_exe) {
-                        Ok(_) => {
-                            self.model_assoc_status = Installer::model_file_association_status();
-                            self.status_msg = Some((
-                                "Registered .rbxm and .rbxmx model files to open in Roblox Studio via OxideStrap!".to_string(),
-                                false,
-                                Instant::now(),
-                            ));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if !self.is_studio_registered
+                        && ui.button("Bind Website Edit (roblox-studio://) to OxideStrap").clicked()
+                    {
+                        let target_exe = Installer::get_target_exe_path();
+                        match crate::installer::registry::RegistryManager::register_studio_protocols(&target_exe) {
+                            Ok(_) => {
+                                self.is_studio_registered = Installer::is_studio_registered();
+                                self.model_assoc_status = Installer::model_file_association_status();
+                                self.status_msg = Some((
+                                    "Registered roblox-studio:// Website Edit and .rbxm / .rbxmx handlers to OxideStrap!".to_string(),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => self.status_msg = Some((e, true, Instant::now())),
                         }
-                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
                     }
-                }
-                if ui.button("Re-Register Player & Studio Protocols").clicked() {
+                    if !matches!(
+                        self.model_assoc_status,
+                        crate::installer::registry::ModelAssociationStatus::Registered
+                    ) && ui.button("Bind .rbxm / .rbxmx Model Files to OxideStrap").clicked()
+                    {
+                        let target_exe = Installer::get_target_exe_path();
+                        match crate::installer::registry::RegistryManager::register_model_file_associations(&target_exe) {
+                            Ok(_) => {
+                                self.model_assoc_status = Installer::model_file_association_status();
+                                self.status_msg = Some((
+                                    "Registered .rbxm and .rbxmx model files to open in Roblox Studio via OxideStrap!".to_string(),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                        }
+                    }
+                    if ui.button("Re-Register Player & Studio Protocols").clicked() {
+                        match Installer::install() {
+                            Ok(_) => {
+                                self.is_registered = Installer::is_installed();
+                                self.is_studio_registered = Installer::is_studio_registered();
+                                self.model_assoc_status = Installer::model_file_association_status();
+                                self.status_msg = Some((
+                                    "Re-registered roblox-player://, roblox-studio://, and .rbxm / .rbxmx handlers!".to_string(),
+                                    false,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                        }
+                    }
+                    if ui.button("Unregister Protocol Handlers").clicked() {
+                        match Installer::uninstall() {
+                            Ok(_) => {
+                                self.is_registered = false;
+                                self.is_studio_registered = false;
+                                self.model_assoc_status = crate::installer::registry::ModelAssociationStatus::NotRegistered;
+                                self.status_msg = Some(("Unregistered successfully.".to_string(), false, Instant::now()));
+                            }
+                            Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                        }
+                    }
+                });
+            } else {
+                ui.colored_label(egui::Color32::YELLOW, "OxideStrap is not registered as the default launcher.");
+                ui.add_space(8.0);
+                if ui.button("Register OxideStrap as Default Launcher").clicked() {
                     match Installer::install() {
                         Ok(_) => {
-                            self.is_registered = Installer::is_installed();
+                            self.is_registered = true;
                             self.is_studio_registered = Installer::is_studio_registered();
                             self.model_assoc_status = Installer::model_file_association_status();
-                            self.status_msg = Some((
-                                "Re-registered roblox-player://, roblox-studio://, and .rbxm / .rbxmx handlers!".to_string(),
-                                false,
-                                Instant::now(),
-                            ));
+                            self.status_msg = Some(("Installed and registered successfully!".to_string(), false, Instant::now()));
                         }
                         Err(e) => self.status_msg = Some((e, true, Instant::now())),
                     }
-                }
-                if ui.button("Unregister Protocol Handlers").clicked() {
-                    match Installer::uninstall() {
-                        Ok(_) => {
-                            self.is_registered = false;
-                            self.is_studio_registered = false;
-                            self.model_assoc_status = crate::installer::registry::ModelAssociationStatus::NotRegistered;
-                            self.status_msg = Some(("Unregistered successfully.".to_string(), false, Instant::now()));
-                        }
-                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
-                    }
-                }
-            });
-        } else {
-            ui.colored_label(egui::Color32::YELLOW, "OxideStrap is not registered as the default launcher.");
-            ui.add_space(8.0);
-            if ui.button("Register OxideStrap as Default Launcher").clicked() {
-                match Installer::install() {
-                    Ok(_) => {
-                        self.is_registered = true;
-                        self.is_studio_registered = Installer::is_studio_registered();
-                        self.model_assoc_status = Installer::model_file_association_status();
-                        self.status_msg = Some(("Installed and registered successfully!".to_string(), false, Instant::now()));
-                    }
-                    Err(e) => self.status_msg = Some((e, true, Instant::now())),
                 }
             }
-        }
+        });
 
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         if self.last_shortcut_poll.elapsed() >= Duration::from_secs(2) {
             self.last_shortcut_poll = Instant::now();
             self.spawn_shortcut_probe();
         }
 
-        ui.heading("Desktop & Taskbar Shortcuts");
-        ui.add_space(4.0);
-        ui.label(
-            "Missed the shortcut option during installation? Send OxideStrap to your Desktop, pin it to your Taskbar, or both. \
-            If a shortcut is already there, OxideStrap will let you know and ask before replacing it.",
-        );
-        ui.add_space(6.0);
-        ui.group(|ui| {
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::ExternalLink,
+                "Desktop & Taskbar Shortcuts",
+            );
+            ui.add_space(4.0);
+            ui.label(
+                "Missed the shortcut option during installation? Send OxideStrap to your Desktop, pin it to your Taskbar, or both. \
+                If a shortcut is already there, OxideStrap will let you know and ask before replacing it.",
+            );
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Current Shortcut Status:").strong());
                 if self.cached_desktop_shortcut_exists {
@@ -13285,169 +15096,162 @@ impl MainWindow {
     }
 
     fn render_setup_updates_and_install(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Auto-Update Roblox Player & Roblox Studio");
-        ui.add_space(4.0);
-        ui.label("When enabled, launching a Roblox game or Roblox Studio automatically checks for newer versions in the Splash Window and lets you choose Install & Play (live Splash install -> opens new version) or Skip.");
-        ui.add_space(6.0);
-        ui.group(|ui| {
+        use crate::ui::i18n::{effective_language, tr_str};
+        use crate::ui::icons::{icon_heading, UiIcon};
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::Refresh,
+                tr_str(ui_lang, "Auto-Update Roblox Player & Roblox Studio"),
+            );
+            ui.add_space(4.0);
+            ui.label(tr_str(
+                ui_lang,
+                "When enabled, launching a Roblox game or Roblox Studio automatically checks for newer versions in the Splash Window and lets you choose Install & Play (live Splash install -> opens new version) or Skip.",
+            ));
+            ui.add_space(6.0);
             self.render_auto_update_controls_row(ui);
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .checkbox(
-                        &mut self.config.auto_update_roblox_player,
-                        "Auto-Update Roblox Player on Launch",
-                    )
-                    .changed()
-                {
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
-                }
-                if ui
-                    .checkbox(
-                        &mut self.config.auto_update_roblox_studio,
-                        "Auto-Update Roblox Studio on Launch",
-                    )
-                    .changed()
-                {
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
-                }
-            });
+            self.render_plain_auto_update_toggles(ui, ui_lang);
             ui.add_space(4.0);
             if ui
                 .checkbox(
                     &mut self.config.auto_alert_roblox_update,
-                    "Auto-Alert on New Roblox Updates (Windows Notification)",
+                    tr_str(ui_lang, "Auto-Alert on New Roblox Updates (Windows Notification)"),
                 )
-                .on_hover_text("Sends a native Windows OS notification whenever Roblox publishes a new client build to setup.rbxcdn.com.")
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Sends a native Windows OS notification whenever Roblox publishes a new client build to setup.rbxcdn.com.",
+                ))
                 .changed()
             {
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_if_autosave();
             }
         });
 
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(12.0);
-
-        ui.heading("Vanilla Roblox Client Deployment");
-        ui.add_space(4.0);
-        ui.label("Download, install, and check for updates to the official 64-bit Roblox player directly from setup.rbxcdn.com.");
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         let is_installing = self.install_task_active.load(std::sync::atomic::Ordering::SeqCst);
         let is_checking_roblox = self.update_check_active.load(std::sync::atomic::Ordering::SeqCst);
-        if is_installing {
-            ui.group(|ui| {
-                let pct = *self.install_progress_pct.lock().unwrap_or_else(|e| e.into_inner());
-                let msg = self.install_status_msg.lock().map(|m| m.clone()).unwrap_or_default();
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("Downloading & Extracting Roblox Packages...").strong());
-                });
-                ui.add_space(4.0);
-                ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
-                ui.add_space(2.0);
-                ui.weak(msg);
-            });
-            ui.add_space(8.0);
-        }
-
         let mut spawn_inst_player_splash = false;
-        if let Some(ref client_res) = self.roblox_update_checked {
-            match client_res {
-                Ok(latest_hash) => {
-                    if self.installed_version.as_deref() == Some(latest_hash.as_str()) {
+
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::Download,
+                "Vanilla Roblox Client Deployment",
+            );
+            ui.add_space(4.0);
+            ui.label("Download, install, and check for updates to the official 64-bit Roblox player directly from setup.rbxcdn.com.");
+            ui.add_space(8.0);
+
+            if is_installing {
+                crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
+                    let pct = *self.install_progress_pct.lock().unwrap_or_else(|e| e.into_inner());
+                    let msg = self.install_status_msg.lock().map(|m| m.clone()).unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("Downloading & Extracting Roblox Packages...").strong());
+                    });
+                    ui.add_space(4.0);
+                    ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
+                    ui.add_space(2.0);
+                    ui.weak(msg);
+                });
+                ui.add_space(8.0);
+            }
+
+            if let Some(ref client_res) = self.roblox_update_checked {
+                match client_res {
+                    Ok(latest_hash) => {
+                        if self.installed_version.as_deref() == Some(latest_hash.as_str()) {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(80, 225, 130),
+                                format!("Roblox Client is up to date ({})", latest_hash),
+                            );
+                            ui.add_space(6.0);
+                        } else {
+                            crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let notice = if self.installed_version.is_some() {
+                                        format!("Notice: A new Roblox client build ({}) is available!", latest_hash)
+                                    } else {
+                                        format!("Latest Roblox client build ({}) is ready to download!", latest_hash)
+                                    };
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 200, 80),
+                                        egui::RichText::new(notice).strong(),
+                                    );
+                                    let btn_lbl = if self.installed_version.is_some() {
+                                        "Download & Update Now"
+                                    } else {
+                                        "Download & Install Now"
+                                    };
+                                    let upd_btn = egui::Button::new(egui::RichText::new(btn_lbl).strong());
+                                    if ui.add_enabled(!is_installing, upd_btn).clicked() {
+                                        self.start_install_task();
+                                    }
+                                    let splash_btn = egui::Button::new(
+                                        egui::RichText::new("Install & Play (Splash)")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(16, 18, 26)),
+                                    )
+                                    .fill(egui::Color32::from_rgb(75, 238, 155));
+                                    if ui.add_enabled(!is_installing, splash_btn).clicked() {
+                                        spawn_inst_player_splash = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                        }
+                    }
+                    Err(err) => {
                         ui.colored_label(
-                            egui::Color32::from_rgb(80, 225, 130),
-                            format!("Roblox Client is up to date ({})", latest_hash),
+                            egui::Color32::from_rgb(255, 100, 100),
+                            format!("Roblox update check failed: {}", err),
                         );
                         ui.add_space(6.0);
-                    } else {
-                        ui.group(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let notice = if self.installed_version.is_some() {
-                                    format!("Notice: A new Roblox client build ({}) is available!", latest_hash)
-                                } else {
-                                    format!("Latest Roblox client build ({}) is ready to download!", latest_hash)
-                                };
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 200, 80),
-                                    egui::RichText::new(notice).strong(),
-                                );
-                                let btn_lbl = if self.installed_version.is_some() {
-                                    "Download & Update Now"
-                                } else {
-                                    "Download & Install Now"
-                                };
-                                let upd_btn = egui::Button::new(egui::RichText::new(btn_lbl).strong());
-                                if ui.add_enabled(!is_installing, upd_btn).clicked() {
-                                    self.start_install_task();
-                                }
-                                let splash_btn = egui::Button::new(
-                                    egui::RichText::new("Install & Play (Splash)")
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(16, 18, 26)),
-                                )
-                                .fill(egui::Color32::from_rgb(75, 238, 155));
-                                if ui.add_enabled(!is_installing, splash_btn).clicked() {
-                                    spawn_inst_player_splash = true;
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
                     }
                 }
-                Err(err) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 100, 100),
-                        format!("Roblox update check failed: {}", err),
-                    );
-                    ui.add_space(6.0);
-                }
             }
-        }
+
+            ui.horizontal_wrapped(|ui| {
+                let dl_label = if self.installed_version.is_some() {
+                    "Reinstall / Update Roblox"
+                } else {
+                    "Download & Install Roblox"
+                };
+                let dl_btn = egui::Button::new(egui::RichText::new(dl_label).size(15.0));
+                if ui.add_enabled(!is_installing, dl_btn).clicked() {
+                    self.start_install_task();
+                }
+
+                let chk_btn = egui::Button::new(egui::RichText::new("Check for Roblox Updates").size(14.0));
+                if ui.add_enabled(!is_checking_roblox && !is_installing, chk_btn).clicked() {
+                    self.start_update_check();
+                }
+
+                if is_checking_roblox {
+                    ui.spinner();
+                    ui.weak("Checking Roblox CDN...");
+                }
+            });
+
+            if let Some(ref ver) = self.installed_version {
+                ui.add_space(6.0);
+                ui.label(format!("Currently Installed Build: {}", ver));
+            }
+        });
         if spawn_inst_player_splash {
             self.spawn_install_and_play_splash(false);
         }
 
-        ui.horizontal_wrapped(|ui| {
-            let dl_label = if self.installed_version.is_some() {
-                "Reinstall / Update Roblox"
-            } else {
-                "Download & Install Roblox"
-            };
-            let dl_btn = egui::Button::new(egui::RichText::new(dl_label).size(15.0));
-            if ui.add_enabled(!is_installing, dl_btn).clicked() {
-                self.start_install_task();
-            }
-
-            let chk_btn = egui::Button::new(egui::RichText::new("Check for Roblox Updates").size(14.0));
-            if ui.add_enabled(!is_checking_roblox && !is_installing, chk_btn).clicked() {
-                self.start_update_check();
-            }
-
-            if is_checking_roblox {
-                ui.spinner();
-                ui.weak("Checking Roblox CDN...");
-            }
-        });
-
-        if let Some(ref ver) = self.installed_version {
-            ui.add_space(6.0);
-            ui.label(format!("Currently Installed Build: {}", ver));
-        }
-
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(12.0);
-
-        ui.heading("Roblox Studio Deployment & Updates");
-        ui.add_space(4.0);
-        ui.label("Download, install, and check for official 64-bit Roblox Studio (RobloxStudioBeta.exe) updates directly from setup.rbxcdn.com, just like Roblox Player Beta.");
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         let is_installing_studio = self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst);
         let is_checking_studio = self.studio_update_check_active.load(std::sync::atomic::Ordering::SeqCst);
@@ -13455,126 +15259,144 @@ impl MainWindow {
         if let Some(ref s_info) = local_studio_opt {
             self.installed_studio_version = Some(s_info.version_name.clone());
         }
-
-        if is_installing_studio {
-            ui.group(|ui| {
-                let pct = *self.studio_install_pct.lock().unwrap_or_else(|e| e.into_inner());
-                let msg = self.studio_install_msg.lock().map(|m| m.clone()).unwrap_or_default();
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("Downloading & Extracting Roblox Studio Packages...").strong());
-                });
-                ui.add_space(4.0);
-                ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
-                ui.add_space(2.0);
-                ui.weak(msg);
-            });
-            ui.add_space(8.0);
-        }
-
         let mut spawn_inst_studio_splash = false;
-        if let Some(ref studio_res) = self.studio_update_checked {
-            match studio_res {
-                Ok(latest_studio_hash) => {
-                    let cur_studio_ver = local_studio_opt.as_ref().map(|s| s.version_name.as_str());
-                    if cur_studio_ver == Some(latest_studio_hash.as_str()) {
+
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::Code,
+                "Roblox Studio Deployment & Updates",
+            );
+            ui.add_space(4.0);
+            ui.label("Download, install, and check for official 64-bit Roblox Studio (RobloxStudioBeta.exe) updates directly from setup.rbxcdn.com, just like Roblox Player Beta.");
+            ui.add_space(8.0);
+
+            if is_installing_studio {
+                crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
+                    let pct = *self.studio_install_pct.lock().unwrap_or_else(|e| e.into_inner());
+                    let msg = self.studio_install_msg.lock().map(|m| m.clone()).unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("Downloading & Extracting Roblox Studio Packages...").strong());
+                    });
+                    ui.add_space(4.0);
+                    ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
+                    ui.add_space(2.0);
+                    ui.weak(msg);
+                });
+                ui.add_space(8.0);
+            }
+
+            if let Some(ref studio_res) = self.studio_update_checked {
+                match studio_res {
+                    Ok(latest_studio_hash) => {
+                        let cur_studio_ver = local_studio_opt.as_ref().map(|s| s.version_name.as_str());
+                        if cur_studio_ver == Some(latest_studio_hash.as_str()) {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(80, 225, 130),
+                                format!("Roblox Studio is up to date ({})", latest_studio_hash),
+                            );
+                            ui.add_space(6.0);
+                        } else {
+                            crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let notice = if cur_studio_ver.is_some() {
+                                        format!("Notice: A new Roblox Studio build ({}) is available!", latest_studio_hash)
+                                    } else {
+                                        format!("Latest Roblox Studio build ({}) is ready to download!", latest_studio_hash)
+                                    };
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 200, 80),
+                                        egui::RichText::new(notice).strong(),
+                                    );
+                                    let btn_lbl = if cur_studio_ver.is_some() {
+                                        "Download & Update Studio Now"
+                                    } else {
+                                        "Download & Install Studio Now"
+                                    };
+                                    let upd_s_btn = egui::Button::new(egui::RichText::new(btn_lbl).strong());
+                                    if ui.add_enabled(!is_installing_studio, upd_s_btn).clicked() {
+                                        self.start_studio_install_task();
+                                    }
+                                    let splash_s_btn = egui::Button::new(
+                                        egui::RichText::new("Install & Open (Splash)")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(16, 18, 26)),
+                                    )
+                                    .fill(egui::Color32::from_rgb(75, 238, 155));
+                                    if ui.add_enabled(!is_installing_studio, splash_s_btn).clicked() {
+                                        spawn_inst_studio_splash = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                        }
+                    }
+                    Err(err) => {
                         ui.colored_label(
-                            egui::Color32::from_rgb(80, 225, 130),
-                            format!("Roblox Studio is up to date ({})", latest_studio_hash),
+                            egui::Color32::from_rgb(255, 100, 100),
+                            format!("Roblox Studio update check failed: {}", err),
                         );
                         ui.add_space(6.0);
-                    } else {
-                        ui.group(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let notice = if cur_studio_ver.is_some() {
-                                    format!("Notice: A new Roblox Studio build ({}) is available!", latest_studio_hash)
-                                } else {
-                                    format!("Latest Roblox Studio build ({}) is ready to download!", latest_studio_hash)
-                                };
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 200, 80),
-                                    egui::RichText::new(notice).strong(),
-                                );
-                                let btn_lbl = if cur_studio_ver.is_some() {
-                                    "Download & Update Studio Now"
-                                } else {
-                                    "Download & Install Studio Now"
-                                };
-                                let upd_s_btn = egui::Button::new(egui::RichText::new(btn_lbl).strong());
-                                if ui.add_enabled(!is_installing_studio, upd_s_btn).clicked() {
-                                    self.start_studio_install_task();
-                                }
-                                let splash_s_btn = egui::Button::new(
-                                    egui::RichText::new("Install & Open (Splash)")
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(16, 18, 26)),
-                                )
-                                .fill(egui::Color32::from_rgb(75, 238, 155));
-                                if ui.add_enabled(!is_installing_studio, splash_s_btn).clicked() {
-                                    spawn_inst_studio_splash = true;
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
                     }
                 }
-                Err(err) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 100, 100),
-                        format!("Roblox Studio update check failed: {}", err),
-                    );
-                    ui.add_space(6.0);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                let dl_studio_label = if local_studio_opt.is_some() {
+                    "Reinstall / Update Roblox Studio"
+                } else {
+                    "Download & Install Roblox Studio"
+                };
+                let dl_studio_btn = egui::Button::new(egui::RichText::new(dl_studio_label).size(15.0));
+                if ui.add_enabled(!is_installing_studio, dl_studio_btn).clicked() {
+                    self.start_studio_install_task();
                 }
-            }
-        }
-        if spawn_inst_studio_splash {
-            self.spawn_install_and_play_splash(true);
-        }
 
-        ui.horizontal_wrapped(|ui| {
-            let dl_studio_label = if local_studio_opt.is_some() {
-                "Reinstall / Update Roblox Studio"
-            } else {
-                "Download & Install Roblox Studio"
-            };
-            let dl_studio_btn = egui::Button::new(egui::RichText::new(dl_studio_label).size(15.0));
-            if ui.add_enabled(!is_installing_studio, dl_studio_btn).clicked() {
-                self.start_studio_install_task();
-            }
+                let chk_studio_btn = egui::Button::new(egui::RichText::new("Check for Studio Updates").size(14.0));
+                if ui.add_enabled(!is_checking_studio && !is_installing_studio, chk_studio_btn).clicked() {
+                    self.start_studio_update_check();
+                }
 
-            let chk_studio_btn = egui::Button::new(egui::RichText::new("Check for Studio Updates").size(14.0));
-            if ui.add_enabled(!is_checking_studio && !is_installing_studio, chk_studio_btn).clicked() {
-                self.start_studio_update_check();
-            }
+                if is_checking_studio {
+                    ui.spinner();
+                    ui.weak("Checking Studio CDN...");
+                }
+            });
 
-            if is_checking_studio {
-                ui.spinner();
-                ui.weak("Checking Studio CDN...");
+            if let Some(ref s_info) = local_studio_opt {
+                ui.add_space(6.0);
+                ui.label(format!(
+                    "Currently Installed Studio Build: {} ({})",
+                    s_info.version_name,
+                    s_info.version_dir.display()
+                ));
             }
         });
-
-        if let Some(ref s_info) = local_studio_opt {
-            ui.add_space(6.0);
-            ui.label(format!(
-                "Currently Installed Studio Build: {} ({})",
-                s_info.version_name,
-                s_info.version_dir.display()
-            ));
+        if spawn_inst_studio_splash {
+            self.spawn_install_and_play_splash(true);
         }
     }
 
     fn render_setup_versions_and_rollback(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::icons::{icon_heading, UiIcon};
         let is_installing = self.install_task_active.load(std::sync::atomic::Ordering::SeqCst);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         // --- Older Roblox Player Version Selector & Pinning (Strictly Excluded for Roblox Studio) ---
-        ui.heading("Roblox Player Version Selector & Older Builds (Player Only)");
-        ui.add_space(4.0);
-        ui.label(
-            "Select or download an older version of Roblox Player (RobloxPlayerBeta.exe) and lock it from auto-updating. \
-            Roblox Studio is strictly excluded from version pinning and always runs its standard installation.",
-        );
-        ui.add_space(8.0);
-
-        ui.group(|ui| {
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::History,
+                "Roblox Player Version Selector & Older Builds (Player Only)",
+            );
+            ui.add_space(4.0);
+            ui.label(
+                "Select or download an older version of Roblox Player (RobloxPlayerBeta.exe) and lock it from auto-updating. \
+                Roblox Studio is strictly excluded from version pinning and always runs its standard installation.",
+            );
+            ui.add_space(8.0);
             let installed_versions = self.cached_installed_player_versions();
             let is_latest_mode = self.config.pinned_player_version.as_ref().map_or(true, |v| v.trim().is_empty());
             let current_pinned = self.config.pinned_player_version.clone();
@@ -13593,8 +15415,7 @@ impl MainWindow {
                     );
                     if ui.small_button("Unpin & Use Latest Build").clicked() {
                         self.config.pinned_player_version = None;
-                        let _ = self.config.save();
-                        self.last_saved_config = self.config.clone();
+                        self.save_config_checked();
                         self.installed_version = RobloxUpdater::get_installed_version_fast().map(|(v, _)| v);
                         if !self.editing_studio_flags {
                             self.flags_disk_path = FastFlagManager::resolve_client_app_settings_path_for_config(Some(&self.config), None);
@@ -13664,8 +15485,7 @@ impl MainWindow {
                             self.custom_version_hash_input = ver.version_guid.clone();
                             self.installed_version = Some(ver.version_guid.clone());
                             let _ = FastFlagManager::apply_to_version(&ver.path, &self.config);
-                            let _ = self.config.save();
-                            self.last_saved_config = self.config.clone();
+                            self.save_config_checked();
                             if !self.editing_studio_flags {
                                 self.flags_disk_path = Some(ver.path.join("ClientSettings").join("ClientAppSettings.json"));
                                 self.refresh_flags_disk_timestamp();
@@ -13727,171 +15547,204 @@ impl MainWindow {
     }
 
     fn render_setup_cache_and_storage(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Storage Maintenance & Cache Cleaner");
-        ui.add_space(4.0);
-        ui.label("Configure selective cache/log cleanup categories, log retention age, and optional automatic maintenance on Roblox launch or exit while strictly preserving ClientAppSettings.json and credentials.");
-        ui.add_space(6.0);
+        use crate::ui::icons::{icon_heading, UiIcon};
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
 
-        let mut cleaner_cfg_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .checkbox(&mut self.config.clean_logs, "Logs")
-                .on_hover_text("Clean stale Roblox & Bloxstrap log files older than retention age")
-                .changed()
-            {
-                cleaner_cfg_changed = true;
-            }
-            if ui
-                .checkbox(&mut self.config.clean_http_cache, "HTTP / Texture Cache")
-                .on_hover_text("Clean Roblox http, rbx-storage, Downloads, and LocalStorage caches")
-                .changed()
-            {
-                cleaner_cfg_changed = true;
-            }
-            if ui
-                .checkbox(&mut self.config.clean_crash_dumps, "Crash Dumps (.dmp/.mdmp)")
-                .on_hover_text("Clean Roblox crash dump files outside Versions/")
-                .changed()
-            {
-                cleaner_cfg_changed = true;
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Log Retention Age:").size(12.0));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.config.log_retention_days)
-                        .range(0..=365)
-                        .speed(0.5)
-                        .suffix(" days"),
-                )
-                .on_hover_text("Logs older than this many days are eligible for cleanup (0 = all unlocked logs)")
-                .changed()
-            {
-                cleaner_cfg_changed = true;
-            }
-            for (lbl, days) in [
-                ("0d", 0u32),
-                ("1d", 1u32),
-                ("7d", 7u32),
-                ("14d", 14u32),
-                ("30d", 30u32),
-            ] {
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::FolderClean,
+                "Storage Maintenance & Cache Cleaner",
+            );
+            ui.add_space(4.0);
+            ui.label("Configure selective cache/log cleanup categories, log retention age, and optional automatic maintenance on Roblox launch or exit while strictly preserving ClientAppSettings.json and credentials.");
+            ui.add_space(6.0);
+
+            let mut cleaner_cfg_changed = false;
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(self.config.log_retention_days == days, lbl)
-                    .clicked()
+                    .checkbox(&mut self.config.clean_logs, "Logs")
+                    .on_hover_text("Clean stale Roblox & Bloxstrap log files older than retention age")
+                    .changed()
                 {
-                    self.config.log_retention_days = days;
                     cleaner_cfg_changed = true;
                 }
+                if ui
+                    .checkbox(&mut self.config.clean_http_cache, "HTTP / Texture Cache")
+                    .on_hover_text("Clean Roblox http, rbx-storage, Downloads, and LocalStorage caches")
+                    .changed()
+                {
+                    cleaner_cfg_changed = true;
+                }
+                if ui
+                    .checkbox(&mut self.config.clean_crash_dumps, "Crash Dumps (.dmp/.mdmp)")
+                    .on_hover_text("Clean Roblox crash dump files outside Versions/")
+                    .changed()
+                {
+                    cleaner_cfg_changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Log Retention Age:").size(12.0));
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.config.log_retention_days)
+                            .range(0..=365)
+                            .speed(0.5)
+                            .suffix(" days"),
+                    )
+                    .on_hover_text("Logs older than this many days are eligible for cleanup (0 = all unlocked logs)")
+                    .changed()
+                {
+                    cleaner_cfg_changed = true;
+                }
+                for (lbl, days) in [
+                    ("0d", 0u32),
+                    ("1d", 1u32),
+                    ("7d", 7u32),
+                    ("14d", 14u32),
+                    ("30d", 30u32),
+                ] {
+                    if ui
+                        .selectable_label(self.config.log_retention_days == days, lbl)
+                        .clicked()
+                    {
+                        self.config.log_retention_days = days;
+                        cleaner_cfg_changed = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut self.config.auto_clean_on_launch, "Auto-clean before Roblox launch")
+                    .on_hover_text("Automatically run selective cleanup before launching Roblox (skipped in Safe Mode)")
+                    .changed()
+                {
+                    cleaner_cfg_changed = true;
+                }
+                if ui
+                    .checkbox(&mut self.config.auto_clean_on_exit, "Auto-clean after Roblox exit")
+                    .on_hover_text("Automatically run selective cleanup after the last Roblox instance exits")
+                    .changed()
+                {
+                    cleaner_cfg_changed = true;
+                }
+            });
+            if cleaner_cfg_changed {
+                self.save_config_if_autosave();
+                self.qol.cached_cleaner_report = Some(
+                    crate::launcher::cleaner::RobloxCleaner::analyze_cache_with_config(None, &self.config),
+                );
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .checkbox(&mut self.config.auto_clean_on_launch, "Auto-clean before Roblox launch")
-                .on_hover_text("Automatically run selective cleanup before launching Roblox (skipped in Safe Mode)")
-                .changed()
-            {
-                cleaner_cfg_changed = true;
-            }
-            if ui
-                .checkbox(&mut self.config.auto_clean_on_exit, "Auto-clean after Roblox exit")
-                .on_hover_text("Automatically run selective cleanup after the last Roblox instance exits")
-                .changed()
-            {
-                cleaner_cfg_changed = true;
-            }
-        });
-        if cleaner_cfg_changed && self.config.autosave_enabled {
-            let _ = self.config.save();
-            self.last_saved_config = self.config.clone();
-            self.qol.cached_cleaner_report = Some(
-                crate::launcher::cleaner::RobloxCleaner::analyze_cache_with_config(None, &self.config),
-            );
-        }
 
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            let clean_inst_btn = egui::Button::new(egui::RichText::new("Clean Roblox Cache & Logs").size(13.5));
-            if ui.add(clean_inst_btn).clicked() {
-                if !self.config.clean_logs && !self.config.clean_http_cache && !self.config.clean_crash_dumps {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let clean_inst_btn = egui::Button::new(egui::RichText::new("Clean Roblox Cache & Logs").size(13.5));
+                if ui.add(clean_inst_btn).clicked() {
+                    if !self.config.clean_logs && !self.config.clean_http_cache && !self.config.clean_crash_dumps {
+                        self.status_msg = Some((
+                            "Select at least one cleaner category (Logs, HTTP Cache, or Crash Dumps).".to_string(),
+                            true,
+                            Instant::now(),
+                        ));
+                    } else {
+                        let res = crate::launcher::cleaner::RobloxCleaner::clean_with_config(None, &self.config);
+                        self.qol.cached_cleaner_report = Some(crate::launcher::cleaner::RobloxCleaner::analyze_cache_with_config(None, &self.config));
+                        self.status_msg = Some((
+                            format!("Cleaned {} across {} temporary cache and log files.", crate::launcher::cleaner::RobloxCleaner::format_bytes(res.bytes_freed), res.files_deleted),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
+                let analyze_inst_btn = egui::Button::new(egui::RichText::new("Analyze Reclaimable Space").size(13.0));
+                if ui.add(analyze_inst_btn).on_hover_text("Scan enabled Roblox logs, HTTP texture cache, and crash dumps without deleting any files").clicked() {
+                    let report = crate::launcher::cleaner::RobloxCleaner::analyze_cache_with_config(None, &self.config);
+                    let total_str = crate::launcher::cleaner::RobloxCleaner::format_bytes(report.total_bytes);
+                    let total_files = report.total_files;
+                    self.qol.cached_cleaner_report = Some(report);
                     self.status_msg = Some((
-                        "Select at least one cleaner category (Logs, HTTP Cache, or Crash Dumps).".to_string(),
-                        true,
-                        Instant::now(),
-                    ));
-                } else {
-                    let res = crate::launcher::cleaner::RobloxCleaner::clean_with_config(None, &self.config);
-                    self.qol.cached_cleaner_report = Some(crate::launcher::cleaner::RobloxCleaner::analyze_cache_with_config(None, &self.config));
-                    self.status_msg = Some((
-                        format!("Cleaned {} across {} temporary cache and log files.", crate::launcher::cleaner::RobloxCleaner::format_bytes(res.bytes_freed), res.files_deleted),
+                        format!("Reclaimable space: {} across {} files", total_str, total_files),
                         false,
                         Instant::now(),
                     ));
                 }
-            }
-            let analyze_inst_btn = egui::Button::new(egui::RichText::new("Analyze Reclaimable Space").size(13.0));
-            if ui.add(analyze_inst_btn).on_hover_text("Scan enabled Roblox logs, HTTP texture cache, and crash dumps without deleting any files").clicked() {
-                let report = crate::launcher::cleaner::RobloxCleaner::analyze_cache_with_config(None, &self.config);
-                let total_str = crate::launcher::cleaner::RobloxCleaner::format_bytes(report.total_bytes);
-                let total_files = report.total_files;
-                self.qol.cached_cleaner_report = Some(report);
-                self.status_msg = Some((
-                    format!("Reclaimable space: {} across {} files", total_str, total_files),
-                    false,
-                    Instant::now(),
-                ));
+            });
+            if let Some(ref rep) = self.qol.cached_cleaner_report {
+                ui.add_space(6.0);
+                crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Reclaimable Total: {} ({} files)",
+                            crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.total_bytes),
+                            rep.total_files,
+                        ))
+                        .strong()
+                        .color(egui::Color32::from_rgb(0, 210, 255)),
+                    );
+                    ui.weak(format!(
+                        "Stale Logs (>={}d): {} ({} files) | HTTP Texture Cache: {} ({} files) | Crash Dumps: {} ({} files)",
+                        self.config.log_retention_days,
+                        crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.stale_log_bytes),
+                        rep.stale_log_count,
+                        crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.http_cache_bytes),
+                        rep.http_cache_count,
+                        crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.crash_dump_bytes),
+                        rep.crash_dump_count,
+                    ));
+                });
             }
         });
-        if let Some(ref rep) = self.qol.cached_cleaner_report {
-            ui.add_space(6.0);
-            ui.group(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Reclaimable Total: {} ({} files)",
-                        crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.total_bytes),
-                        rep.total_files,
-                    ))
-                    .strong()
-                    .color(egui::Color32::from_rgb(0, 210, 255)),
-                );
-                ui.weak(format!(
-                    "Stale Logs (>={}d): {} ({} files) | HTTP Texture Cache: {} ({} files) | Crash Dumps: {} ({} files)",
-                    self.config.log_retention_days,
-                    crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.stale_log_bytes),
-                    rep.stale_log_count,
-                    crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.http_cache_bytes),
-                    rep.http_cache_count,
-                    crate::launcher::cleaner::RobloxCleaner::format_bytes(rep.crash_dump_bytes),
-                    rep.crash_dump_count,
-                ));
+
+        ui.add_space(10.0);
+
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Application Data Location: {:?}", Paths::oxidestrap_dir()));
+                if ui.button("Open AppData Folder").clicked() {
+                    let _ = open::that(Paths::oxidestrap_dir());
+                }
             });
-        }
-
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(12.0);
-
-        ui.label(format!("Application Data Location: {:?}", Paths::oxidestrap_dir()));
-        if ui.button("Open AppData Folder").clicked() {
-            let _ = open::that(Paths::oxidestrap_dir());
-        }
+        });
     }
 
     fn render_about_donate(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::i18n::{effective_language, tr, tr_str, UiKey};
+        use crate::ui::icons::{icon_heading, UiIcon};
         use crate::ui::tabs::SettingsSubTab;
 
-        ui.heading("Settings & About");
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
+        icon_heading(
+            ui,
+            &theme_palette,
+            UiIcon::Settings,
+            tr(ui_lang, UiKey::TabSettingsAbout),
+        );
         ui.add_space(4.0);
-        ui.label("Configure OxideStrap window layout, System Tray, Multi-Instance, self-updates, and diagnostics.");
+        ui.label(tr_str(
+            ui_lang,
+            "Configure OxideStrap window layout, System Tray, Multi-Instance, self-updates, and diagnostics.",
+        ));
         ui.add_space(6.0);
 
         crate::ui::tabs::render_subtab_bar(
             ui,
+            &theme_palette,
             &mut self.qol.settings_sub_tab,
             &[
-                (SettingsSubTab::AppSettingsTray, "[App Settings & Tray]"),
-                (SettingsSubTab::UpdatesAbout, "[OxideStrap Updates & About]"),
+                (
+                    SettingsSubTab::AppSettingsTray,
+                    UiIcon::Settings,
+                    tr_str(ui_lang, "App Settings & Tray"),
+                ),
+                (
+                    SettingsSubTab::UpdatesAbout,
+                    UiIcon::Info,
+                    tr_str(ui_lang, "OxideStrap Updates & About"),
+                ),
             ],
         );
         ui.add_space(10.0);
@@ -13902,24 +15755,32 @@ impl MainWindow {
                 ui.add_space(10.0);
                 self.render_window_ergonomics_card(ui);
                 ui.add_space(10.0);
-                ui.group(|ui| {
-                    ui.label(
-                        egui::RichText::new("Multi-Instance Roblox")
-                            .strong()
-                            .size(13.0)
-                            .color(egui::Color32::from_rgb(0, 215, 255)),
+                crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+                    icon_heading(
+                        ui,
+                        &theme_palette,
+                        UiIcon::Layers,
+                        tr_str(ui_lang, "Multi-Instance Roblox"),
                     );
                     ui.add_space(4.0);
                     if ui
-                        .checkbox(&mut self.config.multi_instance_enabled, "Enable Multi-Instance Roblox")
+                        .checkbox(
+                            &mut self.config.multi_instance_enabled,
+                            tr_str(ui_lang, "Enable Multi-Instance Roblox"),
+                        )
                         .changed()
                     {
-                        crate::launcher::process::set_multi_instance_enabled(self.config.multi_instance_enabled);
+                        crate::launcher::process::set_multi_instance_enabled(
+                            self.config.multi_instance_enabled,
+                        );
                     }
                     ui.label(
-                        egui::RichText::new("Allows running multiple Roblox accounts simultaneously.")
-                            .size(11.0)
-                            .weak(),
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "Allows running multiple Roblox accounts simultaneously.",
+                        ))
+                        .size(11.0)
+                        .weak(),
                     );
                 });
                 self.render_tray_companion_card(ui);
@@ -13935,14 +15796,15 @@ impl MainWindow {
             detect_windows_language, effective_language, tr, AppLanguage, UiKey,
         };
         let lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
         let (win_tag, win_lang) = detect_windows_language();
 
-        ui.group(|ui| {
-            ui.label(
-                egui::RichText::new(tr(lang, UiKey::LangSectionTitle))
-                    .strong()
-                    .size(13.0)
-                    .color(egui::Color32::from_rgb(0, 215, 255)),
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            crate::ui::icons::icon_heading(
+                ui,
+                &theme_palette,
+                crate::ui::icons::UiIcon::Globe,
+                tr(lang, UiKey::LangSectionTitle),
             );
             ui.add_space(3.0);
             ui.label(
@@ -13982,10 +15844,15 @@ impl MainWindow {
                         .strong(),
                 );
                 let shown_lang = effective_language(&self.config);
+                let combo_w = ui.available_width().clamp(180.0, 295.0);
                 egui::ComboBox::from_id_salt("oxidestrap_ui_language_picker")
                     .selected_text(shown_lang.display_label())
-                    .width(240.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
+                        crate::ui::style::StyleManager::ensure_all_unicode_fonts_loaded(
+                            ui.ctx(),
+                            shown_lang,
+                        );
                         for &opt in AppLanguage::all() {
                             let selected = !self.config.auto_sync_windows_language
                                 && self.config.ui_language == opt;
@@ -14001,48 +15868,66 @@ impl MainWindow {
             if lang_changed {
                 let next_lang = effective_language(&self.config);
                 crate::ui::style::StyleManager::ensure_fonts_for_language(ui.ctx(), next_lang);
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_if_autosave();
             }
         });
     }
 
     fn render_settings_updates_and_about(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Support & Donate / About");
-        ui.add_space(8.0);
-        ui.label(format!("OxideStrap (v{} - Early Testing & Early Access) is an open-source bootstrapper, FastFlag tuner, and Studio companion for Roblox, built natively in Rust. Currently in early testing and early access.", env!("CARGO_PKG_VERSION")));
-        ui.add_space(16.0);
+        use crate::ui::i18n::{effective_language, tr_str};
+        use crate::ui::icons::{icon_button_colored, icon_heading, UiIcon};
 
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("OxideStrap Self-Updater & GitHub Releases").size(16.0));
+        let ui_lang = effective_language(&self.config);
+        let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
+
+        ui.label(
+            egui::RichText::new(format!(
+                "OxideStrap (v{}) is an open-source bootstrapper, FastFlag tuner, and Studio companion for Roblox, built natively in Rust.",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .color(theme_palette.text_muted),
+        );
+        ui.add_space(8.0);
+
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::Download,
+                tr_str(ui_lang, "OxideStrap Self-Updater & GitHub Releases"),
+            );
             ui.add_space(4.0);
             ui.label(format!(
-                "OxideStrap Launcher Version: {} (Early Testing & Early Access)",
+                "{}: {}",
+                tr_str(ui_lang, "OxideStrap Launcher Version"),
                 OxideStrapUpdater::CURRENT_VERSION
             ));
             ui.add_space(6.0);
 
+            self.render_plain_auto_update_toggles(ui, ui_lang);
+            ui.add_space(6.0);
+
+            let repo_w = ui.available_width().clamp(160.0, 230.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label("GitHub Repository (owner/repo):");
+                ui.label(tr_str(ui_lang, "GitHub Repository (owner/repo):"));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.config.github_repo)
-                        .desired_width(230.0)
+                        .desired_width(repo_w)
                         .hint_text("AndrewPoke1232/oxidestrap"),
                 );
                 if resp.lost_focus() {
                     self.config.github_repo = OxideStrapUpdater::normalize_repo_slug(&self.config.github_repo);
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
+                    self.save_config_if_autosave();
                 }
-                if ui.button("Save Repo").clicked() {
+                if ui.button(tr_str(ui_lang, "Save Repo")).clicked() {
                     self.config.github_repo = OxideStrapUpdater::normalize_repo_slug(&self.config.github_repo);
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
-                    self.status_msg = Some((
-                        format!("Saved GitHub updater target: {}", self.config.github_repo),
-                        false,
-                        Instant::now(),
-                    ));
+                    if self.save_config_checked() {
+                        self.status_msg = Some((
+                            format!("Saved GitHub updater target: {}", self.config.github_repo),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
                 }
             });
             ui.add_space(8.0);
@@ -14050,36 +15935,34 @@ impl MainWindow {
             let is_checking_launcher = self.launcher_update_active.load(std::sync::atomic::Ordering::SeqCst);
             let is_self_updating = self.self_update_active.load(std::sync::atomic::Ordering::SeqCst);
             ui.horizontal_wrapped(|ui| {
-                let check_btn = egui::Button::new(egui::RichText::new("Check for OxideStrap Updates").size(14.0));
+                let check_btn = egui::Button::new(
+                    egui::RichText::new(tr_str(ui_lang, "Check for OxideStrap Updates")).size(14.0),
+                );
                 if ui.add_enabled(!is_checking_launcher && !is_self_updating, check_btn).clicked() {
                     self.config.github_repo = OxideStrapUpdater::normalize_repo_slug(&self.config.github_repo);
-                    let _ = self.config.save();
+                    self.save_config_if_autosave();
                     self.launcher_check_manual = true;
                     self.start_launcher_update_check();
                 }
 
-                if ui.button("Open GitHub Releases").clicked() {
+                if ui.button(tr_str(ui_lang, "Open GitHub Releases")).clicked() {
                     let url = OxideStrapUpdater::releases_url_for_repo(&self.config.github_repo);
-                    let _ = open::that(&url);
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(
-                    &mut self.config.auto_check_launcher_updates,
-                    "Check for OxideStrap updates automatically (always asks before installing)",
-                )
-                .on_hover_text("OxideStrap checks GitHub at startup and every 30 minutes. If a fully published update exists, it asks you whether to Update Now, Remind Me Later, or Skip This Version. It never installs anything without your approval.");
-                if let Some(ref skipped) = self.config.skipped_launcher_version.clone() {
-                    ui.weak(format!("Skipped: {}", skipped));
-                    if ui.small_button("Un-skip").clicked() {
-                        self.config.skipped_launcher_version = None;
-                        let _ = self.config.save();
-                        self.last_saved_config = self.config.clone();
+                    if Self::is_safe_https_url(&url) {
+                        let _ = open::that(&url);
                     }
                 }
             });
+
+            if let Some(ref skipped) = self.config.skipped_launcher_version.clone() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!("Skipped: {}", skipped));
+                    if ui.small_button(tr_str(ui_lang, "Un-skip")).clicked() {
+                        self.config.skipped_launcher_version = None;
+                        self.save_config_checked();
+                    }
+                });
+            }
 
             if is_checking_launcher {
                 ui.add_space(4.0);
@@ -14094,8 +15977,11 @@ impl MainWindow {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.colored_label(
-                        egui::Color32::from_rgb(0, 215, 255),
-                        "Downloading, verifying (size + SHA-256) & applying GitHub Release executable...",
+                        theme_palette.accent_primary,
+                        tr_str(
+                            ui_lang,
+                            "Downloading, verifying (size + SHA-256) & applying GitHub Release executable...",
+                        ),
                     );
                 });
             }
@@ -14108,22 +15994,35 @@ impl MainWindow {
                         if info.is_newer {
                             ui.horizontal_wrapped(|ui| {
                                 ui.colored_label(
-                                    egui::Color32::from_rgb(0, 210, 255),
+                                    theme_palette.accent_primary,
                                     format!("New OxideStrap release available: {}!", info.tag_name),
                                 );
                                 if info.download_url.is_some() {
                                     let asset_label = info.asset_name.as_deref().unwrap_or("OxideStrap.exe");
-                                    let upd_btn = egui::Button::new(
-                                        egui::RichText::new(format!("[Update] Download & Self-Update ({})", asset_label))
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(90, 245, 160)),
-                                    );
-                                    if ui.add_enabled(!is_self_updating, upd_btn).clicked() {
+                                    let upd_label = format!("Download & Self-Update ({})", asset_label);
+                                    let upd_resp = ui.add_enabled_ui(!is_self_updating, |ui| {
+                                        icon_button_colored(
+                                            ui,
+                                            UiIcon::Download,
+                                            egui::Color32::from_rgb(90, 245, 160),
+                                            &upd_label,
+                                            egui::Color32::from_rgb(90, 245, 160),
+                                        )
+                                    });
+                                    if upd_resp.inner.clicked() {
                                         start_update_now = true;
                                     }
                                 }
-                                if ui.button(egui::RichText::new("View Release Notes").size(12.0)).clicked() {
-                                    let _ = open::that(&info.html_url);
+                                if ui
+                                    .button(
+                                        egui::RichText::new(tr_str(ui_lang, "View Release Notes"))
+                                            .size(12.0),
+                                    )
+                                    .clicked()
+                                {
+                                    if Self::is_safe_https_url(&info.html_url) {
+                                        let _ = open::that(&info.html_url);
+                                    }
                                 }
                             });
                         } else if let Some(ref pending_tag) = info.pending_publish_tag {
@@ -14156,30 +16055,51 @@ impl MainWindow {
             }
         });
 
-        ui.add_space(16.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("Voluntary Donations").size(16.0));
+        ui.add_space(8.0);
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::StarFilled,
+                "Voluntary Donations",
+            );
             ui.add_space(4.0);
             ui.label("If OxideStrap improves your gameplay, consider supporting ongoing development!");
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
+            let donate_w = ui.available_width().clamp(160.0, 280.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Donation Link:");
-                ui.text_edit_singleline(&mut self.config.donation_url);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.donation_url)
+                        .desired_width(donate_w),
+                );
             });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
-            if ui.button(egui::RichText::new("Open Donation Page in Browser").size(16.0).color(egui::Color32::GOLD)).clicked() {
-                if let Err(e) = open::that(&self.config.donation_url) {
+            if ui.button(egui::RichText::new("Open Donation Page in Browser").size(15.0).color(egui::Color32::GOLD)).clicked() {
+                let trimmed_url = self.config.donation_url.trim();
+                if !Self::is_safe_https_url(trimmed_url) {
+                    self.status_msg = Some((
+                        "Donation link must start with https://.".to_string(),
+                        true,
+                        Instant::now(),
+                    ));
+                } else if let Err(e) = open::that(trimmed_url) {
                     self.status_msg = Some((format!("Failed to open browser: {}", e), true, Instant::now()));
                 }
             }
         });
 
-        ui.add_space(16.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("Hardware & CPU Portability").size(16.0));
+        ui.add_space(8.0);
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::CpuGpu,
+                "Hardware & CPU Portability",
+            );
             ui.add_space(4.0);
             let cpu_features = crate::launcher::cpu_features::CpuFeatures::detect();
             ui.label(format!("Architecture: {} ({}-bit)", std::env::consts::ARCH, std::mem::size_of::<usize>() * 8));
@@ -15169,21 +17089,30 @@ mod tests {
     fn test_idle_gui_polling_and_repaint_gates() {
         use std::time::Duration;
         use crate::ui::app::ActiveTab;
-        // 30 FPS theme animation repaints must pause when unfocused and not hovered, or minimized
+        // 30 FPS theme animation repaints stay active whenever visible (including unfocused or half-covered),
+        // and pause ONLY when 100% occluded behind opaque windows, minimized, or inside the test harness.
+        // Unfocused + visible -> true
         assert!(MainWindow::should_request_theme_animation_repaint(
-            false, true, false, false, true, false
+            false, true, false, true, false
         ));
+        // Half-covered + visible (Themes tab animating) -> true
         assert!(MainWindow::should_request_theme_animation_repaint(
-            false, false, true, false, false, true
+            false, true, false, false, true
+        ));
+        // 100% occluded behind opaque windows -> false
+        assert!(!MainWindow::should_request_theme_animation_repaint(
+            false, false, false, true, true
+        ));
+        // Minimized -> false
+        assert!(!MainWindow::should_request_theme_animation_repaint(
+            true, false, false, true, true
         ));
         assert!(!MainWindow::should_request_theme_animation_repaint(
-            false, false, false, false, true, true
+            true, true, false, true, true
         ));
+        // Inside test harness -> false
         assert!(!MainWindow::should_request_theme_animation_repaint(
-            true, true, true, false, true, true
-        ));
-        assert!(!MainWindow::should_request_theme_animation_repaint(
-            false, true, true, true, true, true
+            false, true, true, true, true
         ));
 
         // LogMirror stays active ONLY on visible + focused/hovered DeveloperConsole tab
@@ -15360,7 +17289,7 @@ mod tests {
         // 2. Performance & FastFlags (all 3 sub-tabs)
         win.current_tab = ActiveTab::FastFlags;
         win.qol.perf_sub_tab = PerformanceSubTab::VisualTuning;
-        assert!(render(&mut win).contains("[Section 1] Framerate Limiter"));
+        assert!(render(&mut win).contains("Framerate Limiter"));
         win.qol.perf_sub_tab = PerformanceSubTab::OsGpuLatency;
         let os_txt = render(&mut win);
         assert!(os_txt.contains("CPU, Process & Memory Pacing"));
@@ -15425,6 +17354,377 @@ mod tests {
         assert!(set_txt.contains("Enable Multi-Instance Roblox"));
         assert!(set_txt.contains("Start Tray Companion automatically with Windows"));
         win.qol.settings_sub_tab = SettingsSubTab::UpdatesAbout;
-        assert!(render(&mut win).contains("OxideStrap Self-Updater & GitHub Releases"));
+        let about_txt = render(&mut win);
+        assert!(about_txt.contains("OxideStrap Self-Updater & GitHub Releases"));
+        assert!(about_txt.contains("Automatically update OxideStrap"));
+        assert!(about_txt.contains("Automatically update Roblox Player"));
+        assert!(about_txt.contains("Automatically update Roblox Studio"));
+        assert!(about_txt.contains("Launch automatically after it's done"));
+        assert!(!about_txt.contains("Early Testing"));
+        assert!(!about_txt.contains("EARLY TESTING"));
+    }
+
+    #[test]
+    fn test_wave2_mainwindow_seed_first_install_modal_and_info_only_dashboard_card() {
+        let _sb = UiAppTestSandbox::new("wave2_mainwindow_integration");
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_fonts(&ctx);
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut win =
+            MainWindow::new_fast_with_config(crate::config::AppConfig::default(), warm_slot);
+
+        assert_ne!(win.session_effect_seed, 0);
+        assert!(!win.show_first_install_modal);
+        assert!(win.first_install_desktop_shortcut);
+        assert!(win.first_install_taskbar_shortcut);
+
+        // Verify Dashboard Active Server HUD card renders pure info-only image with ZERO action buttons
+        win.cached_roblox_running = true;
+        win.cached_active_sessions = vec![crate::launcher::server_tracker::RobloxSession {
+            pid: 91001,
+            username: Some("Tester".to_string()),
+            server_ip: Some("128.116.63.1".to_string()),
+            server_location: Some("United States, Los Angeles, California (Roblox)".to_string()),
+            ping_ms: Some(24),
+            job_id: Some("job-xyz".to_string()),
+            place_id: Some(1818),
+            status: crate::config::ServerStatus::InGame,
+            updated_at: 2000,
+            ..Default::default()
+        }];
+
+        let collect = |out: &egui::FullOutput| -> String {
+            fn walk(s: &egui::epaint::Shape, acc: &mut Vec<String>) {
+                match s {
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|c| walk(c, acc)),
+                    egui::epaint::Shape::Text(t) => acc.push(t.galley.text().to_string()),
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut acc);
+            }
+            acc.join("\n")
+        };
+
+        let out_dash = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |c| win.update_ui(c),
+        );
+        let dash_txt = collect(&out_dash);
+        assert_eq!(win.dashboard_hud_cards.len(), 1);
+        assert!(!dash_txt.contains("Rejoin Last Server"));
+        assert!(!dash_txt.contains("Copy Direct Server Link"));
+        assert!(!dash_txt.contains("Focus Window"));
+        assert!(!dash_txt.contains("Close This Session"));
+        assert!(!dash_txt.contains("EARLY TESTING"));
+
+        // Verify First-Install Protocol Modal renders plain-English copy when triggered
+        // (egui::Window with Align2::CENTER_CENTER runs a 1-frame sizing pass before painting)
+        win.show_first_install_modal = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |c| win.update_ui(c),
+        );
+        let out_modal = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |c| win.update_ui(c),
+        );
+        let modal_txt = collect(&out_modal);
+        assert!(modal_txt.contains("Connect OxideStrap to Roblox?"));
+        assert!(modal_txt.contains("Roblox Integration"));
+        assert!(modal_txt.contains("Connect to Roblox Player (Recommended)"));
+        assert!(modal_txt.contains("Connect to Roblox Studio (Optional)"));
+        assert!(modal_txt.contains("Shortcuts"));
+        assert!(modal_txt.contains("Create Desktop Shortcut"));
+        assert!(modal_txt.contains("Pin OxideStrap to Taskbar"));
+        assert!(modal_txt.contains("Yes, Connect & Optimize"));
+        assert!(modal_txt.contains("Skip for Now"));
+    }
+
+    #[test]
+    fn test_adaptive_animation_interval_and_three_window_layouts() {
+        use std::time::Duration;
+        use crate::config::{AppConfig, UiTheme, WindowLayout};
+        use crate::ui::app::ActiveTab;
+
+        // 1. Adaptive animation pacing: 33ms active/Themes, 50ms calm idle w/o GIF, 42ms active-motion idle
+        assert_eq!(
+            MainWindow::adaptive_theme_animation_interval(
+                ActiveTab::Dashboard,
+                UiTheme::OxideMidnight,
+                false,
+                true,
+                true,
+                Duration::from_secs(10),
+            ),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            MainWindow::adaptive_theme_animation_interval(
+                ActiveTab::Themes,
+                UiTheme::OxideMidnight,
+                false,
+                false,
+                false,
+                Duration::from_secs(10),
+            ),
+            Duration::from_millis(33)
+        );
+        let calm_idle = MainWindow::adaptive_theme_animation_interval(
+            ActiveTab::Dashboard,
+            UiTheme::OxideMidnight,
+            false,
+            false,
+            false,
+            Duration::from_secs(10),
+        );
+        if crate::ui::themes::ThemePalette::prefers_calm_fps(UiTheme::OxideMidnight) {
+            assert_eq!(calm_idle, Duration::from_millis(50));
+        } else {
+            assert_eq!(calm_idle, Duration::from_millis(42));
+        }
+        assert_eq!(
+            MainWindow::adaptive_theme_animation_interval(
+                ActiveTab::Dashboard,
+                UiTheme::OxideMidnight,
+                true,
+                false,
+                false,
+                Duration::from_secs(10),
+            ),
+            Duration::from_millis(42)
+        );
+        // NordicAurora uses calm 20 FPS idle cadence (50ms) and 30 FPS active cadence (33ms)
+        assert_eq!(
+            MainWindow::adaptive_theme_animation_interval(
+                ActiveTab::Dashboard,
+                UiTheme::NordicAurora,
+                false,
+                false,
+                false,
+                Duration::from_secs(10),
+            ),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            MainWindow::adaptive_theme_animation_interval(
+                ActiveTab::Dashboard,
+                UiTheme::NordicAurora,
+                false,
+                true,
+                true,
+                Duration::from_millis(200),
+            ),
+            Duration::from_millis(33)
+        );
+        // Post-warmup working-set trim & Themes-exit working-set trim gating
+        assert!(!MainWindow::should_run_startup_ws_trim(true, false, Duration::from_secs(10)));
+        assert!(!MainWindow::should_run_startup_ws_trim(false, true, Duration::from_secs(10)));
+        assert!(!MainWindow::should_run_startup_ws_trim(false, false, Duration::from_secs(3)));
+        assert!(MainWindow::should_run_startup_ws_trim(false, false, Duration::from_secs(4)));
+        assert!(!MainWindow::should_trim_ws_on_themes_exit(true, None));
+        assert!(MainWindow::should_trim_ws_on_themes_exit(false, None));
+        assert!(!MainWindow::should_trim_ws_on_themes_exit(false, Some(Duration::from_secs(14))));
+        assert!(MainWindow::should_trim_ws_on_themes_exit(false, Some(Duration::from_secs(15))));
+
+        // 2. All 3 WindowLayout variants + micro <460px fallback render cleanly without panic
+        let _sb = UiAppTestSandbox::new("three_layouts");
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_fonts(&ctx);
+
+        for &layout in WindowLayout::all() {
+            let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let mut cfg = AppConfig::default();
+            cfg.window_layout = layout;
+            let mut win = MainWindow::new_fast_with_config(cfg, warm_slot);
+
+            for &(w, h) in &[(780.0_f32, 580.0_f32), (320.0, 480.0)] {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(w, h),
+                        )),
+                        time: Some(1.0),
+                        ..Default::default()
+                    },
+                    |c| win.update_ui(c),
+                );
+                assert!(!out.shapes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_launch_roblox_and_studio_dirty_gated_saves() {
+        let _sb = UiAppTestSandbox::new("dirty_gated_launch");
+        let cfg_path = crate::config::Paths::config_file();
+        assert!(!cfg_path.exists());
+
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.autosave_enabled = true;
+        let mut win = MainWindow::new_fast_with_config(cfg, warm_slot);
+
+        // 1. Clean config + clean Player flags: launch_roblox must skip redundant config.json & flags disk writes
+        win.editing_studio_flags = false;
+        win.flags_editor_text = "{\"DFIntTaskSchedulerTargetFps\": 60}".to_string();
+        win.flags_editor_last_clean_text = win.flags_editor_text.clone();
+        win.last_saved_config = win.config.clone();
+
+        win.launch_roblox();
+        assert!(win.cached_roblox_running);
+        assert!(
+            !cfg_path.exists(),
+            "Clean config should not write config.json on launch_roblox"
+        );
+
+        // 2. Dirty Player flags on Player tab: launch_roblox_studio must NOT save Player flags or clean config
+        win.flags_editor_text = "{\"DFIntTaskSchedulerTargetFps\": 144}".to_string();
+        assert_ne!(win.flags_editor_text, win.flags_editor_last_clean_text);
+        win.launch_roblox_studio(None);
+        assert!(win.cached_studio_running);
+        assert!(
+            !cfg_path.exists(),
+            "Clean config should not write config.json on launch_roblox_studio"
+        );
+        assert_ne!(
+            win.flags_editor_text, win.flags_editor_last_clean_text,
+            "Studio launch must not flush dirty Player flags while on Player tab"
+        );
+
+        // 3. Dirty Player flags + dirty config on Player tab: launch_roblox flushes both and clears dirty markers
+        win.config.skip_splash_when_up_to_date = true;
+        assert_ne!(win.config, win.last_saved_config);
+        win.launch_roblox();
+        assert!(cfg_path.exists(), "Dirty config must be saved on launch_roblox");
+        assert_eq!(win.config, win.last_saved_config);
+        assert_eq!(win.flags_editor_text, win.flags_editor_last_clean_text);
+
+        // 4. Dirty Studio flags on Studio tab: launch_roblox must NOT flush Studio flags, launch_roblox_studio MUST
+        win.editing_studio_flags = true;
+        win.flags_editor_last_clean_text = "{}".to_string();
+        win.flags_editor_text = "{\"DFIntStudioTestFlag\": 1}".to_string();
+        win.launch_roblox();
+        assert_ne!(
+            win.flags_editor_text, win.flags_editor_last_clean_text,
+            "Player launch must not flush dirty Studio flags"
+        );
+
+        win.config.skip_splash_when_up_to_date = false;
+        win.launch_roblox_studio(None);
+        assert_eq!(win.config, win.last_saved_config);
+        assert_eq!(win.flags_editor_text, win.flags_editor_last_clean_text);
+    }
+
+    #[test]
+    fn test_non_ascii_dev_console_timestamp_and_autocomplete_default_never_panic() {
+        // ASCII ISO-8601 timestamp slices cleanly to HH:MM:SS
+        assert_eq!(
+            MainWindow::format_dev_console_timestamp("2026-12-29T14:25:36.123Z"),
+            "14:25:36"
+        );
+        // Non-ASCII timestamps with 'T' and >= 19 bytes must NOT panic on byte indexing
+        let non_ascii_ts = "\u{65E5}\u{672C}\u{8A9E}T\u{30C6}\u{30B9}\u{30C8}1234567890";
+        assert_eq!(MainWindow::format_dev_console_timestamp(non_ascii_ts), non_ascii_ts);
+
+        // Autocomplete default hint must truncate by Unicode scalar count, never mid-char
+        assert_eq!(MainWindow::format_autocomplete_default_hint("True"), "True");
+        assert_eq!(
+            MainWindow::format_autocomplete_default_hint("123456789"),
+            "12345..."
+        );
+        let non_ascii_default = "\u{3042}\u{3044}\u{3046}\u{3048}\u{304A}\u{304B}\u{304D}\u{304F}\u{3051}";
+        assert_eq!(
+            MainWindow::format_autocomplete_default_hint(non_ascii_default),
+            "\u{3042}\u{3044}\u{3046}\u{3048}\u{304A}..."
+        );
+        // Short multibyte string (<= 8 chars, > 8 bytes) stays untruncated without panicking
+        let short_multibyte = "\u{65E5}\u{672C}\u{8A9E}\u{30C6}";
+        assert_eq!(
+            MainWindow::format_autocomplete_default_hint(short_multibyte),
+            short_multibyte
+        );
+    }
+
+    #[test]
+    fn test_reset_to_presets_keeps_dirty_flag_when_autosave_disabled() {
+        let _sb = UiAppTestSandbox::new("reset_to_presets_dirty");
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.autosave_enabled = false;
+        let mut win = MainWindow::new_fast_with_config(cfg, warm_slot);
+
+        let custom_clean = "{\n  \"DFIntCustomManualTestFlag\": 777\n}".to_string();
+        win.editing_studio_flags = false;
+        win.flags_editor_text = custom_clean.clone();
+        win.flags_editor_last_clean_text = custom_clean.clone();
+
+        win.reset_to_presets();
+        assert_ne!(
+            win.flags_editor_text, custom_clean,
+            "reset_to_presets must replace custom JSON with preset JSON"
+        );
+        assert_ne!(
+            win.flags_editor_text, win.flags_editor_last_clean_text,
+            "When autosave_enabled == false, reset_to_presets must preserve the dirty marker so manual Save works"
+        );
+    }
+
+    #[test]
+    fn test_reset_bool_on_drop_and_https_url_guard() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let flag = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = super::ResetBoolOnDrop(Arc::clone(&flag));
+            assert!(flag.load(Ordering::SeqCst));
+        }
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "ResetBoolOnDrop must reset AtomicBool to false on drop"
+        );
+
+        // Verify unwind safety too
+        let flag_panic = Arc::new(AtomicBool::new(true));
+        let flag_clone = Arc::clone(&flag_panic);
+        let res = std::panic::catch_unwind(move || {
+            let _guard = super::ResetBoolOnDrop(flag_clone);
+            panic!("simulated worker panic");
+        });
+        assert!(res.is_err());
+        assert!(
+            !flag_panic.load(Ordering::SeqCst),
+            "ResetBoolOnDrop must reset AtomicBool even when worker panics"
+        );
+
+        // HTTPS guard blocks file://, http://, UNC, and control-char URLs
+        assert!(MainWindow::is_safe_https_url("https://github.com/AndrewPoke1232/oxidestrap"));
+        assert!(MainWindow::is_safe_https_url("HTTPS://example.com/donate"));
+        assert!(!MainWindow::is_safe_https_url("http://example.com"));
+        assert!(!MainWindow::is_safe_https_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!MainWindow::is_safe_https_url("\\\\evil-server\\share\\payload.exe"));
+        assert!(!MainWindow::is_safe_https_url("https://"));
     }
 }

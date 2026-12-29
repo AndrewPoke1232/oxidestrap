@@ -45,14 +45,8 @@ impl CrashDoctor {
         Self::diagnose_with_cached_log_crash(config, live_flags_text, log_crash)
     }
 
-    /// Evaluates active FastFlags before launch and returns only flag-level `CriticalCrashRisk`
-    /// issues (excluding historical log-only crash signatures that `auto_repair` does not delete).
-    pub fn diagnose_prelaunch_critical_flags(
-        config: &AppConfig,
-        live_flags_text: Option<&str>,
-    ) -> Vec<DiagnosticIssue> {
-        Self::diagnose_with_cached_log_crash(config, live_flags_text, None)
-            .issues
+    fn filter_prelaunch_critical_issues(issues: Vec<DiagnosticIssue>) -> Vec<DiagnosticIssue> {
+        issues
             .into_iter()
             .filter_map(|mut issue| {
                 if issue.severity == DiagnosticSeverity::CriticalCrashRisk {
@@ -67,6 +61,38 @@ impl CrashDoctor {
             .collect()
     }
 
+    /// Evaluates active FastFlags before launch and returns only flag-level `CriticalCrashRisk`
+    /// issues (excluding historical log-only crash signatures that `auto_repair` does not delete).
+    pub fn diagnose_prelaunch_critical_flags(
+        config: &AppConfig,
+        live_flags_text: Option<&str>,
+    ) -> Vec<DiagnosticIssue> {
+        Self::filter_prelaunch_critical_issues(
+            Self::diagnose_with_cached_log_crash(config, live_flags_text, None).issues,
+        )
+    }
+
+    /// Evaluates active FastFlags directly from an already-parsed `serde_json::Map` before launch
+    /// without pretty-printing and re-parsing JSON, applying the exact same critical pre-launch rules
+    /// as `diagnose_prelaunch_critical_flags`.
+    #[allow(dead_code)]
+    pub fn diagnose_prelaunch_critical_flags_from_map(
+        _config: &AppConfig,
+        flags: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<DiagnosticIssue> {
+        let mut issues = Vec::new();
+        Self::check_graphics_conflicts_iter(flags.iter(), &mut issues);
+        Self::check_deprecated_flags_iter(flags.iter(), &mut issues);
+        let fps_val = flags.get("DFIntTaskSchedulerTargetFps").or_else(|| {
+            flags
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps"))
+                .map(|(_, v)| v)
+        });
+        Self::check_task_scheduler_val(fps_val, &mut issues);
+        Self::filter_prelaunch_critical_issues(issues)
+    }
+
     /// Scans flags using a caller-supplied cached log crash string so UI frames never block on disk log scans.
     pub fn diagnose_with_cached_log_crash(
         config: &AppConfig,
@@ -75,11 +101,31 @@ impl CrashDoctor {
     ) -> DiagnosticReport {
         let mut report = DiagnosticReport::default();
 
-        // 1. Parse current flags map from text (stripping // comments) or config
+        // 1. Parse current flags map from text (stripping UTF-8 BOM and // comments) or config.
+        // Non-empty malformed JSON emits a CriticalCrashRisk syntax issue instead of silently
+        // falling back to a healthy generated baseline.
         let flags: HashMap<String, Value> = if let Some(text) = live_flags_text {
             let stripped = crate::fastflags::manager::FastFlagManager::strip_json_comments(text);
-            serde_json::from_str(&stripped)
-                .unwrap_or_else(|_| crate::fastflags::manager::FastFlagManager::generate_flags(config))
+            if stripped.trim().is_empty() {
+                HashMap::new()
+            } else {
+                match serde_json::from_str::<HashMap<String, Value>>(&stripped) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        report.issues.push(DiagnosticIssue {
+                            severity: DiagnosticSeverity::CriticalCrashRisk,
+                            title: "Invalid FastFlags JSON Syntax".to_string(),
+                            description: format!(
+                                "ClientAppSettings.json contains a JSON syntax error ({}); Roblox will ignore or fail to load FastFlags.",
+                                err
+                            ),
+                            affected_keys: Vec::new(),
+                            recommended_action: "Fix the JSON syntax error or run Auto-Repair to salvage valid flags.".to_string(),
+                        });
+                        HashMap::new()
+                    }
+                }
+            }
         } else {
             crate::fastflags::manager::FastFlagManager::generate_flags(config)
         };
@@ -109,17 +155,22 @@ impl CrashDoctor {
         report
     }
 
+    fn is_truthy_flag_value(v: &Value) -> bool {
+        v.as_str()
+            .map(|s| s.eq_ignore_ascii_case("true") || s.trim() == "1")
+            .unwrap_or(false)
+            || v.as_bool() == Some(true)
+            || v.as_i64() == Some(1)
+            || v.as_u64() == Some(1)
+    }
+
     fn has_true_flag_ci<'a, I>(entries: I, target: &str) -> bool
     where
         I: IntoIterator<Item = (&'a String, &'a Value)>,
     {
-        entries.into_iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case(target)
-                && v.as_str()
-                    .map(|s| s.eq_ignore_ascii_case("true"))
-                    .or_else(|| v.as_bool())
-                    .unwrap_or(false)
-        })
+        entries
+            .into_iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(target) && Self::is_truthy_flag_value(v))
     }
 
     fn collect_matching_keys_ci<'a, I>(entries: I, target: &str) -> Vec<String>
@@ -153,15 +204,22 @@ impl CrashDoctor {
     }
 
     fn check_graphics_conflicts(flags: &HashMap<String, Value>, issues: &mut Vec<DiagnosticIssue>) {
-        let vulkan_prefer = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsPreferVulkan");
-        let d3d11_prefer = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsPreferD3D11");
-        let d3d11_fl10_prefer = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsPreferD3D11FL10");
-        let d3d12_prefer = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsPreferD3D12");
-        let vulkan_disable = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsDisableVulkan");
-        let d3d11_disable = Self::has_true_flag_ci(flags.iter(), "FFlagDebugGraphicsDisableDirect3D11");
+        Self::check_graphics_conflicts_iter(flags.iter(), issues);
+    }
+
+    fn check_graphics_conflicts_iter<'a, I>(entries: I, issues: &mut Vec<DiagnosticIssue>)
+    where
+        I: Clone + IntoIterator<Item = (&'a String, &'a Value)>,
+    {
+        let vulkan_prefer = Self::has_true_flag_ci(entries.clone(), "FFlagDebugGraphicsPreferVulkan");
+        let d3d11_prefer = Self::has_true_flag_ci(entries.clone(), "FFlagDebugGraphicsPreferD3D11");
+        let d3d11_fl10_prefer = Self::has_true_flag_ci(entries.clone(), "FFlagDebugGraphicsPreferD3D11FL10");
+        let d3d12_prefer = Self::has_true_flag_ci(entries.clone(), "FFlagDebugGraphicsPreferD3D12");
+        let vulkan_disable = Self::has_true_flag_ci(entries.clone(), "FFlagDebugGraphicsDisableVulkan");
+        let d3d11_disable = Self::has_true_flag_ci(entries.clone(), "FFlagDebugGraphicsDisableDirect3D11");
 
         let push_unique_keys = |dst: &mut Vec<String>, canonical: &str| {
-            let mut matched = Self::collect_matching_keys_ci(flags.iter(), canonical);
+            let mut matched = Self::collect_matching_keys_ci(entries.clone(), canonical);
             matched.sort();
             for k in matched {
                 if !dst.contains(&k) {
@@ -265,6 +323,13 @@ impl CrashDoctor {
     }
 
     fn check_deprecated_flags(flags: &HashMap<String, Value>, issues: &mut Vec<DiagnosticIssue>) {
+        Self::check_deprecated_flags_iter(flags.iter(), issues);
+    }
+
+    fn check_deprecated_flags_iter<'a, I>(entries: I, issues: &mut Vec<DiagnosticIssue>)
+    where
+        I: Clone + IntoIterator<Item = (&'a String, &'a Value)>,
+    {
         let deprecated_keys = [
             ("FFlagDebugGraphicsPreferOpenGL", "OpenGL backend has been completely removed in modern Roblox client; forcing it crashes immediately."),
             ("FFlagDebugDisableGpuCrashHandling", "Disables GPU timeout detection, causing hard driver hangs."),
@@ -272,9 +337,8 @@ impl CrashDoctor {
         ];
 
         for (key, reason) in deprecated_keys {
-            let matched = Self::collect_matching_keys_ci(flags.iter(), key);
-            if !matched.is_empty() {
-                let mut affected_keys = matched;
+            if Self::has_true_flag_ci(entries.clone(), key) {
+                let mut affected_keys = Self::collect_matching_keys_ci(entries.clone(), key);
                 if !affected_keys.iter().any(|k| k == key) {
                     affected_keys.push(key.to_string());
                 }
@@ -290,10 +354,19 @@ impl CrashDoctor {
     }
 
     fn check_task_scheduler(flags: &HashMap<String, Value>, issues: &mut Vec<DiagnosticIssue>) {
-        if let Some((_, val)) = flags
-            .get_key_value("DFIntTaskSchedulerTargetFps")
-            .or_else(|| flags.iter().find(|(k, _)| k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps")))
-        {
+        let val = flags
+            .get("DFIntTaskSchedulerTargetFps")
+            .or_else(|| {
+                flags
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps"))
+                    .map(|(_, v)| v)
+            });
+        Self::check_task_scheduler_val(val, issues);
+    }
+
+    fn check_task_scheduler_val(val_opt: Option<&Value>, issues: &mut Vec<DiagnosticIssue>) {
+        if let Some(val) = val_opt {
             let num_opt = match val {
                 Value::Number(n) => n.as_i64(),
                 Value::String(s) => s.trim().parse::<i64>().ok(),
@@ -342,12 +415,15 @@ impl CrashDoctor {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = fs::File::open(path).ok()?;
         let len = file.metadata().ok()?.len();
-        if len > max_bytes {
-            let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+        let bounded = max_bytes.min(i64::MAX as u64);
+        if len > bounded {
+            file.seek(SeekFrom::End(-(bounded as i64))).ok()?;
         }
-        let cap = (len.min(max_bytes) as usize).min(max_bytes as usize);
+        let cap = usize::try_from(len.min(bounded))
+            .unwrap_or(1024 * 1024)
+            .min(1024 * 1024);
         let mut buf = Vec::with_capacity(cap);
-        file.take(max_bytes).read_to_end(&mut buf).ok()?;
+        file.take(bounded).read_to_end(&mut buf).ok()?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
@@ -361,6 +437,10 @@ impl CrashDoctor {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.to_ascii_lowercase().contains("crashhandler") {
+                        continue;
+                    }
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     if ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("txt") {
                         if let Ok(meta) = entry.metadata() {
@@ -384,22 +464,36 @@ impl CrashDoctor {
         h.finish()
     }
 
-    /// Inspects the bounded tail (<= 256 KiB each) of the latest 5 Roblox logs for crash codes and security violations
+    /// Inspects the bounded tail (<= 256 KiB each) of the latest 5 recent (<= 24h) Roblox logs
+    /// (excluding `*crashhandler*` wrappers) for crash codes and security violations.
     pub fn inspect_recent_logs_for_crashes(logs_dir: Option<&Path>) -> Option<String> {
         let dir = logs_dir.map(PathBuf::from).unwrap_or_else(Paths::roblox_logs_dir);
         if !dir.exists() {
             return None;
         }
 
+        let recency_cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(24 * 3600))
+            .unwrap_or(std::time::UNIX_EPOCH);
+
         let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.to_ascii_lowercase().contains("crashhandler") {
+                        continue;
+                    }
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     if ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("txt") {
-                        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-                        files.push((path, mtime));
+                        let mtime = entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        if mtime >= recency_cutoff {
+                            files.push((path, mtime));
+                        }
                     }
                 }
             }
@@ -410,32 +504,70 @@ impl CrashDoctor {
 
         for (path, _) in files.iter().take(5) {
             if let Some(content) = Self::read_log_tail_bounded(path, Self::MAX_LOG_TAIL_BYTES) {
-                let lower = content.to_ascii_lowercase();
-                if lower.contains("0xc0000005") {
-                    return Some("Access Violation (0xC0000005) - Invalid memory address or graphics crash".to_string());
-                }
-                if lower.contains("0xc000001d") {
-                    return Some("Illegal Instruction (0xC000001D) - Missing CPU instruction set".to_string());
-                }
-                if lower.contains("byfron") || lower.contains("hyperion") {
-                    if lower.contains("violation") || lower.contains("tamper") || lower.contains("security error") {
-                        return Some("Anti-Cheat Security Violation (Byfron/Hyperion)".to_string());
+                let mut found_priority: Option<(u8, String)> = None;
+                let mut record = |prio: u8, msg: &str| {
+                    if found_priority.as_ref().map_or(true, |(p, _)| prio < *p) {
+                        found_priority = Some((prio, msg.to_string()));
+                    }
+                };
+
+                for line in content.lines() {
+                    let lower = line.to_ascii_lowercase();
+                    let is_lua_output = lower.contains("[flog::output]");
+
+                    if !is_lua_output {
+                        if lower.contains("0xc0000005") {
+                            record(1, "Access Violation (0xC0000005) - Invalid memory address or graphics crash");
+                        }
+                        if lower.contains("0xc000001d") {
+                            record(2, "Illegal Instruction (0xC000001D) - Missing CPU instruction set");
+                        }
+                        if (lower.contains("byfron") || lower.contains("hyperion"))
+                            && (lower.contains("violation")
+                                || lower.contains("tamper")
+                                || lower.contains("security error"))
+                        {
+                            record(3, "Anti-Cheat Security Violation (Byfron/Hyperion)");
+                        }
+                        if lower.contains("error 280")
+                            || (lower.contains("disconnection notification")
+                                && lower.contains("reason: 280"))
+                        {
+                            record(4, "Roblox Version Mismatch (Error 280) - Outdated client files");
+                        }
+                        if lower.contains("vk_error_out_of_date_khr")
+                            || lower.contains("vk_error_surface_lost_khr")
+                        {
+                            record(
+                                5,
+                                "Vulkan Swapchain Desync (VK_ERROR_OUT_OF_DATE_KHR) - Can leave window solid white after minimize or long unfocus; switch to Direct3D 11 for stability",
+                            );
+                        }
+                        if lower.contains("dxgi_error_device_removed")
+                            || lower.contains("dxgi_error_device_reset")
+                        {
+                            record(
+                                6,
+                                "Direct3D Device Reset (DXGI_ERROR_DEVICE_REMOVED) - GPU driver reset or display sleep stalled rendering",
+                            );
+                        }
+                        if lower.contains("roblox has crashed")
+                            || lower.contains("fatal error occurred")
+                        {
+                            record(8, "Roblox Fatal Engine Crash");
+                        }
+                    }
+
+                    if lower.contains("hanging past timeout") {
+                        record(
+                            7,
+                            "Client Hang Past Timeout - Process froze at startup or unfocus (check 0 FPS cap or Vulkan swapchain desync)",
+                        );
                     }
                 }
-                if lower.contains("error 280") || (lower.contains("disconnection notification") && lower.contains("reason: 280")) {
-                    return Some("Roblox Version Mismatch (Error 280) - Outdated client files".to_string());
-                }
-                if lower.contains("vk_error_out_of_date_khr") || lower.contains("vk_error_surface_lost_khr") {
-                    return Some("Vulkan Swapchain Desync (VK_ERROR_OUT_OF_DATE_KHR) - Can leave window solid white after minimize or long unfocus; switch to Direct3D 11 for stability".to_string());
-                }
-                if lower.contains("dxgi_error_device_removed") || lower.contains("dxgi_error_device_reset") {
-                    return Some("Direct3D Device Reset (DXGI_ERROR_DEVICE_REMOVED) - GPU driver reset or display sleep stalled rendering".to_string());
-                }
-                if lower.contains("hanging past timeout") {
-                    return Some("Client Hang Past Timeout - Process froze at startup or unfocus (check 0 FPS cap or Vulkan swapchain desync)".to_string());
-                }
-                if lower.contains("roblox has crashed") || lower.contains("fatal error occurred") {
-                    return Some("Roblox Fatal Engine Crash".to_string());
+
+                if let Some((_, msg)) = found_priority {
+                    return Some(msg);
                 }
             }
         }
@@ -443,10 +575,12 @@ impl CrashDoctor {
         None
     }
 
-    /// Sanitizes trailing commas before closing braces/brackets without altering string literals
+    /// Strips UTF-8 BOM + `//` comment lines and removes trailing commas before closing
+    /// braces/brackets without altering string literals.
     pub fn sanitize_json_commas(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let chars: Vec<char> = raw.chars().collect();
+        let stripped = crate::fastflags::manager::FastFlagManager::strip_json_comments(raw);
+        let mut out = String::with_capacity(stripped.len());
+        let chars: Vec<char> = stripped.chars().collect();
         let len = chars.len();
         let mut i = 0;
         let mut in_string = false;
@@ -484,27 +618,35 @@ impl CrashDoctor {
         out
     }
 
-    /// Resilient JSON flag parser: preserves existing user flags even when syntax contains minor errors or trailing commas
+    /// Resilient JSON flag parser: preserves existing user flags even when syntax contains
+    /// UTF-8 BOM, `//` comments, minor errors, or trailing commas.
     pub fn parse_or_recover_flags(live_flags_text: &str, config: &AppConfig) -> serde_json::Map<String, Value> {
-        // 1. Standard parser
-        if let Ok(Value::Object(map)) = serde_json::from_str(live_flags_text) {
+        let stripped = crate::fastflags::manager::FastFlagManager::strip_json_comments(live_flags_text);
+
+        // 1. Standard parser (after BOM & comment stripping)
+        if let Ok(Value::Object(map)) = serde_json::from_str(&stripped) {
             return map;
         }
 
         // 2. Trailing comma sanitized parser
-        let sanitized = Self::sanitize_json_commas(live_flags_text);
+        let sanitized = Self::sanitize_json_commas(&stripped);
         if let Ok(Value::Object(map)) = serde_json::from_str(&sanitized) {
             return map;
         }
 
-        // 3. Line-by-line key/value salvage
+        // 3. Line-by-line key/value salvage (including F/D/S-prefixed flags like SFFlag/SFInt/SFString)
         let mut rescued = serde_json::Map::new();
-        for line in live_flags_text.lines() {
+        for line in stripped.lines() {
             let trimmed = line.trim().trim_end_matches(',');
             if let Some((k, v)) = trimmed.split_once(':') {
                 let k_clean = k.trim().trim_matches('"').trim_matches('\'').trim();
                 let v_clean = v.trim().trim_matches('"').trim_matches('\'').trim();
-                if !k_clean.is_empty() && (k_clean.starts_with('F') || k_clean.starts_with('D')) {
+                let valid_prefix = k_clean
+                    .as_bytes()
+                    .first()
+                    .map(|b| matches!(b.to_ascii_uppercase(), b'F' | b'D' | b'S'))
+                    .unwrap_or(false);
+                if !k_clean.is_empty() && valid_prefix {
                     if let Ok(num) = v_clean.parse::<i64>() {
                         rescued.insert(k_clean.to_string(), Value::Number(num.into()));
                     } else if v_clean.eq_ignore_ascii_case("true") {
@@ -599,10 +741,7 @@ impl CrashDoctor {
             .iter()
             .filter(|(k, v)| {
                 k.eq_ignore_ascii_case("FFlagDebugGraphicsDisableDirect3D11")
-                    && v.as_str()
-                        .map(|s| s.eq_ignore_ascii_case("true"))
-                        .or_else(|| v.as_bool())
-                        .unwrap_or(false)
+                    && Self::is_truthy_flag_value(v)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -645,18 +784,17 @@ impl CrashDoctor {
         }
 
         // 4. Validate and preserve TaskScheduler FPS target
-        if let Some((fps_key, val)) = map
+        if let Some(val) = map
             .get("DFIntTaskSchedulerTargetFps")
-            .map(|v| ("DFIntTaskSchedulerTargetFps".to_string(), v.clone()))
+            .cloned()
             .or_else(|| {
                 map.iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps"))
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .map(|(_, v)| v.clone())
             })
         {
-            if fps_key != "DFIntTaskSchedulerTargetFps" {
-                map.remove(&fps_key);
-            }
+            // Remove ALL case-variants before inserting canonical DFIntTaskSchedulerTargetFps
+            map.retain(|k, _| !k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps"));
             let num_opt = match &val {
                 Value::Number(n) => n.as_i64(),
                 Value::String(s) => s.trim().parse::<i64>().ok(),
@@ -673,6 +811,12 @@ impl CrashDoctor {
                     // 2147483647 overflows Roblox client engine TaskScheduler: normalize to UNLIMITED_FPS (9999)
                     map.insert("DFIntTaskSchedulerTargetFps".to_string(), Value::Number(serde_json::Number::from(crate::config::UNLIMITED_FPS)));
                     config.target_fps = crate::config::UNLIMITED_FPS;
+                    report.details.push(format!(
+                        "Clamped overflowing DFIntTaskSchedulerTargetFps ({}) to {} (Uncapped).",
+                        num,
+                        crate::config::UNLIMITED_FPS
+                    ));
+                    report.repaired_issues += 1;
                 }
                 Some(num) if num >= 9999 => {
                     // Uncapped FPS target: 9999 or more
@@ -921,5 +1065,161 @@ mod tests {
             .custom_flags
             .contains_key("FFlagDebugGraphicsPreferD3D12"));
         assert_eq!(d3d_cfg.rendering_api, RenderingApi::Direct3D11);
+    }
+
+    #[test]
+    fn test_diagnose_prelaunch_critical_flags_from_map_matches_text_path_exactly() {
+        let cfg = AppConfig::default();
+
+        let cases = [
+            // 1. Clean baseline
+            serde_json::json!({
+                "DFIntTaskSchedulerTargetFps": 240,
+                "FFlagDebugGraphicsPreferD3D11": "True"
+            }),
+            // 2. Vulkan + D3D11 conflict + deprecated OpenGL + invalid FPS type
+            serde_json::json!({
+                "DFIntTaskSchedulerTargetFps": "not_a_number",
+                "fflagdebuggraphicsprefervulkan": true,
+                "FFlagDebugGraphicsPreferD3D11": "True",
+                "FFlagDebugGraphicsPreferOpenGL": "True"
+            }),
+            // 3. Contradictory D3D11FL10 + DisableDirect3D11 + deprecated VulkanSurface
+            serde_json::json!({
+                "DFIntTaskSchedulerTargetFps": 165,
+                "FFlagDebugGraphicsPreferD3D11FL10": "True",
+                "FFlagDebugGraphicsDisableDirect3D11": true,
+                "FFlagDebugForceVulkanSurface": "True"
+            }),
+            // 4. 0 FPS is warning-only (must NOT trigger critical prelaunch block)
+            serde_json::json!({
+                "DFIntTaskSchedulerTargetFps": 0,
+                "FFlagDebugGraphicsPreferD3D11": "True"
+            }),
+            // 5. Out-of-range FPS is warning-only (must NOT trigger critical prelaunch block)
+            serde_json::json!({
+                "DFIntTaskSchedulerTargetFps": 2147483647,
+                "FFlagDebugGraphicsPreferD3D11": "True"
+            }),
+        ];
+
+        for case in &cases {
+            let map = case.as_object().unwrap();
+            let text = serde_json::to_string_pretty(map).unwrap();
+            let from_text = CrashDoctor::diagnose_prelaunch_critical_flags(&cfg, Some(&text));
+            let from_map = CrashDoctor::diagnose_prelaunch_critical_flags_from_map(&cfg, map);
+            assert_eq!(
+                from_map, from_text,
+                "Zero-double-parse map path must match text path identically for {:?}",
+                case
+            );
+        }
+
+        // Explicitly confirm case #2 surfaced 3 critical issues including promoted invalid FPS type
+        let map2 = cases[1].as_object().unwrap();
+        let issues2 = CrashDoctor::diagnose_prelaunch_critical_flags_from_map(&cfg, map2);
+        assert_eq!(issues2.len(), 3);
+        assert!(issues2.iter().all(|i| i.severity == DiagnosticSeverity::CriticalCrashRisk));
+        assert!(issues2
+            .iter()
+            .any(|i| i.title == "Invalid Type for DFIntTaskSchedulerTargetFps"));
+
+        // Confirm cases #1, #4, #5 return empty critical list
+        assert!(CrashDoctor::diagnose_prelaunch_critical_flags_from_map(&cfg, cases[0].as_object().unwrap()).is_empty());
+        assert!(CrashDoctor::diagnose_prelaunch_critical_flags_from_map(&cfg, cases[3].as_object().unwrap()).is_empty());
+        assert!(CrashDoctor::diagnose_prelaunch_critical_flags_from_map(&cfg, cases[4].as_object().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn test_crash_doctor_opengl_false_not_critical_numeric_one_bom_sfflag_and_syntax_error() {
+        let cfg = AppConfig::default();
+
+        // 1. OpenGL set to "False" or false must NOT trigger critical crash block
+        let opengl_false = r#"{"FFlagDebugGraphicsPreferOpenGL": "False", "DFIntTaskSchedulerTargetFps": 240}"#;
+        let report_false = CrashDoctor::diagnose_with_cached_log_crash(&cfg, Some(opengl_false), None);
+        assert!(
+            report_false.is_healthy,
+            "FFlagDebugGraphicsPreferOpenGL=False must not trigger crash risk: {:?}",
+            report_false.issues
+        );
+        assert!(CrashDoctor::diagnose_prelaunch_critical_flags(&cfg, Some(opengl_false)).is_empty());
+
+        // 2. Numeric 1 is recognized as truthy for deprecated / conflicting flags
+        let opengl_one = r#"{"FFlagDebugGraphicsPreferOpenGL": 1}"#;
+        let critical_one = CrashDoctor::diagnose_prelaunch_critical_flags(&cfg, Some(opengl_one));
+        assert_eq!(critical_one.len(), 1);
+        assert!(critical_one[0].title.contains("FFlagDebugGraphicsPreferOpenGL"));
+
+        // 3. Malformed non-empty live JSON emits CriticalCrashRisk instead of silent healthy fallback
+        let bad_json = "{ \"DFIntTaskSchedulerTargetFps\": 240, broken";
+        let syntax_report = CrashDoctor::diagnose_with_cached_log_crash(&cfg, Some(bad_json), None);
+        assert!(!syntax_report.is_healthy);
+        assert!(syntax_report
+            .issues
+            .iter()
+            .any(|i| i.severity == DiagnosticSeverity::CriticalCrashRisk && i.title.contains("Syntax")));
+
+        // 4. BOM + // commented JSON parses cleanly, and line salvage preserves SFFlag/SFInt keys
+        let bom_commented = "\u{FEFF}{\n  // Comment\n  \"DFIntTaskSchedulerTargetFps\": 144,\n  \"SFFlagKeepMe\": \"True\",\n}";
+        let parsed = CrashDoctor::parse_or_recover_flags(bom_commented, &cfg);
+        assert_eq!(parsed.get("DFIntTaskSchedulerTargetFps"), Some(&serde_json::json!(144)));
+        assert_eq!(parsed.get("SFFlagKeepMe"), Some(&serde_json::json!("True")));
+
+        let broken_with_sfflag = "\u{FEFF}// header\n\"SFFlagSalvaged\": \"True\"\n\"SFIntCounter\": 7\nBROKEN{{{";
+        let salvaged = CrashDoctor::parse_or_recover_flags(broken_with_sfflag, &cfg);
+        assert_eq!(salvaged.get("SFFlagSalvaged"), Some(&serde_json::json!("True")));
+        assert_eq!(salvaged.get("SFIntCounter"), Some(&serde_json::json!(7)));
+
+        // 5. auto_repair removes ALL case-variants of DFIntTaskSchedulerTargetFps and counts >= 2147483647 clamp
+        let mut repair_cfg = AppConfig::default();
+        let mut dup_fps = r#"{"DFIntTaskSchedulerTargetFps": 2147483647, "dfinttaskschedulertargetfps": 60}"#.to_string();
+        let rep = CrashDoctor::auto_repair(&mut repair_cfg, &mut dup_fps);
+        assert!(rep.repaired_issues >= 1);
+        assert!(rep.details.iter().any(|d| d.contains("2147483647")));
+        let repaired_map: serde_json::Map<String, Value> = serde_json::from_str(&dup_fps).unwrap();
+        assert_eq!(repaired_map.len(), 1);
+        assert_eq!(
+            repaired_map.get("DFIntTaskSchedulerTargetFps"),
+            Some(&serde_json::json!(crate::config::UNLIMITED_FPS))
+        );
+    }
+
+    #[test]
+    fn test_inspect_recent_logs_skips_crashhandler_and_requires_same_line_non_output_byfron() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_cd_filter_logs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. CrashHandler log containing 0xC0000005 must be skipped
+        std::fs::write(
+            dir.join("0.751_Player_CrashHandler_last.log"),
+            "[FLog::Error] 0xC0000005\n",
+        )
+        .unwrap();
+
+        // 2. Lua [FLog::Output] print mentioning Byfron tamper and cross-line separate mentions must NOT match
+        std::fs::write(
+            dir.join("0.751_Player_clean_last.log"),
+            "[FLog::Output] Hyperion security error tamper test\n\
+             [FLog::Info] Byfron initialized\n\
+             [FLog::Info] No violation found\n",
+        )
+        .unwrap();
+        assert!(CrashDoctor::inspect_recent_logs_for_crashes(Some(&dir)).is_none());
+
+        // 3. Same-line non-Output Byfron/Hyperion tamper MUST match
+        std::fs::write(
+            dir.join("0.751_Player_real_last.log"),
+            "[FLog::Error] Hyperion tamper detected\n",
+        )
+        .unwrap();
+        let hit = CrashDoctor::inspect_recent_logs_for_crashes(Some(&dir))
+            .expect("Same-line engine Hyperion tamper must be detected");
+        assert!(hit.contains("Byfron/Hyperion"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

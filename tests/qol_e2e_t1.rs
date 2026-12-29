@@ -167,6 +167,44 @@ fn extract_egui_texts(output: &egui::FullOutput) -> String {
     parts.join("\n")
 }
 
+fn count_dashboard_hud_card_images(output: &egui::FullOutput) -> usize {
+    fn is_hud_globe_or_card_rect(rect: egui::Rect) -> bool {
+        let w = rect.width();
+        let h = rect.height();
+        (w >= 64.0 && h >= 64.0 && w <= 96.0 && (w - h).abs() <= 4.0)
+            || (w >= 180.0 && h >= 80.0 && h <= 220.0)
+    }
+    fn walk(shape: &egui::epaint::Shape, count: &mut usize) {
+        match shape {
+            egui::epaint::Shape::Rect(r) => {
+                if r.fill_texture_id != egui::TextureId::Managed(0)
+                    && is_hud_globe_or_card_rect(r.rect)
+                {
+                    *count += 1;
+                }
+            }
+            egui::epaint::Shape::Mesh(m) => {
+                if m.texture_id != egui::TextureId::Managed(0)
+                    && is_hud_globe_or_card_rect(m.calc_bounds())
+                {
+                    *count += 1;
+                }
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    walk(child, count);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut count = 0;
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut count);
+    }
+    count
+}
+
 fn find_text_center_in_shape(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
     match shape {
         egui::epaint::Shape::Vec(children) => {
@@ -632,7 +670,7 @@ fn t1_f01_05_auto_profile_ui_and_prelaunch_hook_wired() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
-    let profiles_pos = find_text_center(&tab6, "[Profiles & Backups]").expect("[Profiles & Backups] sub-tab");
+    let profiles_pos = find_text_center(&tab6, "Profiles & Backups").expect("Profiles & Backups sub-tab");
     let out = click_pos_tall(&ctx, &mut win, profiles_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
@@ -1038,7 +1076,7 @@ fn t1_f04_01_backup_module_exported_and_ui_wired() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
-    let profiles_pos = find_text_center(&tab6, "[Profiles & Backups]").expect("[Profiles & Backups] sub-tab");
+    let profiles_pos = find_text_center(&tab6, "Profiles & Backups").expect("Profiles & Backups sub-tab");
     let out = click_pos_tall(&ctx, &mut win, profiles_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
@@ -1479,7 +1517,7 @@ fn t1_f05_04_updater_auto_pin_and_rollback_implementation_contract() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
-    let ver_pos = find_text_center(&tab7, "[Versions & Rollback]").expect("[Versions & Rollback] sub-tab");
+    let ver_pos = find_text_center(&tab7, "Versions & Rollback").expect("Versions & Rollback sub-tab");
     let out = click_pos_tall(&ctx, &mut win, ver_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
@@ -1865,14 +1903,31 @@ fn t1_f08_01_multi_instance_ui_wires_focus_copy_close_per_session() {
     let out = send_key_frame_tall(&ctx, &mut win, egui::Key::Num1, ctrl_modifiers());
     let rendered = extract_egui_texts(&out);
 
+    // Dashboard renders pure info-only stacked HUD cards with @username labels and ZERO session buttons
     assert!(
-        rendered.contains("Focus Window")
-            && rendered.contains("Copy Server Link")
-            && rendered.contains("Close This Session")
-            && rendered.contains(&pid_self.to_string())
-            && rendered.contains(&pid_child.to_string()),
-        "Dashboard must render per-session Focus/Copy/Close buttons for both active PIDs:\n{}",
+        rendered.contains("@PlayerOne")
+            && rendered.contains("@PlayerTwo")
+            && !rendered.contains("Focus Window")
+            && !rendered.contains("Copy Server Link")
+            && !rendered.contains("Close This Session")
+            && !rendered.contains("Rejoin Last Server"),
+        "Dashboard must render info-only multi-session cards (@PlayerOne/@PlayerTwo) without removed action buttons:\n{}",
         rendered
+    );
+    assert!(
+        count_dashboard_hud_card_images(&out) >= 2,
+        "Dashboard must render 2 stacked info-only active server HUD card images"
+    );
+
+    let active_before = ActiveServerState::get_active_sessions();
+    assert_eq!(active_before.len(), 2);
+    assert_eq!(
+        TrayCompanion::format_join_uri(1818, Some("job-a")),
+        "roblox://experiences/start?placeId=1818&gameInstanceId=job-a"
+    );
+    assert_eq!(
+        TrayCompanion::format_join_uri(286090429, Some("job-b")),
+        "roblox://experiences/start?placeId=286090429&gameInstanceId=job-b"
     );
 
     assert!(!focus_window_by_pid(pid_child));
@@ -2819,7 +2874,7 @@ fn t1_f13_05_save_from_json_persists_to_fake_version_and_syncs_config() {
         tall,
     );
     let ff_tab = run_window_frame_with_size(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE, tall);
-    let ed_pos = find_text_center(&ff_tab, "[FastFlags Editor & Sync]").expect("[FastFlags Editor & Sync] sub-tab");
+    let ed_pos = find_text_center(&ff_tab, "FastFlags Editor & Sync").expect("FastFlags Editor & Sync sub-tab");
     let ff_out = click_pos_tall(&ctx, &mut win, ed_pos);
     let ff_txt = extract_egui_texts(&ff_out);
     assert!(
@@ -3219,7 +3274,7 @@ fn t1_f15_05_corrupt_placeholder_detected_and_cleaned() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let mods_tab = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
-    let fs_pos = find_text_center(&mods_tab, "[Fonts & Sounds]").expect("[Fonts & Sounds] sub-tab");
+    let fs_pos = find_text_center(&mods_tab, "Fonts & Sounds").expect("Fonts & Sounds sub-tab");
     let mods_out = click_pos_tall(&ctx, &mut win, fs_pos);
     let rendered = extract_egui_texts(&mods_out);
     assert!(
@@ -3726,7 +3781,7 @@ fn t1_f18_03_clean_with_age_zero_purges_logs_and_preserves_protected_files() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
-    let cache_pos = find_text_center(&tab7, "[Cache & Storage]").expect("[Cache & Storage] sub-tab");
+    let cache_pos = find_text_center(&tab7, "Cache & Storage").expect("Cache & Storage sub-tab");
     let out = click_pos_tall(&ctx, &mut win, cache_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
@@ -3786,7 +3841,7 @@ fn t1_f18_04_log_retention_age_preserves_fresh_logs_under_threshold() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
-    let cache_pos = find_text_center(&tab7, "[Cache & Storage]").expect("[Cache & Storage] sub-tab");
+    let cache_pos = find_text_center(&tab7, "Cache & Storage").expect("Cache & Storage sub-tab");
     let out = click_pos_tall(&ctx, &mut win, cache_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
@@ -4363,7 +4418,7 @@ fn t1_f21_04_parsed_overlay_banner_respects_privacy_masked_ip_and_ping() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
-    let hud_pos = find_text_center(&tab6, "[Server HUD & Alerts]").expect("[Server HUD & Alerts] sub-tab");
+    let hud_pos = find_text_center(&tab6, "Server HUD & Alerts").expect("Server HUD & Alerts sub-tab");
     let out = click_pos_tall(&ctx, &mut win, hud_pos);
     let rendered = extract_egui_texts(&out);
     assert!(
@@ -4451,7 +4506,7 @@ fn t1_f21_05_overlay_lifecycle_and_hud_reshow_ping_alert_wired() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
-    let hud_pos = find_text_center(&tab6, "[Server HUD & Alerts]").expect("[Server HUD & Alerts] sub-tab");
+    let hud_pos = find_text_center(&tab6, "Server HUD & Alerts").expect("Server HUD & Alerts sub-tab");
     let out_int = click_pos_tall(&ctx, &mut win, hud_pos);
     assert!(extract_egui_texts(&out_int).contains("Show Active Server Now (Ctrl+Shift+H)"));
 

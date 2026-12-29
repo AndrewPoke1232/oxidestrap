@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsOsVersion {
@@ -16,6 +18,18 @@ pub struct OsInfo {
     pub major: u32,
     pub minor: u32,
     pub build: u32,
+}
+
+/// Safely decodes a Win32 `REG_SZ` / `REG_EXPAND_SZ` UTF-16 buffer returned by `RegQueryValueExW`,
+/// clamping `byte_size / 2` to `buf.len()` and stopping at the first embedded NUL without
+/// truncating the last character when a registry value is stored without a trailing NUL.
+fn decode_reg_wide_str(buf: &[u16], byte_size: u32) -> String {
+    let raw_len = (byte_size as usize / 2).min(buf.len());
+    let nul_len = buf[..raw_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(raw_len);
+    String::from_utf16_lossy(&buf[..nul_len]).trim().to_string()
 }
 
 /// Safely extracts and parses an integer build number from arbitrary registry strings.
@@ -95,11 +109,17 @@ pub fn classify_windows_version(
     }
 }
 
+static CACHED_OS_INFO: OnceLock<OsInfo> = OnceLock::new();
+
 impl OsInfo {
-    /// Detects Windows OS version using Win32 `RtlGetVersion` and registry inspection
-    /// of `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`.
+    /// Detects and caches the Windows OS version once per process using Win32 `RtlGetVersion`
+    /// and registry inspection of `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`.
     /// Handles custom/modified OS build strings and product names without panics or misclassification.
     pub fn detect() -> Self {
+        CACHED_OS_INFO.get_or_init(Self::detect_uncached).clone()
+    }
+
+    fn detect_uncached() -> Self {
         let mut major = 10;
         let mut minor = 0;
         let mut build = 19045;
@@ -172,9 +192,7 @@ impl OsInfo {
                         );
 
                         if status == 0 && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) {
-                            let len = (size as usize / 2).saturating_sub(1);
-                            let s = String::from_utf16_lossy(&buf[..len]);
-                            Some(s.trim_matches('\0').trim().to_string())
+                            Some(decode_reg_wide_str(&buf, size))
                         } else {
                             None
                         }
@@ -261,12 +279,33 @@ impl OsInfo {
     }
 }
 
-/// Pure helper checking whether `vcruntime140.dll` exists inside a Windows system directory.
-pub fn is_vc_runtime_present_in_dir(system_dir: &std::path::Path) -> bool {
-    system_dir.join("vcruntime140.dll").is_file()
+/// Pure helper checking whether the required Visual C++ 2015-2022 Runtime DLLs exist inside `system_dir`.
+/// Always verifies `vcruntime140.dll` and `msvcp140.dll`; when `require_64bit_eh` is true (64-bit OS
+/// or WOW64 `Sysnative`), also requires `vcruntime140_1.dll` (needed by 64-bit MSVC FH4 binaries).
+pub fn is_vc_runtime_present_in_dir_with_arch(
+    system_dir: &std::path::Path,
+    require_64bit_eh: bool,
+) -> bool {
+    let core_ok = system_dir.join("vcruntime140.dll").is_file()
+        && system_dir.join("msvcp140.dll").is_file();
+    if !core_ok {
+        return false;
+    }
+    if require_64bit_eh {
+        system_dir.join("vcruntime140_1.dll").is_file()
+    } else {
+        true
+    }
 }
 
-/// Checks whether Microsoft Visual C++ 2015-2022 Runtime (`vcruntime140.dll`) is installed on this PC.
+/// Pure helper checking whether the required Visual C++ 2015-2022 Runtime DLLs exist inside a Windows system directory.
+#[allow(dead_code)]
+pub fn is_vc_runtime_present_in_dir(system_dir: &std::path::Path) -> bool {
+    is_vc_runtime_present_in_dir_with_arch(system_dir, cfg!(target_pointer_width = "64"))
+}
+
+/// Checks whether Microsoft Visual C++ 2015-2022 Runtime (`vcruntime140.dll`, `msvcp140.dll`, and
+/// `vcruntime140_1.dll` on 64-bit Windows / `Sysnative`) is installed on this PC.
 pub fn is_vc_runtime_installed() -> bool {
     #[cfg(windows)]
     {
@@ -274,10 +313,12 @@ pub fn is_vc_runtime_installed() -> bool {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
         let sysnative = root.join("Sysnative");
-        if sysnative.is_dir() && is_vc_runtime_present_in_dir(&sysnative) {
-            return true;
+        if sysnative.is_dir() {
+            return is_vc_runtime_present_in_dir_with_arch(&sysnative, true);
         }
-        is_vc_runtime_present_in_dir(&root.join("System32"))
+        let is_64bit_os = cfg!(target_pointer_width = "64")
+            || std::env::var_os("PROCESSOR_ARCHITEW6432").is_some();
+        is_vc_runtime_present_in_dir_with_arch(&root.join("System32"), is_64bit_os)
     }
     #[cfg(not(windows))]
     {
@@ -378,8 +419,230 @@ fn stream_vc_redist_to_file<R: std::io::Read>(
     Ok(total_bytes)
 }
 
-/// Downloads Microsoft's official Visual C++ 2015-2022 Redistributable over HTTPS and runs it
-/// headlessly via Win32 `ShellExecuteExW` (`runas` + `/install /quiet /norestart`).
+/// Verifies that an Authenticode certificate simple display name belongs to Microsoft.
+fn is_trusted_microsoft_signer(signer_name: &str) -> bool {
+    let lower = signer_name.trim().to_ascii_lowercase();
+    lower.contains("microsoft corporation") || lower == "microsoft"
+}
+
+/// Verifies a staged PE executable's Authenticode digital signature using Windows `wintrust.dll!WinVerifyTrust`
+/// (`WINTRUST_ACTION_GENERIC_VERIFY_V2`) and confirms the leaf signer certificate belongs to Microsoft.
+#[cfg(windows)]
+fn verify_microsoft_authenticode_signature(path: &std::path::Path) -> Result<(), String> {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4;
+
+    const WINTRUST_ACTION_GENERIC_VERIFY_V2: GUID = GUID {
+        data1: 0x00aa_c56b,
+        data2: 0xcd44,
+        data3: 0x11d0,
+        data4: [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee],
+    };
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct WinTrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: HANDLE,
+        pg_known_subject: *mut GUID,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct WinTrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WinTrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: HANDLE,
+        pwsz_url_reference: *mut u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct CryptProviderCertHeader {
+        cb_struct: u32,
+        p_cert: *const c_void,
+    }
+
+    type WinVerifyTrustFn = unsafe extern "system" fn(HWND, *mut GUID, *mut c_void) -> i32;
+    type WTHelperProvDataFromStateDataFn = unsafe extern "system" fn(HANDLE) -> *mut c_void;
+    type WTHelperGetProvSignerFromChainFn =
+        unsafe extern "system" fn(*mut c_void, u32, i32, u32) -> *mut c_void;
+    type WTHelperGetProvCertFromChainFn =
+        unsafe extern "system" fn(*mut c_void, u32) -> *mut CryptProviderCertHeader;
+    type CertGetNameStringWFn =
+        unsafe extern "system" fn(*const c_void, u32, u32, *const c_void, *mut u16, u32) -> u32;
+
+    struct DllGuard(HMODULE);
+    impl Drop for DllGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    let file_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let h_wintrust = crate::launcher::gpu_driver::load_system_dll("wintrust.dll");
+        if h_wintrust.is_null() {
+            return Err("Failed to load wintrust.dll to verify Microsoft signature.".to_string());
+        }
+        let _wt_guard = DllGuard(h_wintrust);
+
+        let h_crypt32 = crate::launcher::gpu_driver::load_system_dll("crypt32.dll");
+        if h_crypt32.is_null() {
+            return Err("Failed to load crypt32.dll to verify Microsoft signer.".to_string());
+        }
+        let _cr_guard = DllGuard(h_crypt32);
+
+        let Some(p_verify) = GetProcAddress(h_wintrust, b"WinVerifyTrust\0".as_ptr()) else {
+            return Err("WinVerifyTrust export unavailable.".to_string());
+        };
+        let Some(p_prov_data) =
+            GetProcAddress(h_wintrust, b"WTHelperProvDataFromStateData\0".as_ptr())
+        else {
+            return Err("WTHelperProvDataFromStateData export unavailable.".to_string());
+        };
+        let Some(p_get_signer) =
+            GetProcAddress(h_wintrust, b"WTHelperGetProvSignerFromChain\0".as_ptr())
+        else {
+            return Err("WTHelperGetProvSignerFromChain export unavailable.".to_string());
+        };
+        let Some(p_get_cert) =
+            GetProcAddress(h_wintrust, b"WTHelperGetProvCertFromChain\0".as_ptr())
+        else {
+            return Err("WTHelperGetProvCertFromChain export unavailable.".to_string());
+        };
+        let Some(p_cert_name) = GetProcAddress(h_crypt32, b"CertGetNameStringW\0".as_ptr()) else {
+            return Err("CertGetNameStringW export unavailable.".to_string());
+        };
+
+        let win_verify_trust: WinVerifyTrustFn = std::mem::transmute(p_verify);
+        let prov_data_fn: WTHelperProvDataFromStateDataFn = std::mem::transmute(p_prov_data);
+        let get_signer_fn: WTHelperGetProvSignerFromChainFn = std::mem::transmute(p_get_signer);
+        let get_cert_fn: WTHelperGetProvCertFromChainFn = std::mem::transmute(p_get_cert);
+        let cert_name_fn: CertGetNameStringWFn = std::mem::transmute(p_cert_name);
+
+        let mut file_info = WinTrustFileInfo {
+            cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+            pcwsz_file_path: file_w.as_ptr(),
+            h_file: std::ptr::null_mut(),
+            pg_known_subject: std::ptr::null_mut(),
+        };
+        let mut wt_data = WinTrustData {
+            cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: WTD_UI_NONE,
+            fdw_revocation_checks: WTD_REVOKE_NONE,
+            dw_union_choice: WTD_CHOICE_FILE,
+            p_file: &mut file_info,
+            dw_state_action: WTD_STATEACTION_VERIFY,
+            h_wvt_state_data: std::ptr::null_mut(),
+            pwsz_url_reference: std::ptr::null_mut(),
+            dw_prov_flags: 0,
+            dw_ui_context: 0,
+            p_signature_settings: std::ptr::null_mut(),
+        };
+
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let status = win_verify_trust(
+            INVALID_HANDLE_VALUE,
+            &mut action,
+            &mut wt_data as *mut WinTrustData as *mut c_void,
+        );
+
+        let outcome = if status != 0 {
+            Err(format!(
+                "Authenticode signature verification failed for VC++ Runtime installer (0x{:08X}).",
+                status as u32
+            ))
+        } else {
+            let prov_data = prov_data_fn(wt_data.h_wvt_state_data);
+            let signer = if !prov_data.is_null() {
+                get_signer_fn(prov_data, 0, 0, 0)
+            } else {
+                std::ptr::null_mut()
+            };
+            let cert_hdr = if !signer.is_null() {
+                get_cert_fn(signer, 0)
+            } else {
+                std::ptr::null_mut()
+            };
+            let p_cert = if !cert_hdr.is_null() {
+                (*cert_hdr).p_cert
+            } else {
+                std::ptr::null()
+            };
+
+            if p_cert.is_null() {
+                Err("Unable to read Authenticode signer certificate for VC++ Runtime installer."
+                    .to_string())
+            } else {
+                let mut name_buf = [0u16; 256];
+                let chars = cert_name_fn(
+                    p_cert,
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    0,
+                    std::ptr::null(),
+                    name_buf.as_mut_ptr(),
+                    name_buf.len() as u32,
+                );
+                let len = (chars as usize).saturating_sub(1).min(name_buf.len());
+                let signer_name = String::from_utf16_lossy(&name_buf[..len]);
+                if is_trusted_microsoft_signer(&signer_name) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "VC++ Runtime installer signer '{}' is not Microsoft.",
+                        signer_name
+                    ))
+                }
+            }
+        };
+
+        // Always release WinTrust provider state data before returning
+        wt_data.dw_state_action = WTD_STATEACTION_CLOSE;
+        let _ = win_verify_trust(
+            INVALID_HANDLE_VALUE,
+            &mut action,
+            &mut wt_data as *mut WinTrustData as *mut c_void,
+        );
+
+        outcome
+    }
+}
+
+/// Downloads Microsoft's official Visual C++ 2015-2022 Redistributable over HTTPS into
+/// `%LOCALAPPDATA%\OxideStrap\cache\`, verifies its Microsoft Authenticode signature via
+/// `wintrust.dll!WinVerifyTrust`, and runs it via Win32 `ShellExecuteExW` (`runas` + `/install /passive /norestart`).
 pub fn install_vc_redist_headlessly() -> Result<String, String> {
     if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
         return Err("Skipped VC++ Redistributable download during test harness.".to_string());
@@ -388,16 +651,18 @@ pub fn install_vc_redist_headlessly() -> Result<String, String> {
     {
         use std::os::windows::ffi::OsStrExt;
         use std::time::Duration;
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, WaitForSingleObject, INFINITE,
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
         };
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
         use windows_sys::Win32::UI::Shell::{
             ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         };
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
         const MAX_VC_REDIST_BYTES: u64 = 64 * 1024 * 1024;
+        const VC_REDIST_WAIT_TIMEOUT_MS: u32 = 300_000;
+
         let url = vc_redist_download_url();
         let agent = crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
             .map_err(|e| format!("Failed to initialize HTTPS client for VC++ Runtime: {}", e))?;
@@ -408,57 +673,86 @@ pub fn install_vc_redist_headlessly() -> Result<String, String> {
             .call()
             .map_err(|e| format!("Failed to download Microsoft VC++ Runtime: {}", e))?;
 
-        let temp_path = std::env::temp_dir().join(format!(
+        let cache_dir = crate::config::Paths::oxidestrap_dir().join("cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Failed to create OxideStrap cache directory: {}", e))?;
+        let staged_path = cache_dir.join(format!(
             "OxideStrap_vc_redist_{}.exe",
             std::process::id()
         ));
-        stream_vc_redist_to_file(resp.into_reader(), &temp_path, MAX_VC_REDIST_BYTES)?;
+
+        struct StagedFileGuard(std::path::PathBuf);
+        impl Drop for StagedFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = StagedFileGuard(staged_path.clone());
+
+        stream_vc_redist_to_file(resp.into_reader(), &staged_path, MAX_VC_REDIST_BYTES)?;
+        verify_microsoft_authenticode_signature(&staged_path)?;
 
         let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
-        let file_w: Vec<u16> = temp_path
+        let file_w: Vec<u16> = staged_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let params_w: Vec<u16> = "/install /quiet /norestart\0".encode_utf16().collect();
+        let params_w: Vec<u16> = "/install /passive /norestart\0".encode_utf16().collect();
 
-        let result = unsafe {
+        unsafe {
             let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
             sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
             sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
             sei.lpVerb = verb_w.as_ptr();
             sei.lpFile = file_w.as_ptr();
             sei.lpParameters = params_w.as_ptr();
-            sei.nShow = SW_HIDE;
+            sei.nShow = SW_SHOWNORMAL;
 
             if ShellExecuteExW(&mut sei) == 0 {
                 let err = GetLastError();
                 if err == 1223 {
                     Err("Administrator permission (UAC) was cancelled.".to_string())
                 } else {
-                    Err(format!("Failed to launch VC++ Runtime installer (Win32 error {}).", err))
+                    Err(format!(
+                        "Failed to launch VC++ Runtime installer (Win32 error {}).",
+                        err
+                    ))
                 }
             } else if !sei.hProcess.is_null() {
-                WaitForSingleObject(sei.hProcess, INFINITE);
+                let wait_rc = WaitForSingleObject(sei.hProcess, VC_REDIST_WAIT_TIMEOUT_MS);
+                if wait_rc == WAIT_TIMEOUT {
+                    CloseHandle(sei.hProcess);
+                    return Err(
+                        "Microsoft VC++ Runtime installer timed out after 5 minutes.".to_string(),
+                    );
+                }
+                if wait_rc != WAIT_OBJECT_0 {
+                    CloseHandle(sei.hProcess);
+                    return Err(format!(
+                        "Failed waiting for Microsoft VC++ Runtime installer (wait status {}).",
+                        wait_rc
+                    ));
+                }
                 let mut exit_code: u32 = 1;
                 let got_code = GetExitCodeProcess(sei.hProcess, &mut exit_code) != 0;
                 CloseHandle(sei.hProcess);
                 if got_code && is_vc_redist_success_exit_code(exit_code) {
                     if exit_code == 3010 {
-                        Ok("Microsoft Visual C++ Runtime installed silently (restart Windows to finish registration).".to_string())
+                        Ok("Microsoft Visual C++ Runtime installed (restart Windows to finish registration).".to_string())
                     } else {
-                        Ok("Microsoft Visual C++ Runtime installed silently.".to_string())
+                        Ok("Microsoft Visual C++ Runtime installed.".to_string())
                     }
                 } else {
-                    Err(format!("Microsoft VC++ Runtime installer exited with code {}.", exit_code))
+                    Err(format!(
+                        "Microsoft VC++ Runtime installer exited with code {}.",
+                        exit_code
+                    ))
                 }
             } else {
                 Ok("Microsoft Visual C++ Runtime installer finished.".to_string())
             }
-        };
-
-        let _ = std::fs::remove_file(&temp_path);
-        result
+        }
     }
     #[cfg(not(windows))]
     {
@@ -473,6 +767,8 @@ mod tests {
     #[test]
     fn test_os_detection_does_not_panic() {
         let os = OsInfo::detect();
+        let os_cached = OsInfo::detect();
+        assert_eq!(os, os_cached);
         println!(
             "Detected OS: {:?}, Major: {}, Minor: {}, Build: {}",
             os.version, os.major, os.minor, os.build
@@ -567,10 +863,45 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxidestrap_vcrt_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(!is_vc_runtime_present_in_dir(&dir));
+        assert!(!is_vc_runtime_present_in_dir_with_arch(&dir, false));
+        assert!(!is_vc_runtime_present_in_dir_with_arch(&dir, true));
         std::fs::write(dir.join("vcruntime140.dll"), b"MZ").unwrap();
+        // Missing msvcp140.dll must still return false
+        assert!(!is_vc_runtime_present_in_dir_with_arch(&dir, false));
+        assert!(!is_vc_runtime_present_in_dir_with_arch(&dir, true));
+        std::fs::write(dir.join("msvcp140.dll"), b"MZ").unwrap();
+        // 32-bit check succeeds with vcruntime140 + msvcp140; 64-bit still requires vcruntime140_1.dll
+        assert!(is_vc_runtime_present_in_dir_with_arch(&dir, false));
+        assert!(!is_vc_runtime_present_in_dir_with_arch(&dir, true));
+        std::fs::write(dir.join("vcruntime140_1.dll"), b"MZ").unwrap();
+        assert!(is_vc_runtime_present_in_dir_with_arch(&dir, true));
         assert!(is_vc_runtime_present_in_dir(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify REG_SZ decoding never truncates unterminated strings or panics on oversized byte counts
+        let unterminated: Vec<u16> = "22631".encode_utf16().collect();
+        assert_eq!(decode_reg_wide_str(&unterminated, (unterminated.len() * 2) as u32), "22631");
+        let nul_terminated: Vec<u16> = "26100\0garbage".encode_utf16().collect();
+        assert_eq!(decode_reg_wide_str(&nul_terminated, 9999), "26100");
+
+        // Verify Microsoft Authenticode signer predicate and WinVerifyTrust rejection on unsigned payload
+        assert!(is_trusted_microsoft_signer("Microsoft Corporation"));
+        assert!(!is_trusted_microsoft_signer("Untrusted Publisher LLC"));
+        assert!(!is_trusted_microsoft_signer(""));
+
+        #[cfg(windows)]
+        {
+            let unsigned_pe = std::env::temp_dir().join(format!(
+                "oxidestrap_unsigned_vc_test_{}.exe",
+                std::process::id()
+            ));
+            std::fs::write(&unsigned_pe, b"MZnot_signed_binary").unwrap();
+            assert!(
+                verify_microsoft_authenticode_signature(&unsigned_pe).is_err(),
+                "Unsigned binary must fail WinVerifyTrust Authenticode verification"
+            );
+            let _ = std::fs::remove_file(&unsigned_pe);
+        }
 
         assert!(vc_redist_download_url().starts_with("https://aka.ms/vs/17/release/vc_redist."));
         assert!(!is_valid_pe_download(b"<html>error</html>"));

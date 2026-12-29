@@ -3,10 +3,75 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use crate::config::{
-    AppConfig, LightingTech, MenuStyle, MsaaLevel, NetworkPredictionMode, Paths, PhysicsSendRate,
-    RenderingApi, TextureQuality,
+    AppConfig, AppState, LightingTech, MenuStyle, MsaaLevel, NetworkPredictionMode, Paths,
+    PhysicsSendRate, RenderingApi, TextureQuality,
 };
 use crate::fastflags::catalog::{CompactFlagCatalog, FlagScope, OnlineFlagItem};
+
+static INTRA_ROBLOX_XML_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Cross-process RAII lock (`Local\OxideStrap_RobloxXml_Lock`) serializing read-modify-write
+/// access to Roblox's `GlobalBasicSettings_13*.xml` across GUI, splash, sync, and watcher processes.
+struct RobloxXmlLock {
+    _intra_guard: std::sync::MutexGuard<'static, ()>,
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl RobloxXmlLock {
+    fn try_acquire() -> Option<Self> {
+        let guard = INTRA_ROBLOX_XML_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+            let name: Vec<u16> = "Local\\OxideStrap_RobloxXml_Lock\0"
+                .encode_utf16()
+                .collect();
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+                if handle.is_null() {
+                    return None;
+                }
+                let res = WaitForSingleObject(handle, 3000);
+                // 0 = WAIT_OBJECT_0, 0x80 = WAIT_ABANDONED
+                if res == 0 || res == 0x80 {
+                    Some(RobloxXmlLock {
+                        _intra_guard: guard,
+                        handle,
+                    })
+                } else {
+                    CloseHandle(handle);
+                    None
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Some(RobloxXmlLock {
+                _intra_guard: guard,
+            })
+        }
+    }
+}
+
+impl Drop for RobloxXmlLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            unsafe {
+                if !self.handle.is_null() {
+                    ReleaseMutex(self.handle);
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+}
 
 /// Presets that can be modified via the UI controls
 #[derive(Debug, Clone, PartialEq)]
@@ -161,10 +226,12 @@ impl FastFlagManager {
         }
     }
 
-    /// Strips any `//` comment lines from raw editor text so valid JSON can be parsed even if user commented lines
+    /// Strips leading UTF-8 BOM (`\u{FEFF}`) and any `//` comment lines from raw editor text
+    /// so valid JSON can be parsed even if the file has a BOM or commented lines.
     pub fn strip_json_comments(raw_json: &str) -> String {
-        let mut out = String::with_capacity(raw_json.len());
-        for (i, line) in raw_json.lines().enumerate() {
+        let stripped = raw_json.strip_prefix('\u{FEFF}').unwrap_or(raw_json);
+        let mut out = String::with_capacity(stripped.len());
+        for (i, line) in stripped.lines().enumerate() {
             if i > 0 {
                 out.push('\n');
             }
@@ -177,12 +244,23 @@ impl FastFlagManager {
         out
     }
 
+    fn parse_existing_flags_json(raw: &str) -> Option<serde_json::Map<String, Value>> {
+        let cleaned = Self::strip_json_comments(raw);
+        if cleaned.trim().is_empty() {
+            return Some(serde_json::Map::new());
+        }
+        serde_json::from_str(&cleaned).ok().or_else(|| {
+            let no_trailing = crate::launcher::crash_doctor::CrashDoctor::sanitize_json_commas(&cleaned);
+            serde_json::from_str(&no_trailing).ok()
+        })
+    }
+
     /// Formats a FastFlags map into a clean, section-organized RFC 8259 JSON string.
     /// Flags are grouped in section order (FPS -> Network -> Graphics -> Lighting -> Interface -> Debug/Custom)
     /// with a blank separator line between each non-empty section so it is both easy to read and 100% valid JSON when loaded by Roblox.
     pub fn format_flags_map_categorized(map: &serde_json::Map<String, Value>) -> String {
         if map.is_empty() {
-            return "{\n}".to_string();
+            return "{}".to_string();
         }
 
         let sections = [
@@ -465,20 +543,8 @@ impl FastFlagManager {
             if has_active_boost && Self::is_booster_managed_flag(key) {
                 continue;
             }
-            if config.rendering_api != RenderingApi::Automatic
-                && ((key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
-                    && key != "FFlagDebugGraphicsPreferVulkan")
-                    || (key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
-                        && key != "FFlagDebugGraphicsPreferD3D11")
-                    || (key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
-                        && key != "FFlagDebugGraphicsPreferD3D11FL10")
-                    || (key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
-                        && key != "FFlagDebugGraphicsPreferD3D12")
-                    || (key.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
-                        && key != "FFlagDebugGraphicsDisableVulkan"))
-            {
-                continue;
-            }
+            // Never allow DisableDirect3D11 (any case) to break Direct3D 11 / Direct3D 10 selection,
+            // while preserving it under Vulkan / Automatic.
             if matches!(
                 config.rendering_api,
                 RenderingApi::Direct3D11 | RenderingApi::Direct3D10
@@ -486,8 +552,23 @@ impl FastFlagManager {
             {
                 continue;
             }
-            if config.rendering_api == RenderingApi::Vulkan
-                && key.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+            // Skip mixed-case shadow duplicates of canonical FPS / renderer keys
+            // (preserving canonical-case user entries so CrashDoctor can diagnose explicit conflicts,
+            // while full `sanitize_flags_map` cleans up before Roblox launch).
+            const CANONICAL_DEDUP_KEYS: &[&str] = &[
+                "DFIntTaskSchedulerTargetFps",
+                "FFlagTaskSchedulerLimitTargetFpsTo240",
+                "FFlagTaskSchedulerLimitTargetFpsTo2402",
+                "FFlagEnableRefreshRateGuard",
+                "FFlagDebugGraphicsPreferVulkan",
+                "FFlagDebugGraphicsPreferD3D11",
+                "FFlagDebugGraphicsPreferD3D11FL10",
+                "FFlagDebugGraphicsPreferD3D12",
+                "FFlagDebugGraphicsDisableVulkan",
+            ];
+            if CANONICAL_DEDUP_KEYS
+                .iter()
+                .any(|&canon| key != canon && key.eq_ignore_ascii_case(canon))
             {
                 continue;
             }
@@ -514,38 +595,119 @@ impl FastFlagManager {
         })
     }
 
-    fn is_preset_managed_key_ci(key: &str) -> bool {
-        const PRESET_KEYS: &[&str] = &[
-            "DFIntTaskSchedulerTargetFps",
-            "FFlagTaskSchedulerLimitTargetFpsTo240",
-            "FFlagTaskSchedulerLimitTargetFpsTo2402",
-            "FFlagEnableRefreshRateGuard",
-            "FFlagDebugGraphicsPreferVulkan",
-            "FFlagDebugGraphicsPreferD3D11",
-            "FFlagDebugGraphicsPreferD3D11FL10",
-            "FFlagDebugGraphicsDisableVulkan",
-            "FFlagDebugForceFutureIsBrightPhase3",
-            "DFFlagDebugRenderForceTechnologyVoxel",
-            "DFFlagTextureQualityOverrideEnabled",
-            "DFIntTextureQualityOverride",
-            "FIntAntialiasingQuality",
-            "FFlagDisablePostFx",
-            "FIntFRMMaxGrassDistance",
-            "FIntFRMMinGrassDistance",
-            "FFlagEnableInGameMenuChrome",
-            "FFlagDisableNewIGMinDUA",
-            "FFlagEnableBubbleChatFromChatService",
-            "FFlagDisableFaceAnim",
-            "DFFlagEnableDynamicHeadByDefault",
-            "DFIntAnimationLodFacsDistanceMin",
-            "DFIntAnimationLodFacsDistanceMax",
-            "DFIntAnimationLodFacsVisibilityDenominator",
-            "DFIntS2PhysicsSenderRate",
-            "DFIntMaxAcceptableUpdateDelay",
-            "DFIntClientPacketMaxDelayMs",
-            "DFIntLargePacketQueueSizeCutoffMB",
-        ];
-        PRESET_KEYS.iter().any(|p| key.eq_ignore_ascii_case(p))
+    /// Returns `true` only when `config`'s structured preset fields faithfully reproduce `(key, val)`.
+    /// Custom numeric/boolean values that do not map to an active preset variant (such as
+    /// `FIntFRMMaxGrassDistance = 500`, `DFIntS2PhysicsSenderRate = 120`, `FIntAntialiasingQuality = 8`,
+    /// or `DFIntLargePacketQueueSizeCutoffMB = 50`) return `false` so they stay in `config.custom_flags`.
+    fn is_preset_value_represented_by_config(key: &str, val: &Value, config: &AppConfig) -> bool {
+        let is_true_val = |v: &Value| -> bool {
+            v.as_bool() == Some(true)
+                || v == &json!(1)
+                || v.as_str().map_or(false, |s| s.eq_ignore_ascii_case("true"))
+        };
+        let is_false_val = |v: &Value| -> bool {
+            v.as_bool() == Some(false)
+                || v.as_str().map_or(false, |s| s.eq_ignore_ascii_case("false"))
+        };
+        let as_int = |v: &Value| -> Option<i64> {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        };
+
+        if key.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps") {
+            return as_int(val).map_or(false, |n| n >= 0);
+        }
+        if key.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo240")
+            || key.eq_ignore_ascii_case("FFlagTaskSchedulerLimitTargetFpsTo2402")
+            || key.eq_ignore_ascii_case("FFlagEnableRefreshRateGuard")
+        {
+            return is_false_val(val);
+        }
+        if key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+            || key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+            || key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+            || key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
+            || key.eq_ignore_ascii_case("FFlagDebugGraphicsDisableVulkan")
+        {
+            return config.rendering_api != RenderingApi::Automatic;
+        }
+        if key.eq_ignore_ascii_case("FFlagDebugForceFutureIsBrightPhase3")
+            || key.eq_ignore_ascii_case("DFFlagDebugRenderForceTechnologyVoxel")
+        {
+            return config.lighting_technology != LightingTech::Default;
+        }
+        if key.eq_ignore_ascii_case("DFFlagTextureQualityOverrideEnabled") {
+            return config.texture_quality != TextureQuality::Default && is_true_val(val);
+        }
+        if key.eq_ignore_ascii_case("DFIntTextureQualityOverride") {
+            return matches!(
+                (&config.texture_quality, as_int(val)),
+                (TextureQuality::Low, Some(1))
+                    | (TextureQuality::Medium, Some(2))
+                    | (TextureQuality::High, Some(3))
+            );
+        }
+        if key.eq_ignore_ascii_case("FIntAntialiasingQuality") {
+            return matches!(
+                (&config.msaa_antialiasing, as_int(val)),
+                (MsaaLevel::Off, Some(0))
+                    | (MsaaLevel::X2, Some(2))
+                    | (MsaaLevel::X4, Some(4))
+            );
+        }
+        if key.eq_ignore_ascii_case("FFlagDisablePostFx") {
+            return config.disable_post_fx && is_true_val(val);
+        }
+        if key.eq_ignore_ascii_case("FIntFRMMaxGrassDistance")
+            || key.eq_ignore_ascii_case("FIntFRMMinGrassDistance")
+        {
+            return config.disable_terrain_grass && as_int(val) == Some(0);
+        }
+        if key.eq_ignore_ascii_case("FFlagEnableInGameMenuChrome") {
+            return config.menu_style == MenuStyle::Classic2020 && is_false_val(val);
+        }
+        if key.eq_ignore_ascii_case("FFlagDisableNewIGMinDUA") {
+            return config.menu_style == MenuStyle::Classic2020 && is_true_val(val);
+        }
+        if key.eq_ignore_ascii_case("FFlagEnableBubbleChatFromChatService") {
+            return config.classic_bubble_chat && is_false_val(val);
+        }
+        if key.eq_ignore_ascii_case("FFlagDisableFaceAnim") {
+            return config.disable_facial_animation && is_true_val(val);
+        }
+        if key.eq_ignore_ascii_case("DFFlagEnableDynamicHeadByDefault") {
+            return config.disable_facial_animation && is_false_val(val);
+        }
+        if key.eq_ignore_ascii_case("DFIntAnimationLodFacsDistanceMin")
+            || key.eq_ignore_ascii_case("DFIntAnimationLodFacsDistanceMax")
+            || key.eq_ignore_ascii_case("DFIntAnimationLodFacsVisibilityDenominator")
+        {
+            return config.disable_facial_animation && as_int(val) == Some(0);
+        }
+        if key.eq_ignore_ascii_case("DFIntS2PhysicsSenderRate") {
+            return matches!(
+                (&config.physics_send_rate, as_int(val)),
+                (PhysicsSendRate::Hz30, Some(30)) | (PhysicsSendRate::Hz60, Some(60))
+            );
+        }
+        if key.eq_ignore_ascii_case("DFIntMaxAcceptableUpdateDelay") {
+            return matches!(
+                (&config.network_prediction_mode, as_int(val)),
+                (NetworkPredictionMode::LowLatency, Some(1))
+                    | (NetworkPredictionMode::HighSmoothing, Some(8))
+            );
+        }
+        if key.eq_ignore_ascii_case("DFIntClientPacketMaxDelayMs") {
+            return matches!(
+                (&config.network_prediction_mode, as_int(val)),
+                (NetworkPredictionMode::LowLatency, Some(1))
+                    | (NetworkPredictionMode::HighSmoothing, Some(4))
+            );
+        }
+        if key.eq_ignore_ascii_case("DFIntLargePacketQueueSizeCutoffMB") {
+            return config.high_throughput_packets && as_int(val) == Some(1000);
+        }
+        false
     }
 
     /// Updates specific preset keys within an existing JSON text while preserving all custom flags and formatting
@@ -950,16 +1112,19 @@ impl FastFlagManager {
             config.network_prediction_mode = NetworkPredictionMode::Default;
         }
 
-        // 13. High-Throughput Stream Packet Buffer
-        config.high_throughput_packets = Self::get_flag_ci(parsed, "DFIntLargePacketQueueSizeCutoffMB").is_some();
+        // 13. High-Throughput Stream Packet Buffer (only exact 1000 MB preset value maps to the toggle;
+        // custom numeric values like 50 remain preserved in config.custom_flags)
+        let large_pkt_mb = Self::get_flag_ci(parsed, "DFIntLargePacketQueueSizeCutoffMB")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
+        config.high_throughput_packets = large_pkt_mb == Some(1000);
 
         // 14. Active 1-Click Player-Favored Boost Profile
         config.active_network_boost = Self::detect_active_network_boost_map(parsed)
             .and_then(|p| p.as_config_key().map(|s| s.to_string()));
         let boost_is_active = config.active_network_boost.is_some();
 
-        // 15. Custom user flags (all non-preset keys, excluding fake community myth flags
-        // and excluding booster-managed keys while a 1-Click Boost profile is active)
+        // 15. Custom user flags (all keys not faithfully represented by an active preset,
+        // excluding fake community myth flags and booster-managed keys while a 1-Click Boost profile is active)
         let mut custom = HashMap::new();
         for (key, val) in parsed {
             if Self::is_fake_community_flag(key) {
@@ -977,12 +1142,7 @@ impl FastFlagManager {
                 }
                 continue;
             }
-            if Self::is_preset_managed_key_ci(key) {
-                continue;
-            }
-            if config.rendering_api != RenderingApi::Automatic
-                && key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D12")
-            {
+            if Self::is_preset_value_represented_by_config(key, val, config) {
                 continue;
             }
             custom.insert(key.clone(), val.clone());
@@ -1098,6 +1258,127 @@ impl FastFlagManager {
         (pretty, path_opt)
     }
 
+    /// Loads the live Player or Studio FastFlags directly into a `serde_json::Map` using an
+    /// optional caller-preloaded `AppState`, avoiding pretty-printing and re-parsing JSON for
+    /// zero-double-parse pre-launch Crash Doctor diagnostics.
+    #[allow(dead_code)]
+    pub fn get_live_flags_map_with_state(
+        config: &AppConfig,
+        is_studio: bool,
+        preloaded_state: Option<&AppState>,
+    ) -> serde_json::Map<String, Value> {
+        if is_studio {
+            let studio_profile_path = Paths::studio_flags_file();
+            if studio_profile_path.exists() {
+                if let Ok(content) = fs::read_to_string(&studio_profile_path) {
+                    let cleaned = Self::strip_json_comments(&content);
+                    if let Ok(mut parsed) =
+                        serde_json::from_str::<serde_json::Map<String, Value>>(&cleaned)
+                    {
+                        Self::sanitize_studio_flags_map(&mut parsed);
+                        return parsed;
+                    }
+                }
+            }
+
+            if !config.studio_custom_flags.is_empty() {
+                let mut map = serde_json::Map::new();
+                for (k, v) in &config.studio_custom_flags {
+                    map.insert(k.clone(), v.clone());
+                }
+                Self::sanitize_studio_flags_map(&mut map);
+                return map;
+            }
+
+            let studio_path = match preloaded_state {
+                Some(st) => crate::launcher::updater::RobloxUpdater::find_local_studio_with_state(st),
+                None => crate::launcher::updater::RobloxUpdater::find_local_studio(),
+            }
+            .map(|s| s.version_dir.join("ClientSettings").join("ClientAppSettings.json"))
+            .unwrap_or_else(Paths::roblox_studio_client_settings_file);
+
+            if studio_path.exists() {
+                if let Ok(content) = fs::read_to_string(&studio_path) {
+                    let cleaned = Self::strip_json_comments(&content);
+                    if let Ok(mut parsed) =
+                        serde_json::from_str::<serde_json::Map<String, Value>>(&cleaned)
+                    {
+                        Self::sanitize_studio_flags_map(&mut parsed);
+                        return parsed;
+                    }
+                }
+            }
+
+            let mut map: serde_json::Map<String, Value> =
+                Self::generate_studio_flags(config).into_iter().collect();
+            Self::sanitize_studio_flags_map(&mut map);
+            return map;
+        }
+
+        let resolved_player = match preloaded_state {
+            Some(st) => crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch_with_state(config, st),
+            None => crate::launcher::updater::RobloxUpdater::resolve_player_version_for_launch(config),
+        };
+        let path_opt = if let Some((_, dir)) = resolved_player {
+            Some(dir.join("ClientSettings").join("ClientAppSettings.json"))
+        } else {
+            let dedicated_studio_active =
+                !config.studio_custom_flags.is_empty() || Paths::studio_flags_file().exists();
+            if dedicated_studio_active {
+                let oxidestrap_mod = Paths::oxidestrap_mods_client_settings_file();
+                let bloxstrap_file = Paths::bloxstrap_modifications_client_settings_file();
+                if oxidestrap_mod.exists() {
+                    Some(oxidestrap_mod)
+                } else if bloxstrap_file.exists() {
+                    Some(bloxstrap_file)
+                } else {
+                    Some(oxidestrap_mod)
+                }
+            } else {
+                let rbx_file = Paths::roblox_client_settings_file();
+                let bloxstrap_file = Paths::bloxstrap_modifications_client_settings_file();
+                let oxidestrap_mod = Paths::oxidestrap_mods_client_settings_file();
+                if rbx_file.exists() {
+                    Some(rbx_file)
+                } else if bloxstrap_file.exists() {
+                    Some(bloxstrap_file)
+                } else if oxidestrap_mod.exists() {
+                    Some(oxidestrap_mod)
+                } else {
+                    Some(rbx_file)
+                }
+            }
+        };
+
+        let read_path = if path_opt.as_deref() == Some(Paths::roblox_client_settings_file().as_path())
+            && Paths::oxidestrap_mods_client_settings_file().is_file()
+        {
+            Some(Paths::oxidestrap_mods_client_settings_file())
+        } else {
+            path_opt
+        };
+
+        if let Some(ref path) = read_path {
+            if path.exists() {
+                if let Ok(content) = fs::read_to_string(path) {
+                    let cleaned = Self::strip_json_comments(&content);
+                    if let Ok(mut parsed) =
+                        serde_json::from_str::<serde_json::Map<String, Value>>(&cleaned)
+                    {
+                        Self::scrub_fake_community_flags(&mut parsed);
+                        return parsed;
+                    }
+                    return Self::generate_flags(config).into_iter().collect();
+                }
+            }
+        }
+
+        let mut map: serde_json::Map<String, Value> =
+            Self::generate_flags(config).into_iter().collect();
+        Self::sanitize_flags_map(&mut map);
+        map
+    }
+
     /// Validates raw JSON string, formats it, saves directly to ClientAppSettings.json, mirrors to all active locations, and synchronizes config
     pub fn save_from_json(
         json_str: &str,
@@ -1109,6 +1390,7 @@ impl FastFlagManager {
             .map_err(|e| format!("JSON Syntax Error: {}", e))?;
 
         Self::scrub_fake_community_flags(&mut parsed);
+        Self::sanitize_flag_types_and_fps(&mut parsed);
 
         let target_path = Self::resolve_client_app_settings_path_for_config(Some(config), version_dir)
             .unwrap_or_else(Paths::roblox_client_settings_file);
@@ -1177,7 +1459,13 @@ impl FastFlagManager {
                 .active_network_boost
                 .as_deref()
                 .and_then(NetworkBoostProfile::from_config_key);
-            let _ = Self::apply_engine_xml_boost_profile(config.target_fps, active_profile);
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(config.target_fps);
+            // Target Player XML ONLY — Player saves must NEVER mutate Studio's GlobalBasicSettings_13_Studio.xml
+            let _ = Self::apply_engine_xml_boost_profile_for_target_xml_only(
+                config.target_fps,
+                active_profile,
+                false,
+            );
         }
 
         Ok((parsed.len(), target_path))
@@ -1623,8 +1911,8 @@ impl FastFlagManager {
     /// Detects which one-click Player-Favored Engine Boost profile is currently active in a parsed FastFlags map
     pub fn detect_active_network_boost_map(map: &serde_json::Map<String, Value>) -> Option<NetworkBoostProfile> {
         let as_int = |key: &str| -> Option<i64> {
-            map.get(key)
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            Self::get_flag_ci(map, key)
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
         };
 
         if as_int("FIntTaskSchedulerThreadMin") != Some(4) {
@@ -1666,7 +1954,8 @@ impl FastFlagManager {
         let mut existing_map: serde_json::Map<String, Value> = if cleaned_existing.trim().is_empty() {
             serde_json::Map::new()
         } else {
-            serde_json::from_str(&cleaned_existing).unwrap_or_default()
+            serde_json::from_str(&cleaned_existing)
+                .map_err(|e| format!("Invalid existing JSON syntax: {}", e))?
         };
 
         let imported_map = Self::parse_imported_flags_object(imported_json_str)?;
@@ -2171,6 +2460,11 @@ impl FastFlagManager {
         }
     }
 
+    fn acquire_roblox_xml_lock() -> Option<RobloxXmlLock> {
+        RobloxXmlLock::try_acquire()
+    }
+
+    #[cfg(test)]
     fn update_global_basic_settings_in_root(
         target_fps: u32,
         roblox_root: &Path,
@@ -2179,30 +2473,84 @@ impl FastFlagManager {
         let res = Self::update_global_basic_settings_at(target_fps, &settings_path);
 
         let studio_settings_path = roblox_root.join("GlobalBasicSettings_13_Studio.xml");
-        if studio_settings_path.exists() {
+        if studio_settings_path.is_file() {
             let _ = Self::update_global_basic_settings_at(target_fps, &studio_settings_path);
         }
 
         res
     }
 
+    fn update_global_basic_settings_for_target_in_root(
+        target_fps: u32,
+        is_studio: bool,
+        roblox_root: &Path,
+    ) -> std::io::Result<()> {
+        let filename = if is_studio {
+            "GlobalBasicSettings_13_Studio.xml"
+        } else {
+            "GlobalBasicSettings_13.xml"
+        };
+        let path = roblox_root.join(filename);
+        if !path.is_file() {
+            return Ok(());
+        }
+        Self::update_global_basic_settings_at(target_fps, &path)
+    }
+
+    /// Synchronizes ONLY the target XML (`GlobalBasicSettings_13.xml` for Player,
+    /// `GlobalBasicSettings_13_Studio.xml` for Studio) without running GPU presentation sync.
+    /// Skips touching the XML while the target Roblox process is running or if the XML does not exist.
+    #[allow(dead_code)]
+    pub fn update_global_basic_settings_for_target_xml_only(
+        target_fps: u32,
+        is_studio: bool,
+    ) -> std::io::Result<()> {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Ok(());
+        }
+        if is_studio {
+            if crate::launcher::process::is_roblox_studio_running() {
+                return Ok(());
+            }
+        } else if crate::launcher::process::is_roblox_running() {
+            return Ok(());
+        }
+
+        Self::update_global_basic_settings_for_target_in_root(
+            target_fps,
+            is_studio,
+            &Paths::roblox_dir(),
+        )
+    }
+
     /// Synchronizes Roblox's native GlobalBasicSettings_13.xml (and Studio's GlobalBasicSettings_13_Studio.xml)
     /// without re-running per-application GPU VSync / DirectX presentation sync.
+    /// Independently skips Player XML while Player is running and Studio XML while Studio is running.
     pub fn update_global_basic_settings_xml_only(target_fps: u32) -> std::io::Result<()> {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return Ok(());
         }
 
-        Self::update_global_basic_settings_in_root(target_fps, &Paths::roblox_dir())
+        let root = Paths::roblox_dir();
+        let mut res = Ok(());
+        if !crate::launcher::process::is_roblox_running() {
+            res = Self::update_global_basic_settings_for_target_in_root(target_fps, false, &root);
+        }
+        if !crate::launcher::process::is_roblox_studio_running() {
+            let _ = Self::update_global_basic_settings_for_target_in_root(target_fps, true, &root);
+        }
+        res
     }
 
     /// Synchronizes Roblox's native GlobalBasicSettings_13.xml (and Studio's GlobalBasicSettings_13_Studio.xml)
     /// plus per-application GPU VSync / DirectX presentation overrides so target FPS above monitor Hz is respected.
+    #[allow(dead_code)]
     pub fn update_global_basic_settings(target_fps: u32) -> std::io::Result<()> {
         let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_fps(target_fps);
         Self::update_global_basic_settings_xml_only(target_fps)
     }
 
+    #[cfg(test)]
     fn apply_engine_xml_boost_profile_in_root(
         target_fps: u32,
         profile: Option<NetworkBoostProfile>,
@@ -2212,15 +2560,63 @@ impl FastFlagManager {
         let res = Self::apply_engine_xml_boost_profile_at(target_fps, profile, &settings_path);
 
         let studio_settings_path = roblox_root.join("GlobalBasicSettings_13_Studio.xml");
-        if studio_settings_path.exists() {
+        if studio_settings_path.is_file() {
             let _ = Self::apply_engine_xml_boost_profile_at(target_fps, profile, &studio_settings_path);
         }
 
         res
     }
 
+    fn apply_engine_xml_boost_profile_for_target_in_root(
+        target_fps: u32,
+        profile: Option<NetworkBoostProfile>,
+        is_studio: bool,
+        roblox_root: &Path,
+    ) -> std::io::Result<()> {
+        let filename = if is_studio {
+            "GlobalBasicSettings_13_Studio.xml"
+        } else {
+            "GlobalBasicSettings_13.xml"
+        };
+        let path = roblox_root.join(filename);
+        if !path.is_file() {
+            return Ok(());
+        }
+        Self::apply_engine_xml_boost_profile_at(target_fps, profile, &path)
+    }
+
+    /// Applies native `UserGameSettings` engine optimizations ONLY to the target XML
+    /// (`GlobalBasicSettings_13.xml` for Player, `GlobalBasicSettings_13_Studio.xml` for Studio)
+    /// without re-running per-application GPU presentation sync.
+    /// Skips touching the XML while the target Roblox process is running or if the XML does not exist.
+    #[allow(dead_code)]
+    pub fn apply_engine_xml_boost_profile_for_target_xml_only(
+        target_fps: u32,
+        profile: Option<NetworkBoostProfile>,
+        is_studio: bool,
+    ) -> std::io::Result<()> {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return Ok(());
+        }
+        if is_studio {
+            if crate::launcher::process::is_roblox_studio_running() {
+                return Ok(());
+            }
+        } else if crate::launcher::process::is_roblox_running() {
+            return Ok(());
+        }
+
+        Self::apply_engine_xml_boost_profile_for_target_in_root(
+            target_fps,
+            profile,
+            is_studio,
+            &Paths::roblox_dir(),
+        )
+    }
+
     /// Applies native `GlobalBasicSettings_13.xml` `UserGameSettings` engine optimizations
     /// without re-running per-application GPU presentation sync (for callers that already ran GPU sync).
+    /// Independently skips Player XML while Player is running and Studio XML while Studio is running.
     pub fn apply_engine_xml_boost_profile_xml_only(
         target_fps: u32,
         profile: Option<NetworkBoostProfile>,
@@ -2229,13 +2625,26 @@ impl FastFlagManager {
             return Ok(());
         }
 
-        Self::apply_engine_xml_boost_profile_in_root(target_fps, profile, &Paths::roblox_dir())
+        let root = Paths::roblox_dir();
+        let mut res = Ok(());
+        if !crate::launcher::process::is_roblox_running() {
+            res = Self::apply_engine_xml_boost_profile_for_target_in_root(
+                target_fps, profile, false, &root,
+            );
+        }
+        if !crate::launcher::process::is_roblox_studio_running() {
+            let _ = Self::apply_engine_xml_boost_profile_for_target_in_root(
+                target_fps, profile, true, &root,
+            );
+        }
+        res
     }
 
     /// Applies native `GlobalBasicSettings_13.xml` `UserGameSettings` engine optimizations
-    /// (`FramerateCap`, `GraphicsOptimizationMode`, `ReducedMotion`, `VignetteEnabled`,
-    /// `MicroProfilerWebServerEnabled`, `OnScreenProfilerEnabled`) plus DirectX presentation tuning
-    /// for the active 1-Click Player-Favored Boost profile.
+    /// (`FramerateCap`, `GraphicsOptimizationMode`, `MicroProfilerWebServerEnabled`,
+    /// `OnScreenProfilerEnabled`) plus DirectX presentation tuning for the active 1-Click
+    /// Player-Favored Boost profile.
+    #[allow(dead_code)]
     pub fn apply_engine_xml_boost_profile(
         target_fps: u32,
         profile: Option<NetworkBoostProfile>,
@@ -2244,31 +2653,158 @@ impl FastFlagManager {
         Self::apply_engine_xml_boost_profile_xml_only(target_fps, profile)
     }
 
-    fn upsert_xml_property(xml: &str, tag_type: &str, prop_name: &str, val_str: &str) -> String {
-        let open_tag = format!("<{} name=\"{}\">", tag_type, prop_name);
-        let close_tag = format!("</{}>", tag_type);
-        if let Some(start_idx) = xml.find(&open_tag) {
-            let val_start = start_idx + open_tag.len();
-            if let Some(end_rel) = xml[val_start..].find(&close_tag) {
-                let end_idx = val_start + end_rel;
-                return format!("{}{}{}", &xml[..val_start], val_str, &xml[end_idx..]);
-            }
+    /// Locates the inner `<Properties>...</Properties>` byte span belonging strictly to
+    /// `<Item class="UserGameSettings">` inside a complete `<roblox>...</roblox>` document.
+    /// Returns `None` for empty, truncated, or structurally invalid XML.
+    fn find_user_game_settings_properties_span(xml: &str) -> Option<(usize, usize)> {
+        let roblox_open = xml.find("<roblox")?;
+        let roblox_close = xml.rfind("</roblox>")?;
+        if roblox_close <= roblox_open {
+            return None;
         }
-        if let Some(props_idx) = xml.find("<Properties>") {
-            let insert_pos = props_idx + "<Properties>".len();
-            return format!(
-                "{}\n\t\t\t{}{}{}",
-                &xml[..insert_pos],
-                open_tag,
-                format!("{}{}", val_str, close_tag),
-                &xml[insert_pos..]
-            );
+        let body = &xml[roblox_open..roblox_close];
+
+        let item_rel = body.find("<Item class=\"UserGameSettings\"")?;
+        let item_start = roblox_open + item_rel;
+        let item_tag_end_rel = xml[item_start..roblox_close].find('>')?;
+        let item_tag_end = item_start + item_tag_end_rel;
+        // Reject self-closing `<Item class="UserGameSettings" .../>`
+        if xml[item_start..item_tag_end].trim_end().ends_with('/') {
+            return None;
         }
-        xml.to_string()
+        let after_item_tag = item_tag_end + 1;
+
+        let props_rel = xml[after_item_tag..roblox_close].find("<Properties>")?;
+        let props_open = after_item_tag + props_rel;
+        // Ensure no nested/sibling <Item> precedes UserGameSettings's <Properties>
+        if xml[after_item_tag..props_open].contains("<Item") {
+            return None;
+        }
+        let props_inner_start = props_open + "<Properties>".len();
+
+        let props_close_rel = xml[props_inner_start..roblox_close].find("</Properties>")?;
+        let props_close = props_inner_start + props_close_rel;
+        let after_props_close = props_close + "</Properties>".len();
+
+        // Require matching `</Item>` before `</roblox>`
+        let item_close_rel = xml[after_props_close..roblox_close].find("</Item>")?;
+        let item_close = after_props_close + item_close_rel;
+        if item_close < after_props_close || item_close >= roblox_close {
+            return None;
+        }
+
+        Some((props_inner_start, props_close))
     }
 
-    /// Synchronizes `GlobalBasicSettings_13.xml` with native C++ `UserGameSettings` optimizations for a 1-Click profile
-    /// in a single read/compare/write pass.
+    /// Validates that `xml` is a complete, non-truncated Roblox `UserGameSettings` document
+    /// containing `<roblox`, `<Item class="UserGameSettings"`, `<Properties>`, `</Properties>`,
+    /// `</Item>`, and `</roblox>` in valid order.
+    #[allow(dead_code)]
+    pub fn is_complete_user_game_settings_xml(xml: &str) -> bool {
+        Self::find_user_game_settings_properties_span(xml).is_some()
+    }
+
+    fn read_xml_property<'a>(xml: &'a str, tag_type: &str, prop_name: &str) -> Option<&'a str> {
+        let (props_inner_start, props_close) = Self::find_user_game_settings_properties_span(xml)?;
+        let props_slice = &xml[props_inner_start..props_close];
+        let tag_prefix = format!("<{} name=\"{}\"", tag_type, prop_name);
+        let rel_pos = props_slice.find(&tag_prefix)?;
+        let after_prefix = &props_slice[rel_pos + tag_prefix.len()..];
+        let trimmed = after_prefix.trim_start();
+        if trimmed.starts_with("/>") {
+            return Some("");
+        }
+        if !trimmed.starts_with('>') {
+            return None;
+        }
+        let val_slice = &trimmed[1..];
+        let close_tag = format!("</{}>", tag_type);
+        let end_rel = val_slice.find(&close_tag)?;
+        let val = &val_slice[..end_rel];
+        if val.contains('<') {
+            return None;
+        }
+        Some(val.trim())
+    }
+
+    /// Scoped upsert of a property strictly inside `<Item class="UserGameSettings">`'s `<Properties>` block.
+    /// Handles self-closing tags (`<int name="FramerateCap"/>` or whitespace before `/>`) and returns
+    /// `None` (aborting the write) if the XML is incomplete or an existing opening tag is truncated/unclosed.
+    fn upsert_xml_property(
+        xml: &str,
+        tag_type: &str,
+        prop_name: &str,
+        val_str: &str,
+    ) -> Option<String> {
+        let (props_inner_start, props_close) = Self::find_user_game_settings_properties_span(xml)?;
+        let props_slice = &xml[props_inner_start..props_close];
+        let tag_prefix = format!("<{} name=\"{}\"", tag_type, prop_name);
+        let open_tag = format!("<{} name=\"{}\">", tag_type, prop_name);
+        let close_tag = format!("</{}>", tag_type);
+
+        if let Some(rel_pos) = props_slice.find(&tag_prefix) {
+            let tag_start = props_inner_start + rel_pos;
+            let after_prefix_start = tag_start + tag_prefix.len();
+            let after_prefix = &xml[after_prefix_start..props_close];
+            let ws_len = after_prefix.len() - after_prefix.trim_start().len();
+            let rest = &after_prefix[ws_len..];
+
+            if rest.starts_with("/>") {
+                let tag_end = after_prefix_start + ws_len + 2;
+                return Some(format!(
+                    "{}{}{}{}{}",
+                    &xml[..tag_start],
+                    open_tag,
+                    val_str,
+                    close_tag,
+                    &xml[tag_end..]
+                ));
+            }
+            if rest.starts_with('>') {
+                let val_start = after_prefix_start + ws_len + 1;
+                let end_rel = xml[val_start..props_close].find(&close_tag)?;
+                // Reject truncated tag whose body spans into a following XML tag
+                if xml[val_start..val_start + end_rel].contains('<') {
+                    return None;
+                }
+                let end_idx = val_start + end_rel;
+                return Some(format!("{}{}{}", &xml[..val_start], val_str, &xml[end_idx..]));
+            }
+            // Malformed or truncated opening tag: abort rather than injecting duplicate tags
+            return None;
+        }
+
+        Some(format!(
+            "{}\n\t\t\t{}{}{}{}",
+            &xml[..props_inner_start],
+            open_tag,
+            val_str,
+            close_tag,
+            &xml[props_inner_start..]
+        ))
+    }
+
+    /// Saves a permanent one-time `.oxidestrap.bak` copy of a real Roblox-generated settings XML
+    /// (>5 properties inside `UserGameSettings`) immediately before OxideStrap's first mutation.
+    fn backup_xml_once_if_real(settings_path: &Path, original_content: &str) -> std::io::Result<()> {
+        let Some(file_name) = settings_path.file_name() else {
+            return Ok(());
+        };
+        let mut bak_name = file_name.to_os_string();
+        bak_name.push(".oxidestrap.bak");
+        let bak_path = settings_path.with_file_name(bak_name);
+        if bak_path.exists() {
+            return Ok(());
+        }
+        if let Some((start, end)) = Self::find_user_game_settings_properties_span(original_content) {
+            let prop_count = original_content[start..end].matches(" name=\"").count();
+            if prop_count > 5 {
+                crate::config::atomic_write_file(&bak_path, original_content)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves the safe XML `FramerateCap` integer, clamping 0 to 1 because
     /// `<int name="FramerateCap">0</int>` freezes Roblox's startup LuaApp scheduler solid white.
     fn resolve_xml_framerate_cap(target_fps: u32) -> u32 {
@@ -2279,13 +2815,31 @@ impl FastFlagManager {
         }
     }
 
+    /// Synchronizes an existing valid `GlobalBasicSettings_13*.xml` with native C++ `UserGameSettings`
+    /// optimizations in a single locked read/compare/write pass.
+    /// NEVER fabricates stub XMLs when the file is missing, NEVER overwrites truncated/invalid XML,
+    /// NEVER touches `GraphicsOptimizationMode` when `profile.is_none()`, and preserves explicitly
+    /// enabled MicroProfiler settings.
     pub fn apply_engine_xml_boost_profile_at(
         target_fps: u32,
         profile: Option<NetworkBoostProfile>,
         settings_path: &Path,
     ) -> std::io::Result<()> {
-        let cap_val = Self::resolve_xml_framerate_cap(target_fps);
+        // NEVER fabricate minimal stub XMLs — let Roblox/Studio initialize its full ~80-property schema natively.
+        if !settings_path.is_file() {
+            return Ok(());
+        }
 
+        let Some(_xml_lock) = Self::acquire_roblox_xml_lock() else {
+            return Ok(());
+        };
+
+        // Re-verify existence under lock
+        if !settings_path.is_file() {
+            return Ok(());
+        }
+
+        let cap_val = Self::resolve_xml_framerate_cap(target_fps);
         let is_boost = matches!(
             profile,
             Some(NetworkBoostProfile::CompetitiveHitReg)
@@ -2293,86 +2847,91 @@ impl FastFlagManager {
                 | Some(NetworkBoostProfile::SmoothAntiJitter)
         );
 
-        if !settings_path.exists() {
-            if let Some(parent) = settings_path.parent() {
-                if parent.is_dir() {
-                    let mut xml = format!(
-                        "<roblox xmlns:xmime=\"http://www.w3.org/2005/05/xmlmime\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"http://www.roblox.com/roblox.xsd\" version=\"4\">\n\t<External>null</External>\n\t<External>nil</External>\n\t<Item class=\"UserGameSettings\" referent=\"RBX0\">\n\t\t<Properties>\n\t\t\t<int name=\"FramerateCap\">{}</int>\n\t\t</Properties>\n\t</Item>\n</roblox>\n",
-                        cap_val
-                    );
-                    xml = Self::upsert_xml_property(&xml, "token", "GraphicsOptimizationMode", "1");
-                    if is_boost {
-                        xml = Self::upsert_xml_property(&xml, "bool", "MicroProfilerWebServerEnabled", "false");
-                        xml = Self::upsert_xml_property(&xml, "bool", "OnScreenProfilerEnabled", "false");
-                    }
-                    crate::config::atomic_write_file(settings_path, &xml)?;
-                }
-            }
+        let content = fs::read_to_string(settings_path)?;
+        if !Self::is_complete_user_game_settings_xml(&content) {
             return Ok(());
         }
 
-        let content = fs::read_to_string(settings_path)?;
-        let mut updated = Self::upsert_xml_property(&content, "int", "FramerateCap", &cap_val.to_string());
+        let Some(mut updated) =
+            Self::upsert_xml_property(&content, "int", "FramerateCap", &cap_val.to_string())
+        else {
+            return Ok(());
+        };
 
         if is_boost {
-            // Keep GraphicsOptimizationMode=1 so Roblox's in-game Graphics Quality slider (1-10) renders at full native fidelity!
-            updated = Self::upsert_xml_property(&updated, "token", "GraphicsOptimizationMode", "1");
-            updated = Self::upsert_xml_property(&updated, "bool", "MicroProfilerWebServerEnabled", "false");
-            updated = Self::upsert_xml_property(&updated, "bool", "OnScreenProfilerEnabled", "false");
-        } else {
-            updated = Self::upsert_xml_property(&updated, "token", "GraphicsOptimizationMode", "1");
+            // Keep GraphicsOptimizationMode=1 under active boost so Roblox's Graphics Quality slider stays at native fidelity
+            let Some(next) = Self::upsert_xml_property(&updated, "token", "GraphicsOptimizationMode", "1") else {
+                return Ok(());
+            };
+            updated = next;
+
+            // Preserve explicitly user-enabled MicroProfiler settings rather than clobbering them
+            let micro_web_enabled = Self::read_xml_property(&content, "bool", "MicroProfilerWebServerEnabled")
+                .map_or(false, |v| v.eq_ignore_ascii_case("true"));
+            if !micro_web_enabled {
+                let Some(next) = Self::upsert_xml_property(
+                    &updated,
+                    "bool",
+                    "MicroProfilerWebServerEnabled",
+                    "false",
+                ) else {
+                    return Ok(());
+                };
+                updated = next;
+            }
+
+            let onscreen_prof_enabled = Self::read_xml_property(&content, "bool", "OnScreenProfilerEnabled")
+                .map_or(false, |v| v.eq_ignore_ascii_case("true"));
+            if !onscreen_prof_enabled {
+                let Some(next) = Self::upsert_xml_property(
+                    &updated,
+                    "bool",
+                    "OnScreenProfilerEnabled",
+                    "false",
+                ) else {
+                    return Ok(());
+                };
+                updated = next;
+            }
         }
 
         if updated != content {
+            Self::backup_xml_once_if_real(settings_path, &content)?;
             crate::config::atomic_write_file(settings_path, &updated)?;
         }
         Ok(())
     }
 
-    /// Synchronizes a specific GlobalBasicSettings_13.xml path atomically so tests or custom paths can be targeted
+    /// Synchronizes an existing valid `GlobalBasicSettings_13*.xml` path atomically so tests or custom
+    /// paths can be targeted. NEVER fabricates stub XMLs when the file is missing or overwrites truncated XML.
     pub fn update_global_basic_settings_at(target_fps: u32, settings_path: &Path) -> std::io::Result<()> {
-        let cap_val = Self::resolve_xml_framerate_cap(target_fps);
-
-        if !settings_path.exists() {
-            if let Some(parent) = settings_path.parent() {
-                if parent.is_dir() {
-                    let minimal_xml = format!(
-                        "<roblox xmlns:xmime=\"http://www.w3.org/2005/05/xmlmime\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"http://www.roblox.com/roblox.xsd\" version=\"4\">\n\t<External>null</External>\n\t<External>nil</External>\n\t<Item class=\"UserGameSettings\" referent=\"RBX0\">\n\t\t<Properties>\n\t\t\t<int name=\"FramerateCap\">{}</int>\n\t\t</Properties>\n\t</Item>\n</roblox>\n",
-                        cap_val
-                    );
-                    crate::config::atomic_write_file(settings_path, &minimal_xml)?;
-                }
-            }
+        if !settings_path.is_file() {
             return Ok(());
         }
 
-        let content = fs::read_to_string(settings_path)?;
-
-        let updated = if let Some(start_idx) = content.find("<int name=\"FramerateCap\">") {
-            let val_start = start_idx + "<int name=\"FramerateCap\">".len();
-            if let Some(end_rel) = content[val_start..].find("</int>") {
-                let end_idx = val_start + end_rel;
-                Some(format!("{}{}{}", &content[..val_start], cap_val, &content[end_idx..]))
-            } else {
-                None
-            }
-        } else if let Some(props_idx) = content.find("<Properties>") {
-            let insert_pos = props_idx + "<Properties>".len();
-            Some(format!(
-                "{}\n\t\t\t<int name=\"FramerateCap\">{}</int>{}",
-                &content[..insert_pos],
-                cap_val,
-                &content[insert_pos..]
-            ))
-        } else {
-            None
+        let Some(_xml_lock) = Self::acquire_roblox_xml_lock() else {
+            return Ok(());
         };
 
-        // Only write if modified, using atomic_write_file so Roblox never sees a truncated XML
-        if let Some(new_content) = updated {
-            if new_content != content {
-                crate::config::atomic_write_file(settings_path, &new_content)?;
-            }
+        if !settings_path.is_file() {
+            return Ok(());
+        }
+
+        let cap_val = Self::resolve_xml_framerate_cap(target_fps);
+        let content = fs::read_to_string(settings_path)?;
+        if !Self::is_complete_user_game_settings_xml(&content) {
+            return Ok(());
+        }
+
+        let Some(new_content) =
+            Self::upsert_xml_property(&content, "int", "FramerateCap", &cap_val.to_string())
+        else {
+            return Ok(());
+        };
+
+        if new_content != content {
+            Self::backup_xml_once_if_real(settings_path, &content)?;
+            crate::config::atomic_write_file(settings_path, &new_content)?;
         }
         Ok(())
     }
@@ -2408,28 +2967,49 @@ impl FastFlagManager {
         keys
     }
 
-    fn load_managed_custom_flag_keys() -> Vec<String> {
-        let _lock = crate::config::ConfigFileLock::acquire();
-        crate::config::AppState::load_raw().managed_custom_flag_keys
+    /// Reads `state.json` directly while the caller already holds `ConfigFileLock`
+    /// (deadlock-free regardless of whether `AppState::load_raw` acquires `ConfigFileLock`).
+    fn read_state_file_unlocked() -> AppState {
+        let state_path = Paths::state_file();
+        if let Ok(content) = fs::read_to_string(&state_path) {
+            if !content.trim().is_empty() {
+                if let Ok(state) = serde_json::from_str::<AppState>(&content) {
+                    return state;
+                }
+            }
+        }
+        let backup_path = state_path.with_extension("json.bak");
+        if let Ok(content) = fs::read_to_string(&backup_path) {
+            if !content.trim().is_empty() {
+                if let Ok(state) = serde_json::from_str::<AppState>(&content) {
+                    return state;
+                }
+            }
+        }
+        AppState::default()
+    }
+
+    fn write_state_file_unlocked(state: &AppState) {
+        let state_path = Paths::state_file();
+        if let Some(parent) = state_path.parent() {
+            if !crate::launcher::gpu_driver::is_test_harness_active()
+                || parent.exists()
+                || !state.managed_custom_flag_keys.is_empty()
+            {
+                let _ = fs::create_dir_all(parent);
+                if let Ok(json) = serde_json::to_string_pretty(state) {
+                    let _ = crate::config::atomic_write_file(&state_path, &json);
+                }
+            }
+        }
     }
 
     fn sync_managed_custom_flag_keys_with_desired(desired: Vec<String>) {
         let _lock = crate::config::ConfigFileLock::acquire();
-        let mut state = crate::config::AppState::load_raw();
+        let mut state = Self::read_state_file_unlocked();
         if state.managed_custom_flag_keys != desired {
             state.managed_custom_flag_keys = desired;
-            let state_path = Paths::state_file();
-            if let Some(parent) = state_path.parent() {
-                if !crate::launcher::gpu_driver::is_test_harness_active()
-                    || parent.exists()
-                    || !state.managed_custom_flag_keys.is_empty()
-                {
-                    let _ = fs::create_dir_all(parent);
-                    if let Ok(json) = serde_json::to_string_pretty(&state) {
-                        let _ = crate::config::atomic_write_file(&state_path, &json);
-                    }
-                }
-            }
+            Self::write_state_file_unlocked(&state);
         }
     }
 
@@ -2495,7 +3075,12 @@ impl FastFlagManager {
         version_dir: &Path,
         config: &AppConfig,
         preserve_unmanaged_disk_flags: bool,
+        preloaded_state: Option<&AppState>,
+        defer_secondary_mirrors: bool,
     ) -> std::io::Result<()> {
+        // Auto-restore any leftover Safe Mode backup before applying normal flags
+        let _ = Self::restore_version_flags_from_safe_mode(version_dir, false);
+
         let settings_dir = version_dir.join("ClientSettings");
         let target_file = settings_dir.join("ClientAppSettings.json");
 
@@ -2503,14 +3088,34 @@ impl FastFlagManager {
         let mut flags: serde_json::Map<String, Value> = if preserve_unmanaged_disk_flags {
             existing_target
                 .as_deref()
-                .and_then(|c| serde_json::from_str(c).ok())
+                .and_then(Self::parse_existing_flags_json)
                 .unwrap_or_default()
         } else {
             serde_json::Map::new()
         };
 
         let desired_managed_keys = Self::managed_custom_flag_keys_for_config(config);
-        let mut managed_keys_unchanged = false;
+
+        // Hold ConfigFileLock across the entire managed_custom_flag_keys load + update transaction
+        // whenever preloaded_state is None so concurrent writers cannot drop managed key updates.
+        let _managed_tx_lock = if preloaded_state.is_none() {
+            Some(crate::config::ConfigFileLock::acquire())
+        } else {
+            None
+        };
+        let mut locked_disk_state: Option<AppState> = if _managed_tx_lock.is_some() {
+            Some(Self::read_state_file_unlocked())
+        } else {
+            None
+        };
+
+        let managed_keys_unchanged = if let Some(st) = preloaded_state {
+            st.managed_custom_flag_keys == desired_managed_keys
+        } else if let Some(ref st) = locked_disk_state {
+            st.managed_custom_flag_keys == desired_managed_keys
+        } else {
+            false
+        };
 
         if preserve_unmanaged_disk_flags {
             // 1. Purge all preset keys unconditionally (case-insensitively) so obsolete choices do not linger
@@ -2550,14 +3155,26 @@ impl FastFlagManager {
                     "DFIntRakNetMaxSplitPackets",
                 ],
             );
+            // Always purge stale BOOST_MANAGED_KEYS not explicitly in config.custom_flags,
+            // even when config.active_network_boost is None (Vanilla reset across versions).
             if config.active_network_boost.is_some() {
                 flags.retain(|k, _| !Self::is_booster_managed_flag(k));
+            } else {
+                flags.retain(|k, _| {
+                    !Self::is_booster_managed_flag(k)
+                        || config.custom_flags.keys().any(|ck| ck.eq_ignore_ascii_case(k))
+                });
             }
-            // Purge custom/profile keys previously written by OxideStrap that are no longer active
-            let prev_managed_keys = Self::load_managed_custom_flag_keys();
-            managed_keys_unchanged = prev_managed_keys == desired_managed_keys;
-            for prev_key in prev_managed_keys {
-                flags.remove(&prev_key);
+            // Purge custom/profile keys previously written by OxideStrap (case-insensitively)
+            let prev_managed_keys: &[String] = if let Some(st) = preloaded_state {
+                &st.managed_custom_flag_keys
+            } else if let Some(ref st) = locked_disk_state {
+                &st.managed_custom_flag_keys
+            } else {
+                &[]
+            };
+            if !prev_managed_keys.is_empty() {
+                flags.retain(|k, _| !prev_managed_keys.iter().any(|prev| k.eq_ignore_ascii_case(prev)));
             }
             Self::scrub_fake_community_flags(&mut flags);
         }
@@ -2581,14 +3198,24 @@ impl FastFlagManager {
         }
 
         if !managed_keys_unchanged {
-            Self::sync_managed_custom_flag_keys_with_desired(desired_managed_keys);
+            if let Some(ref mut st) = locked_disk_state {
+                st.managed_custom_flag_keys = desired_managed_keys;
+                Self::write_state_file_unlocked(st);
+                drop(_managed_tx_lock);
+            } else {
+                drop(_managed_tx_lock);
+                Self::sync_managed_custom_flag_keys_with_desired(desired_managed_keys);
+            }
+        } else {
+            drop(_managed_tx_lock);
         }
 
-        // Mirror to other locations atomically if they exist or differ (only when targeting a live Roblox version installation)
+        // Mirror to other locations atomically if they exist or differ (only when targeting a live Roblox version installation).
+        // On hot unchanged launches (`defer_secondary_mirrors && !needs_write`), skip reading/cloning/formatting the 3 mirrors.
         let is_live_roblox = version_dir.starts_with(Paths::roblox_versions_dir())
             || version_dir.starts_with(Paths::bloxstrap_versions_dir());
 
-        if is_live_roblox {
+        if is_live_roblox && !(defer_secondary_mirrors && !needs_write) {
             Self::mirror_live_flags_to_secondary_targets(
                 &flags,
                 &serialized,
@@ -2601,16 +3228,35 @@ impl FastFlagManager {
         Ok(())
     }
 
+    /// Applies flags to a specific Roblox version using an optional caller-preloaded `AppState`
+    /// (avoiding `ConfigFileLock` + re-parsing `state.json`) and optional deferral of secondary
+    /// mirror file syncs on unchanged hot launches (`defer_secondary_mirrors && !needs_write`).
+    #[allow(dead_code)]
+    pub fn apply_to_version_with_state(
+        version_dir: &Path,
+        config: &AppConfig,
+        preloaded_state: Option<&AppState>,
+        defer_secondary_mirrors: bool,
+    ) -> std::io::Result<()> {
+        Self::apply_to_version_internal(
+            version_dir,
+            config,
+            true,
+            preloaded_state,
+            defer_secondary_mirrors,
+        )
+    }
+
     /// Applies flags to a specific Roblox version without wiping unmanaged external disk flags,
     /// while removing any previously OxideStrap-managed custom/profile keys that are no longer active.
     pub fn apply_to_version(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
-        Self::apply_to_version_internal(version_dir, config, true)
+        Self::apply_to_version_with_state(version_dir, config, None, false)
     }
 
     /// Authoritatively replaces a version directory's `ClientAppSettings.json` (and live mirrors)
     /// to match `config` cleanly on profile switch, preset apply, or backup restore.
     pub fn apply_profile_to_version(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
-        Self::apply_to_version_internal(version_dir, config, false)
+        Self::apply_to_version_internal(version_dir, config, false, None, false)
     }
 
     /// Authoritatively updates any existing secondary `ClientAppSettings.json` mirror locations
@@ -2643,9 +3289,43 @@ impl FastFlagManager {
         }
     }
 
-    /// Removes FastFlag overrides from a Roblox version directory for Safe Mode without
-    /// mutating `config.json`, `studio_flags.json`, or `mods/`.
-    /// Deletes `ClientAppSettings.json` rather than writing `{}` so live-flag sync does not wipe `config.custom_flags`.
+    fn safe_mode_backup_path_for(target_file: &Path) -> PathBuf {
+        target_file.with_file_name("ClientAppSettings.json.safemode.bak")
+    }
+
+    fn park_settings_file_for_safe_mode(target_file: &Path) -> std::io::Result<()> {
+        if !target_file.is_file() {
+            return Ok(());
+        }
+        let bak_file = Self::safe_mode_backup_path_for(target_file);
+        if !bak_file.exists() {
+            fs::rename(target_file, &bak_file)?;
+        } else {
+            // Nested Safe Mode call: preserve the original `.safemode.bak` without overwriting it
+            fs::remove_file(target_file)?;
+        }
+        Ok(())
+    }
+
+    fn restore_settings_file_from_safe_mode(target_file: &Path) -> std::io::Result<()> {
+        let bak_file = Self::safe_mode_backup_path_for(target_file);
+        if bak_file.is_file() {
+            if !target_file.exists() {
+                fs::rename(&bak_file, target_file)?;
+            } else {
+                // Target was already re-created by a fresh save/apply; clean up stale backup
+                let _ = fs::remove_file(&bak_file);
+            }
+        }
+        Ok(())
+    }
+
+    /// Parks FastFlag overrides from a Roblox version directory into `ClientAppSettings.json.safemode.bak`
+    /// for Safe Mode without permanently deleting user flags or mutating `config.json`, `studio_flags.json`, or `mods/`.
+    /// - For Studio Safe Mode, also parks `%LocalAppData%\Roblox\ClientSettings\ClientAppSettings.json`
+    ///   when no Roblox Player instance is running (Studio 0.745+ reads root `ClientSettings`).
+    /// - For Player Safe Mode on live installations, skips parking shared/live files if another
+    ///   `RobloxPlayerBeta.exe` instance is already running.
     pub fn clear_version_flags_for_safe_mode(
         version_dir: &Path,
         is_studio: bool,
@@ -2653,31 +3333,52 @@ impl FastFlagManager {
     ) -> std::io::Result<()> {
         let settings_dir = version_dir.join("ClientSettings");
         let target_file = settings_dir.join("ClientAppSettings.json");
-        if target_file.is_file() {
-            fs::remove_file(&target_file)?;
-        }
-        if settings_dir.is_dir() {
-            let is_empty = fs::read_dir(&settings_dir)
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(false);
-            if is_empty {
-                let _ = fs::remove_dir(&settings_dir);
-            }
+        let is_live_roblox = version_dir.starts_with(Paths::roblox_versions_dir())
+            || version_dir.starts_with(Paths::bloxstrap_versions_dir());
+        let is_live_studio = is_studio && (version_dir == Paths::roblox_studio_dir() || is_live_roblox);
+
+        if !is_studio && is_live_roblox && crate::launcher::process::is_roblox_running() {
+            return Ok(());
         }
 
-        if !is_studio {
-            let is_live_roblox = version_dir.starts_with(Paths::roblox_versions_dir())
-                || version_dir.starts_with(Paths::bloxstrap_versions_dir());
-            if is_live_roblox
-                && config.studio_custom_flags.is_empty()
-                && !Paths::studio_flags_file().exists()
-                && !crate::launcher::process::is_roblox_studio_running()
-            {
+        Self::park_settings_file_for_safe_mode(&target_file)?;
+
+        if is_studio {
+            if is_live_studio && !crate::launcher::process::is_roblox_running() {
                 let roblox_root = Paths::roblox_client_settings_file();
-                if roblox_root.is_file() {
-                    let _ = fs::remove_file(&roblox_root);
-                }
+                let _ = Self::park_settings_file_for_safe_mode(&roblox_root);
             }
+        } else if is_live_roblox
+            && config.studio_custom_flags.is_empty()
+            && !Paths::studio_flags_file().exists()
+            && !crate::launcher::process::is_roblox_studio_running()
+            && !crate::launcher::process::is_roblox_running()
+        {
+            let roblox_root = Paths::roblox_client_settings_file();
+            let _ = Self::park_settings_file_for_safe_mode(&roblox_root);
+        }
+
+        Ok(())
+    }
+
+    /// Restores any `ClientAppSettings.json.safemode.bak` parked by `clear_version_flags_for_safe_mode`
+    /// on Safe Mode exit or before the next normal launch.
+    #[allow(dead_code)]
+    pub fn restore_version_flags_from_safe_mode(
+        version_dir: &Path,
+        is_studio: bool,
+    ) -> std::io::Result<()> {
+        let target_file = version_dir
+            .join("ClientSettings")
+            .join("ClientAppSettings.json");
+        Self::restore_settings_file_from_safe_mode(&target_file)?;
+
+        let is_live_roblox = version_dir.starts_with(Paths::roblox_versions_dir())
+            || version_dir.starts_with(Paths::bloxstrap_versions_dir());
+        let is_live_studio = is_studio && (version_dir == Paths::roblox_studio_dir() || is_live_roblox);
+        if is_live_roblox || is_live_studio {
+            let roblox_root = Paths::roblox_client_settings_file();
+            let _ = Self::restore_settings_file_from_safe_mode(&roblox_root);
         }
 
         Ok(())
@@ -2694,10 +3395,14 @@ impl FastFlagManager {
     }
 
     /// Injects FastFlags directly into Roblox Studio's `<StudioDir>\ClientSettings\ClientAppSettings.json`.
-    /// Uses Studio's independent FastFlag profile (`studio_custom_flags` / `studio_flags.json`) when configured,
-    /// sanitizes flags, preserves custom Studio flags, and ensures Studio's ClientSettings directory exists.
+    /// Uses Studio's independent FastFlag profile (`studio_custom_flags` authoritative when non-empty,
+    /// otherwise `studio_flags.json`), sanitizes flags, filters Studio-incompatible keys when falling
+    /// back to Player flags, and ensures Studio's ClientSettings directory exists.
     #[allow(dead_code)]
     pub fn apply_to_studio_version(studio_dir: &Path, config: &AppConfig) -> std::io::Result<PathBuf> {
+        // Auto-restore any leftover Safe Mode backup before applying normal Studio flags
+        let _ = Self::restore_version_flags_from_safe_mode(studio_dir, true);
+
         let settings_dir = studio_dir.join("ClientSettings");
         let target_file = settings_dir.join("ClientAppSettings.json");
 
@@ -2705,68 +3410,65 @@ impl FastFlagManager {
         let is_live_studio = studio_dir == Paths::roblox_studio_dir()
             || studio_dir.starts_with(Paths::roblox_versions_dir())
             || studio_dir.starts_with(Paths::bloxstrap_versions_dir());
-        let has_dedicated_studio_profile = !config.studio_custom_flags.is_empty()
-            || (is_live_studio && studio_profile_file.exists());
 
         let existing_target = fs::read_to_string(&target_file).ok();
-        let mut flags: serde_json::Map<String, Value> = if has_dedicated_studio_profile {
-            let mut m = serde_json::Map::new();
-            let mut loaded_from_disk_profile = false;
-            if is_live_studio && studio_profile_file.exists() {
-                if let Ok(content) = fs::read_to_string(&studio_profile_file) {
-                    let cleaned = Self::strip_json_comments(&content);
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Map<String, Value>>(&cleaned) {
-                        m = parsed;
-                        loaded_from_disk_profile = true;
-                    }
-                }
-            }
-            if !loaded_from_disk_profile || !config.studio_custom_flags.is_empty() {
-                for (k, v) in Self::generate_studio_flags(config) {
-                    m.insert(k, v);
-                }
-            }
-            m
+        let mut flags: serde_json::Map<String, Value> = if !config.studio_custom_flags.is_empty() {
+            // Authoritative Studio profile in config: never resurrect deleted keys from stale studio_flags.json
+            Self::generate_studio_flags(config).into_iter().collect()
+        } else if is_live_studio && studio_profile_file.exists() {
+            fs::read_to_string(&studio_profile_file)
+                .ok()
+                .and_then(|c| Self::parse_existing_flags_json(&c))
+                .unwrap_or_else(|| Self::generate_studio_flags(config).into_iter().collect())
         } else {
             let mut m: serde_json::Map<String, Value> = existing_target
                 .as_deref()
-                .and_then(|c| serde_json::from_str(c).ok())
+                .and_then(Self::parse_existing_flags_json)
                 .unwrap_or_default();
 
-            // Purge preset keys before applying config
-            m.remove("FFlagTaskSchedulerLimitTargetFpsTo240");
-            m.remove("FFlagTaskSchedulerLimitTargetFpsTo2402");
-            m.remove("FFlagEnableRefreshRateGuard");
-            m.remove("FFlagDebugGraphicsPreferVulkan");
-            m.remove("FFlagDebugGraphicsPreferD3D11");
-            m.remove("FFlagDebugGraphicsPreferD3D11FL10");
-            m.remove("FFlagDebugGraphicsDisableVulkan");
-            m.remove("FFlagDebugGraphicsDisableDirect3D11");
-            m.remove("FFlagDebugForceFutureIsBrightPhase3");
-            m.remove("DFFlagDebugRenderForceTechnologyVoxel");
-            m.remove("DFFlagTextureQualityOverrideEnabled");
-            m.remove("DFIntTextureQualityOverride");
-            m.remove("FIntAntialiasingQuality");
-            m.remove("FFlagDisablePostFx");
-            m.remove("FIntFRMMaxGrassDistance");
-            m.remove("FIntFRMMinGrassDistance");
-            m.remove("FFlagEnableInGameMenuChrome");
-            m.remove("FFlagDisableNewIGMinDUA");
-            m.remove("FFlagEnableBubbleChatFromChatService");
-            m.remove("FFlagDisableFaceAnim");
-            m.remove("DFFlagEnableDynamicHeadByDefault");
-            m.remove("DFIntAnimationLodFacsDistanceMin");
-            m.remove("DFIntAnimationLodFacsDistanceMax");
-            m.remove("DFIntAnimationLodFacsVisibilityDenominator");
-            m.remove("DFIntS2PhysicsSenderRate");
-            m.remove("DFIntMaxAcceptableUpdateDelay");
-            m.remove("DFIntClientPacketMaxDelayMs");
-            m.remove("DFIntLargePacketQueueSizeCutoffMB");
-            m.remove("DFIntNetworkPredictPhysFactor");
-            m.remove("DFIntRakNetMaxSplitPackets");
+            // Purge preset keys case-insensitively (including D3D12) before applying fallback config
+            Self::remove_keys_ci(
+                &mut m,
+                &[
+                    "FFlagTaskSchedulerLimitTargetFpsTo240",
+                    "FFlagTaskSchedulerLimitTargetFpsTo2402",
+                    "FFlagEnableRefreshRateGuard",
+                    "FFlagDebugGraphicsPreferVulkan",
+                    "FFlagDebugGraphicsPreferD3D11",
+                    "FFlagDebugGraphicsPreferD3D11FL10",
+                    "FFlagDebugGraphicsPreferD3D12",
+                    "FFlagDebugGraphicsDisableVulkan",
+                    "FFlagDebugGraphicsDisableDirect3D11",
+                    "FFlagDebugForceFutureIsBrightPhase3",
+                    "DFFlagDebugRenderForceTechnologyVoxel",
+                    "DFFlagTextureQualityOverrideEnabled",
+                    "DFIntTextureQualityOverride",
+                    "FIntAntialiasingQuality",
+                    "FFlagDisablePostFx",
+                    "FIntFRMMaxGrassDistance",
+                    "FIntFRMMinGrassDistance",
+                    "FFlagEnableInGameMenuChrome",
+                    "FFlagDisableNewIGMinDUA",
+                    "FFlagEnableBubbleChatFromChatService",
+                    "FFlagDisableFaceAnim",
+                    "DFFlagEnableDynamicHeadByDefault",
+                    "DFIntAnimationLodFacsDistanceMin",
+                    "DFIntAnimationLodFacsDistanceMax",
+                    "DFIntAnimationLodFacsVisibilityDenominator",
+                    "DFIntS2PhysicsSenderRate",
+                    "DFIntMaxAcceptableUpdateDelay",
+                    "DFIntClientPacketMaxDelayMs",
+                    "DFIntLargePacketQueueSizeCutoffMB",
+                    "DFIntNetworkPredictPhysFactor",
+                    "DFIntRakNetMaxSplitPackets",
+                ],
+            );
             Self::scrub_fake_community_flags(&mut m);
 
             for (k, v) in Self::generate_flags(config) {
+                if Self::studio_incompatible_reason(&k).is_some() {
+                    continue;
+                }
                 m.insert(k, v);
             }
             m
@@ -2786,19 +3488,43 @@ impl FastFlagManager {
         Ok(target_file)
     }
 
+    /// Sanitizes FastFlag value types (Bool/Int/String, rejecting floats in Int flags) and negative
+    /// FPS values without rewriting renderer conflicts or injecting extra keys — suitable for raw
+    /// editor saves (`save_from_json`) so Crash Doctor can still surface conflicting renderer flags.
+    fn sanitize_flag_types_and_fps(flags: &mut serde_json::Map<String, Value>) {
+        Self::sanitize_flags_map_inner(flags, false);
+    }
+
     /// Sanitizes FastFlags to prevent crashes, type mismatches, or anti-cheat triggers:
-    /// - Normalizes booleans: FFlag/DFFlag must be JSON boolean or "True"/"False", removing corrupted strings like "Active"
-    /// - Normalizes integers: DFInt/FInt must be JSON numbers, converting string numbers like "60" to numbers
+    /// - Case-insensitive prefix normalization for `FFlag`/`DFFlag`/`SFFlag`, `FInt`/`DFInt`/`SFInt`,
+    ///   and `FString`/`DFString`/`SFString`
+    /// - Rejects non-integer floats in `FInt`/`DFInt`/`SFInt` so `-5.5` cannot bypass FPS sanitization
+    /// - Removes deprecated/unsupported `FFlagDebugGraphicsPreferOpenGL` and `FFlagDebugGraphicsPreferMetal`
     pub fn sanitize_flags_map(flags: &mut serde_json::Map<String, Value>) {
+        Self::sanitize_flags_map_inner(flags, true);
+    }
+
+    fn sanitize_flags_map_inner(flags: &mut serde_json::Map<String, Value>, resolve_backends: bool) {
+        let starts_ci = |s: &str, prefix: &str| {
+            crate::launcher::cpu_features::starts_with_ignore_ascii_case(s, prefix)
+        };
+        let is_truthy = |v: &Value| -> bool {
+            v.as_bool() == Some(true)
+                || v.as_i64() == Some(1)
+                || v.as_u64() == Some(1)
+                || v.as_str()
+                    .map_or(false, |s| s.eq_ignore_ascii_case("true") || s.trim() == "1")
+        };
+
         let mut to_remove = Vec::new();
         let mut to_insert = Vec::new();
 
         for (k, v) in flags.iter() {
-            if k.starts_with("FFlag") || k.starts_with("DFFlag") {
+            if starts_ci(k, "FFlag") || starts_ci(k, "DFFlag") || starts_ci(k, "SFFlag") {
                 match v {
                     Value::Bool(_) => {}
                     Value::String(s) => {
-                        let lower = s.to_ascii_lowercase();
+                        let lower = s.trim().to_ascii_lowercase();
                         if lower == "true" || lower == "1" {
                             to_insert.push((k.clone(), json!("True")));
                         } else if lower == "false" || lower == "0" {
@@ -2809,9 +3535,9 @@ impl FastFlagManager {
                         }
                     }
                     Value::Number(n) => {
-                        if n.as_i64() == Some(1) {
+                        if n.as_i64() == Some(1) || n.as_u64() == Some(1) {
                             to_insert.push((k.clone(), json!("True")));
-                        } else if n.as_i64() == Some(0) {
+                        } else if n.as_i64() == Some(0) || n.as_u64() == Some(0) {
                             to_insert.push((k.clone(), json!("False")));
                         } else {
                             to_remove.push(k.clone());
@@ -2821,15 +3547,33 @@ impl FastFlagManager {
                         to_remove.push(k.clone());
                     }
                 }
-            } else if k.starts_with("DFInt") || k.starts_with("FInt") {
+            } else if starts_ci(k, "DFInt") || starts_ci(k, "FInt") || starts_ci(k, "SFInt") {
                 match v {
-                    Value::Number(_) => {}
+                    Value::Number(n) => {
+                        // Reject non-integer floats (e.g. -5.5) so they cannot bypass FPS/integer validation
+                        if n.as_i64().is_none() && n.as_u64().is_none() {
+                            to_remove.push(k.clone());
+                        }
+                    }
                     Value::String(s) => {
                         if let Ok(num) = s.trim().parse::<i64>() {
                             to_insert.push((k.clone(), json!(num)));
                         } else {
                             to_remove.push(k.clone());
                         }
+                    }
+                    _ => {
+                        to_remove.push(k.clone());
+                    }
+                }
+            } else if starts_ci(k, "FString") || starts_ci(k, "DFString") || starts_ci(k, "SFString") {
+                match v {
+                    Value::String(_) => {}
+                    Value::Bool(b) => {
+                        to_insert.push((k.clone(), Value::String(if *b { "True" } else { "False" }.to_string())));
+                    }
+                    Value::Number(n) => {
+                        to_insert.push((k.clone(), Value::String(n.to_string())));
                     }
                     _ => {
                         to_remove.push(k.clone());
@@ -2845,42 +3589,70 @@ impl FastFlagManager {
             flags.insert(k, v);
         }
 
-        // 3. Rendering Backend Persistence & Safety:
-        // Vulkan preference is preserved when requested. Ensure DisableVulkan is False when Vulkan is preferred.
-        let is_vulkan_requested = flags.get("FFlagDebugGraphicsPreferVulkan")
-            .map(|v| v == "True" || v == &json!(true) || v == &json!(1))
-            .unwrap_or(false);
-        if is_vulkan_requested {
-            flags.insert("FFlagDebugGraphicsPreferVulkan".to_string(), json!("True"));
-            flags.insert("FFlagDebugGraphicsDisableVulkan".to_string(), json!("False"));
-            flags.remove("FFlagDebugGraphicsPreferD3D11");
-            flags.remove("FFlagDebugGraphicsPreferD3D11FL10");
-            flags.remove("FFlagDebugGraphicsPreferD3D12");
-        }
-
-        if let Some(gl) = flags.get("FFlagDebugGraphicsPreferOpenGL") {
-            if gl == "True" || gl == &json!(true) || gl == &json!(1) {
-                flags.insert("FFlagDebugGraphicsPreferOpenGL".to_string(), json!("False"));
+        // 3. Rendering Backend Persistence & Safety (case-insensitive):
+        if resolve_backends {
+            // Vulkan preference is preserved when requested. Ensure DisableVulkan is False when Vulkan is preferred.
+            let is_vulkan_requested = flags
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan") && is_truthy(v));
+            if is_vulkan_requested {
+                Self::remove_keys_ci(
+                    flags,
+                    &[
+                        "FFlagDebugGraphicsPreferVulkan",
+                        "FFlagDebugGraphicsDisableVulkan",
+                        "FFlagDebugGraphicsPreferD3D11",
+                        "FFlagDebugGraphicsPreferD3D11FL10",
+                        "FFlagDebugGraphicsPreferD3D12",
+                    ],
+                );
+                flags.insert("FFlagDebugGraphicsPreferVulkan".to_string(), json!("True"));
+                flags.insert("FFlagDebugGraphicsDisableVulkan".to_string(), json!("False"));
             }
-        }
-        flags.remove("FFlagDebugGraphicsPreferMetal");
 
-        // 4. Framerate Limiter Sanity:
+            // Remove removed/unsupported OpenGL & Metal backend flags case-insensitively
+            Self::remove_keys_ci(
+                flags,
+                &[
+                    "FFlagDebugGraphicsPreferOpenGL",
+                    "FFlagDebugGraphicsPreferMetal",
+                ],
+            );
+        }
+
+        // 4. Framerate Limiter Sanity (case-insensitive):
         // Zero (0) is strictly preserved as a valid user-specified target framerate.
-        // Uncapped framerates are 9999 or greater. Overflow values (>= 2147483647) are normalized to UNLIMITED_FPS (9999).
-        // String formatted numbers are normalized to integers.
+        // Uncapped framerates are 9999 or greater. Overflow values (>= 2147483647) normalize to UNLIMITED_FPS (9999).
         // Negative target framerates trigger divisions by zero or infinite hangs in the task scheduler and reset to 240.
-        if let Some(target_fps_val) = flags.get("DFIntTaskSchedulerTargetFps") {
-            let num_opt = match target_fps_val {
-                Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| if u >= 2147483647 { crate::config::UNLIMITED_FPS as i64 } else { u as i64 })),
-                Value::String(s) => s.parse::<i64>().ok().or_else(|| s.parse::<u64>().ok().map(|u| if u >= 2147483647 { crate::config::UNLIMITED_FPS as i64 } else { u as i64 })),
+        if let Some(target_fps_val) = Self::get_flag_ci(flags, "DFIntTaskSchedulerTargetFps").cloned() {
+            let num_opt = match &target_fps_val {
+                Value::Number(n) => n.as_i64().or_else(|| {
+                    n.as_u64().map(|u| {
+                        if u >= 2147483647 {
+                            crate::config::UNLIMITED_FPS as i64
+                        } else {
+                            u as i64
+                        }
+                    })
+                }),
+                Value::String(s) => s.trim().parse::<i64>().ok().or_else(|| {
+                    s.trim().parse::<u64>().ok().map(|u| {
+                        if u >= 2147483647 {
+                            crate::config::UNLIMITED_FPS as i64
+                        } else {
+                            u as i64
+                        }
+                    })
+                }),
                 _ => None,
             };
+            Self::remove_keys_ci(flags, &["DFIntTaskSchedulerTargetFps"]);
             if let Some(num) = num_opt {
                 if num >= 2147483647 {
-                    flags.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(crate::config::UNLIMITED_FPS));
-                } else if num >= 9999 {
-                    flags.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(num));
+                    flags.insert(
+                        "DFIntTaskSchedulerTargetFps".to_string(),
+                        json!(crate::config::UNLIMITED_FPS),
+                    );
                 } else if num < 0 {
                     flags.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(240));
                 } else {
@@ -3142,20 +3914,23 @@ mod tests {
             "DFIntTaskSchedulerTargetFps": 360,
             "FFlagDebugGraphicsPreferVulkan": "True",
             "FFlagDebugForceFutureIsBrightPhase3": "True",
-            "FFlagCustomTestFlag": "Active"
+            "FStringCustomTestFlag": "Active",
+            "FFlagCorruptedBool": "Active"
         }"#;
 
         let result = FastFlagManager::save_from_json(json_input, &mut config, Some(&temp_dir));
         assert!(result.is_ok());
         let (count, saved_path) = result.unwrap();
+        // Corrupted bool FFlagCorruptedBool="Active" is stripped without injecting extra keys
         assert_eq!(count, 4);
         assert!(saved_path.is_file());
 
-        // Verify config synchronization
+        // Verify config synchronization & sanitization
         assert_eq!(config.target_fps, 360);
         assert_eq!(config.rendering_api, RenderingApi::Vulkan);
         assert_eq!(config.lighting_technology, LightingTech::FutureIsBright);
-        assert_eq!(config.custom_flags.get("FFlagCustomTestFlag"), Some(&json!("Active")));
+        assert_eq!(config.custom_flags.get("FStringCustomTestFlag"), Some(&json!("Active")));
+        assert!(!config.custom_flags.contains_key("FFlagCorruptedBool"));
     }
 
     #[test]
@@ -3719,6 +4494,13 @@ mod tests {
         assert!(!boosted_json.contains("\"FFlagDebugGraphicsPreferD3D11\": \"True\""));
         assert!(!boosted_json.contains("DFIntDebugFRMQualityLevelOverride"));
 
+        // Seed valid Roblox XML (OxideStrap never fabricates stub XMLs when missing)
+        fs::write(
+            &xml_path,
+            "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60</int></Properties></Item></roblox>",
+        )
+        .unwrap();
+
         // Save Player JSON to disk
         FastFlagManager::save_from_json(&boosted_json, &mut config, Some(&player_ver_dir)).unwrap();
         FastFlagManager::apply_engine_xml_boost_profile_at(
@@ -3788,6 +4570,11 @@ mod tests {
         fs::create_dir_all(&base_dir).unwrap();
 
         let xml_path = base_dir.join("GlobalBasicSettings_13.xml");
+        fs::write(
+            &xml_path,
+            "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60</int></Properties></Item></roblox>",
+        )
+        .unwrap();
         FastFlagManager::apply_engine_xml_boost_profile_at(
             9999,
             Some(NetworkBoostProfile::MaxResponsiveness),
@@ -3822,13 +4609,16 @@ mod tests {
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&base_dir).unwrap();
 
+        let baseline = "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60</int></Properties></Item></roblox>";
         let xml_path = base_dir.join("GlobalBasicSettings_13.xml");
+        fs::write(&xml_path, baseline).unwrap();
         FastFlagManager::update_global_basic_settings_at(0, &xml_path).unwrap();
         let basic_xml = fs::read_to_string(&xml_path).unwrap();
         assert!(basic_xml.contains("<int name=\"FramerateCap\">1</int>"));
         assert!(!basic_xml.contains("<int name=\"FramerateCap\">0</int>"));
 
         let boost_xml_path = base_dir.join("GlobalBasicSettings_boost.xml");
+        fs::write(&boost_xml_path, baseline).unwrap();
         FastFlagManager::apply_engine_xml_boost_profile_at(0, Some(NetworkBoostProfile::CompetitiveHitReg), &boost_xml_path)
             .unwrap();
         let boost_xml = fs::read_to_string(&boost_xml_path).unwrap();
@@ -4093,14 +4883,18 @@ mod tests {
         assert!(!parsed.contains_key("FFlagDebugGraphicsDisableDirect3D11"));
         assert!(!parsed.contains_key("FFlagHandleAltEnterFullscreenManually"));
 
-        // Studio XML parity via apply_engine_xml_boost_profile_at
+        // Studio XML parity via apply_engine_xml_boost_profile_at on an existing valid XML
         let temp_dir = std::env::temp_dir().join(format!(
             "test_studio_xml_parity_{}",
             std::process::id()
         ));
         let _ = fs::create_dir_all(&temp_dir);
         let studio_xml = temp_dir.join("GlobalBasicSettings_13_Studio.xml");
-        let _ = fs::remove_file(&studio_xml);
+        fs::write(
+            &studio_xml,
+            "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60</int></Properties></Item></roblox>",
+        )
+        .unwrap();
         FastFlagManager::apply_engine_xml_boost_profile_at(
             360,
             Some(NetworkBoostProfile::CompetitiveHitReg),
@@ -4135,7 +4929,21 @@ mod tests {
         let player_xml = temp_root.join("GlobalBasicSettings_13.xml");
         let studio_xml = temp_root.join("GlobalBasicSettings_13_Studio.xml");
 
-        // When Studio XML does not exist yet, only Player XML is created
+        // When neither Player nor Studio XML exists, OxideStrap MUST NOT fabricate minimal stub XMLs
+        FastFlagManager::update_global_basic_settings_in_root(240, &temp_root).unwrap();
+        FastFlagManager::apply_engine_xml_boost_profile_for_target_in_root(
+            360,
+            Some(NetworkBoostProfile::MaxResponsiveness),
+            true,
+            &temp_root,
+        )
+        .unwrap();
+        assert!(!player_xml.exists(), "Missing Player XML must NEVER be stubbed");
+        assert!(!studio_xml.exists(), "Missing Studio XML must NEVER be stubbed");
+
+        // Seed valid Player XML only -> Studio XML stays absent while Player XML updates
+        let baseline = "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60</int></Properties></Item></roblox>";
+        fs::write(&player_xml, baseline).unwrap();
         FastFlagManager::update_global_basic_settings_in_root(240, &temp_root).unwrap();
         assert!(player_xml.is_file());
         assert!(!studio_xml.exists());
@@ -4143,12 +4951,8 @@ mod tests {
             .unwrap()
             .contains("<int name=\"FramerateCap\">240</int>"));
 
-        // When Studio XML exists, both Player and Studio XML are synchronized together
-        fs::write(
-            &studio_xml,
-            "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60</int></Properties></Item></roblox>",
-        )
-        .unwrap();
+        // When Studio XML also exists, both Player and Studio XML are synchronized together
+        fs::write(&studio_xml, baseline).unwrap();
         FastFlagManager::apply_engine_xml_boost_profile_in_root(
             360,
             Some(NetworkBoostProfile::MaxResponsiveness),
@@ -4364,6 +5168,444 @@ mod tests {
         assert_eq!(res_slice.copied_keys, res_compact.copied_keys);
         assert_eq!(res_slice.skipped_incompatible, res_compact.skipped_incompatible);
         assert_eq!(dst_slice, dst_compact);
+    }
+
+    #[test]
+    fn test_apply_to_version_with_state_preloaded_and_defer_secondary_mirrors() {
+        struct SandboxGuard(PathBuf);
+        impl Drop for SandboxGuard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                Paths::set_test_roblox_versions_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "test_apply_with_state_defer_mirrors_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ox_dir = root.join("ox");
+        let versions_dir = ox_dir.join("_test_roblox").join("Versions");
+        let ver_dir = versions_dir.join("version-hot-001");
+        fs::create_dir_all(&ver_dir).unwrap();
+        let _guard = SandboxGuard(root);
+        Paths::set_test_oxidestrap_dir(Some(ox_dir));
+        Paths::set_test_roblox_versions_dir(Some(versions_dir));
+
+        let mut cfg = AppConfig::default();
+        cfg.target_fps = 240;
+        cfg.custom_flags
+            .insert("FFlagKeepAlpha".to_string(), json!("True"));
+
+        // Initial apply writes target and secondary mirrors
+        FastFlagManager::apply_to_version(&ver_dir, &cfg).unwrap();
+        let mod_mirror = Paths::oxidestrap_mods_client_settings_file();
+        assert!(mod_mirror.is_file());
+
+        // Overwrite mirror with sentinel and verify defer_secondary_mirrors=true && !needs_write skips touching it!
+        fs::write(&mod_mirror, "{\"sentinel\":true}").unwrap();
+        let preloaded = AppState {
+            managed_custom_flag_keys: vec!["FFlagKeepAlpha".to_string()],
+            ..Default::default()
+        };
+        FastFlagManager::apply_to_version_with_state(&ver_dir, &cfg, Some(&preloaded), true)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&mod_mirror).unwrap(),
+            "{\"sentinel\":true}",
+            "Hot unchanged launch with defer_secondary_mirrors=true must skip secondary mirrors"
+        );
+
+        // When config changes (needs_write=true), defer_secondary_mirrors=true STILL refreshes mirrors
+        cfg.target_fps = 360;
+        FastFlagManager::apply_to_version_with_state(&ver_dir, &cfg, Some(&preloaded), true)
+            .unwrap();
+        assert!(
+            fs::read_to_string(&mod_mirror)
+                .unwrap()
+                .contains("\"DFIntTaskSchedulerTargetFps\": 360"),
+            "Changed target flags must still update secondary mirrors"
+        );
+
+        // Removing a key listed in preloaded.managed_custom_flag_keys purges it using preloaded state directly
+        cfg.custom_flags.remove("FFlagKeepAlpha");
+        FastFlagManager::apply_to_version_with_state(&ver_dir, &cfg, Some(&preloaded), true)
+            .unwrap();
+        let target_text = fs::read_to_string(
+            ver_dir.join("ClientSettings").join("ClientAppSettings.json"),
+        )
+        .unwrap();
+        assert!(!target_text.contains("FFlagKeepAlpha"));
+    }
+
+    #[test]
+    fn test_target_scoped_xml_only_touches_only_player_or_studio_xml() {
+        // Public wrappers return Ok cleanly under test harness without touching host files
+        assert!(FastFlagManager::update_global_basic_settings_for_target_xml_only(240, false).is_ok());
+        assert!(FastFlagManager::update_global_basic_settings_for_target_xml_only(240, true).is_ok());
+        assert!(FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
+            360,
+            Some(NetworkBoostProfile::CompetitiveHitReg),
+            false,
+        )
+        .is_ok());
+        assert!(FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
+            360,
+            Some(NetworkBoostProfile::CompetitiveHitReg),
+            true,
+        )
+        .is_ok());
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "test_target_scoped_xml_only_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let player_xml = temp_root.join("GlobalBasicSettings_13.xml");
+        let studio_xml = temp_root.join("GlobalBasicSettings_13_Studio.xml");
+        let baseline = "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60</int></Properties></Item></roblox>";
+        fs::write(&player_xml, baseline).unwrap();
+        fs::write(&studio_xml, baseline).unwrap();
+
+        // Player-scoped update MUST touch ONLY GlobalBasicSettings_13.xml
+        FastFlagManager::update_global_basic_settings_for_target_in_root(240, false, &temp_root)
+            .unwrap();
+        assert!(fs::read_to_string(&player_xml)
+            .unwrap()
+            .contains("<int name=\"FramerateCap\">240</int>"));
+        assert!(
+            fs::read_to_string(&studio_xml)
+                .unwrap()
+                .contains("<int name=\"FramerateCap\">60</int>"),
+            "Player-scoped XML sync must NEVER modify Studio XML"
+        );
+
+        // Studio-scoped boost update MUST touch ONLY GlobalBasicSettings_13_Studio.xml
+        FastFlagManager::apply_engine_xml_boost_profile_for_target_in_root(
+            360,
+            Some(NetworkBoostProfile::MaxResponsiveness),
+            true,
+            &temp_root,
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&studio_xml)
+            .unwrap()
+            .contains("<int name=\"FramerateCap\">360</int>"));
+        assert!(fs::read_to_string(&studio_xml)
+            .unwrap()
+            .contains("<bool name=\"MicroProfilerWebServerEnabled\">false</bool>"));
+        assert!(
+            fs::read_to_string(&player_xml)
+                .unwrap()
+                .contains("<int name=\"FramerateCap\">240</int>"),
+            "Studio-scoped XML sync must NEVER modify Player XML"
+        );
+        assert!(
+            !fs::read_to_string(&player_xml)
+                .unwrap()
+                .contains("MicroProfilerWebServerEnabled"),
+            "Studio-scoped XML boost must NOT touch Player XML"
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_get_live_flags_map_with_state_player_studio_and_zero_double_parse_crash_doctor() {
+        struct SandboxGuard(PathBuf);
+        impl Drop for SandboxGuard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                Paths::set_test_roblox_versions_dir(None);
+                Paths::set_test_roblox_studio_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "test_live_flags_map_with_state_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ox_dir = root.join("ox");
+        let versions_dir = ox_dir.join("_test_roblox").join("Versions");
+        let player_dir = versions_dir.join("version-map-101");
+        let studio_dir = root.join("studio_custom");
+        fs::create_dir_all(player_dir.join("ClientSettings")).unwrap();
+        fs::create_dir_all(studio_dir.join("ClientSettings")).unwrap();
+        fs::write(player_dir.join("RobloxPlayerBeta.exe"), b"MZplayer").unwrap();
+        fs::write(studio_dir.join("RobloxStudioBeta.exe"), b"MZstudio").unwrap();
+
+        let _guard = SandboxGuard(root);
+        Paths::set_test_oxidestrap_dir(Some(ox_dir));
+        Paths::set_test_roblox_versions_dir(Some(versions_dir.clone()));
+        Paths::set_test_roblox_studio_dir(Some(studio_dir.clone()));
+
+        // Player disk file contains a real graphics conflict + fake community flag
+        fs::write(
+            player_dir.join("ClientSettings").join("ClientAppSettings.json"),
+            r#"{
+                "DFIntTaskSchedulerTargetFps": 240,
+                "FFlagDebugGraphicsPreferVulkan": "True",
+                "FFlagDebugGraphicsPreferD3D11": "True",
+                "FFlagOptimizeNetwork": "True"
+            }"#,
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.pinned_player_version = Some("version-map-101".to_string());
+        let st = AppState::default();
+
+        let player_map = FastFlagManager::get_live_flags_map_with_state(&cfg, false, Some(&st));
+        assert!(!player_map.contains_key("FFlagOptimizeNetwork"), "Fake community flag must be scrubbed");
+        assert_eq!(player_map.get("FFlagDebugGraphicsPreferVulkan"), Some(&json!("True")));
+        assert_eq!(player_map.get("FFlagDebugGraphicsPreferD3D11"), Some(&json!("True")));
+
+        // Zero-double-parse CrashDoctor detects exact same critical issue from the map directly
+        let issues_map =
+            crate::launcher::crash_doctor::CrashDoctor::diagnose_prelaunch_critical_flags_from_map(
+                &cfg,
+                &player_map,
+            );
+        let (live_text, _) = FastFlagManager::get_live_flags_json(&cfg, None);
+        let issues_text =
+            crate::launcher::crash_doctor::CrashDoctor::diagnose_prelaunch_critical_flags(
+                &cfg,
+                Some(&live_text),
+            );
+        assert_eq!(issues_map, issues_text);
+        assert!(!issues_map.is_empty());
+
+        // Studio mode reads studio flags and strips Studio-breaking flags cleanly
+        fs::write(
+            studio_dir.join("ClientSettings").join("ClientAppSettings.json"),
+            r#"{
+                "DFIntTaskSchedulerTargetFps": 144,
+                "FFlagHandleAltEnterFullscreenManually": "False"
+            }"#,
+        )
+        .unwrap();
+        let studio_map = FastFlagManager::get_live_flags_map_with_state(&cfg, true, Some(&st));
+        assert_eq!(studio_map.get("DFIntTaskSchedulerTargetFps"), Some(&json!(144)));
+        assert!(
+            !studio_map.contains_key("FFlagHandleAltEnterFullscreenManually"),
+            "Studio-breaking flag must be stripped in Studio map"
+        );
+    }
+
+    #[test]
+    fn test_xml_protection_no_stub_truncated_reject_backup_once_and_preserve_user_settings() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_xml_protection_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+
+        // 1. Missing GlobalBasicSettings_13.xml and GlobalBasicSettings_13_Studio.xml are NEVER created
+        let player_xml = base_dir.join("GlobalBasicSettings_13.xml");
+        let studio_xml = base_dir.join("GlobalBasicSettings_13_Studio.xml");
+        FastFlagManager::update_global_basic_settings_at(240, &player_xml).unwrap();
+        FastFlagManager::apply_engine_xml_boost_profile_at(
+            240,
+            Some(NetworkBoostProfile::CompetitiveHitReg),
+            &studio_xml,
+        )
+        .unwrap();
+        assert!(!player_xml.exists());
+        assert!(!studio_xml.exists());
+
+        // 2. Truncated / incomplete XML is rejected without overwrite
+        let truncated = "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties><int name=\"FramerateCap\">60";
+        fs::write(&player_xml, truncated).unwrap();
+        assert!(!FastFlagManager::is_complete_user_game_settings_xml(truncated));
+        FastFlagManager::update_global_basic_settings_at(240, &player_xml).unwrap();
+        FastFlagManager::apply_engine_xml_boost_profile_at(
+            240,
+            Some(NetworkBoostProfile::MaxResponsiveness),
+            &player_xml,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&player_xml).unwrap(),
+            truncated,
+            "Truncated XML must NEVER be overwritten or mutated"
+        );
+
+        // 3. Real multi-property (>5) XML: creates .oxidestrap.bak ONCE, preserves GraphicsOptimizationMode
+        //    when profile.is_none(), handles self-closing tag, and preserves explicit MicroProfiler=true
+        let real_xml = concat!(
+            "<roblox version=\"4\">\n",
+            "\t<Item class=\"UserGameSettings\" referent=\"RBX0\">\n",
+            "\t\t<Properties>\n",
+            "\t\t\t<int name=\"FramerateCap\" />\n",
+            "\t\t\t<float name=\"MouseSensitivity\">0.42</float>\n",
+            "\t\t\t<float name=\"MasterVolume\">0.5</float>\n",
+            "\t\t\t<token name=\"ControlMode\">1</token>\n",
+            "\t\t\t<token name=\"GraphicsOptimizationMode\">2</token>\n",
+            "\t\t\t<bool name=\"MicroProfilerWebServerEnabled\">true</bool>\n",
+            "\t\t\t<bool name=\"Fullscreen\">true</bool>\n",
+            "\t\t</Properties>\n",
+            "\t</Item>\n",
+            "</roblox>\n"
+        );
+        fs::write(&player_xml, real_xml).unwrap();
+        assert!(FastFlagManager::is_complete_user_game_settings_xml(real_xml));
+
+        // profile = None must update FramerateCap (from self-closing tag) while preserving GraphicsOptimizationMode=2
+        FastFlagManager::apply_engine_xml_boost_profile_at(165, None, &player_xml).unwrap();
+        let after_none = fs::read_to_string(&player_xml).unwrap();
+        assert!(after_none.contains("<int name=\"FramerateCap\">165</int>"));
+        assert!(after_none.contains("<token name=\"GraphicsOptimizationMode\">2</token>"));
+        assert!(after_none.contains("<float name=\"MouseSensitivity\">0.42</float>"));
+
+        // Permanent one-time .oxidestrap.bak saved with original unmodified XML
+        let bak_path = base_dir.join("GlobalBasicSettings_13.xml.oxidestrap.bak");
+        assert!(bak_path.is_file());
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), real_xml);
+
+        // Second mutation with active boost preserves explicit MicroProfilerWebServerEnabled=true
+        // AND does NOT overwrite the original .oxidestrap.bak!
+        FastFlagManager::apply_engine_xml_boost_profile_at(
+            360,
+            Some(NetworkBoostProfile::CompetitiveHitReg),
+            &player_xml,
+        )
+        .unwrap();
+        let after_boost = fs::read_to_string(&player_xml).unwrap();
+        assert!(after_boost.contains("<int name=\"FramerateCap\">360</int>"));
+        assert!(after_boost.contains("<bool name=\"MicroProfilerWebServerEnabled\">true</bool>"));
+        assert!(after_boost.contains("<bool name=\"OnScreenProfilerEnabled\">false</bool>"));
+        assert_eq!(
+            fs::read_to_string(&bak_path).unwrap(),
+            real_xml,
+            ".oxidestrap.bak must remain the original unmodified pre-OxideStrap XML"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_safe_mode_park_and_restore_preserves_flags_across_nested_calls() {
+        let ver_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_safemode_park_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ver_dir);
+        let settings_dir = ver_dir.join("ClientSettings");
+        fs::create_dir_all(&settings_dir).unwrap();
+        let target = settings_dir.join("ClientAppSettings.json");
+        let bak = settings_dir.join("ClientAppSettings.json.safemode.bak");
+        let original = "{\n  \"DFIntTaskSchedulerTargetFps\": 165,\n  \"FFlagUserCustomKeep\": \"True\"\n}";
+        fs::write(&target, original).unwrap();
+
+        let cfg = AppConfig::default();
+        FastFlagManager::clear_version_flags_for_safe_mode(&ver_dir, false, &cfg).unwrap();
+        assert!(!target.exists());
+        assert!(bak.is_file());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original);
+
+        // Nested Safe Mode call with a temporary file must NOT clobber the original .safemode.bak
+        fs::write(&target, "{\"Temporary\": true}").unwrap();
+        FastFlagManager::clear_version_flags_for_safe_mode(&ver_dir, false, &cfg).unwrap();
+        assert!(!target.exists());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original);
+
+        // Restore brings original file back cleanly
+        FastFlagManager::restore_version_flags_from_safe_mode(&ver_dir, false).unwrap();
+        assert!(target.is_file());
+        assert!(!bak.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&ver_dir);
+    }
+
+    #[test]
+    fn test_sanitize_case_insensitive_sfflag_sfint_float_fps_and_custom_preset_preservation() {
+        // 1. sanitize_flags_map handles mixed-case keys, SFFlag/SFInt, OpenGL removal, and float -5.5 rejection
+        let mut flags = serde_json::Map::new();
+        flags.insert("fflagdebuggraphicspreferopengl".to_string(), json!("True"));
+        flags.insert("sfflagmixedcasebool".to_string(), json!("1"));
+        flags.insert("SFFlagBadBool".to_string(), json!("NotABool"));
+        flags.insert("sfintmixedcaseint".to_string(), json!("42"));
+        flags.insert("SFIntBadFloat".to_string(), json!(3.5));
+        flags.insert("DFIntTaskSchedulerTargetFps".to_string(), json!(-5.5));
+        FastFlagManager::sanitize_flags_map(&mut flags);
+
+        assert!(
+            !flags.keys().any(|k| k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferOpenGL")),
+            "OpenGL flag must be removed case-insensitively instead of rewritten to False"
+        );
+        assert_eq!(flags.get("sfflagmixedcasebool"), Some(&json!("True")));
+        assert!(!flags.contains_key("SFFlagBadBool"));
+        assert_eq!(flags.get("sfintmixedcaseint"), Some(&json!(42)));
+        assert!(!flags.contains_key("SFIntBadFloat"));
+        assert!(
+            !flags.contains_key("DFIntTaskSchedulerTargetFps"),
+            "Non-integer float -5.5 must be rejected so it cannot bypass negative FPS sanitization"
+        );
+
+        // 2. append_flags_from_json returns Err on malformed non-empty existing JSON
+        let bad_append = FastFlagManager::append_flags_from_json("{ broken", r#"{"FFlagA": "True"}"#);
+        assert!(bad_append.is_err());
+
+        // 3. sync_config_from_flags_map preserves custom numeric values on preset keys
+        let mut custom_num_map = serde_json::Map::new();
+        custom_num_map.insert("FIntFRMMaxGrassDistance".to_string(), json!(500));
+        custom_num_map.insert("DFIntS2PhysicsSenderRate".to_string(), json!(120));
+        custom_num_map.insert("FIntAntialiasingQuality".to_string(), json!(8));
+        custom_num_map.insert("DFIntLargePacketQueueSizeCutoffMB".to_string(), json!(50));
+        let mut cfg = AppConfig::default();
+        FastFlagManager::sync_config_from_flags_map(&custom_num_map, &mut cfg);
+        assert!(!cfg.disable_terrain_grass);
+        assert_eq!(cfg.physics_send_rate, PhysicsSendRate::Default);
+        assert_eq!(cfg.msaa_antialiasing, MsaaLevel::Default);
+        assert!(!cfg.high_throughput_packets);
+        assert_eq!(cfg.custom_flags.get("FIntFRMMaxGrassDistance"), Some(&json!(500)));
+        assert_eq!(cfg.custom_flags.get("DFIntS2PhysicsSenderRate"), Some(&json!(120)));
+        assert_eq!(cfg.custom_flags.get("FIntAntialiasingQuality"), Some(&json!(8)));
+        assert_eq!(cfg.custom_flags.get("DFIntLargePacketQueueSizeCutoffMB"), Some(&json!(50)));
+
+        // 4. generate_flags scrubs mixed-case shadow renderer duplicates, while sanitize_flags_map
+        // resolves canonical conflicts at deploy time (leaving canonical conflicts visible to CrashDoctor)
+        let mut render_cfg = AppConfig::default();
+        render_cfg.rendering_api = RenderingApi::Direct3D11;
+        render_cfg
+            .custom_flags
+            .insert("fflagdebuggraphicsprefervulkan".to_string(), json!("True"));
+        render_cfg
+            .custom_flags
+            .insert("fflagdebuggraphicspreferd3d12".to_string(), json!("True"));
+        let generated = FastFlagManager::generate_flags(&render_cfg);
+        assert_eq!(generated.get("FFlagDebugGraphicsPreferD3D11"), Some(&json!("True")));
+        assert_eq!(generated.get("FFlagDebugGraphicsPreferVulkan"), Some(&json!("False")));
+        assert!(!generated.contains_key("fflagdebuggraphicsprefervulkan"));
+        assert!(!generated.contains_key("fflagdebuggraphicspreferd3d12"));
+
+        // 5. apply_to_studio_version filters studio_incompatible_reason on fallback
+        let studio_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_studio_filter_fallback_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&studio_dir);
+        fs::create_dir_all(&studio_dir).unwrap();
+        let mut studio_cfg = AppConfig::default();
+        studio_cfg.menu_style = MenuStyle::Classic2020;
+        studio_cfg.classic_bubble_chat = true;
+        studio_cfg.target_fps = 144;
+        let out_path = FastFlagManager::apply_to_studio_version(&studio_dir, &studio_cfg).unwrap();
+        let out_map: serde_json::Map<String, Value> =
+            serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(out_map.get("DFIntTaskSchedulerTargetFps"), Some(&json!(144)));
+        assert!(!out_map.contains_key("FFlagEnableInGameMenuChrome"));
+        assert!(!out_map.contains_key("FFlagEnableBubbleChatFromChatService"));
+        assert!(!out_map.contains_key("FFlagHandleAltEnterFullscreenManually"));
+        let _ = fs::remove_dir_all(&studio_dir);
     }
 }
 

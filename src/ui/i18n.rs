@@ -1,5 +1,14 @@
+use serde::de::DeserializeSeed;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const LOCALES_PACK_ZST: &[u8] = include_bytes!("../../assets/locales_pack.zst");
+const WINDOWS_LANG_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Supported OxideStrap display languages, listed in strictly fair alphabetical order by English
 /// name (`Arabic` through `Vietnamese`, with `Hmong` placed fairly at `H`, never prioritized first).
@@ -36,8 +45,10 @@ impl Default for AppLanguage {
 }
 
 impl AppLanguage {
+    pub const COUNT: usize = 22;
+
     /// All 22 supported languages sorted fairly A-Z by English name.
-    pub const ALL: [AppLanguage; 22] = [
+    pub const ALL: [AppLanguage; Self::COUNT] = [
         AppLanguage::Arabic,
         AppLanguage::ChineseSimplified,
         AppLanguage::ChineseTraditional,
@@ -64,6 +75,61 @@ impl AppLanguage {
 
     pub fn all() -> &'static [AppLanguage] {
         &Self::ALL
+    }
+
+    pub const fn as_index(self) -> usize {
+        match self {
+            Self::Arabic => 0,
+            Self::ChineseSimplified => 1,
+            Self::ChineseTraditional => 2,
+            Self::Dutch => 3,
+            Self::English => 4,
+            Self::Filipino => 5,
+            Self::French => 6,
+            Self::German => 7,
+            Self::Hindi => 8,
+            Self::Hmong => 9,
+            Self::Indonesian => 10,
+            Self::Italian => 11,
+            Self::Japanese => 12,
+            Self::Korean => 13,
+            Self::Polish => 14,
+            Self::Portuguese => 15,
+            Self::Russian => 16,
+            Self::Spanish => 17,
+            Self::Thai => 18,
+            Self::Turkish => 19,
+            Self::Ukrainian => 20,
+            Self::Vietnamese => 21,
+        }
+    }
+
+    /// Canonical language code key used inside `assets/locales_pack.zst`.
+    pub const fn pack_code(self) -> &'static str {
+        match self {
+            Self::Arabic => "ar",
+            Self::ChineseSimplified => "zh-CN",
+            Self::ChineseTraditional => "zh-TW",
+            Self::Dutch => "nl",
+            Self::English => "en",
+            Self::Filipino => "fil",
+            Self::French => "fr",
+            Self::German => "de",
+            Self::Hindi => "hi",
+            Self::Hmong => "hmn",
+            Self::Indonesian => "id",
+            Self::Italian => "it",
+            Self::Japanese => "ja",
+            Self::Korean => "ko",
+            Self::Polish => "pl",
+            Self::Portuguese => "pt",
+            Self::Russian => "ru",
+            Self::Spanish => "es",
+            Self::Thai => "th",
+            Self::Turkish => "tr",
+            Self::Ukrainian => "uk",
+            Self::Vietnamese => "vi",
+        }
     }
 
     pub fn english_name(self) -> &'static str {
@@ -95,37 +161,40 @@ impl AppLanguage {
 
     pub fn native_name(self) -> &'static str {
         match self {
-            Self::Arabic => "العربية",
-            Self::ChineseSimplified => "简体中文",
-            Self::ChineseTraditional => "繁體中文",
+            Self::Arabic => "\u{0627}\u{0644}\u{0639}\u{0631}\u{0628}\u{064A}\u{0629}",
+            Self::ChineseSimplified => "\u{7B80}\u{4F53}\u{4E2D}\u{6587}",
+            Self::ChineseTraditional => "\u{7E41}\u{9AD4}\u{4E2D}\u{6587}",
             Self::Dutch => "Nederlands",
             Self::English => "English",
             Self::Filipino => "Filipino",
-            Self::French => "Français",
+            Self::French => "Fran\u{00E7}ais",
             Self::German => "Deutsch",
-            Self::Hindi => "हिन्दी",
+            Self::Hindi => "\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}",
             Self::Hmong => "Hmoob",
             Self::Indonesian => "Bahasa Indonesia",
             Self::Italian => "Italiano",
-            Self::Japanese => "日本語",
-            Self::Korean => "한국어",
+            Self::Japanese => "\u{65E5}\u{672C}\u{8A9E}",
+            Self::Korean => "\u{D55C}\u{AD6D}\u{C5B4}",
             Self::Polish => "Polski",
-            Self::Portuguese => "Português",
-            Self::Russian => "Русский",
-            Self::Spanish => "Español",
-            Self::Thai => "ไทย",
-            Self::Turkish => "Türkçe",
-            Self::Ukrainian => "Українська",
-            Self::Vietnamese => "Tiếng Việt",
+            Self::Portuguese => "Portugu\u{00EA}s",
+            Self::Russian => "\u{0420}\u{0443}\u{0441}\u{0441}\u{043A}\u{0438}\u{0439}",
+            Self::Spanish => "Espa\u{00F1}ol",
+            Self::Thai => "\u{0E44}\u{0E17}\u{0E22}",
+            Self::Turkish => "T\u{00FC}rk\u{00E7}e",
+            Self::Ukrainian => "\u{0423}\u{043A}\u{0440}\u{0430}\u{0457}\u{043D}\u{0441}\u{044C}\u{043A}\u{0430}",
+            Self::Vietnamese => "Ti\u{1EBF}ng Vi\u{1EC7}t",
         }
     }
 
-    /// Plain display label for dropdown selectors (e.g., `"Hmong — Hmoob"` or `"English"`).
+    /// Plain display label for dropdown selectors (e.g., `"Hmong (Hmoob)"` or `"English"`).
+    /// Shapes Arabic native script into connected visual RTL glyphs for `egui`.
     pub fn display_label(self) -> String {
         let en = self.english_name();
         let nat = self.native_name();
         if en == nat {
             en.to_string()
+        } else if self == Self::Arabic {
+            format!("{} ({})", en, shape_arabic_for_egui(nat))
         } else {
             format!("{} ({})", en, nat)
         }
@@ -160,7 +229,10 @@ impl AppLanguage {
 
     /// Returns `true` when this language uses non-ASCII glyphs requiring Windows Unicode font fallbacks.
     pub fn needs_unicode_fonts(self) -> bool {
-        !matches!(self, Self::English | Self::Dutch | Self::Filipino | Self::Hmong | Self::Indonesian)
+        !matches!(
+            self,
+            Self::English | Self::Dutch | Self::Filipino | Self::Hmong | Self::Indonesian
+        )
     }
 
     /// Maps any Windows BCP-47 locale tag (e.g. `"en-US"`, `"zh-TW"`, `"mww-US"`, `"ja-JP"`)
@@ -191,7 +263,7 @@ impl AppLanguage {
             "de" => Self::German,
             "hi" => Self::Hindi,
             "hmn" | "mww" | "hnj" => Self::Hmong,
-            "id" => Self::Indonesian,
+            "id" | "in" => Self::Indonesian,
             "it" => Self::Italian,
             "ja" => Self::Japanese,
             "ko" => Self::Korean,
@@ -241,66 +313,114 @@ impl AppLanguage {
     }
 }
 
-/// Detects the current Windows User UI / Display Language (BCP-47 tag + mapped `AppLanguage`)
-/// using native Win32 APIs (`GetUserDefaultUILanguage` / `LCIDToLocaleName` / `GetUserDefaultLocaleName`),
-/// cached per process for zero runtime overhead.
-pub fn detect_windows_language() -> (String, AppLanguage) {
-    static DETECTED: OnceLock<(String, AppLanguage)> = OnceLock::new();
-    DETECTED
-        .get_or_init(|| {
-            #[cfg(windows)]
-            {
-                #[link(name = "kernel32")]
-                extern "system" {
-                    fn GetUserDefaultUILanguage() -> u16;
-                    fn LCIDToLocaleName(
-                        locale: u32,
-                        lp_name: *mut u16,
-                        cch_name: i32,
-                        dw_flags: u32,
-                    ) -> i32;
-                    fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32)
-                        -> i32;
-                }
-                unsafe {
-                    // 1. Prefer Windows Display UI Language (matches Windows Settings -> Display language)
-                    let ui_lang_id = GetUserDefaultUILanguage();
-                    let mut buf = [0u16; 85];
-                    let ui_len =
-                        LCIDToLocaleName(ui_lang_id as u32, buf.as_mut_ptr(), buf.len() as i32, 0);
-                    if ui_len > 1 {
-                        let tag = String::from_utf16_lossy(&buf[..(ui_len as usize - 1)]);
-                        let trimmed = tag.trim();
-                        if !trimmed.is_empty() {
-                            return (
-                                trimmed.to_string(),
-                                AppLanguage::from_windows_locale_tag(trimmed),
-                            );
-                        }
-                    }
-
-                    // 2. Fallback to User Default Locale Name
-                    let loc_len = GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32);
-                    if loc_len > 1 {
-                        let tag = String::from_utf16_lossy(&buf[..(loc_len as usize - 1)]);
-                        let trimmed = tag.trim();
-                        if !trimmed.is_empty() {
-                            return (
-                                trimmed.to_string(),
-                                AppLanguage::from_windows_locale_tag(trimmed),
-                            );
-                        }
-                    }
-
-                    if ui_lang_id != 0 {
-                        let mapped = AppLanguage::from_win32_langid(ui_lang_id);
-                        return (mapped.as_cli_arg().to_string(), mapped);
-                    }
+fn query_windows_language_uncached() -> (String, AppLanguage) {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+            fn LCIDToLocaleName(
+                locale: u32,
+                lp_name: *mut u16,
+                cch_name: i32,
+                dw_flags: u32,
+            ) -> i32;
+            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        }
+        unsafe {
+            // 1. Prefer Windows Display UI Language (matches Windows Settings -> Display language)
+            let ui_lang_id = GetUserDefaultUILanguage();
+            let mut buf = [0u16; 85];
+            let ui_len =
+                LCIDToLocaleName(ui_lang_id as u32, buf.as_mut_ptr(), buf.len() as i32, 0);
+            if ui_len > 1 {
+                let tag = String::from_utf16_lossy(&buf[..(ui_len as usize - 1)]);
+                let trimmed = tag.trim();
+                if !trimmed.is_empty() {
+                    return (
+                        trimmed.to_string(),
+                        AppLanguage::from_windows_locale_tag(trimmed),
+                    );
                 }
             }
-            ("en-US".to_string(), AppLanguage::English)
-        })
-        .clone()
+
+            // 2. Fallback to User Default Locale Name
+            let loc_len = GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32);
+            if loc_len > 1 {
+                let tag = String::from_utf16_lossy(&buf[..(loc_len as usize - 1)]);
+                let trimmed = tag.trim();
+                if !trimmed.is_empty() {
+                    return (
+                        trimmed.to_string(),
+                        AppLanguage::from_windows_locale_tag(trimmed),
+                    );
+                }
+            }
+
+            if ui_lang_id != 0 {
+                let mapped = AppLanguage::from_win32_langid(ui_lang_id);
+                return (mapped.as_cli_arg().to_string(), mapped);
+            }
+        }
+    }
+    ("en-US".to_string(), AppLanguage::English)
+}
+
+static FAST_LANG_EPOCH: OnceLock<Instant> = OnceLock::new();
+static FAST_LANG_IDX: AtomicU8 = AtomicU8::new(u8::MAX);
+static FAST_LANG_TS_MS: AtomicU64 = AtomicU64::new(0);
+
+fn fast_clock_ms() -> u64 {
+    let epoch = FAST_LANG_EPOCH.get_or_init(Instant::now);
+    Instant::now()
+        .saturating_duration_since(*epoch)
+        .as_millis()
+        .min((u64::MAX - 1) as u128) as u64
+        + 1
+}
+
+fn update_fast_windows_lang_cache(lang: AppLanguage) {
+    let now_ms = fast_clock_ms();
+    FAST_LANG_IDX.store(lang.as_index() as u8, Ordering::Relaxed);
+    FAST_LANG_TS_MS.store(now_ms, Ordering::Release);
+}
+
+/// Detects the current Windows User UI / Display Language (BCP-47 tag + mapped `AppLanguage`)
+/// using native Win32 APIs (`GetUserDefaultUILanguage` / `LCIDToLocaleName` / `GetUserDefaultLocaleName`),
+/// refreshed on a lightweight 5-second TTL so OS display language changes take effect live without restarting.
+pub fn detect_windows_language() -> (String, AppLanguage) {
+    static CACHE: Mutex<Option<(Instant, String, AppLanguage)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((checked_at, ref tag, lang)) = *guard {
+            if checked_at.elapsed() < WINDOWS_LANG_CACHE_TTL {
+                if FAST_LANG_TS_MS.load(Ordering::Acquire) == 0 {
+                    update_fast_windows_lang_cache(lang);
+                }
+                return (tag.clone(), lang);
+            }
+        }
+    }
+    let fresh = query_windows_language_uncached();
+    update_fast_windows_lang_cache(fresh.1);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), fresh.0.clone(), fresh.1));
+    }
+    fresh
+}
+
+/// Lock-free, zero-allocation cached lookup for `effective_language` (called 150-240x/sec).
+fn detect_windows_language_fast() -> AppLanguage {
+    let ts_ms = FAST_LANG_TS_MS.load(Ordering::Acquire);
+    if ts_ms != 0 {
+        let now_ms = fast_clock_ms();
+        if now_ms.saturating_sub(ts_ms) < WINDOWS_LANG_CACHE_TTL.as_millis() as u64 {
+            let idx = FAST_LANG_IDX.load(Ordering::Relaxed) as usize;
+            if let Some(&lang) = AppLanguage::ALL.get(idx) {
+                return lang;
+            }
+        }
+    }
+    detect_windows_language().1
 }
 
 /// Resolves the active display language from `AppConfig`:
@@ -311,13 +431,13 @@ pub fn effective_language(cfg: &crate::config::AppConfig) -> AppLanguage {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return AppLanguage::English;
         }
-        detect_windows_language().1
+        detect_windows_language_fast()
     } else {
         cfg.ui_language
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiKey {
     // Primary Navigation Tabs
     TabDashboard,
@@ -413,900 +533,1071 @@ pub enum UiKey {
     SplashLaunchingStudio,
 }
 
-/// Returns the localized UI string for `(lang, key)`.
-pub fn tr(lang: AppLanguage, key: UiKey) -> &'static str {
-    use AppLanguage::*;
-    use UiKey::*;
+impl UiKey {
+    pub const COUNT: usize = 78;
 
-    match (lang, key) {
-        // ==================== ENGLISH ====================
-        (English, TabDashboard) => "Dashboard",
-        (English, TabPerformance) => "Performance",
-        (English, TabFastFlags) => "Performance & FastFlags",
-        (English, TabModsAudio) => "Mods & Assets",
-        (English, TabThemes) => "Themes",
-        (English, TabSocialProfiles) => "Social & Profiles",
-        (English, TabSetupMaintenance) => "Setup & Maintenance",
-        (English, TabSettingsAbout) => "Settings & About",
-        (English, TabDevConsole) => "Console & Crashes",
-        (English, LaunchRobloxClient) => "Launch Roblox Client",
-        (English, LaunchSafeMode) => "Launch in Safe Mode",
-        (English, LaunchRobloxStudio) => "Launch Roblox Studio",
-        (English, HudBadgeServerConnected) => "SERVER CONNECTED",
-        (English, HudBadgeUpdateAvailable) => "UPDATE AVAILABLE",
-        (English, HudBadgeSystemAlert) => "SYSTEM ALERT",
-        (English, HudBadgeHighPing) => "HIGH PING",
-        (English, HudStatusInGame) => "In Game",
-        (English, HudStatusUpdate) => "Update",
-        (English, HudStatusActive) => "Active",
-        (English, HudServerIpLabel) => "Server IP:",
-        (English, HudGlobalEdge) => "Global Edge",
-        (English, HudClickToDismiss) => "Click to Dismiss",
-        (English, HudClickHudToDismiss) => "Click HUD to Dismiss",
-        (English, MapStyleWorldGlobe) => "World Globe",
-        (English, MapStyleGlobeCloseUp) => "Globe Close-Up",
-        (English, MapStyleCountryStates) => "Country & States",
-        (English, CornerTopRight) => "Top-Right",
-        (English, CornerTopLeft) => "Top-Left",
-        (English, CornerBottomRight) => "Bottom-Right",
-        (English, CornerBottomLeft) => "Bottom-Left",
-        (English, HudLivePreviewTitle) => "Live Server HUD Preview",
-        (English, HudLivePreviewSubtitle) => "Updates automatically as you change settings below",
-        (English, HudSampleServerLabel) => "Sample Server:",
-        (English, HudOffPreviewHint) => "On-screen Server HUD is currently turned off below; this preview shows how it will look when turned on.",
-        (English, HudSettingsTitle) => "Server HUD & Alert Settings",
-        (English, HudEnableAlerts) => "Turn On Server Location & Ping Alerts",
-        (English, HudEnableAlertsDesc) => "Shows your Roblox game server's country, state/province, city, IP, and ping every time you join a server.",
-        (English, HudShowOnScreen) => "Show On-Screen Server HUD (Works Over Fullscreen Roblox)",
-        (English, HudShowOnScreenDesc) => "Shows the popup card above without taking focus from Roblox. Hover over it to pause the timer, or click it to close it early.",
-        (English, HudAlsoWindowsToast) => "Also Send a Standard Windows Desktop Notification",
-        (English, HudAlsoWindowsToastDesc) => "Sends a normal Windows 10/11 desktop notification to your Action Center.",
-        (English, HudSectionMap) => "Map & Globe Customization",
-        (English, HudShowGlobeCheck) => "Show Globe / Map on the Left Side of the HUD",
-        (English, HudMapStyleLabel) => "Map Style:",
-        (English, HudMapZoomLabel) => "Map Zoom:",
-        (English, HudAutoFit) => "Auto-Fit",
-        (English, HudShowStateBorders) => "Show State & Province Borders",
-        (English, HudShowGridLines) => "Show Globe Grid Lines",
-        (English, HudGlowPulseSpeed) => "Glow Pulse Speed:",
-        (English, HudGlowingDotSize) => "Glowing Dot Size:",
-        (English, HudSectionFlags) => "Flags, Names & Privacy",
-        (English, HudShowFlagsCheck) => "Show Country & State/Province Flags (Original Proportions)",
-        (English, HudUseOfficialCountryNames) => "Use Official National Names (e.g., United States of America)",
-        (English, HudUseOfficialStateNames) => "Use Official State & Province Names (e.g., State of California)",
-        (English, HudShowCoordinatesCheck) => "Show Map Coordinates (Latitude & Longitude)",
-        (English, HudHideServerIpCheck) => "Hide My Server IP Address (Streamer Privacy Mode)",
-        (English, HudSectionTiming) => "Screen Position, Timing & High-Ping Warning",
-        (English, HudScreenCornerLabel) => "Screen Corner:",
-        (English, HudStayOnScreenLabel) => "Stay On Screen For:",
-        (English, HudHighPingLabel) => "Turn Red for High Ping Above:",
-        (English, HudOffLabel) => "Off",
-        (English, HudPopOutBtn) => "Pop Out On Screen",
-        (English, HudTestWindowsBtn) => "Test Windows Notification",
-        (English, HudShowActiveNowBtn) => "Show Active Server Now (Ctrl+Shift+H)",
-        (English, HudResetDefaultsBtn) => "Reset HUD to Defaults",
-        (English, LangSectionTitle) => "Language & Windows Auto-Sync",
-        (English, LangSectionDesc) => "Change OxideStrap's display language or automatically match your Windows display language.",
-        (English, LangAutoSyncCheck) => "Automatically Match My Windows Language",
-        (English, LangAutoSyncDesc) => "Detects your Windows display language and updates OxideStrap automatically.",
-        (English, LangDetectedPrefix) => "Detected Windows Language:",
-        (English, LangChooseLabel) => "Choose Language:",
-        (English, TrayShowActiveServerHud) => "Show Active Server HUD",
-        (English, TrayLaunchRoblox) => "Launch Roblox",
-        (English, TrayLaunchStudio) => "Launch Roblox Studio",
-        (English, TrayOpenOxideStrap) => "Open OxideStrap",
-        (English, TrayQuit) => "Quit Tray Companion",
-        (English, SplashLaunchingRoblox) => "Launching Roblox Client...",
-        (English, SplashLaunchingStudio) => "Launching Roblox Studio...",
+    pub const ALL: [UiKey; Self::COUNT] = [
+        Self::TabDashboard,
+        Self::TabPerformance,
+        Self::TabFastFlags,
+        Self::TabModsAudio,
+        Self::TabThemes,
+        Self::TabSocialProfiles,
+        Self::TabSetupMaintenance,
+        Self::TabSettingsAbout,
+        Self::TabDevConsole,
+        Self::LaunchRobloxClient,
+        Self::LaunchSafeMode,
+        Self::LaunchRobloxStudio,
+        Self::HudBadgeServerConnected,
+        Self::HudBadgeUpdateAvailable,
+        Self::HudBadgeSystemAlert,
+        Self::HudBadgeHighPing,
+        Self::HudStatusInGame,
+        Self::HudStatusUpdate,
+        Self::HudStatusActive,
+        Self::HudServerIpLabel,
+        Self::HudGlobalEdge,
+        Self::HudClickToDismiss,
+        Self::HudClickHudToDismiss,
+        Self::MapStyleWorldGlobe,
+        Self::MapStyleGlobeCloseUp,
+        Self::MapStyleCountryStates,
+        Self::CornerTopRight,
+        Self::CornerTopLeft,
+        Self::CornerBottomRight,
+        Self::CornerBottomLeft,
+        Self::HudLivePreviewTitle,
+        Self::HudLivePreviewSubtitle,
+        Self::HudSampleServerLabel,
+        Self::HudOffPreviewHint,
+        Self::HudSettingsTitle,
+        Self::HudEnableAlerts,
+        Self::HudEnableAlertsDesc,
+        Self::HudShowOnScreen,
+        Self::HudShowOnScreenDesc,
+        Self::HudAlsoWindowsToast,
+        Self::HudAlsoWindowsToastDesc,
+        Self::HudSectionMap,
+        Self::HudShowGlobeCheck,
+        Self::HudMapStyleLabel,
+        Self::HudMapZoomLabel,
+        Self::HudAutoFit,
+        Self::HudShowStateBorders,
+        Self::HudShowGridLines,
+        Self::HudGlowPulseSpeed,
+        Self::HudGlowingDotSize,
+        Self::HudSectionFlags,
+        Self::HudShowFlagsCheck,
+        Self::HudUseOfficialCountryNames,
+        Self::HudUseOfficialStateNames,
+        Self::HudShowCoordinatesCheck,
+        Self::HudHideServerIpCheck,
+        Self::HudSectionTiming,
+        Self::HudScreenCornerLabel,
+        Self::HudStayOnScreenLabel,
+        Self::HudHighPingLabel,
+        Self::HudOffLabel,
+        Self::HudPopOutBtn,
+        Self::HudTestWindowsBtn,
+        Self::HudShowActiveNowBtn,
+        Self::HudResetDefaultsBtn,
+        Self::LangSectionTitle,
+        Self::LangSectionDesc,
+        Self::LangAutoSyncCheck,
+        Self::LangAutoSyncDesc,
+        Self::LangDetectedPrefix,
+        Self::LangChooseLabel,
+        Self::TrayShowActiveServerHud,
+        Self::TrayLaunchRoblox,
+        Self::TrayLaunchStudio,
+        Self::TrayOpenOxideStrap,
+        Self::TrayQuit,
+        Self::SplashLaunchingRoblox,
+        Self::SplashLaunchingStudio,
+    ];
 
-        // ==================== HMONG (Hmoob Dawb RPA) ====================
-        (Hmong, TabDashboard) => "Tsev Pib",
-        (Hmong, TabPerformance) => "Kev Ua Haujlwm",
-        (Hmong, TabFastFlags) => "FastFlags",
-        (Hmong, TabModsAudio) => "Mods & Suab",
-        (Hmong, TabThemes) => "Xim & Duab",
-        (Hmong, TabSocialProfiles) => "Kev Sib Txuas",
-        (Hmong, TabSetupMaintenance) => "Teeb Tsa & Kho",
-        (Hmong, TabSettingsAbout) => "Kev Teeb Tsa",
-        (Hmong, TabDevConsole) => "Dev Console",
-        (Hmong, LaunchRobloxClient) => "Qhib Roblox Client",
-        (Hmong, LaunchSafeMode) => "Qhib Hauv Safe Mode",
-        (Hmong, LaunchRobloxStudio) => "Qhib Roblox Studio",
-        (Hmong, HudBadgeServerConnected) => "TXUAS RAU SERVER LAWM",
-        (Hmong, HudBadgeUpdateAvailable) => "MUAB HLOOV TSHIAB",
-        (Hmong, HudBadgeSystemAlert) => "CEEB TOOM",
-        (Hmong, HudBadgeHighPing) => "PING SIAB",
-        (Hmong, HudStatusInGame) => "Hauv Kev Ua Si",
-        (Hmong, HudStatusUpdate) => "Hloov Tshiab",
-        (Hmong, HudStatusActive) => "Ua Haujlwm",
-        (Hmong, HudServerIpLabel) => "Server IP:",
-        (Hmong, HudGlobalEdge) => "Ntiaj Teb Network",
-        (Hmong, HudClickToDismiss) => "Nias kom kaw",
-        (Hmong, HudClickHudToDismiss) => "Nias HUD txhawm rau kaw",
-        (Hmong, MapStyleWorldGlobe) => "Ntiaj Teb Tag Nrho",
-        (Hmong, MapStyleGlobeCloseUp) => "Saib Ntiaj Teb Ze",
-        (Hmong, MapStyleCountryStates) => "Teb Chaws & Xeev",
-        (Hmong, CornerTopRight) => "Sab Xis Saum",
-        (Hmong, CornerTopLeft) => "Sab Laug Saum",
-        (Hmong, CornerBottomRight) => "Sab Xis Hauv Qab",
-        (Hmong, CornerBottomLeft) => "Sab Laug Hauv Qab",
-        (Hmong, HudLivePreviewTitle) => "Saib Server HUD Tam Sim No",
-        (Hmong, HudLivePreviewSubtitle) => "Hloov kiag tam sim thaum koj hloov cov kev teeb tsa hauv qab",
-        (Hmong, HudSampleServerLabel) => "Server Piv Txwv:",
-        (Hmong, HudOffPreviewHint) => "Server HUD saum npo tseem kaw nyob hauv qab; qhov no qhia seb nws zoo li cas thaum qhib.",
-        (Hmong, HudSettingsTitle) => "Kev Teeb Tsa Server HUD & Ceeb Toom",
-        (Hmong, HudEnableAlerts) => "Qhib Ceeb Toom Chaw Nyob Server & Ping",
-        (Hmong, HudEnableAlertsDesc) => "Qhia koj lub Roblox server lub teb chaws, xeev, nroog, IP, thiab ping txhua zaus koj nkag server.",
-        (Hmong, HudShowOnScreen) => "Qhia Server HUD Saum Npo (Ua Haujlwm Saum Fullscreen Roblox)",
-        (Hmong, HudShowOnScreenDesc) => "Qhia daim npav ceeb toom saum toj yam tsis cuam tshuam Roblox. Tso nas rau saum kom nres sij hawm, lossis nias kom kaw.",
-        (Hmong, HudAlsoWindowsToast) => "Kuj Xa Windows Ceeb Toom Ib Yam",
-        (Hmong, HudAlsoWindowsToastDesc) => "Xa Windows 10/11 ceeb toom mus rau koj lub Action Center.",
-        (Hmong, HudSectionMap) => "Kho Daim Duab Ntiaj Teb & Map",
-        (Hmong, HudShowGlobeCheck) => "Qhia Ntiaj Teb / Map Sab Laug Hauv HUD",
-        (Hmong, HudMapStyleLabel) => "Hom Map:",
-        (Hmong, HudMapZoomLabel) => "Zoom Map:",
-        (Hmong, HudAutoFit) => "Haum Tsis Taus",
-        (Hmong, HudShowStateBorders) => "Qhia Ciam Xeev & Cheeb Tsam",
-        (Hmong, HudShowGridLines) => "Qhia Kab Ntiaj Teb",
-        (Hmong, HudGlowPulseSpeed) => "Ceev Ntawm Lub Teeb:",
-        (Hmong, HudGlowingDotSize) => "Loj Ntawm Lub Teeb:",
-        (Hmong, HudSectionFlags) => "Chij, Npe & Kev Tiv Thaiv",
-        (Hmong, HudShowFlagsCheck) => "Qhia Chij Teb Chaws & Xeev (Qhov Loj Tiag)",
-        (Hmong, HudUseOfficialCountryNames) => "Siv Lub Npe Teb Chaws Tiag (piv txwv: United States of America)",
-        (Hmong, HudUseOfficialStateNames) => "Siv Lub Npe Xeev Tiag (piv txwv: State of California)",
-        (Hmong, HudShowCoordinatesCheck) => "Qhia Chaw Nyob Map (Latitude & Longitude)",
-        (Hmong, HudHideServerIpCheck) => "Zais Kuv Tus Server IP (Streamer Privacy)",
-        (Hmong, HudSectionTiming) => "Chaw Saum Npo, Sij Hawm & Ceeb Toom Ping Siab",
-        (Hmong, HudScreenCornerLabel) => "Ces Kaum Npo:",
-        (Hmong, HudStayOnScreenLabel) => "Nyob Saum Npo:",
-        (Hmong, HudHighPingLabel) => "Hloov Xim Liab Yog Ping Tshaj:",
-        (Hmong, HudOffLabel) => "Kaw",
-        (Hmong, HudPopOutBtn) => "Sim Saum Npo",
-        (Hmong, HudTestWindowsBtn) => "Sim Windows Ceeb Toom",
-        (Hmong, HudShowActiveNowBtn) => "Qhia Server Tam Sim No (Ctrl+Shift+H)",
-        (Hmong, HudResetDefaultsBtn) => "Rov Teeb HUD Li Qub",
-        (Hmong, LangSectionTitle) => "Hom Lus & Windows Auto-Sync",
-        (Hmong, LangSectionDesc) => "Hloov OxideStrap hom lus lossis cia nws hloov raws koj lub Windows hom lus.",
-        (Hmong, LangAutoSyncCheck) => "Hloov Hom Lus Raws Kuv Lub Windows",
-        (Hmong, LangAutoSyncDesc) => "Nrhiav koj lub Windows hom lus thiab hloov OxideStrap kiag.",
-        (Hmong, LangDetectedPrefix) => "Windows Hom Lus Pom:",
-        (Hmong, LangChooseLabel) => "Xaiv Hom Lus:",
-        (Hmong, TrayShowActiveServerHud) => "Qhia Server HUD Tam Sim No",
-        (Hmong, TrayLaunchRoblox) => "Qhib Roblox",
-        (Hmong, TrayLaunchStudio) => "Qhib Roblox Studio",
-        (Hmong, TrayOpenOxideStrap) => "Qhib OxideStrap",
-        (Hmong, TrayQuit) => "Kaw Tray Companion",
-        (Hmong, SplashLaunchingRoblox) => "Tab tom qhib Roblox...",
-        (Hmong, SplashLaunchingStudio) => "Tab tom qhib Roblox Studio...",
-
-        // ==================== SPANISH (Español) ====================
-        (Spanish, TabDashboard) => "Inicio",
-        (Spanish, TabPerformance) => "Rendimiento",
-        (Spanish, TabFastFlags) => "FastFlags",
-        (Spanish, TabModsAudio) => "Mods y Audio",
-        (Spanish, TabThemes) => "Temas",
-        (Spanish, TabSocialProfiles) => "Social y Perfiles",
-        (Spanish, TabSetupMaintenance) => "Instalación y Mantenimiento",
-        (Spanish, TabSettingsAbout) => "Ajustes y Acerca de",
-        (Spanish, TabDevConsole) => "Consola Dev",
-        (Spanish, LaunchRobloxClient) => "Iniciar Roblox",
-        (Spanish, LaunchSafeMode) => "Iniciar en Modo Seguro",
-        (Spanish, LaunchRobloxStudio) => "Iniciar Roblox Studio",
-        (Spanish, HudBadgeServerConnected) => "SERVIDOR CONECTADO",
-        (Spanish, HudBadgeUpdateAvailable) => "ACTUALIZACIÓN DISPONIBLE",
-        (Spanish, HudBadgeSystemAlert) => "ALERTA DEL SISTEMA",
-        (Spanish, HudBadgeHighPing) => "PING ALTO",
-        (Spanish, HudStatusInGame) => "En Juego",
-        (Spanish, HudStatusUpdate) => "Actualizar",
-        (Spanish, HudStatusActive) => "Activo",
-        (Spanish, HudServerIpLabel) => "IP del Servidor:",
-        (Spanish, HudGlobalEdge) => "Red Global",
-        (Spanish, HudClickToDismiss) => "Clic para cerrar",
-        (Spanish, HudClickHudToDismiss) => "Clic en el HUD para cerrar",
-        (Spanish, MapStyleWorldGlobe) => "Globo Mundial",
-        (Spanish, MapStyleGlobeCloseUp) => "Globo de Cerca",
-        (Spanish, MapStyleCountryStates) => "País y Estados",
-        (Spanish, CornerTopRight) => "Arriba Derecha",
-        (Spanish, CornerTopLeft) => "Arriba Izquierda",
-        (Spanish, CornerBottomRight) => "Abajo Derecha",
-        (Spanish, CornerBottomLeft) => "Abajo Izquierda",
-        (Spanish, HudLivePreviewTitle) => "Vista Previa del HUD en Vivo",
-        (Spanish, HudLivePreviewSubtitle) => "Se actualiza automáticamente al cambiar los ajustes abajo",
-        (Spanish, HudSampleServerLabel) => "Servidor de Ejemplo:",
-        (Spanish, HudSettingsTitle) => "Ajustes del HUD y Alertas",
-        (Spanish, HudEnableAlerts) => "Activar Alertas de Ubicación y Ping del Servidor",
-        (Spanish, HudShowOnScreen) => "Mostrar HUD en Pantalla (Funciona sobre Roblox en Pantalla Completa)",
-        (Spanish, HudAlsoWindowsToast) => "También Enviar Notificación Estándar de Windows",
-        (Spanish, HudSectionMap) => "Personalización del Mapa y Globo",
-        (Spanish, HudShowGlobeCheck) => "Mostrar Globo / Mapa a la Izquierda",
-        (Spanish, HudMapStyleLabel) => "Estilo de Mapa:",
-        (Spanish, HudMapZoomLabel) => "Zoom del Mapa:",
-        (Spanish, HudAutoFit) => "Ajuste Automático",
-        (Spanish, HudShowStateBorders) => "Mostrar Fronteras de Estados y Provincias",
-        (Spanish, HudShowGridLines) => "Mostrar Líneas de Cuadrícula",
-        (Spanish, HudGlowPulseSpeed) => "Velocidad del Brillo:",
-        (Spanish, HudGlowingDotSize) => "Tamaño del Punto Brillante:",
-        (Spanish, HudSectionFlags) => "Banderas, Nombres y Privacidad",
-        (Spanish, HudShowFlagsCheck) => "Mostrar Banderas de País y Estado (Proporción Original)",
-        (Spanish, HudUseOfficialCountryNames) => "Usar Nombres Oficiales de Países",
-        (Spanish, HudUseOfficialStateNames) => "Usar Nombres Oficiales de Estados y Provincias",
-        (Spanish, HudShowCoordinatesCheck) => "Mostrar Coordenadas del Mapa",
-        (Spanish, HudHideServerIpCheck) => "Ocultar Mi IP del Servidor (Modo Streamer)",
-        (Spanish, HudSectionTiming) => "Posición, Duración y Alerta de Ping Alto",
-        (Spanish, HudScreenCornerLabel) => "Esquina de Pantalla:",
-        (Spanish, HudStayOnScreenLabel) => "Duración en Pantalla:",
-        (Spanish, HudHighPingLabel) => "Alerta Roja si el Ping Supera:",
-        (Spanish, HudOffLabel) => "Apagado",
-        (Spanish, HudPopOutBtn) => "Probar en Pantalla",
-        (Spanish, HudTestWindowsBtn) => "Probar Notificación de Windows",
-        (Spanish, HudShowActiveNowBtn) => "Mostrar Servidor Activo Ahora (Ctrl+Shift+H)",
-        (Spanish, HudResetDefaultsBtn) => "Restablecer HUD",
-        (Spanish, LangSectionTitle) => "Idioma y Sincronización con Windows",
-        (Spanish, LangSectionDesc) => "Cambia el idioma de OxideStrap o sincronízalo automáticamente con Windows.",
-        (Spanish, LangAutoSyncCheck) => "Usar Automáticamente el Idioma de Windows",
-        (Spanish, LangAutoSyncDesc) => "Detecta el idioma de Windows y actualiza OxideStrap automáticamente.",
-        (Spanish, LangDetectedPrefix) => "Idioma de Windows Detectado:",
-        (Spanish, LangChooseLabel) => "Elegir Idioma:",
-        (Spanish, TrayShowActiveServerHud) => "Mostrar HUD del Servidor Activo",
-        (Spanish, TrayLaunchRoblox) => "Iniciar Roblox",
-        (Spanish, TrayLaunchStudio) => "Iniciar Roblox Studio",
-        (Spanish, TrayOpenOxideStrap) => "Abrir OxideStrap",
-        (Spanish, TrayQuit) => "Salir",
-        (Spanish, SplashLaunchingRoblox) => "Iniciando Roblox...",
-        (Spanish, SplashLaunchingStudio) => "Iniciando Roblox Studio...",
-
-        // ==================== FRENCH (Français) ====================
-        (French, TabDashboard) => "Tableau de bord",
-        (French, TabPerformance) => "Performance",
-        (French, TabFastFlags) => "FastFlags",
-        (French, TabModsAudio) => "Mods et Audio",
-        (French, TabThemes) => "Thèmes",
-        (French, TabSocialProfiles) => "Social et Profils",
-        (French, TabSetupMaintenance) => "Installation et Maintenance",
-        (French, TabSettingsAbout) => "Paramètres et À propos",
-        (French, TabDevConsole) => "Console Dev",
-        (French, LaunchRobloxClient) => "Lancer Roblox",
-        (French, LaunchSafeMode) => "Lancer en Mode Sans Échec",
-        (French, LaunchRobloxStudio) => "Lancer Roblox Studio",
-        (French, HudBadgeServerConnected) => "SERVEUR CONNECTÉ",
-        (French, HudBadgeUpdateAvailable) => "MISE À JOUR DISPONIBLE",
-        (French, HudBadgeSystemAlert) => "ALERTE SYSTÈME",
-        (French, HudBadgeHighPing) => "PING ÉLEVÉ",
-        (French, HudStatusInGame) => "En Jeu",
-        (French, HudServerIpLabel) => "IP du Serveur :",
-        (French, HudClickToDismiss) => "Cliquer pour fermer",
-        (French, HudClickHudToDismiss) => "Cliquer sur le HUD pour fermer",
-        (French, MapStyleWorldGlobe) => "Globe Mondial",
-        (French, MapStyleGlobeCloseUp) => "Globe Rapproché",
-        (French, MapStyleCountryStates) => "Pays et Régions",
-        (French, CornerTopRight) => "Haut-Droite",
-        (French, CornerTopLeft) => "Haut-Gauche",
-        (French, CornerBottomRight) => "Bas-Droite",
-        (French, CornerBottomLeft) => "Bas-Gauche",
-        (French, HudLivePreviewTitle) => "Aperçu du HUD en Direct",
-        (French, HudLivePreviewSubtitle) => "Se met à jour automatiquement selon vos réglages ci-dessous",
-        (French, HudSampleServerLabel) => "Serveur d'exemple :",
-        (French, HudSettingsTitle) => "Paramètres du HUD et des Alertes",
-        (French, HudEnableAlerts) => "Activer les Alertes de Localisation et de Ping",
-        (French, HudShowOnScreen) => "Afficher le HUD à l'Écran (Plein Écran Roblox)",
-        (French, HudAlsoWindowsToast) => "Envoyer Aussi une Notification Windows",
-        (French, HudSectionMap) => "Personnalisation du Globe et de la Carte",
-        (French, HudShowGlobeCheck) => "Afficher le Globe / la Carte à Gauche",
-        (French, HudMapStyleLabel) => "Style de Carte :",
-        (French, HudMapZoomLabel) => "Zoom de Carte :",
-        (French, HudAutoFit) => "Ajustement Auto",
-        (French, HudShowStateBorders) => "Afficher les Frontières d'États / Régions",
-        (French, HudShowGridLines) => "Afficher la Grille du Globe",
-        (French, HudSectionFlags) => "Drapeaux, Noms et Confidentialité",
-        (French, HudShowFlagsCheck) => "Afficher les Drapeaux (Proportions Originales)",
-        (French, HudUseOfficialCountryNames) => "Utiliser les Noms Officiels des Pays",
-        (French, HudUseOfficialStateNames) => "Utiliser les Noms Officiels des États / Régions",
-        (French, HudShowCoordinatesCheck) => "Afficher les Coordonnées",
-        (French, HudHideServerIpCheck) => "Masquer l'IP du Serveur (Mode Streamer)",
-        (French, HudSectionTiming) => "Position, Durée et Alerte de Ping Élevé",
-        (French, HudScreenCornerLabel) => "Coin de l'Écran :",
-        (French, HudStayOnScreenLabel) => "Durée d'Affichage :",
-        (French, HudHighPingLabel) => "Alerte Rouge au-delà de :",
-        (French, HudOffLabel) => "Désactivé",
-        (French, HudPopOutBtn) => "Tester à l'Écran",
-        (French, HudTestWindowsBtn) => "Tester Notification Windows",
-        (French, HudShowActiveNowBtn) => "Afficher le Serveur Actif (Ctrl+Shift+H)",
-        (French, HudResetDefaultsBtn) => "Réinitialiser le HUD",
-        (French, LangSectionTitle) => "Langue et Synchronisation Windows",
-        (French, LangAutoSyncCheck) => "Synchroniser Automatiquement avec Windows",
-        (French, LangDetectedPrefix) => "Langue Windows Détectée :",
-        (French, LangChooseLabel) => "Choisir la Langue :",
-        (French, TrayShowActiveServerHud) => "Afficher le HUD Serveur Actif",
-        (French, TrayLaunchRoblox) => "Lancer Roblox",
-        (French, TrayLaunchStudio) => "Lancer Roblox Studio",
-        (French, TrayOpenOxideStrap) => "Ouvrir OxideStrap",
-        (French, TrayQuit) => "Quitter",
-        (French, SplashLaunchingRoblox) => "Lancement de Roblox...",
-        (French, SplashLaunchingStudio) => "Lancement de Roblox Studio...",
-
-        // ==================== GERMAN (Deutsch) ====================
-        (German, TabDashboard) => "Übersicht",
-        (German, TabPerformance) => "Leistung",
-        (German, TabFastFlags) => "FastFlags",
-        (German, TabModsAudio) => "Mods & Audio",
-        (German, TabThemes) => "Designs",
-        (German, TabSocialProfiles) => "Soziales & Profile",
-        (German, TabSetupMaintenance) => "Setup & Wartung",
-        (German, TabSettingsAbout) => "Einstellungen & Info",
-        (German, TabDevConsole) => "Entwicklerkonsole",
-        (German, LaunchRobloxClient) => "Roblox Starten",
-        (German, LaunchSafeMode) => "Im Abgesicherten Modus Starten",
-        (German, LaunchRobloxStudio) => "Roblox Studio Starten",
-        (German, HudBadgeServerConnected) => "SERVER VERBUNDEN",
-        (German, HudBadgeHighPing) => "HOHER PING",
-        (German, HudStatusInGame) => "Im Spiel",
-        (German, HudServerIpLabel) => "Server-IP:",
-        (German, HudClickToDismiss) => "Klicken zum Schließen",
-        (German, HudClickHudToDismiss) => "HUD anklicken zum Schließen",
-        (German, MapStyleWorldGlobe) => "Weltglobus",
-        (German, MapStyleGlobeCloseUp) => "Globus Nahansicht",
-        (German, MapStyleCountryStates) => "Land & Bundesländer",
-        (German, CornerTopRight) => "Oben Rechts",
-        (German, CornerTopLeft) => "Oben Links",
-        (German, CornerBottomRight) => "Unten Rechts",
-        (German, CornerBottomLeft) => "Unten Links",
-        (German, HudLivePreviewTitle) => "Live-Vorschau des Server-HUD",
-        (German, HudSettingsTitle) => "Server-HUD & Benachrichtigungen",
-        (German, HudEnableAlerts) => "Server-Standort- & Ping-Benachrichtigungen aktivieren",
-        (German, HudShowOnScreen) => "Bildschirm-HUD anzeigen (über Roblox Vollbild)",
-        (German, HudAlsoWindowsToast) => "Auch Standard-Windows-Benachrichtigung senden",
-        (German, HudAutoFit) => "Automatisch",
-        (German, HudShowFlagsCheck) => "Länder- & Bundeslandflaggen anzeigen (Originalformat)",
-        (German, HudUseOfficialCountryNames) => "Offizielle Ländernamen verwenden",
-        (German, HudUseOfficialStateNames) => "Offizielle Bundesland-/Staatsnamen verwenden",
-        (German, HudShowActiveNowBtn) => "Aktiven Server jetzt anzeigen (Ctrl+Shift+H)",
-        (German, HudResetDefaultsBtn) => "HUD zurücksetzen",
-        (German, LangSectionTitle) => "Sprache & Windows-Synchronisierung",
-        (German, LangAutoSyncCheck) => "Automatisch an Windows-Sprache anpassen",
-        (German, LangDetectedPrefix) => "Erkannte Windows-Sprache:",
-        (German, LangChooseLabel) => "Sprache wählen:",
-        (German, TrayShowActiveServerHud) => "Aktives Server-HUD anzeigen",
-        (German, TrayLaunchRoblox) => "Roblox starten",
-        (German, TrayLaunchStudio) => "Roblox Studio starten",
-        (German, TrayOpenOxideStrap) => "OxideStrap öffnen",
-        (German, TrayQuit) => "Beenden",
-        (German, SplashLaunchingRoblox) => "Roblox wird gestartet...",
-        (German, SplashLaunchingStudio) => "Roblox Studio wird gestartet...",
-
-        // ==================== JAPANESE (日本語) ====================
-        (Japanese, TabDashboard) => "ダッシュボード",
-        (Japanese, TabPerformance) => "パフォーマンス",
-        (Japanese, TabFastFlags) => "FastFlags",
-        (Japanese, TabModsAudio) => "Mod & サウンド",
-        (Japanese, TabThemes) => "テーマ",
-        (Japanese, TabSocialProfiles) => "ソーシャル & プロファイル",
-        (Japanese, TabSetupMaintenance) => "セットアップ & 保守",
-        (Japanese, TabSettingsAbout) => "設定 & 情報",
-        (Japanese, TabDevConsole) => "開発コンソール",
-        (Japanese, LaunchRobloxClient) => "Roblox を起動",
-        (Japanese, LaunchSafeMode) => "セーフモードで起動",
-        (Japanese, LaunchRobloxStudio) => "Roblox Studio を起動",
-        (Japanese, HudBadgeServerConnected) => "サーバー接続済み",
-        (Japanese, HudBadgeUpdateAvailable) => "アップデート利用可能",
-        (Japanese, HudBadgeSystemAlert) => "システム通知",
-        (Japanese, HudBadgeHighPing) => "高PING",
-        (Japanese, HudStatusInGame) => "プレイ中",
-        (Japanese, HudServerIpLabel) => "サーバーIP:",
-        (Japanese, HudClickToDismiss) => "クリックして閉じる",
-        (Japanese, HudClickHudToDismiss) => "HUDをクリックして閉じる",
-        (Japanese, MapStyleWorldGlobe) => "地球儀",
-        (Japanese, MapStyleGlobeCloseUp) => "拡大地球儀",
-        (Japanese, MapStyleCountryStates) => "国と州・都道府県",
-        (Japanese, CornerTopRight) => "右上",
-        (Japanese, CornerTopLeft) => "左上",
-        (Japanese, CornerBottomRight) => "右下",
-        (Japanese, CornerBottomLeft) => "左下",
-        (Japanese, HudLivePreviewTitle) => "ライブサーバーHUDプレビュー",
-        (Japanese, HudLivePreviewSubtitle) => "下の設定を変更するとリアルタイムで更新されます",
-        (Japanese, HudSampleServerLabel) => "サンプルサーバー:",
-        (Japanese, HudSettingsTitle) => "サーバーHUDと通知の設定",
-        (Japanese, HudEnableAlerts) => "サーバー位置とPing通知を有効にする",
-        (Japanese, HudShowOnScreen) => "画面上にサーバーHUDを表示（フルスクリーン対応）",
-        (Japanese, HudAlsoWindowsToast) => "標準のWindows通知も送信する",
-        (Japanese, HudSectionMap) => "マップと地球儀のカスタマイズ",
-        (Japanese, HudShowGlobeCheck) => "左側に地球儀 / マップを表示",
-        (Japanese, HudMapStyleLabel) => "マップスタイル:",
-        (Japanese, HudMapZoomLabel) => "マップズーム:",
-        (Japanese, HudAutoFit) => "自動調整",
-        (Japanese, HudShowStateBorders) => "州・都道府県の境界線を表示",
-        (Japanese, HudShowGridLines) => "地球儀のグリッド線を表示",
-        (Japanese, HudSectionFlags) => "国旗・正式名称・プライバシー",
-        (Japanese, HudShowFlagsCheck) => "国旗と州・都道府県旗を表示（元の比率を保持）",
-        (Japanese, HudUseOfficialCountryNames) => "国の正式名称を使用する",
-        (Japanese, HudUseOfficialStateNames) => "州・都道府県の正式名称を使用する",
-        (Japanese, HudShowCoordinatesCheck) => "マップ座標を表示",
-        (Japanese, HudHideServerIpCheck) => "サーバーIPを隠す（配信者プライバシー）",
-        (Japanese, HudScreenCornerLabel) => "表示位置:",
-        (Japanese, HudStayOnScreenLabel) => "表示時間:",
-        (Japanese, HudHighPingLabel) => "高Ping赤警告のしきい値:",
-        (Japanese, HudOffLabel) => "オフ",
-        (Japanese, HudPopOutBtn) => "画面に表示してテスト",
-        (Japanese, HudTestWindowsBtn) => "Windows通知をテスト",
-        (Japanese, HudShowActiveNowBtn) => "現在のサーバーを今すぐ表示 (Ctrl+Shift+H)",
-        (Japanese, HudResetDefaultsBtn) => "HUD設定をリセット",
-        (Japanese, LangSectionTitle) => "言語とWindows自動同期",
-        (Japanese, LangAutoSyncCheck) => "Windowsの表示言語に自動で合わせる",
-        (Japanese, LangDetectedPrefix) => "検出されたWindows言語:",
-        (Japanese, LangChooseLabel) => "言語を選択:",
-        (Japanese, TrayShowActiveServerHud) => "アクティブサーバーHUDを表示",
-        (Japanese, TrayLaunchRoblox) => "Robloxを起動",
-        (Japanese, TrayLaunchStudio) => "Roblox Studioを起動",
-        (Japanese, TrayOpenOxideStrap) => "OxideStrapを開く",
-        (Japanese, TrayQuit) => "終了",
-        (Japanese, SplashLaunchingRoblox) => "Roblox を起動しています...",
-        (Japanese, SplashLaunchingStudio) => "Roblox Studio を起動しています...",
-
-        // ==================== KOREAN (한국어) ====================
-        (Korean, TabDashboard) => "대시보드",
-        (Korean, TabPerformance) => "성능",
-        (Korean, TabFastFlags) => "FastFlags",
-        (Korean, TabModsAudio) => "모드 & 오디오",
-        (Korean, TabThemes) => "테마",
-        (Korean, TabSocialProfiles) => "소셜 & 프로필",
-        (Korean, TabSetupMaintenance) => "설치 & 관리",
-        (Korean, TabSettingsAbout) => "설정 & 정보",
-        (Korean, TabDevConsole) => "개발자 콘솔",
-        (Korean, LaunchRobloxClient) => "Roblox 실행",
-        (Korean, LaunchSafeMode) => "안전 모드로 실행",
-        (Korean, LaunchRobloxStudio) => "Roblox Studio 실행",
-        (Korean, HudBadgeServerConnected) => "서버 연결됨",
-        (Korean, HudBadgeHighPing) => "높은 핑",
-        (Korean, HudStatusInGame) => "게임 중",
-        (Korean, HudServerIpLabel) => "서버 IP:",
-        (Korean, HudClickToDismiss) => "클릭하여 닫기",
-        (Korean, HudClickHudToDismiss) => "HUD를 클릭하여 닫기",
-        (Korean, MapStyleWorldGlobe) => "세계 지구본",
-        (Korean, MapStyleGlobeCloseUp) => "지구본 확대",
-        (Korean, MapStyleCountryStates) => "국가 및 주/도",
-        (Korean, CornerTopRight) => "오른쪽 위",
-        (Korean, CornerTopLeft) => "왼쪽 위",
-        (Korean, CornerBottomRight) => "오른쪽 아래",
-        (Korean, CornerBottomLeft) => "왼쪽 아래",
-        (Korean, HudLivePreviewTitle) => "실시간 서버 HUD 미리보기",
-        (Korean, HudSettingsTitle) => "서버 HUD 및 알림 설정",
-        (Korean, HudEnableAlerts) => "서버 위치 및 핑 알림 켜기",
-        (Korean, HudShowOnScreen) => "화면 서버 HUD 표시 (전체 화면 Roblox 지원)",
-        (Korean, HudAlsoWindowsToast) => "기본 Windows 데스크톱 알림도 보내기",
-        (Korean, HudAutoFit) => "자동 맞춤",
-        (Korean, HudShowFlagsCheck) => "국기 및 주/도 기 표시 (원본 비율 유지)",
-        (Korean, HudUseOfficialCountryNames) => "공식 국가명 사용",
-        (Korean, HudUseOfficialStateNames) => "공식 주/도 명칭 사용",
-        (Korean, HudShowActiveNowBtn) => "현재 서버 바로 보기 (Ctrl+Shift+H)",
-        (Korean, HudResetDefaultsBtn) => "HUD 기본값으로 초기화",
-        (Korean, LangSectionTitle) => "언어 및 Windows 자동 동기화",
-        (Korean, LangAutoSyncCheck) => "Windows 표시 언어에 자동으로 맞추기",
-        (Korean, LangDetectedPrefix) => "감지된 Windows 언어:",
-        (Korean, LangChooseLabel) => "언어 선택:",
-        (Korean, TrayShowActiveServerHud) => "활성 서버 HUD 표시",
-        (Korean, TrayLaunchRoblox) => "Roblox 실행",
-        (Korean, TrayLaunchStudio) => "Roblox Studio 실행",
-        (Korean, TrayOpenOxideStrap) => "OxideStrap 열기",
-        (Korean, TrayQuit) => "종료",
-        (Korean, SplashLaunchingRoblox) => "Roblox 실행 중...",
-        (Korean, SplashLaunchingStudio) => "Roblox Studio 실행 중...",
-
-        // ==================== CHINESE SIMPLIFIED (简体中文) ====================
-        (ChineseSimplified, TabDashboard) => "主页",
-        (ChineseSimplified, TabPerformance) => "性能优化",
-        (ChineseSimplified, TabFastFlags) => "FastFlags",
-        (ChineseSimplified, TabModsAudio) => "模组与音频",
-        (ChineseSimplified, TabThemes) => "主题外观",
-        (ChineseSimplified, TabSocialProfiles) => "社交与配置",
-        (ChineseSimplified, TabSetupMaintenance) => "安装与维护",
-        (ChineseSimplified, TabSettingsAbout) => "设置与关于",
-        (ChineseSimplified, TabDevConsole) => "开发者控制台",
-        (ChineseSimplified, LaunchRobloxClient) => "启动 Roblox 客户端",
-        (ChineseSimplified, LaunchSafeMode) => "安全模式启动",
-        (ChineseSimplified, LaunchRobloxStudio) => "启动 Roblox Studio",
-        (ChineseSimplified, HudBadgeServerConnected) => "已连接服务器",
-        (ChineseSimplified, HudBadgeHighPing) => "高延迟",
-        (ChineseSimplified, HudStatusInGame) => "游戏中",
-        (ChineseSimplified, HudServerIpLabel) => "服务器 IP:",
-        (ChineseSimplified, HudClickToDismiss) => "点击关闭",
-        (ChineseSimplified, HudClickHudToDismiss) => "点击 HUD 关闭",
-        (ChineseSimplified, MapStyleWorldGlobe) => "世界地球仪",
-        (ChineseSimplified, MapStyleGlobeCloseUp) => "地球仪特写",
-        (ChineseSimplified, MapStyleCountryStates) => "国家与省州",
-        (ChineseSimplified, CornerTopRight) => "右上角",
-        (ChineseSimplified, CornerTopLeft) => "左上角",
-        (ChineseSimplified, CornerBottomRight) => "右下角",
-        (ChineseSimplified, CornerBottomLeft) => "左下角",
-        (ChineseSimplified, HudLivePreviewTitle) => "实时服务器 HUD 预览",
-        (ChineseSimplified, HudSettingsTitle) => "服务器 HUD 与通知设置",
-        (ChineseSimplified, HudEnableAlerts) => "开启服务器位置与延迟通知",
-        (ChineseSimplified, HudShowOnScreen) => "显示屏幕服务器 HUD（支持全屏 Roblox）",
-        (ChineseSimplified, HudAlsoWindowsToast) => "同时发送标准 Windows 桌面通知",
-        (ChineseSimplified, HudAutoFit) => "自动适应",
-        (ChineseSimplified, HudShowFlagsCheck) => "显示国旗与省州旗帜（保持原始比例）",
-        (ChineseSimplified, HudUseOfficialCountryNames) => "使用官方国家全称",
-        (ChineseSimplified, HudUseOfficialStateNames) => "使用官方省/州全称",
-        (ChineseSimplified, HudShowActiveNowBtn) => "立即显示当前服务器 (Ctrl+Shift+H)",
-        (ChineseSimplified, HudResetDefaultsBtn) => "恢复默认 HUD",
-        (ChineseSimplified, LangSectionTitle) => "语言与 Windows 自动同步",
-        (ChineseSimplified, LangAutoSyncCheck) => "自动匹配 Windows 系统语言",
-        (ChineseSimplified, LangDetectedPrefix) => "检测到的 Windows 语言:",
-        (ChineseSimplified, LangChooseLabel) => "选择语言:",
-        (ChineseSimplified, TrayShowActiveServerHud) => "显示当前服务器 HUD",
-        (ChineseSimplified, TrayLaunchRoblox) => "启动 Roblox",
-        (ChineseSimplified, TrayLaunchStudio) => "启动 Roblox Studio",
-        (ChineseSimplified, TrayOpenOxideStrap) => "打开 OxideStrap",
-        (ChineseSimplified, TrayQuit) => "退出",
-        (ChineseSimplified, SplashLaunchingRoblox) => "正在启动 Roblox...",
-        (ChineseSimplified, SplashLaunchingStudio) => "正在启动 Roblox Studio...",
-
-        // ==================== CHINESE TRADITIONAL (繁體中文) ====================
-        (ChineseTraditional, TabDashboard) => "主頁",
-        (ChineseTraditional, TabPerformance) => "效能優化",
-        (ChineseTraditional, TabFastFlags) => "FastFlags",
-        (ChineseTraditional, TabModsAudio) => "模組與音效",
-        (ChineseTraditional, TabThemes) => "主題外觀",
-        (ChineseTraditional, TabSocialProfiles) => "社交與設定檔",
-        (ChineseTraditional, TabSetupMaintenance) => "安裝與維護",
-        (ChineseTraditional, TabSettingsAbout) => "設定與關於",
-        (ChineseTraditional, TabDevConsole) => "開發者主控台",
-        (ChineseTraditional, LaunchRobloxClient) => "啟動 Roblox 客戶端",
-        (ChineseTraditional, LaunchSafeMode) => "安全模式啟動",
-        (ChineseTraditional, LaunchRobloxStudio) => "啟動 Roblox Studio",
-        (ChineseTraditional, HudBadgeServerConnected) => "已連線至伺服器",
-        (ChineseTraditional, HudBadgeHighPing) => "高延遲",
-        (ChineseTraditional, HudStatusInGame) => "遊戲中",
-        (ChineseTraditional, HudServerIpLabel) => "伺服器 IP:",
-        (ChineseTraditional, HudClickToDismiss) => "點擊關閉",
-        (ChineseTraditional, HudClickHudToDismiss) => "點擊 HUD 關閉",
-        (ChineseTraditional, MapStyleWorldGlobe) => "世界地球儀",
-        (ChineseTraditional, MapStyleGlobeCloseUp) => "地球儀特寫",
-        (ChineseTraditional, MapStyleCountryStates) => "國家與省州",
-        (ChineseTraditional, HudLivePreviewTitle) => "即時伺服器 HUD 預覽",
-        (ChineseTraditional, HudSettingsTitle) => "伺服器 HUD 與通知設定",
-        (ChineseTraditional, HudShowFlagsCheck) => "顯示國旗與省州旗幟（保持原始比例）",
-        (ChineseTraditional, HudUseOfficialCountryNames) => "使用官方國家全稱",
-        (ChineseTraditional, HudUseOfficialStateNames) => "使用官方省/州全稱",
-        (ChineseTraditional, HudShowActiveNowBtn) => "立即顯示目前伺服器 (Ctrl+Shift+H)",
-        (ChineseTraditional, LangSectionTitle) => "語言與 Windows 自動同步",
-        (ChineseTraditional, LangAutoSyncCheck) => "自動符合 Windows 系統語言",
-        (ChineseTraditional, LangDetectedPrefix) => "偵測到的 Windows 語言:",
-        (ChineseTraditional, LangChooseLabel) => "選擇語言:",
-        (ChineseTraditional, SplashLaunchingRoblox) => "正在啟動 Roblox...",
-        (ChineseTraditional, SplashLaunchingStudio) => "正在啟動 Roblox Studio...",
-
-        // ==================== PORTUGUESE (Português) ====================
-        (Portuguese, TabDashboard) => "Painel",
-        (Portuguese, TabPerformance) => "Desempenho",
-        (Portuguese, TabFastFlags) => "FastFlags",
-        (Portuguese, TabModsAudio) => "Mods e Áudio",
-        (Portuguese, TabThemes) => "Temas",
-        (Portuguese, TabSocialProfiles) => "Social e Perfis",
-        (Portuguese, TabSetupMaintenance) => "Instalação e Manutenção",
-        (Portuguese, TabSettingsAbout) => "Configurações e Sobre",
-        (Portuguese, TabDevConsole) => "Console Dev",
-        (Portuguese, LaunchRobloxClient) => "Iniciar Roblox",
-        (Portuguese, LaunchSafeMode) => "Iniciar em Modo Seguro",
-        (Portuguese, LaunchRobloxStudio) => "Iniciar Roblox Studio",
-        (Portuguese, HudBadgeServerConnected) => "SERVIDOR CONECTADO",
-        (Portuguese, HudBadgeHighPing) => "PING ALTO",
-        (Portuguese, HudStatusInGame) => "No Jogo",
-        (Portuguese, HudServerIpLabel) => "IP do Servidor:",
-        (Portuguese, HudClickToDismiss) => "Clique para fechar",
-        (Portuguese, HudClickHudToDismiss) => "Clique no HUD para fechar",
-        (Portuguese, MapStyleWorldGlobe) => "Globo Mundial",
-        (Portuguese, MapStyleGlobeCloseUp) => "Globo de Perto",
-        (Portuguese, MapStyleCountryStates) => "País e Estados",
-        (Portuguese, HudLivePreviewTitle) => "Prévia do HUD ao Vivo",
-        (Portuguese, HudSettingsTitle) => "Configurações do HUD e Alertas",
-        (Portuguese, HudShowFlagsCheck) => "Mostrar Bandeiras de País e Estado (Proporção Original)",
-        (Portuguese, HudUseOfficialCountryNames) => "Usar Nomes Oficiais dos Países",
-        (Portuguese, HudUseOfficialStateNames) => "Usar Nomes Oficiais de Estados e Províncias",
-        (Portuguese, HudShowActiveNowBtn) => "Mostrar Servidor Ativo Agora (Ctrl+Shift+H)",
-        (Portuguese, LangSectionTitle) => "Idioma e Sincronização com o Windows",
-        (Portuguese, LangAutoSyncCheck) => "Usar Automaticamente o Idioma do Windows",
-        (Portuguese, LangDetectedPrefix) => "Idioma do Windows Detectado:",
-        (Portuguese, LangChooseLabel) => "Escolher Idioma:",
-
-        // ==================== RUSSIAN (Русский) ====================
-        (Russian, TabDashboard) => "Главная",
-        (Russian, TabPerformance) => "Производительность",
-        (Russian, TabFastFlags) => "FastFlags",
-        (Russian, TabModsAudio) => "Моды и Звук",
-        (Russian, TabThemes) => "Темы",
-        (Russian, TabSocialProfiles) => "Сеть и Профили",
-        (Russian, TabSetupMaintenance) => "Установка и Обслуживание",
-        (Russian, TabSettingsAbout) => "Настройки и О программе",
-        (Russian, TabDevConsole) => "Консоль",
-        (Russian, LaunchRobloxClient) => "Запустить Roblox",
-        (Russian, LaunchSafeMode) => "Безопасный режим",
-        (Russian, LaunchRobloxStudio) => "Запустить Roblox Studio",
-        (Russian, HudBadgeServerConnected) => "СЕРВЕР ПОДКЛЮЧЕН",
-        (Russian, HudBadgeHighPing) => "ВЫСОКИЙ ПИНГ",
-        (Russian, HudStatusInGame) => "В игре",
-        (Russian, HudServerIpLabel) => "IP сервера:",
-        (Russian, HudClickToDismiss) => "Нажмите, чтобы закрыть",
-        (Russian, HudClickHudToDismiss) => "Нажмите на HUD для закрытия",
-        (Russian, MapStyleWorldGlobe) => "Глобус мира",
-        (Russian, MapStyleGlobeCloseUp) => "Глобус крупно",
-        (Russian, MapStyleCountryStates) => "Страна и регионы",
-        (Russian, HudLivePreviewTitle) => "Предпросмотр HUD в реальном времени",
-        (Russian, HudSettingsTitle) => "Настройки HUD и уведомлений",
-        (Russian, HudShowFlagsCheck) => "Показывать флаги стран и регионов (исходные пропорции)",
-        (Russian, HudUseOfficialCountryNames) => "Использовать официальные названия стран",
-        (Russian, HudUseOfficialStateNames) => "Использовать официальные названия регионов",
-        (Russian, HudShowActiveNowBtn) => "Показать текущий сервер (Ctrl+Shift+H)",
-        (Russian, LangSectionTitle) => "Язык и синхронизация с Windows",
-        (Russian, LangAutoSyncCheck) => "Автоматически использовать язык Windows",
-        (Russian, LangDetectedPrefix) => "Язык Windows:",
-        (Russian, LangChooseLabel) => "Выбрать язык:",
-
-        // ==================== FILIPINO ====================
-        (Filipino, TabDashboard) => "Tahanan",
-        (Filipino, TabPerformance) => "Bilis at Lakas",
-        (Filipino, TabFastFlags) => "FastFlags",
-        (Filipino, TabModsAudio) => "Mods at Tunog",
-        (Filipino, TabThemes) => "Mga Tema",
-        (Filipino, TabSocialProfiles) => "Sosyal at Profile",
-        (Filipino, TabSetupMaintenance) => "Setup at Pagpapanatili",
-        (Filipino, TabSettingsAbout) => "Mga Setting at Tungkol",
-        (Filipino, TabDevConsole) => "Dev Console",
-        (Filipino, LaunchRobloxClient) => "Buksan ang Roblox",
-        (Filipino, LaunchSafeMode) => "Buksan sa Safe Mode",
-        (Filipino, LaunchRobloxStudio) => "Buksan ang Roblox Studio",
-        (Filipino, HudBadgeServerConnected) => "KONEKTADO SA SERVER",
-        (Filipino, HudBadgeHighPing) => "MATAAS NA PING",
-        (Filipino, HudStatusInGame) => "Naglalaro",
-        (Filipino, HudServerIpLabel) => "Server IP:",
-        (Filipino, HudClickToDismiss) => "I-click para isara",
-        (Filipino, HudClickHudToDismiss) => "I-click ang HUD para isara",
-        (Filipino, MapStyleWorldGlobe) => "Globo ng Mundo",
-        (Filipino, MapStyleGlobeCloseUp) => "Malapitang Globo",
-        (Filipino, MapStyleCountryStates) => "Bansa at Lalawigan",
-        (Filipino, HudLivePreviewTitle) => "Live na Preview ng Server HUD",
-        (Filipino, HudSettingsTitle) => "Mga Setting ng Server HUD at Alerto",
-        (Filipino, HudShowFlagsCheck) => "Ipakita ang Watawat ng Bansa at Lalawigan (Orihinal na Sukat)",
-        (Filipino, HudUseOfficialCountryNames) => "Gamitin ang Opisyal na Pangalan ng Bansa",
-        (Filipino, HudUseOfficialStateNames) => "Gamitin ang Opisyal na Pangalan ng Lalawigan/Estado",
-        (Filipino, HudShowActiveNowBtn) => "Ipakita ang Aktibong Server Ngayon (Ctrl+Shift+H)",
-        (Filipino, LangSectionTitle) => "Wika at Auto-Sync sa Windows",
-        (Filipino, LangAutoSyncCheck) => "Awtomatikong Itugma sa Wika ng Windows",
-        (Filipino, LangDetectedPrefix) => "Natukoy na Wika ng Windows:",
-        (Filipino, LangChooseLabel) => "Pumili ng Wika:",
-
-        // ==================== VIETNAMESE (Tiếng Việt) ====================
-        (Vietnamese, TabDashboard) => "Trang chủ",
-        (Vietnamese, TabPerformance) => "Hiệu năng",
-        (Vietnamese, TabFastFlags) => "FastFlags",
-        (Vietnamese, TabModsAudio) => "Mod & Âm thanh",
-        (Vietnamese, TabThemes) => "Giao diện",
-        (Vietnamese, TabSocialProfiles) => "Xã hội & Hồ sơ",
-        (Vietnamese, TabSetupMaintenance) => "Cài đặt & Bảo trì",
-        (Vietnamese, TabSettingsAbout) => "Tùy chỉnh & Giới thiệu",
-        (Vietnamese, TabDevConsole) => "Bảng điều khiển",
-        (Vietnamese, LaunchRobloxClient) => "Mở Roblox",
-        (Vietnamese, LaunchSafeMode) => "Mở Chế độ An toàn",
-        (Vietnamese, LaunchRobloxStudio) => "Mở Roblox Studio",
-        (Vietnamese, HudBadgeServerConnected) => "ĐÃ KẾT NỐI MÁY CHỦ",
-        (Vietnamese, HudBadgeHighPing) => "PING CAO",
-        (Vietnamese, HudStatusInGame) => "Trong game",
-        (Vietnamese, HudServerIpLabel) => "IP Máy chủ:",
-        (Vietnamese, HudClickToDismiss) => "Nhấn để đóng",
-        (Vietnamese, HudClickHudToDismiss) => "Nhấn vào HUD để đóng",
-        (Vietnamese, MapStyleWorldGlobe) => "Quả địa cầu",
-        (Vietnamese, MapStyleGlobeCloseUp) => "Phóng to địa cầu",
-        (Vietnamese, MapStyleCountryStates) => "Quốc gia & Bang/Tỉnh",
-        (Vietnamese, HudLivePreviewTitle) => "Xem trước HUD Máy chủ Trực tiếp",
-        (Vietnamese, HudSettingsTitle) => "Cài đặt HUD & Cảnh báo Máy chủ",
-        (Vietnamese, HudShowFlagsCheck) => "Hiện Cờ Quốc gia & Tỉnh/Bang (Tỷ lệ gốc)",
-        (Vietnamese, HudUseOfficialCountryNames) => "Dùng Tên Chính thức của Quốc gia",
-        (Vietnamese, HudUseOfficialStateNames) => "Dùng Tên Chính thức của Tỉnh/Bang",
-        (Vietnamese, HudShowActiveNowBtn) => "Hiện Máy chủ Đang chơi Ngay (Ctrl+Shift+H)",
-        (Vietnamese, LangSectionTitle) => "Ngôn ngữ & Tự đồng bộ Windows",
-        (Vietnamese, LangAutoSyncCheck) => "Tự động đồng bộ theo ngôn ngữ Windows",
-        (Vietnamese, LangDetectedPrefix) => "Ngôn ngữ Windows phát hiện:",
-        (Vietnamese, LangChooseLabel) => "Chọn ngôn ngữ:",
-
-        // ==================== INDONESIAN (Bahasa Indonesia) ====================
-        (Indonesian, TabDashboard) => "Beranda",
-        (Indonesian, TabPerformance) => "Performa",
-        (Indonesian, TabModsAudio) => "Mod & Audio",
-        (Indonesian, TabThemes) => "Tema",
-        (Indonesian, TabSocialProfiles) => "Sosial & Profil",
-        (Indonesian, TabSetupMaintenance) => "Pengaturan & Perawatan",
-        (Indonesian, TabSettingsAbout) => "Setelan & Tentang",
-        (Indonesian, LaunchRobloxClient) => "Buka Roblox",
-        (Indonesian, LaunchSafeMode) => "Buka Mode Aman",
-        (Indonesian, LaunchRobloxStudio) => "Buka Roblox Studio",
-        (Indonesian, HudBadgeServerConnected) => "SERVER TERHUBUNG",
-        (Indonesian, HudBadgeHighPing) => "PING TINGGI",
-        (Indonesian, HudStatusInGame) => "Dalam Game",
-        (Indonesian, HudClickToDismiss) => "Klik untuk menutup",
-        (Indonesian, HudClickHudToDismiss) => "Klik HUD untuk menutup",
-        (Indonesian, MapStyleWorldGlobe) => "Bola Dunia",
-        (Indonesian, MapStyleGlobeCloseUp) => "Bola Dunia Dekat",
-        (Indonesian, MapStyleCountryStates) => "Negara & Provinsi",
-        (Indonesian, HudLivePreviewTitle) => "Pratinjau HUD Server Langsung",
-        (Indonesian, HudSettingsTitle) => "Setelan HUD & Peringatan Server",
-        (Indonesian, LangSectionTitle) => "Bahasa & Sinkronisasi Windows",
-        (Indonesian, LangAutoSyncCheck) => "Cocokkan Otomatis dengan Bahasa Windows",
-        (Indonesian, LangChooseLabel) => "Pilih Bahasa:",
-
-        // ==================== ITALIAN (Italiano) ====================
-        (Italian, TabDashboard) => "Dashboard",
-        (Italian, TabPerformance) => "Prestazioni",
-        (Italian, TabModsAudio) => "Mod e Audio",
-        (Italian, TabThemes) => "Temi",
-        (Italian, TabSocialProfiles) => "Social e Profili",
-        (Italian, TabSetupMaintenance) => "Configurazione",
-        (Italian, TabSettingsAbout) => "Impostazioni e Info",
-        (Italian, LaunchRobloxClient) => "Avvia Roblox",
-        (Italian, LaunchSafeMode) => "Avvia in Modalità Provvisoria",
-        (Italian, LaunchRobloxStudio) => "Avvia Roblox Studio",
-        (Italian, HudBadgeServerConnected) => "SERVER CONNESSO",
-        (Italian, HudBadgeHighPing) => "PING ALTO",
-        (Italian, HudStatusInGame) => "In Gioco",
-        (Italian, HudClickToDismiss) => "Clicca per chiudere",
-        (Italian, HudClickHudToDismiss) => "Clicca HUD per chiudere",
-        (Italian, MapStyleWorldGlobe) => "Globo Mondiale",
-        (Italian, MapStyleGlobeCloseUp) => "Globo Ravvicinato",
-        (Italian, MapStyleCountryStates) => "Paese e Regioni",
-        (Italian, HudLivePreviewTitle) => "Anteprima HUD Server in Tempo Reale",
-        (Italian, LangSectionTitle) => "Lingua e Sincronizzazione Windows",
-        (Italian, LangAutoSyncCheck) => "Sincronizza Automaticamente con Windows",
-        (Italian, LangChooseLabel) => "Scegli Lingua:",
-
-        // ==================== DUTCH (Nederlands) ====================
-        (Dutch, TabDashboard) => "Overzicht",
-        (Dutch, TabPerformance) => "Prestaties",
-        (Dutch, TabModsAudio) => "Mods & Audio",
-        (Dutch, TabThemes) => "Thema's",
-        (Dutch, TabSocialProfiles) => "Sociaal & Profielen",
-        (Dutch, TabSetupMaintenance) => "Installatie & Onderhoud",
-        (Dutch, TabSettingsAbout) => "Instellingen & Info",
-        (Dutch, LaunchRobloxClient) => "Start Roblox",
-        (Dutch, LaunchSafeMode) => "Start in Veilige Modus",
-        (Dutch, LaunchRobloxStudio) => "Start Roblox Studio",
-        (Dutch, HudBadgeServerConnected) => "SERVER VERBONDEN",
-        (Dutch, HudBadgeHighPing) => "HOGE PING",
-        (Dutch, HudStatusInGame) => "In Spel",
-        (Dutch, HudClickToDismiss) => "Klik om te sluiten",
-        (Dutch, HudClickHudToDismiss) => "Klik HUD om te sluiten",
-        (Dutch, MapStyleWorldGlobe) => "Wereldbol",
-        (Dutch, MapStyleGlobeCloseUp) => "Globe Close-Up",
-        (Dutch, MapStyleCountryStates) => "Land & Provincies",
-        (Dutch, LangSectionTitle) => "Taal & Windows-synchronisatie",
-        (Dutch, LangAutoSyncCheck) => "Automatisch aanpassen aan Windows-taal",
-        (Dutch, LangChooseLabel) => "Kies taal:",
-
-        // ==================== POLISH (Polski) ====================
-        (Polish, TabDashboard) => "Panel główny",
-        (Polish, TabPerformance) => "Wydajność",
-        (Polish, TabModsAudio) => "Mody i Dźwięk",
-        (Polish, TabThemes) => "Motywy",
-        (Polish, TabSocialProfiles) => "Społeczność i Profile",
-        (Polish, TabSetupMaintenance) => "Instalacja i Konserwacja",
-        (Polish, TabSettingsAbout) => "Ustawienia i Informacje",
-        (Polish, LaunchRobloxClient) => "Uruchom Roblox",
-        (Polish, LaunchSafeMode) => "Uruchom w Trybie Awaryjnym",
-        (Polish, LaunchRobloxStudio) => "Uruchom Roblox Studio",
-        (Polish, HudBadgeServerConnected) => "POŁĄCZONO Z SERWEREM",
-        (Polish, HudBadgeHighPing) => "WYSOKI PING",
-        (Polish, HudStatusInGame) => "W grze",
-        (Polish, HudClickToDismiss) => "Kliknij, aby zamknąć",
-        (Polish, HudClickHudToDismiss) => "Kliknij HUD, aby zamknąć",
-        (Polish, MapStyleWorldGlobe) => "Globus świata",
-        (Polish, MapStyleGlobeCloseUp) => "Zbliżenie globusa",
-        (Polish, MapStyleCountryStates) => "Kraj i regiony",
-        (Polish, LangSectionTitle) => "Język i synchronizacja z Windows",
-        (Polish, LangAutoSyncCheck) => "Automatycznie dopasuj do języka Windows",
-        (Polish, LangChooseLabel) => "Wybierz język:",
-
-        // ==================== TURKISH (Türkçe) ====================
-        (Turkish, TabDashboard) => "Ana Sayfa",
-        (Turkish, TabPerformance) => "Performans",
-        (Turkish, TabModsAudio) => "Modlar ve Ses",
-        (Turkish, TabThemes) => "Temalar",
-        (Turkish, TabSocialProfiles) => "Sosyal ve Profiller",
-        (Turkish, TabSetupMaintenance) => "Kurulum ve Bakım",
-        (Turkish, TabSettingsAbout) => "Ayarlar ve Hakkında",
-        (Turkish, LaunchRobloxClient) => "Roblox'u Başlat",
-        (Turkish, LaunchSafeMode) => "Güvenli Modda Başlat",
-        (Turkish, LaunchRobloxStudio) => "Roblox Studio'yu Başlat",
-        (Turkish, HudBadgeServerConnected) => "SUNUCUYA BAĞLANDI",
-        (Turkish, HudBadgeHighPing) => "YÜKSEK PİNG",
-        (Turkish, HudStatusInGame) => "Oyunda",
-        (Turkish, HudClickToDismiss) => "Kapatmak için tıklayın",
-        (Turkish, HudClickHudToDismiss) => "Kapatmak için HUD'a tıklayın",
-        (Turkish, MapStyleWorldGlobe) => "Dünya Küresi",
-        (Turkish, MapStyleGlobeCloseUp) => "Yakın Küre",
-        (Turkish, MapStyleCountryStates) => "Ülke ve Bölgeler",
-        (Turkish, LangSectionTitle) => "Dil ve Windows Otomatik Eşitleme",
-        (Turkish, LangAutoSyncCheck) => "Windows Diliyle Otomatik Eşleştir",
-        (Turkish, LangChooseLabel) => "Dil Seçin:",
-
-        // ==================== UKRAINIAN (Українська) ====================
-        (Ukrainian, TabDashboard) => "Головна",
-        (Ukrainian, TabPerformance) => "Продуктивність",
-        (Ukrainian, TabModsAudio) => "Моди та Звук",
-        (Ukrainian, TabThemes) => "Теми",
-        (Ukrainian, TabSocialProfiles) => "Соцмережі та Профілі",
-        (Ukrainian, TabSetupMaintenance) => "Встановлення та Обслуговування",
-        (Ukrainian, TabSettingsAbout) => "Налаштування та Про програму",
-        (Ukrainian, LaunchRobloxClient) => "Запустити Roblox",
-        (Ukrainian, LaunchSafeMode) => "Безпечний режим",
-        (Ukrainian, LaunchRobloxStudio) => "Запустити Roblox Studio",
-        (Ukrainian, HudBadgeServerConnected) => "СЕРВЕР ПІДКЛЮЧЕНО",
-        (Ukrainian, HudBadgeHighPing) => "ВИСОКИЙ ПІНГ",
-        (Ukrainian, HudStatusInGame) => "У грі",
-        (Ukrainian, HudClickToDismiss) => "Натисніть, щоб закрити",
-        (Ukrainian, HudClickHudToDismiss) => "Натисніть HUD, щоб закрити",
-        (Ukrainian, LangSectionTitle) => "Мова та синхронізація з Windows",
-        (Ukrainian, LangAutoSyncCheck) => "Автоматично використовувати мову Windows",
-        (Ukrainian, LangChooseLabel) => "Вибрати мову:",
-
-        // ==================== THAI (ไทย) ====================
-        (Thai, TabDashboard) => "หน้าหลัก",
-        (Thai, TabPerformance) => "ประสิทธิภาพ",
-        (Thai, TabModsAudio) => "ม็อดและเสียง",
-        (Thai, TabThemes) => "ธีม",
-        (Thai, TabSocialProfiles) => "โซเชียลและโปรไฟล์",
-        (Thai, TabSetupMaintenance) => "ติดตั้งและบำรุงรักษา",
-        (Thai, TabSettingsAbout) => "การตั้งค่าและเกี่ยวกับ",
-        (Thai, LaunchRobloxClient) => "เปิด Roblox",
-        (Thai, LaunchSafeMode) => "เปิดในเซฟโหมด",
-        (Thai, LaunchRobloxStudio) => "เปิด Roblox Studio",
-        (Thai, HudBadgeServerConnected) => "เชื่อมต่อเซิร์ฟเวอร์แล้ว",
-        (Thai, HudBadgeHighPing) => "ปิงสูง",
-        (Thai, HudStatusInGame) => "กำลังเล่น",
-        (Thai, HudClickToDismiss) => "คลิกเพื่อปิด",
-        (Thai, HudClickHudToDismiss) => "คลิก HUD เพื่อปิด",
-        (Thai, LangSectionTitle) => "ภาษาและการซิงค์กับ Windows",
-        (Thai, LangAutoSyncCheck) => "ปรับภาษาตาม Windows อัตโนมัติ",
-        (Thai, LangChooseLabel) => "เลือกภาษา:",
-
-        // ==================== ARABIC (العربية) ====================
-        (Arabic, TabDashboard) => "الرئيسية",
-        (Arabic, TabPerformance) => "الأداء",
-        (Arabic, TabModsAudio) => "التعديلات والصوت",
-        (Arabic, TabThemes) => "المظاهر",
-        (Arabic, TabSocialProfiles) => "التواصل والملفات",
-        (Arabic, TabSetupMaintenance) => "التثبيت والصيانة",
-        (Arabic, TabSettingsAbout) => "الإعدادات وحول",
-        (Arabic, LaunchRobloxClient) => "تشغيل Roblox",
-        (Arabic, LaunchSafeMode) => "التشغيل بالوضع الآمن",
-        (Arabic, LaunchRobloxStudio) => "تشغيل Roblox Studio",
-        (Arabic, HudBadgeServerConnected) => "تم الاتصال بالخادم",
-        (Arabic, HudBadgeHighPing) => "بينغ مرتفع",
-        (Arabic, HudStatusInGame) => "في اللعبة",
-        (Arabic, HudClickToDismiss) => "انقر للإغلاق",
-        (Arabic, HudClickHudToDismiss) => "انقر على الإشعار للإغلاق",
-        (Arabic, LangSectionTitle) => "اللغة والمزامنة التلقائية مع Windows",
-        (Arabic, LangAutoSyncCheck) => "مطابقة لغة Windows تلقائياً",
-        (Arabic, LangChooseLabel) => "اختر اللغة:",
-
-        // ==================== HINDI (हिन्दी) ====================
-        (Hindi, TabDashboard) => "डैशबोर्ड",
-        (Hindi, TabPerformance) => "प्रदर्शन",
-        (Hindi, TabModsAudio) => "मॉड्स और ऑडियो",
-        (Hindi, TabThemes) => "थीम्स",
-        (Hindi, TabSocialProfiles) => "सोशल और प्रोफ़ाइल",
-        (Hindi, TabSetupMaintenance) => "सेटअप और रखरखाव",
-        (Hindi, TabSettingsAbout) => "सेटिंग्स और परिचय",
-        (Hindi, LaunchRobloxClient) => "Roblox शुरू करें",
-        (Hindi, LaunchSafeMode) => "सेफ़ मोड में शुरू करें",
-        (Hindi, LaunchRobloxStudio) => "Roblox Studio शुरू करें",
-        (Hindi, HudBadgeServerConnected) => "सर्वर कनेक्टेड",
-        (Hindi, HudBadgeHighPing) => "उच्च पिंग",
-        (Hindi, HudStatusInGame) => "गेम में",
-        (Hindi, HudClickToDismiss) => "बंद करने के लिए क्लिक करें",
-        (Hindi, HudClickHudToDismiss) => "बंद करने के लिए HUD क्लिक करें",
-        (Hindi, LangSectionTitle) => "भाषा और Windows ऑटो-सिंक",
-        (Hindi, LangAutoSyncCheck) => "Windows भाषा के साथ अपने आप सिंक करें",
-        (Hindi, LangChooseLabel) => "भाषा चुनें:",
-
-        // Fallback to English for any minor untranslated secondary phrase
-        (_, k) => tr(English, k),
+    pub const fn as_index(self) -> usize {
+        self as usize
     }
+
+    #[allow(dead_code)]
+    pub const fn as_key_name(self) -> &'static str {
+        match self {
+            Self::TabDashboard => "TabDashboard",
+            Self::TabPerformance => "TabPerformance",
+            Self::TabFastFlags => "TabFastFlags",
+            Self::TabModsAudio => "TabModsAudio",
+            Self::TabThemes => "TabThemes",
+            Self::TabSocialProfiles => "TabSocialProfiles",
+            Self::TabSetupMaintenance => "TabSetupMaintenance",
+            Self::TabSettingsAbout => "TabSettingsAbout",
+            Self::TabDevConsole => "TabDevConsole",
+            Self::LaunchRobloxClient => "LaunchRobloxClient",
+            Self::LaunchSafeMode => "LaunchSafeMode",
+            Self::LaunchRobloxStudio => "LaunchRobloxStudio",
+            Self::HudBadgeServerConnected => "HudBadgeServerConnected",
+            Self::HudBadgeUpdateAvailable => "HudBadgeUpdateAvailable",
+            Self::HudBadgeSystemAlert => "HudBadgeSystemAlert",
+            Self::HudBadgeHighPing => "HudBadgeHighPing",
+            Self::HudStatusInGame => "HudStatusInGame",
+            Self::HudStatusUpdate => "HudStatusUpdate",
+            Self::HudStatusActive => "HudStatusActive",
+            Self::HudServerIpLabel => "HudServerIpLabel",
+            Self::HudGlobalEdge => "HudGlobalEdge",
+            Self::HudClickToDismiss => "HudClickToDismiss",
+            Self::HudClickHudToDismiss => "HudClickHudToDismiss",
+            Self::MapStyleWorldGlobe => "MapStyleWorldGlobe",
+            Self::MapStyleGlobeCloseUp => "MapStyleGlobeCloseUp",
+            Self::MapStyleCountryStates => "MapStyleCountryStates",
+            Self::CornerTopRight => "CornerTopRight",
+            Self::CornerTopLeft => "CornerTopLeft",
+            Self::CornerBottomRight => "CornerBottomRight",
+            Self::CornerBottomLeft => "CornerBottomLeft",
+            Self::HudLivePreviewTitle => "HudLivePreviewTitle",
+            Self::HudLivePreviewSubtitle => "HudLivePreviewSubtitle",
+            Self::HudSampleServerLabel => "HudSampleServerLabel",
+            Self::HudOffPreviewHint => "HudOffPreviewHint",
+            Self::HudSettingsTitle => "HudSettingsTitle",
+            Self::HudEnableAlerts => "HudEnableAlerts",
+            Self::HudEnableAlertsDesc => "HudEnableAlertsDesc",
+            Self::HudShowOnScreen => "HudShowOnScreen",
+            Self::HudShowOnScreenDesc => "HudShowOnScreenDesc",
+            Self::HudAlsoWindowsToast => "HudAlsoWindowsToast",
+            Self::HudAlsoWindowsToastDesc => "HudAlsoWindowsToastDesc",
+            Self::HudSectionMap => "HudSectionMap",
+            Self::HudShowGlobeCheck => "HudShowGlobeCheck",
+            Self::HudMapStyleLabel => "HudMapStyleLabel",
+            Self::HudMapZoomLabel => "HudMapZoomLabel",
+            Self::HudAutoFit => "HudAutoFit",
+            Self::HudShowStateBorders => "HudShowStateBorders",
+            Self::HudShowGridLines => "HudShowGridLines",
+            Self::HudGlowPulseSpeed => "HudGlowPulseSpeed",
+            Self::HudGlowingDotSize => "HudGlowingDotSize",
+            Self::HudSectionFlags => "HudSectionFlags",
+            Self::HudShowFlagsCheck => "HudShowFlagsCheck",
+            Self::HudUseOfficialCountryNames => "HudUseOfficialCountryNames",
+            Self::HudUseOfficialStateNames => "HudUseOfficialStateNames",
+            Self::HudShowCoordinatesCheck => "HudShowCoordinatesCheck",
+            Self::HudHideServerIpCheck => "HudHideServerIpCheck",
+            Self::HudSectionTiming => "HudSectionTiming",
+            Self::HudScreenCornerLabel => "HudScreenCornerLabel",
+            Self::HudStayOnScreenLabel => "HudStayOnScreenLabel",
+            Self::HudHighPingLabel => "HudHighPingLabel",
+            Self::HudOffLabel => "HudOffLabel",
+            Self::HudPopOutBtn => "HudPopOutBtn",
+            Self::HudTestWindowsBtn => "HudTestWindowsBtn",
+            Self::HudShowActiveNowBtn => "HudShowActiveNowBtn",
+            Self::HudResetDefaultsBtn => "HudResetDefaultsBtn",
+            Self::LangSectionTitle => "LangSectionTitle",
+            Self::LangSectionDesc => "LangSectionDesc",
+            Self::LangAutoSyncCheck => "LangAutoSyncCheck",
+            Self::LangAutoSyncDesc => "LangAutoSyncDesc",
+            Self::LangDetectedPrefix => "LangDetectedPrefix",
+            Self::LangChooseLabel => "LangChooseLabel",
+            Self::TrayShowActiveServerHud => "TrayShowActiveServerHud",
+            Self::TrayLaunchRoblox => "TrayLaunchRoblox",
+            Self::TrayLaunchStudio => "TrayLaunchStudio",
+            Self::TrayOpenOxideStrap => "TrayOpenOxideStrap",
+            Self::TrayQuit => "TrayQuit",
+            Self::SplashLaunchingRoblox => "SplashLaunchingRoblox",
+            Self::SplashLaunchingStudio => "SplashLaunchingStudio",
+        }
+    }
+
+    fn from_key_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "TabDashboard" => Self::TabDashboard,
+            "TabPerformance" => Self::TabPerformance,
+            "TabFastFlags" => Self::TabFastFlags,
+            "TabModsAudio" => Self::TabModsAudio,
+            "TabThemes" => Self::TabThemes,
+            "TabSocialProfiles" => Self::TabSocialProfiles,
+            "TabSetupMaintenance" => Self::TabSetupMaintenance,
+            "TabSettingsAbout" => Self::TabSettingsAbout,
+            "TabDevConsole" => Self::TabDevConsole,
+            "LaunchRobloxClient" => Self::LaunchRobloxClient,
+            "LaunchSafeMode" => Self::LaunchSafeMode,
+            "LaunchRobloxStudio" => Self::LaunchRobloxStudio,
+            "HudBadgeServerConnected" => Self::HudBadgeServerConnected,
+            "HudBadgeUpdateAvailable" => Self::HudBadgeUpdateAvailable,
+            "HudBadgeSystemAlert" => Self::HudBadgeSystemAlert,
+            "HudBadgeHighPing" => Self::HudBadgeHighPing,
+            "HudStatusInGame" => Self::HudStatusInGame,
+            "HudStatusUpdate" => Self::HudStatusUpdate,
+            "HudStatusActive" => Self::HudStatusActive,
+            "HudServerIpLabel" => Self::HudServerIpLabel,
+            "HudGlobalEdge" => Self::HudGlobalEdge,
+            "HudClickToDismiss" => Self::HudClickToDismiss,
+            "HudClickHudToDismiss" => Self::HudClickHudToDismiss,
+            "MapStyleWorldGlobe" => Self::MapStyleWorldGlobe,
+            "MapStyleGlobeCloseUp" => Self::MapStyleGlobeCloseUp,
+            "MapStyleCountryStates" => Self::MapStyleCountryStates,
+            "CornerTopRight" => Self::CornerTopRight,
+            "CornerTopLeft" => Self::CornerTopLeft,
+            "CornerBottomRight" => Self::CornerBottomRight,
+            "CornerBottomLeft" => Self::CornerBottomLeft,
+            "HudLivePreviewTitle" => Self::HudLivePreviewTitle,
+            "HudLivePreviewSubtitle" => Self::HudLivePreviewSubtitle,
+            "HudSampleServerLabel" => Self::HudSampleServerLabel,
+            "HudOffPreviewHint" => Self::HudOffPreviewHint,
+            "HudSettingsTitle" => Self::HudSettingsTitle,
+            "HudEnableAlerts" => Self::HudEnableAlerts,
+            "HudEnableAlertsDesc" => Self::HudEnableAlertsDesc,
+            "HudShowOnScreen" => Self::HudShowOnScreen,
+            "HudShowOnScreenDesc" => Self::HudShowOnScreenDesc,
+            "HudAlsoWindowsToast" => Self::HudAlsoWindowsToast,
+            "HudAlsoWindowsToastDesc" => Self::HudAlsoWindowsToastDesc,
+            "HudSectionMap" => Self::HudSectionMap,
+            "HudShowGlobeCheck" => Self::HudShowGlobeCheck,
+            "HudMapStyleLabel" => Self::HudMapStyleLabel,
+            "HudMapZoomLabel" => Self::HudMapZoomLabel,
+            "HudAutoFit" => Self::HudAutoFit,
+            "HudShowStateBorders" => Self::HudShowStateBorders,
+            "HudShowGridLines" => Self::HudShowGridLines,
+            "HudGlowPulseSpeed" => Self::HudGlowPulseSpeed,
+            "HudGlowingDotSize" => Self::HudGlowingDotSize,
+            "HudSectionFlags" => Self::HudSectionFlags,
+            "HudShowFlagsCheck" => Self::HudShowFlagsCheck,
+            "HudUseOfficialCountryNames" => Self::HudUseOfficialCountryNames,
+            "HudUseOfficialStateNames" => Self::HudUseOfficialStateNames,
+            "HudShowCoordinatesCheck" => Self::HudShowCoordinatesCheck,
+            "HudHideServerIpCheck" => Self::HudHideServerIpCheck,
+            "HudSectionTiming" => Self::HudSectionTiming,
+            "HudScreenCornerLabel" => Self::HudScreenCornerLabel,
+            "HudStayOnScreenLabel" => Self::HudStayOnScreenLabel,
+            "HudHighPingLabel" => Self::HudHighPingLabel,
+            "HudOffLabel" => Self::HudOffLabel,
+            "HudPopOutBtn" => Self::HudPopOutBtn,
+            "HudTestWindowsBtn" => Self::HudTestWindowsBtn,
+            "HudShowActiveNowBtn" => Self::HudShowActiveNowBtn,
+            "HudResetDefaultsBtn" => Self::HudResetDefaultsBtn,
+            "LangSectionTitle" => Self::LangSectionTitle,
+            "LangSectionDesc" => Self::LangSectionDesc,
+            "LangAutoSyncCheck" => Self::LangAutoSyncCheck,
+            "LangAutoSyncDesc" => Self::LangAutoSyncDesc,
+            "LangDetectedPrefix" => Self::LangDetectedPrefix,
+            "LangChooseLabel" => Self::LangChooseLabel,
+            "TrayShowActiveServerHud" => Self::TrayShowActiveServerHud,
+            "TrayLaunchRoblox" => Self::TrayLaunchRoblox,
+            "TrayLaunchStudio" => Self::TrayLaunchStudio,
+            "TrayOpenOxideStrap" => Self::TrayOpenOxideStrap,
+            "TrayQuit" => Self::TrayQuit,
+            "SplashLaunchingRoblox" => Self::SplashLaunchingRoblox,
+            "SplashLaunchingStudio" => Self::SplashLaunchingStudio,
+            _ => return None,
+        })
+    }
+}
+
+/// Zero-allocation compile-time English lookup table matching `assets/locales_pack.zst` `ui_keys["en"]` 1:1.
+const fn english_ui_key(key: UiKey) -> &'static str {
+    match key {
+        UiKey::TabDashboard => "Dashboard",
+        UiKey::TabPerformance => "Performance",
+        UiKey::TabFastFlags => "Performance & FastFlags",
+        UiKey::TabModsAudio => "Mods & Assets",
+        UiKey::TabThemes => "Themes",
+        UiKey::TabSocialProfiles => "Social & Profiles",
+        UiKey::TabSetupMaintenance => "Setup & Maintenance",
+        UiKey::TabSettingsAbout => "Settings & About",
+        UiKey::TabDevConsole => "Console & Crashes",
+        UiKey::LaunchRobloxClient => "Launch Roblox Client",
+        UiKey::LaunchSafeMode => "Launch in Safe Mode",
+        UiKey::LaunchRobloxStudio => "Launch Roblox Studio",
+        UiKey::HudBadgeServerConnected => "SERVER CONNECTED",
+        UiKey::HudBadgeUpdateAvailable => "UPDATE AVAILABLE",
+        UiKey::HudBadgeSystemAlert => "SYSTEM ALERT",
+        UiKey::HudBadgeHighPing => "HIGH PING",
+        UiKey::HudStatusInGame => "In Game",
+        UiKey::HudStatusUpdate => "Update",
+        UiKey::HudStatusActive => "Active",
+        UiKey::HudServerIpLabel => "Server IP:",
+        UiKey::HudGlobalEdge => "Global Edge",
+        UiKey::HudClickToDismiss => "Click to Dismiss",
+        UiKey::HudClickHudToDismiss => "Click HUD to Dismiss",
+        UiKey::MapStyleWorldGlobe => "World Globe",
+        UiKey::MapStyleGlobeCloseUp => "Globe Close-Up",
+        UiKey::MapStyleCountryStates => "Country & States",
+        UiKey::CornerTopRight => "Top-Right",
+        UiKey::CornerTopLeft => "Top-Left",
+        UiKey::CornerBottomRight => "Bottom-Right",
+        UiKey::CornerBottomLeft => "Bottom-Left",
+        UiKey::HudLivePreviewTitle => "Live Server HUD Preview",
+        UiKey::HudLivePreviewSubtitle => "Updates automatically as you change settings below",
+        UiKey::HudSampleServerLabel => "Sample Server:",
+        UiKey::HudOffPreviewHint => "On-screen Server HUD is currently turned off below; this preview shows how it will look when turned on.",
+        UiKey::HudSettingsTitle => "Server HUD & Alert Settings",
+        UiKey::HudEnableAlerts => "Turn On Server Location & Ping Alerts",
+        UiKey::HudEnableAlertsDesc => "Shows your Roblox game server's country, state/province, city, IP, and ping every time you join a server.",
+        UiKey::HudShowOnScreen => "Show On-Screen Server HUD (Works Over Fullscreen Roblox)",
+        UiKey::HudShowOnScreenDesc => "Shows the popup card above without taking focus from Roblox. Hover over it to pause the timer, or click it to close it early.",
+        UiKey::HudAlsoWindowsToast => "Also Send a Standard Windows Desktop Notification",
+        UiKey::HudAlsoWindowsToastDesc => "Sends a normal Windows 10/11 desktop notification to your Action Center.",
+        UiKey::HudSectionMap => "Map & Globe Customization",
+        UiKey::HudShowGlobeCheck => "Show Globe / Map on the Left Side of the HUD",
+        UiKey::HudMapStyleLabel => "Map Style:",
+        UiKey::HudMapZoomLabel => "Map Zoom:",
+        UiKey::HudAutoFit => "Auto-Fit",
+        UiKey::HudShowStateBorders => "Show State & Province Borders",
+        UiKey::HudShowGridLines => "Show Globe Grid Lines",
+        UiKey::HudGlowPulseSpeed => "Glow Pulse Speed:",
+        UiKey::HudGlowingDotSize => "Glowing Dot Size:",
+        UiKey::HudSectionFlags => "Flags, Names & Privacy",
+        UiKey::HudShowFlagsCheck => "Show Country & State/Province Flags (Original Proportions)",
+        UiKey::HudUseOfficialCountryNames => "Use Official National Names (e.g., United States of America)",
+        UiKey::HudUseOfficialStateNames => "Use Official State & Province Names (e.g., State of California)",
+        UiKey::HudShowCoordinatesCheck => "Show Map Coordinates (Latitude & Longitude)",
+        UiKey::HudHideServerIpCheck => "Hide My Server IP Address (Streamer Privacy Mode)",
+        UiKey::HudSectionTiming => "Screen Position, Timing & High-Ping Warning",
+        UiKey::HudScreenCornerLabel => "Screen Corner:",
+        UiKey::HudStayOnScreenLabel => "Stay On Screen For:",
+        UiKey::HudHighPingLabel => "Turn Red for High Ping Above:",
+        UiKey::HudOffLabel => "Off",
+        UiKey::HudPopOutBtn => "Pop Out On Screen",
+        UiKey::HudTestWindowsBtn => "Test Windows Notification",
+        UiKey::HudShowActiveNowBtn => "Show Active Server Now (Ctrl+Shift+H)",
+        UiKey::HudResetDefaultsBtn => "Reset HUD to Defaults",
+        UiKey::LangSectionTitle => "Language & Windows Auto-Sync",
+        UiKey::LangSectionDesc => "Change OxideStrap's display language or automatically match your Windows display language.",
+        UiKey::LangAutoSyncCheck => "Automatically Match My Windows Language",
+        UiKey::LangAutoSyncDesc => "Detects your Windows display language and updates OxideStrap automatically.",
+        UiKey::LangDetectedPrefix => "Detected Windows Language:",
+        UiKey::LangChooseLabel => "Choose Language:",
+        UiKey::TrayShowActiveServerHud => "Show Active Server HUD",
+        UiKey::TrayLaunchRoblox => "Launch Roblox",
+        UiKey::TrayLaunchStudio => "Launch Roblox Studio",
+        UiKey::TrayOpenOxideStrap => "Open OxideStrap",
+        UiKey::TrayQuit => "Quit Tray Companion",
+        UiKey::SplashLaunchingRoblox => "Launching Roblox Client...",
+        UiKey::SplashLaunchingStudio => "Launching Roblox Studio...",
+    }
+}
+
+// ============================================================================
+// ZERO-DEPENDENCY ARABIC CONTEXTUAL SHAPER + VISUAL RTL PASS FOR EGUI 0.29
+// ============================================================================
+
+fn is_arabic_codepoint(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+    )
+}
+
+fn is_arabic_transparent_mark(ch: char) -> bool {
+    matches!(ch as u32, 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06ED)
+}
+
+/// Unicode Arabic Presentation Forms-B table: `(isolated, final, initial, medial)`.
+fn arabic_presentation_forms(ch: char) -> Option<(char, Option<char>, Option<char>, Option<char>)> {
+    Some(match ch {
+        '\u{0621}' => ('\u{FE80}', None, None, None),
+        '\u{0622}' => ('\u{FE81}', Some('\u{FE82}'), None, None),
+        '\u{0623}' => ('\u{FE83}', Some('\u{FE84}'), None, None),
+        '\u{0624}' => ('\u{FE85}', Some('\u{FE86}'), None, None),
+        '\u{0625}' => ('\u{FE87}', Some('\u{FE88}'), None, None),
+        '\u{0626}' => ('\u{FE89}', Some('\u{FE8A}'), Some('\u{FE8B}'), Some('\u{FE8C}')),
+        '\u{0627}' => ('\u{FE8D}', Some('\u{FE8E}'), None, None),
+        '\u{0628}' => ('\u{FE8F}', Some('\u{FE90}'), Some('\u{FE91}'), Some('\u{FE92}')),
+        '\u{0629}' => ('\u{FE93}', Some('\u{FE94}'), None, None),
+        '\u{062A}' => ('\u{FE95}', Some('\u{FE96}'), Some('\u{FE97}'), Some('\u{FE98}')),
+        '\u{062B}' => ('\u{FE99}', Some('\u{FE9A}'), Some('\u{FE9B}'), Some('\u{FE9C}')),
+        '\u{062C}' => ('\u{FE9D}', Some('\u{FE9E}'), Some('\u{FE9F}'), Some('\u{FEA0}')),
+        '\u{062D}' => ('\u{FEA1}', Some('\u{FEA2}'), Some('\u{FEA3}'), Some('\u{FEA4}')),
+        '\u{062E}' => ('\u{FEA5}', Some('\u{FEA6}'), Some('\u{FEA7}'), Some('\u{FEA8}')),
+        '\u{062F}' => ('\u{FEA9}', Some('\u{FEAA}'), None, None),
+        '\u{0630}' => ('\u{FEAB}', Some('\u{FEAC}'), None, None),
+        '\u{0631}' => ('\u{FEAD}', Some('\u{FEAE}'), None, None),
+        '\u{0632}' => ('\u{FEAF}', Some('\u{FEB0}'), None, None),
+        '\u{0633}' => ('\u{FEB1}', Some('\u{FEB2}'), Some('\u{FEB3}'), Some('\u{FEB4}')),
+        '\u{0634}' => ('\u{FEB5}', Some('\u{FEB6}'), Some('\u{FEB7}'), Some('\u{FEB8}')),
+        '\u{0635}' => ('\u{FEB9}', Some('\u{FEBA}'), Some('\u{FEBB}'), Some('\u{FEBC}')),
+        '\u{0636}' => ('\u{FEBD}', Some('\u{FEBE}'), Some('\u{FEBF}'), Some('\u{FEC0}')),
+        '\u{0637}' => ('\u{FEC1}', Some('\u{FEC2}'), Some('\u{FEC3}'), Some('\u{FEC4}')),
+        '\u{0638}' => ('\u{FEC5}', Some('\u{FEC6}'), Some('\u{FEC7}'), Some('\u{FEC8}')),
+        '\u{0639}' => ('\u{FEC9}', Some('\u{FECA}'), Some('\u{FECB}'), Some('\u{FECC}')),
+        '\u{063A}' => ('\u{FECD}', Some('\u{FECE}'), Some('\u{FECF}'), Some('\u{FED0}')),
+        '\u{0640}' => ('\u{0640}', Some('\u{0640}'), Some('\u{0640}'), Some('\u{0640}')),
+        '\u{0641}' => ('\u{FED1}', Some('\u{FED2}'), Some('\u{FED3}'), Some('\u{FED4}')),
+        '\u{0642}' => ('\u{FED5}', Some('\u{FED6}'), Some('\u{FED7}'), Some('\u{FED8}')),
+        '\u{0643}' => ('\u{FED9}', Some('\u{FEDA}'), Some('\u{FEDB}'), Some('\u{FEDC}')),
+        '\u{0644}' => ('\u{FEDD}', Some('\u{FEDE}'), Some('\u{FEDF}'), Some('\u{FEE0}')),
+        '\u{0645}' => ('\u{FEE1}', Some('\u{FEE2}'), Some('\u{FEE3}'), Some('\u{FEE4}')),
+        '\u{0646}' => ('\u{FEE5}', Some('\u{FEE6}'), Some('\u{FEE7}'), Some('\u{FEE8}')),
+        '\u{0647}' => ('\u{FEE9}', Some('\u{FEEA}'), Some('\u{FEEB}'), Some('\u{FEEC}')),
+        '\u{0648}' => ('\u{FEED}', Some('\u{FEEE}'), None, None),
+        '\u{0649}' => ('\u{FEEF}', Some('\u{FEF0}'), None, None),
+        '\u{064A}' => ('\u{FEF1}', Some('\u{FEF2}'), Some('\u{FEF3}'), Some('\u{FEF4}')),
+        _ => return None,
+    })
+}
+
+fn lam_alef_ligature(alef: char) -> Option<(char, char)> {
+    match alef {
+        '\u{0622}' => Some(('\u{FEF5}', '\u{FEF6}')),
+        '\u{0623}' => Some(('\u{FEF7}', '\u{FEF8}')),
+        '\u{0625}' => Some(('\u{FEF9}', '\u{FEFA}')),
+        '\u{0627}' => Some(('\u{FEFB}', '\u{FEFC}')),
+        _ => None,
+    }
+}
+
+fn shape_arabic_contextual(line: &str) -> Vec<char> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    let mut prev_joins_next = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_arabic_transparent_mark(ch) {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Mandatory Lam-Alef ligatures (U+0644 + U+0627 / U+0623 / U+0625 / U+0622)
+        if ch == '\u{0644}' {
+            let mut j = i + 1;
+            while j < chars.len() && is_arabic_transparent_mark(chars[j]) {
+                j += 1;
+            }
+            if j < chars.len() {
+                if let Some((iso_lig, fin_lig)) = lam_alef_ligature(chars[j]) {
+                    out.push(if prev_joins_next { fin_lig } else { iso_lig });
+                    for &mark in &chars[(i + 1)..j] {
+                        out.push(mark);
+                    }
+                    prev_joins_next = false;
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+
+        if let Some((iso, fin, init, med)) = arabic_presentation_forms(ch) {
+            let mut next_idx = i + 1;
+            while next_idx < chars.len() && is_arabic_transparent_mark(chars[next_idx]) {
+                next_idx += 1;
+            }
+            let next_joins_prev = next_idx < chars.len()
+                && arabic_presentation_forms(chars[next_idx])
+                    .is_some_and(|(_, next_fin, _, _)| next_fin.is_some());
+            let join_prev = prev_joins_next && fin.is_some();
+            let join_next = next_joins_prev && init.is_some();
+
+            let shaped = match (join_prev, join_next) {
+                (true, true) => med.or(fin).unwrap_or(iso),
+                (true, false) => fin.unwrap_or(iso),
+                (false, true) => init.unwrap_or(iso),
+                (false, false) => iso,
+            };
+            out.push(shaped);
+            prev_joins_next = init.is_some();
+        } else {
+            out.push(ch);
+            prev_joins_next = false;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BidiKind {
+    Rtl,
+    Ltr,
+    Neutral,
+}
+
+fn classify_bidi_char(ch: char) -> BidiKind {
+    // Arabic-Indic (U+0660..=U+0669) and Extended Arabic-Indic (U+06F0..=U+06F9) digits
+    // are read left-to-right per UAX #9 and must never be reversed inside RTL lines.
+    if matches!(ch, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}') {
+        BidiKind::Ltr
+    } else if is_arabic_codepoint(ch) {
+        BidiKind::Rtl
+    } else if ch.is_ascii_alphanumeric() || (ch.is_alphabetic() && !is_arabic_codepoint(ch)) {
+        BidiKind::Ltr
+    } else {
+        BidiKind::Neutral
+    }
+}
+
+fn mirror_paired_bracket(ch: char) -> char {
+    match ch {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        _ => ch,
+    }
+}
+
+fn is_ltr_bridge_neutral(chars: &[char]) -> bool {
+    !chars.is_empty()
+        && chars
+            .iter()
+            .all(|&c| !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|'))
+}
+
+fn reverse_clusters_for_rtl(chars: &[char], mirror_brackets: bool) -> String {
+    let mut clusters: Vec<Vec<char>> = Vec::with_capacity(chars.len());
+    for &ch in chars {
+        if is_arabic_transparent_mark(ch) {
+            if let Some(last) = clusters.last_mut() {
+                last.push(ch);
+                continue;
+            }
+        }
+        let mapped = if mirror_brackets {
+            mirror_paired_bracket(ch)
+        } else {
+            ch
+        };
+        clusters.push(vec![mapped]);
+    }
+    let mut out = String::with_capacity(chars.len() * 3);
+    for cluster in clusters.into_iter().rev() {
+        for ch in cluster {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn reorder_rtl_line_for_egui(shaped: &[char]) -> String {
+    let mut runs: Vec<(BidiKind, Vec<char>)> = Vec::new();
+    for (idx, &ch) in shaped.iter().enumerate() {
+        let kind = if is_arabic_transparent_mark(ch) {
+            runs.last().map_or(BidiKind::Rtl, |r| r.0)
+        } else if ch == '.'
+            && idx + 1 < shaped.len()
+            && classify_bidi_char(shaped[idx + 1]) == BidiKind::Ltr
+            && (idx == 0 || classify_bidi_char(shaped[idx - 1]) != BidiKind::Rtl)
+        {
+            // Keep leading dot on file extensions like ".zip" / ".ttf" attached to the LTR token
+            BidiKind::Ltr
+        } else {
+            classify_bidi_char(ch)
+        };
+        if let Some(last) = runs.last_mut() {
+            if last.0 == kind {
+                last.1.push(ch);
+                continue;
+            }
+        }
+        runs.push((kind, vec![ch]));
+    }
+
+    // Merge Neutral connectors between two LTR runs (e.g. "Roblox Studio", "DirectX 11", "240 FPS", "Ctrl+Shift+H", "128.116.1.2")
+    let mut merged: Vec<(BidiKind, Vec<char>)> = Vec::with_capacity(runs.len());
+    let mut idx = 0usize;
+    while idx < runs.len() {
+        if runs[idx].0 == BidiKind::Ltr {
+            let mut buf = runs[idx].1.clone();
+            idx += 1;
+            while idx + 1 < runs.len()
+                && runs[idx].0 == BidiKind::Neutral
+                && runs[idx + 1].0 == BidiKind::Ltr
+                && is_ltr_bridge_neutral(&runs[idx].1)
+            {
+                buf.extend_from_slice(&runs[idx].1);
+                buf.extend_from_slice(&runs[idx + 1].1);
+                idx += 2;
+            }
+            merged.push((BidiKind::Ltr, buf));
+        } else {
+            merged.push(runs[idx].clone());
+            idx += 1;
+        }
+    }
+
+    let mut out = String::with_capacity(shaped.len() * 3);
+    for (kind, chars) in merged.into_iter().rev() {
+        match kind {
+            BidiKind::Ltr => {
+                for ch in chars {
+                    out.push(ch);
+                }
+            }
+            BidiKind::Rtl => out.push_str(&reverse_clusters_for_rtl(&chars, false)),
+            BidiKind::Neutral => out.push_str(&reverse_clusters_for_rtl(&chars, true)),
+        }
+    }
+    out
+}
+
+/// Shapes logical Arabic text into Unicode Presentation Forms-B (`U+FE70..U+FEFF`) connected
+/// glyphs (including mandatory `Lam-Alef` ligatures) and performs a visual RTL pass for
+/// `egui 0.29` while preserving embedded LTR Latin/ASCII runs (`OxideStrap`, `Roblox`, `Vulkan`,
+/// `DirectX 11`, `FPS`, shortcuts, IP addresses, and numbers) in normal LTR reading order.
+pub fn shape_arabic_for_egui(input: &str) -> String {
+    if !input.chars().any(is_arabic_codepoint) {
+        return input.to_string();
+    }
+    let mut lines_out = Vec::new();
+    for line in input.split('\n') {
+        if !line.chars().any(is_arabic_codepoint) {
+            lines_out.push(line.to_string());
+        } else {
+            let shaped = shape_arabic_contextual(line);
+            lines_out.push(reorder_rtl_line_for_egui(&shaped));
+        }
+    }
+    lines_out.join("\n")
+}
+
+// ============================================================================
+// EMBEDDED ZSTD PER-LANGUAGE LAZY STREAMING CATALOG + ZERO-ALLOC ENGLISH FAST PATH
+// ============================================================================
+
+#[cfg(test)]
+#[derive(Deserialize)]
+struct RawLocalesPack {
+    ui_keys: HashMap<String, HashMap<String, String>>,
+    phrases: HashMap<String, HashMap<String, String>>,
+}
+
+#[cfg(test)]
+fn decode_raw_locales_pack() -> Option<RawLocalesPack> {
+    let mut raw_bytes = Vec::with_capacity(2_800_000);
+    let mut decoder = ruzstd::StreamingDecoder::new(&LOCALES_PACK_ZST[..]).ok()?;
+    decoder.read_to_end(&mut raw_bytes).ok()?;
+    serde_json::from_slice::<RawLocalesPack>(&raw_bytes).ok()
+}
+
+struct SingleLangTable {
+    ui_keys: [&'static str; UiKey::COUNT],
+    phrases: HashMap<&'static str, &'static str>,
+    arabic_phrases_logical: HashMap<&'static str, &'static str>,
+}
+
+static LANG_TABLES: [OnceLock<SingleLangTable>; AppLanguage::COUNT] =
+    [const { OnceLock::new() }; AppLanguage::COUNT];
+
+fn leak_str(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// Borrows unescaped JSON object keys directly from the input slice with zero heap allocations.
+struct FastKeyStr<'de>(Cow<'de, str>);
+
+impl<'de> serde::Deserialize<'de> for FastKeyStr<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FastKeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for FastKeyVisitor {
+            type Value = FastKeyStr<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON key string")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(FastKeyStr(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FastKeyStr(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(FastKeyStr(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(FastKeyVisitor)
+    }
+}
+
+struct UiKeysMapSeed<'a> {
+    lang: AppLanguage,
+    out: &'a mut [&'static str; UiKey::COUNT],
+}
+
+impl<'de> serde::de::Visitor<'de> for UiKeysMapSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a map of UiKey names to localized strings")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<FastKeyStr<'de>>()? {
+            if let Some(ui_key) = UiKey::from_key_name(key.0.as_ref()) {
+                let val: String = map.next_value()?;
+                if !val.is_empty() {
+                    self.out[ui_key.as_index()] = if self.lang == AppLanguage::Arabic {
+                        leak_str(shape_arabic_for_egui(&val))
+                    } else {
+                        leak_str(val)
+                    };
+                }
+            } else {
+                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for UiKeysMapSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+struct PhrasesMapSeed<'a> {
+    lang: AppLanguage,
+    phrases: &'a mut HashMap<&'static str, &'static str>,
+    arabic_logical: &'a mut HashMap<&'static str, &'static str>,
+}
+
+impl<'de> serde::de::Visitor<'de> for PhrasesMapSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a map of English phrases to localized translations")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        if let Some(hint) = map.size_hint() {
+            self.phrases.reserve(hint);
+            if self.lang == AppLanguage::Arabic {
+                self.arabic_logical.reserve(hint);
+            }
+        }
+        while let Some((en_k, tr_v)) = map.next_entry::<String, String>()? {
+            if tr_v.is_empty() {
+                continue;
+            }
+            let k_static = leak_str(en_k);
+            if self.lang == AppLanguage::Arabic {
+                let shaped_static = leak_str(shape_arabic_for_egui(&tr_v));
+                let logical_static = leak_str(tr_v);
+                self.arabic_logical.insert(k_static, logical_static);
+                self.phrases.insert(k_static, shaped_static);
+            } else {
+                self.phrases.insert(k_static, leak_str(tr_v));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for PhrasesMapSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+struct LangSectionSeed<S> {
+    target_code: &'static str,
+    inner: Option<S>,
+}
+
+impl<'de, S> serde::de::Visitor<'de> for LangSectionSeed<S>
+where
+    S: DeserializeSeed<'de, Value = ()>,
+{
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a map of language codes to translation objects")
+    }
+
+    fn visit_map<A>(mut self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while let Some(code) = map.next_key::<FastKeyStr<'de>>()? {
+            if code.0.as_ref() == self.target_code {
+                if let Some(seed) = self.inner.take() {
+                    map.next_value_seed(seed)?;
+                    continue;
+                }
+            }
+            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de, S> DeserializeSeed<'de> for LangSectionSeed<S>
+where
+    S: DeserializeSeed<'de, Value = ()>,
+{
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+struct SingleLangPackSeed<'a> {
+    lang: AppLanguage,
+    ui_keys: &'a mut [&'static str; UiKey::COUNT],
+    phrases: &'a mut HashMap<&'static str, &'static str>,
+    arabic_logical: &'a mut HashMap<&'static str, &'static str>,
+}
+
+impl<'de> serde::de::Visitor<'de> for SingleLangPackSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a locales pack root object containing ui_keys and phrases")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let target_code = self.lang.pack_code();
+        while let Some(section) = map.next_key::<FastKeyStr<'de>>()? {
+            match section.0.as_ref() {
+                "ui_keys" => {
+                    map.next_value_seed(LangSectionSeed {
+                        target_code,
+                        inner: Some(UiKeysMapSeed {
+                            lang: self.lang,
+                            out: &mut *self.ui_keys,
+                        }),
+                    })?;
+                }
+                "phrases" => {
+                    map.next_value_seed(LangSectionSeed {
+                        target_code,
+                        inner: Some(PhrasesMapSeed {
+                            lang: self.lang,
+                            phrases: &mut *self.phrases,
+                            arabic_logical: &mut *self.arabic_logical,
+                        }),
+                    })?;
+                }
+                _ => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for SingleLangPackSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+fn load_single_language(lang: AppLanguage) -> SingleLangTable {
+    let mut ui_keys: [&'static str; UiKey::COUNT] =
+        std::array::from_fn(|i| english_ui_key(UiKey::ALL[i]));
+    let mut phrases: HashMap<&'static str, &'static str> = HashMap::new();
+    let mut arabic_phrases_logical: HashMap<&'static str, &'static str> = HashMap::new();
+
+    if lang == AppLanguage::English {
+        return SingleLangTable {
+            ui_keys,
+            phrases,
+            arabic_phrases_logical,
+        };
+    }
+
+    let mut raw_bytes = Vec::with_capacity(2_800_000);
+    if let Ok(mut decoder) = ruzstd::StreamingDecoder::new(&LOCALES_PACK_ZST[..]) {
+        if decoder.read_to_end(&mut raw_bytes).is_ok() {
+            let mut de = serde_json::Deserializer::from_slice(&raw_bytes);
+            let _ = SingleLangPackSeed {
+                lang,
+                ui_keys: &mut ui_keys,
+                phrases: &mut phrases,
+                arabic_logical: &mut arabic_phrases_logical,
+            }
+            .deserialize(&mut de);
+        }
+    }
+    drop(raw_bytes);
+
+    SingleLangTable {
+        ui_keys,
+        phrases,
+        arabic_phrases_logical,
+    }
+}
+
+fn lang_table_in(
+    tables: &[OnceLock<SingleLangTable>; AppLanguage::COUNT],
+    lang: AppLanguage,
+) -> &SingleLangTable {
+    tables[lang.as_index()].get_or_init(|| load_single_language(lang))
+}
+
+fn lang_table(lang: AppLanguage) -> &'static SingleLangTable {
+    LANG_TABLES[lang.as_index()].get_or_init(|| load_single_language(lang))
+}
+
+fn tr_in(
+    tables: &[OnceLock<SingleLangTable>; AppLanguage::COUNT],
+    lang: AppLanguage,
+    key: UiKey,
+) -> &'static str {
+    if lang == AppLanguage::English {
+        return english_ui_key(key);
+    }
+    lang_table_in(tables, lang).ui_keys[key.as_index()]
+}
+
+fn tr_str_in(
+    tables: &[OnceLock<SingleLangTable>; AppLanguage::COUNT],
+    lang: AppLanguage,
+    en: &'static str,
+) -> &'static str {
+    if lang == AppLanguage::English || en.is_empty() {
+        return en;
+    }
+    lang_table_in(tables, lang)
+        .phrases
+        .get(en)
+        .copied()
+        .unwrap_or(en)
+}
+
+/// Returns the localized UI string for `(lang, key)` in O(1) time with zero allocations.
+/// English returns compile-time `&'static str` literals directly with zero decompression/heap RAM;
+/// non-English languages lazily stream only their own table on first access.
+pub fn tr(lang: AppLanguage, key: UiKey) -> &'static str {
+    tr_in(&LANG_TABLES, lang, key)
+}
+
+/// Fast O(1) lookup for static English UI literals across all 22 languages.
+/// Returns `en` immediately for `AppLanguage::English` or unknown strings without allocating.
+#[allow(dead_code)]
+pub fn tr_str(lang: AppLanguage, en: &'static str) -> &'static str {
+    tr_str_in(&LANG_TABLES, lang, en)
+}
+
+fn lookup_logical_phrase(lang: AppLanguage, en: &str) -> Option<&'static str> {
+    if lang == AppLanguage::English {
+        return None;
+    }
+    let table = lang_table(lang);
+    if lang == AppLanguage::Arabic {
+        table.arabic_phrases_logical.get(en).copied()
+    } else {
+        table.phrases.get(en).copied()
+    }
+}
+
+fn translate_dynamic_logical(lang: AppLanguage, text: &str) -> Option<String> {
+    if let Some(exact) = lookup_logical_phrase(lang, text) {
+        return Some(exact.to_string());
+    }
+
+    // 1. Bracketed dynamic tags, e.g. "[Pinned: version-abc]", "[Active: Balanced]"
+    if text.starts_with('[') && text.ends_with(']') && text.len() > 2 {
+        let inner = &text[1..text.len() - 1];
+        if let Some(tr_inner) = translate_dynamic_logical(lang, inner) {
+            return Some(format!("[{}]", tr_inner));
+        }
+    }
+
+    // 2. Trailing parenthesized counter/detail, e.g. "Active Game Sessions (3)", "Update available (v1)"
+    if text.ends_with(')') {
+        if let Some(open_idx) = text.rfind(" (") {
+            let base = &text[..open_idx];
+            let inner = &text[open_idx + 2..text.len() - 1];
+            if let Some(tr_base) = lookup_logical_phrase(lang, base) {
+                let inner_out = lookup_logical_phrase(lang, inner)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| inner.to_string());
+                return Some(format!("{} ({})", tr_base, inner_out));
+            }
+        }
+    }
+
+    // 3. Colon-delimited key/value labels, e.g. "Target FPS: 240", "Server Ping: 42 ms",
+    //    "Server IP: 128.116.1.2", "Version: 0.7.0", "Status: Registered as Default Launcher"
+    if let Some((lhs, rhs)) = text.split_once(": ") {
+        let lhs_colon = format!("{}:", lhs);
+        if let Some(tr_prefix) =
+            lookup_logical_phrase(lang, &lhs_colon).or_else(|| lookup_logical_phrase(lang, lhs))
+        {
+            let rhs_out = translate_dynamic_logical(lang, rhs).unwrap_or_else(|| rhs.to_string());
+            return Some(format!("{} {}", tr_prefix, rhs_out));
+        }
+    }
+
+    // 4. Common dynamic sentence prefixes ("Detected ...", "Page ...")
+    for prefix in ["Detected", "Page"] {
+        if let Some(rest) = text.strip_prefix(prefix).and_then(|s| s.strip_prefix(' ')) {
+            if let Some(tr_prefix) = lookup_logical_phrase(lang, prefix) {
+                return Some(format!("{} {}", tr_prefix, rest));
+            }
+        }
+    }
+
+    // 5. Leading numeric count + translated phrase, e.g. "12 active override(s)", "3 Different"
+    if let Some((num, rest)) = text.split_once(' ') {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            if let Some(tr_rest) = lookup_logical_phrase(lang, rest) {
+                return Some(format!("{} {}", num, tr_rest));
+            }
+        }
+    }
+
+    None
+}
+
+/// Translates both exact phrases and dynamically formatted UI strings (e.g. `"Target FPS: 240"`,
+/// `"Server Ping: 42 ms"`, `"Server IP: 128.116.1.2"`, `"Active Game Sessions (3)"`,
+/// `"Status: Not Registered"`), applying Arabic contextual shaping cleanly when needed.
+#[allow(dead_code)]
+pub fn tr_owned(lang: AppLanguage, text: &str) -> String {
+    if lang == AppLanguage::English || text.is_empty() {
+        return text.to_string();
+    }
+    if let Some(&exact) = lang_table(lang).phrases.get(text) {
+        return exact.to_string();
+    }
+    if let Some(composed) = translate_dynamic_logical(lang, text) {
+        return if lang == AppLanguage::Arabic {
+            shape_arabic_for_egui(&composed)
+        } else {
+            composed
+        };
+    }
+    text.to_string()
 }
 
 #[cfg(test)]
@@ -1371,6 +1662,296 @@ mod tests {
         assert_eq!(
             tr(AppLanguage::Hmong, UiKey::HudBadgeServerConnected),
             "TXUAS RAU SERVER LAWM"
+        );
+    }
+
+    #[test]
+    fn test_all_22_languages_have_100_percent_uikey_and_phrase_coverage() {
+        let pack = decode_raw_locales_pack().expect("assets/locales_pack.zst must decode cleanly");
+        assert_eq!(AppLanguage::ALL.len(), 22);
+        assert_eq!(pack.ui_keys.len(), 22);
+        assert_eq!(pack.phrases.len(), 22);
+
+        let en_ui = pack.ui_keys.get("en").expect("English ui_keys missing");
+        let en_phrases = pack.phrases.get("en").expect("English phrases missing");
+        assert_eq!(en_ui.len(), UiKey::COUNT);
+        assert!(
+            en_phrases.len() >= 450,
+            "Expected comprehensive phrase catalog (>=450), got {}",
+            en_phrases.len()
+        );
+
+        for &lang in AppLanguage::all() {
+            let code = lang.pack_code();
+            let ui_map = pack
+                .ui_keys
+                .get(code)
+                .unwrap_or_else(|| panic!("Missing ui_keys table for {}", code));
+            let ph_map = pack
+                .phrases
+                .get(code)
+                .unwrap_or_else(|| panic!("Missing phrases table for {}", code));
+
+            assert_eq!(
+                ui_map.len(),
+                UiKey::COUNT,
+                "UiKey count mismatch for {}",
+                code
+            );
+            assert_eq!(
+                ph_map.len(),
+                en_phrases.len(),
+                "Phrase count mismatch for {}",
+                code
+            );
+
+            let mut ui_translated = 0usize;
+            for key in UiKey::ALL {
+                let raw_val = ui_map
+                    .get(key.as_key_name())
+                    .unwrap_or_else(|| panic!("Missing UiKey {} for {}", key.as_key_name(), code));
+                assert!(
+                    !raw_val.trim().is_empty(),
+                    "Empty UiKey {} for {}",
+                    key.as_key_name(),
+                    code
+                );
+                assert!(
+                    !tr(lang, key).trim().is_empty(),
+                    "Empty runtime tr() for {}::{:?}",
+                    code,
+                    key
+                );
+                if raw_val != en_ui.get(key.as_key_name()).unwrap() {
+                    ui_translated += 1;
+                }
+            }
+
+            let mut ph_translated = 0usize;
+            for (en_key, en_val) in en_phrases {
+                let raw_val = ph_map
+                    .get(en_key)
+                    .unwrap_or_else(|| panic!("Missing phrase {:?} for {}", en_key, code));
+                assert!(
+                    !raw_val.trim().is_empty(),
+                    "Empty phrase {:?} for {}",
+                    en_key,
+                    code
+                );
+                if raw_val != en_val {
+                    ph_translated += 1;
+                }
+            }
+
+            if lang != AppLanguage::English {
+                assert!(
+                    ui_translated * 100 / UiKey::COUNT >= 85,
+                    "{} only translated {}/{} UiKeys",
+                    code,
+                    ui_translated,
+                    UiKey::COUNT
+                );
+                assert!(
+                    ph_translated * 100 / en_phrases.len() >= 80,
+                    "{} only translated {}/{} phrases",
+                    code,
+                    ph_translated,
+                    en_phrases.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_arabic_contextual_shaper_joins_letters_and_preserves_embedded_ltr_tokens() {
+        let shaped = shape_arabic_for_egui(
+            "\u{062A}\u{0634}\u{063A}\u{064A}\u{0644} OxideStrap \u{0648} Roblox 240",
+        );
+        assert!(
+            shaped
+                .chars()
+                .any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)),
+            "Arabic shaper must emit Presentation Forms-B glyphs: {:?}",
+            shaped
+        );
+        assert!(
+            shaped.contains("OxideStrap"),
+            "Embedded 'OxideStrap' token must stay LTR: {:?}",
+            shaped
+        );
+        assert!(
+            shaped.contains("Roblox 240"),
+            "Embedded 'Roblox 240' tokens must stay LTR: {:?}",
+            shaped
+        );
+
+        // Mandatory Lam-Alef ligature check (U+0644 + U+0625 -> U+FEF9)
+        let settings_shaped = shape_arabic_for_egui(
+            "\u{0627}\u{0644}\u{0625}\u{0639}\u{062F}\u{0627}\u{062F}\u{0627}\u{062A}",
+        );
+        assert!(
+            settings_shaped.contains('\u{FEF9}'),
+            "Lam-Alef Hamza Below ligature expected in {:?}",
+            settings_shaped
+        );
+
+        // Parenthesized LTR shortcut check
+        let hud_btn = shape_arabic_for_egui(
+            "\u{0639}\u{0631}\u{0636} \u{0627}\u{0644}\u{062E}\u{0627}\u{062F}\u{0645} \u{0627}\u{0644}\u{0646}\u{0634}\u{0637} \u{0627}\u{0644}\u{0622}\u{0646} (Ctrl+Shift+H)",
+        );
+        assert!(
+            hud_btn.contains("(Ctrl+Shift+H)"),
+            "Parenthesized shortcut must stay balanced LTR: {:?}",
+            hud_btn
+        );
+
+        // Pure ASCII input passes through untouched
+        assert_eq!(shape_arabic_for_egui("OxideStrap 240 FPS"), "OxideStrap 240 FPS");
+
+        // Pre-shaped catalog entries for Arabic have Forms-B glyphs + LTR Roblox
+        let launch_ar = tr(AppLanguage::Arabic, UiKey::LaunchRobloxClient);
+        assert!(launch_ar.contains("Roblox"));
+        assert!(launch_ar
+            .chars()
+            .any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)));
+    }
+
+    #[test]
+    fn test_english_fast_path_does_not_initialize_non_english_locale_tables() {
+        // Isolated per-language table array verifies zero lazy slots initialize on English calls,
+        // even when other unit tests load all 22 languages concurrently in global LANG_TABLES.
+        let local_tables: [OnceLock<SingleLangTable>; AppLanguage::COUNT] =
+            [const { OnceLock::new() }; AppLanguage::COUNT];
+
+        for key in UiKey::ALL {
+            assert_eq!(
+                tr_in(&local_tables, AppLanguage::English, key),
+                english_ui_key(key)
+            );
+            assert_eq!(tr(AppLanguage::English, key), english_ui_key(key));
+        }
+        assert_eq!(
+            tr_str_in(&local_tables, AppLanguage::English, "Target FPS:"),
+            "Target FPS:"
+        );
+        assert_eq!(
+            tr_owned(AppLanguage::English, "Server Ping: 42 ms"),
+            "Server Ping: 42 ms"
+        );
+
+        // Zero slots in local_tables initialized by English fast-path; global English slot also never initializes.
+        assert!(LANG_TABLES[AppLanguage::English.as_index()].get().is_none());
+        for &lang in AppLanguage::all() {
+            assert!(
+                local_tables[lang.as_index()].get().is_none(),
+                "English fast path must not initialize locale table for {:?}",
+                lang
+            );
+        }
+
+        // Loading a single non-English language initializes ONLY that language's slot (leaves all 21 others untouched).
+        let es_dash = tr_in(&local_tables, AppLanguage::Spanish, UiKey::TabDashboard);
+        assert!(!es_dash.is_empty());
+        assert!(local_tables[AppLanguage::Spanish.as_index()].get().is_some());
+        for &lang in AppLanguage::all() {
+            if lang != AppLanguage::Spanish {
+                assert!(
+                    local_tables[lang.as_index()].get().is_none(),
+                    "Loading Spanish must not initialize unrelated locale table {:?}",
+                    lang
+                );
+            }
+        }
+
+        // Verify compile-time English table matches embedded locales_pack.zst 100%
+        let pack = decode_raw_locales_pack().expect("assets/locales_pack.zst must decode");
+        let en_ui = pack.ui_keys.get("en").expect("English ui_keys missing");
+        for key in UiKey::ALL {
+            assert_eq!(
+                english_ui_key(key),
+                en_ui.get(key.as_key_name()).unwrap().as_str(),
+                "english_ui_key mismatch for {:?}",
+                key
+            );
+        }
+
+        // Lock-free fast Windows language detector agrees with detect_windows_language()
+        let (_, slow_lang) = detect_windows_language();
+        assert_eq!(detect_windows_language_fast(), slow_lang);
+    }
+
+    #[test]
+    fn test_tr_owned_handles_dynamic_formatted_labels() {
+        let es_ping = tr_owned(AppLanguage::Spanish, "Server Ping: 42 ms");
+        assert!(es_ping.contains("42 ms"), "Numeric ping must be preserved: {}", es_ping);
+        assert_ne!(es_ping, "Server Ping: 42 ms");
+
+        let ja_fps = tr_owned(AppLanguage::Japanese, "Target FPS: 180");
+        assert!(ja_fps.contains("180"), "FPS value must be preserved: {}", ja_fps);
+        assert_ne!(ja_fps, "Target FPS: 180");
+
+        let hmn_sessions = tr_owned(AppLanguage::Hmong, "Active Game Sessions (3)");
+        assert!(hmn_sessions.ends_with("(3)"), "Count suffix must be preserved: {}", hmn_sessions);
+        assert_ne!(hmn_sessions, "Active Game Sessions (3)");
+
+        let fr_status = tr_owned(AppLanguage::French, "Status: Not Registered");
+        assert!(!fr_status.contains("Not Registered"));
+        assert!(!fr_status.starts_with("Status:"));
+
+        let de_ip = tr_owned(AppLanguage::German, "Server IP: 128.116.1.2");
+        assert!(de_ip.contains("128.116.1.2"));
+        assert_ne!(de_ip, "Server IP: 128.116.1.2");
+
+        let ko_det = tr_owned(AppLanguage::Korean, "Detected RTX 4090");
+        assert!(ko_det.contains("RTX 4090"));
+        assert_ne!(ko_det, "Detected RTX 4090");
+
+        let zh_pin = tr_owned(AppLanguage::ChineseSimplified, "[Pinned: version-abc]");
+        assert!(zh_pin.starts_with('[') && zh_pin.ends_with(']') && zh_pin.contains("version-abc"));
+        assert_ne!(zh_pin, "[Pinned: version-abc]");
+
+        let uk_cnt = tr_owned(AppLanguage::Ukrainian, "12 active override(s)");
+        assert!(uk_cnt.starts_with("12 "));
+        assert_ne!(uk_cnt, "12 active override(s)");
+
+        let ar_ping = tr_owned(AppLanguage::Arabic, "Server Ping: 42 ms");
+        assert!(
+            ar_ping.contains("42 ms"),
+            "Arabic dynamic label must keep '42 ms' LTR: {:?}",
+            ar_ping
+        );
+        assert!(ar_ping
+            .chars()
+            .any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)));
+
+        assert_eq!(tr_owned(AppLanguage::English, "Server Ping: 42 ms"), "Server Ping: 42 ms");
+    }
+
+    #[test]
+    fn test_arabic_indic_digits_stay_in_logical_order_during_rtl_shaping() {
+        let shaped_only_digits = shape_arabic_for_egui("٢٤٠");
+        assert_eq!(
+            shaped_only_digits, "٢٤٠",
+            "Arabic-Indic digits must not be reversed to '٠٤٢'"
+        );
+
+        let shaped_in_sentence = shape_arabic_for_egui("معدل الإطارات ٢٤٠ إطار");
+        assert!(
+            shaped_in_sentence.contains("٢٤٠"),
+            "Arabic-Indic digits inside Arabic sentence must stay in logical order (got {:?})",
+            shaped_in_sentence
+        );
+        assert!(
+            !shaped_in_sentence.contains("٠٤٢"),
+            "Arabic-Indic digits must never appear reversed (got {:?})",
+            shaped_in_sentence
+        );
+
+        let shaped_extended = shape_arabic_for_egui("تأخير ۲۴۰ مللي");
+        assert!(
+            shaped_extended.contains("۲۴۰"),
+            "Extended Arabic-Indic digits must stay in logical order (got {:?})",
+            shaped_extended
         );
     }
 }

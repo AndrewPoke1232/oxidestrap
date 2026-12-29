@@ -25,6 +25,21 @@ impl Default for ShortcutOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolRegistrationChoice {
+    pub register_player: bool,
+    pub register_studio: bool,
+}
+
+impl Default for ProtocolRegistrationChoice {
+    fn default() -> Self {
+        Self {
+            register_player: true,
+            register_studio: true,
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_DESKTOP_DIR: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
@@ -56,15 +71,125 @@ impl Installer {
         clean1 == clean2
     }
 
-    /// Safely writes an embedded executable payload (`x64` or `x32`) to `target_exe`,
-    /// handling active file locks via NTFS rename fallback.
+    fn stage_and_replace_executable(
+        stage_fn: impl FnOnce(&Path) -> std::io::Result<()>,
+        target_exe: &Path,
+    ) -> Result<(), String> {
+        static INSTALL_TMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+
+        if let Some(parent) = target_exe.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create target directory: {}", e))?;
+            }
+        }
+
+        let seq = INSTALL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let staged_new = target_exe.with_file_name(format!("OxideStrap.new.{}.{}.tmp", pid, seq));
+        let old_backup = target_exe.with_file_name(format!("OxideStrap.old.{}.{}.exe", pid, seq));
+
+        struct StagedCleanup(PathBuf, bool);
+        impl Drop for StagedCleanup {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = fs::remove_file(&self.0);
+                }
+            }
+        }
+        let mut staged_guard = StagedCleanup(staged_new.clone(), true);
+
+        stage_fn(&staged_new)
+            .map_err(|e| format!("Failed to write staged executable: {}", e))?;
+
+        if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&staged_new) {
+            let _ = file.sync_all();
+        }
+
+        if !target_exe.exists() {
+            fs::rename(&staged_new, target_exe)
+                .map_err(|e| format!("Failed to move executable into place: {}", e))?;
+            staged_guard.1 = false;
+            return Ok(());
+        }
+
+        // Rename active/locked target to a unique sibling backup (NTFS allows renaming executing EXEs)
+        let _ = fs::remove_file(&old_backup);
+        let mut moved_old = false;
+        let mut last_rename_err: Option<std::io::Error> = None;
+        for attempt in 0..8u64 {
+            match fs::rename(target_exe, &old_backup) {
+                Ok(()) => {
+                    moved_old = true;
+                    break;
+                }
+                Err(e) => {
+                    last_rename_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                }
+            }
+        }
+
+        if !moved_old {
+            return Err(format!(
+                "Target executable {:?} is locked by another process and could not be replaced ({}). Close any running OxideStrap instances and retry.",
+                target_exe,
+                last_rename_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "sharing violation".to_string())
+            ));
+        }
+
+        match fs::rename(&staged_new, target_exe) {
+            Ok(()) => {
+                staged_guard.1 = false;
+                let _ = fs::remove_file(&old_backup);
+                Ok(())
+            }
+            Err(place_err) => {
+                let _ = fs::rename(&old_backup, target_exe);
+                Err(format!(
+                    "Failed to move staged executable into place: {}",
+                    place_err
+                ))
+            }
+        }
+    }
+
+    fn stop_tray_and_wait() -> bool {
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return false;
+        }
+        let was_running = crate::tray::TrayCompanion::is_tray_running();
+        let signaled = crate::tray::TrayCompanion::stop_background_tray();
+        if !was_running && !signaled {
+            return false;
+        }
+        for _ in 0..20 {
+            if !crate::tray::TrayCompanion::is_tray_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+
+    fn restart_tray_if_needed(was_running: bool, target_exe: &Path) {
+        if !was_running || crate::launcher::gpu_driver::is_test_harness_active() {
+            return;
+        }
+        if !crate::tray::TrayCompanion::is_tray_running() && target_exe.is_file() {
+            let _ = std::process::Command::new(target_exe).arg("--tray").spawn();
+        }
+    }
+
+    /// Safely writes an embedded executable payload (`x64` or `x32`) to `target_exe` via atomic
+    /// staged replacement, handling running binaries via unique NTFS rename while returning `Err`
+    /// if a differing locked binary cannot be replaced.
     pub fn ensure_bytes_installed(payload_bytes: &[u8], target_exe: &Path) -> Result<(), String> {
         if payload_bytes.is_empty() {
             return Err("Embedded executable payload is empty.".to_string());
-        }
-
-        if let Some(parent) = target_exe.parent() {
-            let _ = fs::create_dir_all(parent);
         }
 
         if target_exe.is_file()
@@ -74,36 +199,67 @@ impl Installer {
             return Ok(());
         }
 
-        match fs::write(target_exe, payload_bytes) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                let raw_code = err.raw_os_error();
-                let is_locked = raw_code == Some(32)
-                    || raw_code == Some(5)
-                    || err.kind() == std::io::ErrorKind::PermissionDenied;
+        Self::stage_and_replace_executable(
+            |staged_path| {
+                use std::io::Write;
+                let mut f = fs::File::create(staged_path)?;
+                f.write_all(payload_bytes)?;
+                f.sync_all()
+            },
+            target_exe,
+        )
+    }
 
-                if is_locked {
-                    let temp_old = target_exe.with_file_name(format!("OxideStrap.old_{}.tmp", std::process::id()));
-                    let _ = fs::remove_file(&temp_old);
+    fn apply_protocol_registration_choice(
+        target_exe: &Path,
+        protocols: ProtocolRegistrationChoice,
+    ) -> Result<(), String> {
+        if protocols.register_player {
+            RegistryManager::register_player_protocols(target_exe)?;
+        } else {
+            RegistryManager::unregister_player_protocols()?;
+        }
+        if protocols.register_studio {
+            RegistryManager::register_studio_protocols(target_exe)?;
+        } else {
+            RegistryManager::unregister_studio_protocols()?;
+        }
+        Ok(())
+    }
 
-                    if fs::rename(target_exe, &temp_old).is_ok() {
-                        let write_res = fs::write(target_exe, payload_bytes);
-                        let _ = fs::remove_file(&temp_old);
-                        if let Err(e) = write_res {
-                            let _ = fs::rename(&temp_old, target_exe);
-                            return Err(format!("Failed to write executable payload: {}", e));
-                        }
-                        return Ok(());
-                    }
+    #[cfg(test)]
+    fn apply_protocol_registration_choice_under(
+        classes_root: &str,
+        target_exe: &Path,
+        protocols: ProtocolRegistrationChoice,
+    ) -> Result<(), String> {
+        if protocols.register_player {
+            RegistryManager::register_player_protocols_under(classes_root, target_exe)?;
+        } else {
+            RegistryManager::unregister_player_protocols_under(classes_root)?;
+        }
+        if protocols.register_studio {
+            RegistryManager::register_studio_protocols_under(classes_root, target_exe)?;
+        } else {
+            RegistryManager::unregister_studio_protocols_under(classes_root)?;
+        }
+        Ok(())
+    }
 
-                    if target_exe.exists() {
-                        return Ok(());
-                    }
-                }
-
-                Err(format!("Failed to write executable payload: {}", err))
+    fn persist_install_protocol_state(protocols: ProtocolRegistrationChoice) {
+        {
+            let _lock = crate::config::ConfigFileLock::acquire();
+            if let Ok(mut config) = crate::config::AppConfig::try_load_unlocked() {
+                config.register_player_protocol = protocols.register_player;
+                config.register_studio_protocol = protocols.register_studio;
+                let _ = config.save_unlocked();
             }
         }
+
+        let _ = AppState::update_atomic(|state| {
+            state.is_installed = true;
+            state.first_install_prompt_completed = true;
+        });
     }
 
     /// Installs a specific architecture executable payload (`x64` or `x32`) into `%LocalAppData%\OxideStrap\OxideStrap.exe`,
@@ -114,40 +270,54 @@ impl Installer {
     }
 
     /// Installs an embedded executable payload with explicit Desktop & Taskbar shortcut options.
+    #[allow(dead_code)]
     pub fn install_payload_bytes_with_options(
         payload_bytes: &[u8],
         options: ShortcutOptions,
     ) -> Result<PathBuf, String> {
-        let _ = Paths::ensure_directories();
-        let target_exe = Self::get_target_exe_path();
-
-        // Deploy embedded icon assets
-        let _ = fs::write(Paths::icon_png_file(), crate::assets::ICON_PNG);
-        let _ = fs::write(Paths::icon_ico_file(), crate::assets::ICON_ICO);
-
-        Self::ensure_bytes_installed(payload_bytes, &target_exe)?;
-
-        RegistryManager::register_protocols(&target_exe)?;
-        let _ = RegistryManager::register_aumid();
-        let _ = Self::create_start_menu_shortcut(&target_exe);
-
-        if options.create_desktop && (options.overwrite_existing_desktop || !Self::has_desktop_shortcut()) {
-            let _ = Self::send_shortcut_to_desktop(&target_exe);
-        }
-        if options.pin_taskbar && (options.overwrite_existing_taskbar || !Self::has_taskbar_shortcut()) {
-            let _ = Self::pin_shortcut_to_taskbar(&target_exe);
-        }
-
-        let mut state = AppState::load();
-        state.is_installed = true;
-        let _ = state.save();
-
-        Ok(target_exe)
+        Self::install_payload_bytes_with_protocol_choices(
+            payload_bytes,
+            options,
+            ProtocolRegistrationChoice::default(),
+        )
     }
 
-    /// Safely copies or updates the executable into %localappdata%\OxideStrap,
-    /// defensively handling active background processes, Windows file locks (ERROR_SHARING_VIOLATION),
-    /// and pre-existing identical binaries.
+    /// Installs an embedded executable payload with explicit Desktop/Taskbar shortcut options and
+    /// split Player vs Studio protocol registration choices.
+    pub fn install_payload_bytes_with_protocol_choices(
+        payload_bytes: &[u8],
+        options: ShortcutOptions,
+        protocols: ProtocolRegistrationChoice,
+    ) -> Result<PathBuf, String> {
+        let _ = Paths::ensure_directories();
+        let target_exe = Self::get_target_exe_path();
+        let tray_was_running = Self::stop_tray_and_wait();
+
+        let install_res = (|| -> Result<PathBuf, String> {
+            Self::ensure_bytes_installed(payload_bytes, &target_exe)?;
+
+            Self::apply_protocol_registration_choice(&target_exe, protocols)?;
+            let _ = RegistryManager::register_aumid();
+            let _ = Self::create_start_menu_shortcut(&target_exe);
+
+            if options.create_desktop && (options.overwrite_existing_desktop || !Self::has_desktop_shortcut()) {
+                let _ = Self::send_shortcut_to_desktop(&target_exe);
+            }
+            if options.pin_taskbar && (options.overwrite_existing_taskbar || !Self::has_taskbar_shortcut()) {
+                let _ = Self::pin_shortcut_to_taskbar(&target_exe);
+            }
+
+            Self::persist_install_protocol_state(protocols);
+            Ok(target_exe.clone())
+        })();
+
+        Self::restart_tray_if_needed(tray_was_running, &target_exe);
+        install_res
+    }
+
+    /// Safely copies or updates the executable into %localappdata%\OxideStrap via atomic staged
+    /// replacement, handling active running binaries via unique NTFS rename and skipping writes
+    /// when target bytes are already identical.
     pub fn ensure_binary_installed(current_exe: &Path, target_exe: &Path) -> Result<(), String> {
         if Self::is_same_file(current_exe, target_exe) {
             return Ok(());
@@ -158,48 +328,16 @@ impl Installer {
             && crate::mods::asset_manager::files_equal_streaming(current_exe, target_exe)
                 .unwrap_or(false)
         {
-            // Target binary is already identical. No write needed.
             return Ok(());
         }
 
-        // Attempt direct copy
-        match fs::copy(current_exe, target_exe) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                let raw_code = err.raw_os_error();
-                let is_locked = raw_code == Some(32) // ERROR_SHARING_VIOLATION
-                    || raw_code == Some(5) // ERROR_ACCESS_DENIED
-                    || err.kind() == std::io::ErrorKind::PermissionDenied;
-
-                if is_locked {
-                    // Windows NTFS allows renaming an executing binary within the same directory volume.
-                    let temp_old = target_exe.with_file_name(format!("OxideStrap.old_{}.tmp", std::process::id()));
-                    let _ = fs::remove_file(&temp_old);
-
-                    if fs::rename(target_exe, &temp_old).is_ok() {
-                        let copy_res = fs::copy(current_exe, target_exe);
-                        let _ = fs::remove_file(&temp_old);
-                        if let Err(e) = copy_res {
-                            let _ = fs::rename(&temp_old, target_exe);
-                            return Err(format!("Failed to copy executable: {}", e));
-                        }
-                        return Ok(());
-                    }
-
-                    // If rename also failed because of an active file lock, but the target executable
-                    // already exists on disk, allow proceeding with protocol and shortcut registration
-                    // rather than failing the entire operation.
-                    if target_exe.exists() {
-                        eprintln!(
-                            "[OxideStrap Installer] Target binary is locked by an active process; using existing installed executable for protocol registration."
-                        );
-                        return Ok(());
-                    }
-                }
-
-                Err(format!("Failed to copy executable: {}", err))
-            }
-        }
+        Self::stage_and_replace_executable(
+            |staged_path| {
+                fs::copy(current_exe, staged_path)?;
+                Ok(())
+            },
+            target_exe,
+        )
     }
 
     /// Performs self-installation into %localappdata%\OxideStrap
@@ -209,51 +347,98 @@ impl Installer {
 
     /// Performs self-installation into %localappdata%\OxideStrap with explicit Desktop & Taskbar shortcut options.
     pub fn install_with_options(options: ShortcutOptions) -> Result<PathBuf, String> {
+        Self::install_with_options_and_protocols(options, ProtocolRegistrationChoice::default())
+    }
+
+    /// Performs self-installation into `%LocalAppData%\OxideStrap` with explicit shortcut and split
+    /// Player vs Studio protocol registration choices.
+    #[allow(dead_code)]
+    pub fn install_with_protocol_choices(
+        create_desktop_shortcut: bool,
+        pin_to_taskbar: bool,
+        protocols: ProtocolRegistrationChoice,
+    ) -> Result<PathBuf, String> {
+        let options = ShortcutOptions {
+            create_desktop: create_desktop_shortcut,
+            pin_taskbar: pin_to_taskbar,
+            overwrite_existing_desktop: true,
+            overwrite_existing_taskbar: true,
+        };
+        Self::install_with_options_and_protocols(options, protocols)
+    }
+
+    fn install_with_options_and_protocols(
+        options: ShortcutOptions,
+        protocols: ProtocolRegistrationChoice,
+    ) -> Result<PathBuf, String> {
         let _ = Paths::ensure_directories();
         let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let target_exe = Self::get_target_exe_path();
+        let tray_was_running = Self::stop_tray_and_wait();
 
-        // Safely deploy or verify binary in target directory
-        Self::ensure_binary_installed(&current_exe, &target_exe)?;
+        let install_res = (|| -> Result<PathBuf, String> {
+            // Safely deploy or verify binary in target directory
+            Self::ensure_binary_installed(&current_exe, &target_exe)?;
 
-        // Register Windows Registry protocol handlers for roblox-player:
-        RegistryManager::register_protocols(&target_exe)?;
+            // Register selected Windows Registry protocol handlers (Player, Studio, or Both)
+            Self::apply_protocol_registration_choice(&target_exe, protocols)?;
 
-        // Register AppUserModelId for Windows notifications
-        let _ = RegistryManager::register_aumid();
+            // Register AppUserModelId for Windows notifications
+            let _ = RegistryManager::register_aumid();
 
-        // Always maintain Start Menu shortcut for Windows Toast AUMID resolution
-        let _ = Self::create_start_menu_shortcut(&target_exe);
+            // Always maintain Start Menu shortcut for Windows Toast AUMID resolution
+            let _ = Self::create_start_menu_shortcut(&target_exe);
 
-        if options.create_desktop && (options.overwrite_existing_desktop || !Self::has_desktop_shortcut()) {
-            let _ = Self::send_shortcut_to_desktop(&target_exe);
-        }
-        if options.pin_taskbar && (options.overwrite_existing_taskbar || !Self::has_taskbar_shortcut()) {
-            let _ = Self::pin_shortcut_to_taskbar(&target_exe);
-        }
+            if options.create_desktop && (options.overwrite_existing_desktop || !Self::has_desktop_shortcut()) {
+                let _ = Self::send_shortcut_to_desktop(&target_exe);
+            }
+            if options.pin_taskbar && (options.overwrite_existing_taskbar || !Self::has_taskbar_shortcut()) {
+                let _ = Self::pin_shortcut_to_taskbar(&target_exe);
+            }
 
-        // Update state
-        let mut state = AppState::load();
-        state.is_installed = true;
-        let _ = state.save();
+            // Persist protocol choices and mark first-install setup completed
+            Self::persist_install_protocol_state(protocols);
 
-        Ok(target_exe)
+            Ok(target_exe.clone())
+        })();
+
+        Self::restart_tray_if_needed(tray_was_running, &target_exe);
+        install_res
     }
 
-    /// Clean uninstallation
+    /// Clean uninstallation: stops background tray, restores GPU presentation, unregisters only
+    /// OxideStrap-owned protocols/startup (propagating registry errors), unpins taskbar via COM
+    /// `IPinnedList3`, removes shortcuts, and marks `is_installed = false` under `ConfigFileLock`.
     pub fn uninstall() -> Result<(), String> {
+        let _ = Self::stop_tray_and_wait();
         crate::launcher::gpu_driver::restore_default_gpu_presentation();
-        let _ = RegistryManager::unregister_protocols();
-        let _ = RegistryManager::remove_tray_startup();
+
+        let mut first_reg_err: Option<String> = None;
+        if let Err(e) = RegistryManager::unregister_protocols() {
+            first_reg_err = Some(e);
+        }
+        if let Err(e) = RegistryManager::remove_tray_startup() {
+            if first_reg_err.is_none() {
+                first_reg_err = Some(e);
+            }
+        }
+
+        #[cfg(windows)]
+        if !Self::is_taskbar_test_sandbox() && Self::has_taskbar_shortcut() {
+            let _ = Self::com_try_unpin_oxidestrap_from_taskbar();
+        }
         let _ = Self::remove_desktop_shortcut();
         let _ = Self::remove_taskbar_shortcut();
         let _ = Self::remove_start_menu_shortcut();
 
-        let mut state = AppState::load();
-        state.is_installed = false;
-        let _ = state.save();
+        let _ = AppState::update_atomic(|state| {
+            state.is_installed = false;
+        });
 
-        Ok(())
+        match first_reg_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub fn is_installed() -> bool {
@@ -280,6 +465,34 @@ impl Installer {
         TEST_TASKBAR_DIR.with(|t| *t.borrow_mut() = taskbar);
     }
 
+    #[cfg(windows)]
+    fn expand_windows_env_string(raw: &str) -> Option<String> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ExpandEnvironmentStringsW(lpSrc: *const u16, lpDst: *mut u16, nSize: u32) -> u32;
+        }
+        let src: Vec<u16> = OsStr::new(raw)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let required = ExpandEnvironmentStringsW(src.as_ptr(), std::ptr::null_mut(), 0);
+            if required == 0 || required > 32_768 {
+                return None;
+            }
+            let mut dst = vec![0u16; required as usize];
+            let written = ExpandEnvironmentStringsW(src.as_ptr(), dst.as_mut_ptr(), required);
+            if written == 0 || written > required {
+                return None;
+            }
+            let len = dst.iter().position(|&c| c == 0).unwrap_or(dst.len());
+            let s = String::from_utf16_lossy(&dst[..len]).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        }
+    }
+
     pub fn get_desktop_dir() -> Option<PathBuf> {
         #[cfg(test)]
         {
@@ -287,29 +500,50 @@ impl Installer {
                 return Some(dir);
             }
         }
+        // Prefer Win32 SHGetKnownFolderPath(FOLDERID_Desktop) so OneDrive-redirected & custom Desktop paths resolve natively
+        #[cfg(windows)]
+        {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            use windows_sys::core::{GUID, PWSTR};
+            use windows_sys::Win32::System::Com::CoTaskMemFree;
+            use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+            const FOLDERID_DESKTOP: GUID = GUID {
+                data1: 0xB4BFCC3A,
+                data2: 0xDB2C,
+                data3: 0x424C,
+                data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+            };
+
+            let mut ppsz: PWSTR = std::ptr::null_mut();
+            let hr = unsafe {
+                SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, std::ptr::null_mut(), &mut ppsz)
+            };
+            if hr >= 0 && !ppsz.is_null() {
+                let path = unsafe {
+                    let mut len = 0usize;
+                    while len < 32_768 && *ppsz.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ppsz, len);
+                    let os = OsString::from_wide(slice);
+                    CoTaskMemFree(ppsz as *const std::ffi::c_void);
+                    PathBuf::from(os)
+                };
+                if !path.as_os_str().is_empty() && path.exists() {
+                    return Some(path);
+                }
+            }
+        }
         if let Some(raw) = crate::launcher::updater::query_hkcu_string(
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
             Some("Desktop"),
         ) {
-            let expanded = if raw.to_ascii_lowercase().contains("%userprofile%") {
-                if let Ok(up) = std::env::var("USERPROFILE") {
-                    let idx_opt = raw.to_ascii_lowercase().find("%userprofile%");
-                    if let Some(idx) = idx_opt {
-                        format!(
-                            "{}{}{}",
-                            &raw[..idx],
-                            up,
-                            &raw[idx + "%userprofile%".len()..]
-                        )
-                    } else {
-                        raw
-                    }
-                } else {
-                    raw
-                }
-            } else {
-                raw
-            };
+            #[cfg(windows)]
+            let expanded = Self::expand_windows_env_string(&raw).unwrap_or(raw);
+            #[cfg(not(windows))]
+            let expanded = raw;
             let p = PathBuf::from(expanded);
             if p.exists() {
                 return Some(p);
@@ -693,6 +927,112 @@ impl Installer {
             let vtbl = &*(*obj).vtbl;
             (vtbl.release)(list_ptr);
             ok
+        })
+    }
+
+    #[cfg(windows)]
+    fn com_try_unpin_oxidestrap_from_taskbar() -> bool {
+        use std::ffi::{c_void, OsStr};
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::core::{GUID, HRESULT};
+        use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ILCreateFromPathW(pszPath: *const u16) -> *mut c_void;
+            fn ILFree(pidl: *mut c_void);
+        }
+
+        #[repr(C)]
+        struct IPinnedList3Vtbl {
+            query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            enum_objects: usize,
+            get_pinnable_info: usize,
+            is_pinnable: usize,
+            resolve: usize,
+            legacy_modify: usize,
+            get_change_count: usize,
+            is_pinned: unsafe extern "system" fn(*mut c_void, *const c_void) -> HRESULT,
+            get_pinned_item: usize,
+            get_appid_for_pinned_item: usize,
+            item_change_notify: usize,
+            update_for_removed: usize,
+            pin_shell_link: usize,
+            get_pinned_item_for_appid: usize,
+            modify: unsafe extern "system" fn(*mut c_void, *const c_void, *const c_void, i32) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ComObj {
+            vtbl: *const IPinnedList3Vtbl,
+        }
+
+        const CLSID_TASKBAND_PIN: GUID = GUID {
+            data1: 0x90AA3A4E,
+            data2: 0x1CBA,
+            data3: 0x4233,
+            data4: [0xB8, 0xBB, 0x53, 0x57, 0x73, 0xD4, 0x84, 0x49],
+        };
+        const IID_IPINNED_LIST3: GUID = GUID {
+            data1: 0x0DD79AE2,
+            data2: 0xD156,
+            data3: 0x45D4,
+            data4: [0x9E, 0xEB, 0x3B, 0x54, 0x97, 0x69, 0xE9, 0x40],
+        };
+        const PLMC_EXPLORER: i32 = 4;
+
+        let tb_lnk = Self::get_taskbar_pinned_dir().map(|d| d.join("OxideStrap.lnk"));
+        let sm_lnk = Self::get_start_menu_programs_dir().map(|d| d.join("OxideStrap.lnk"));
+        let target_exe = Self::resolve_shortcut_target_exe();
+
+        Self::run_on_sta_com(move || unsafe {
+            let mut list_ptr: *mut c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_TASKBAND_PIN,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IPINNED_LIST3,
+                &mut list_ptr,
+            );
+            if hr < 0 || list_ptr.is_null() {
+                return false;
+            }
+            let obj = list_ptr as *mut ComObj;
+            let vtbl = &*(*obj).vtbl;
+            let mut unpinned_any = false;
+
+            let candidates: Vec<PathBuf> = [tb_lnk, sm_lnk, Some(target_exe)]
+                .into_iter()
+                .flatten()
+                .collect();
+
+            for cand in &candidates {
+                if !cand.exists() {
+                    continue;
+                }
+                let wide: Vec<u16> = OsStr::new(cand)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                if !pidl.is_null() {
+                    if (vtbl.is_pinned)(list_ptr, pidl as *const c_void) == 0 {
+                        let hr_mod = (vtbl.modify)(
+                            list_ptr,
+                            pidl as *const c_void,
+                            std::ptr::null(),
+                            PLMC_EXPLORER,
+                        );
+                        if hr_mod >= 0 {
+                            unpinned_any = true;
+                        }
+                    }
+                    ILFree(pidl);
+                }
+            }
+            (vtbl.release)(list_ptr);
+            unpinned_any
         })
     }
 
@@ -1188,5 +1528,171 @@ mod tests {
             "native COM .lnk must start with MS-SHLLINK 0x4C header"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_protocol_registration_choice_split_behavior_and_persistence() {
+        let default_choice = ProtocolRegistrationChoice::default();
+        assert!(default_choice.register_player);
+        assert!(default_choice.register_studio);
+
+        let exe = Path::new(r"C:\Users\Admin\AppData\Local\OxideStrap\OxideStrap.exe");
+        let base_root = format!(r"Software\OxideStrapTest\ChoiceSplit_{}", std::process::id());
+        let cases = [
+            (
+                "PlayerOnly",
+                ProtocolRegistrationChoice {
+                    register_player: true,
+                    register_studio: false,
+                },
+            ),
+            (
+                "StudioOnly",
+                ProtocolRegistrationChoice {
+                    register_player: false,
+                    register_studio: true,
+                },
+            ),
+            (
+                "Both",
+                ProtocolRegistrationChoice {
+                    register_player: true,
+                    register_studio: true,
+                },
+            ),
+            (
+                "Neither",
+                ProtocolRegistrationChoice {
+                    register_player: false,
+                    register_studio: false,
+                },
+            ),
+        ];
+
+        for (tag, choice) in cases {
+            let root = format!(r"{}\{}", base_root, tag);
+            Installer::apply_protocol_registration_choice_under(&root, exe, choice).unwrap();
+            assert_eq!(
+                RegistryManager::is_scheme_registered_under(&root, "roblox-player", exe),
+                choice.register_player
+            );
+            assert_eq!(
+                RegistryManager::is_scheme_registered_under(&root, "roblox", exe),
+                choice.register_player
+            );
+            assert_eq!(
+                RegistryManager::is_scheme_registered_under(&root, "roblox-studio", exe),
+                choice.register_studio
+            );
+            assert_eq!(
+                RegistryManager::is_scheme_registered_under(&root, "roblox-studio-auth", exe),
+                choice.register_studio
+            );
+            RegistryManager::cleanup_protocol_keys_under(&root);
+        }
+
+        #[cfg(windows)]
+        unsafe {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+            for k in [base_root.as_str(), r"Software\OxideStrapTest"] {
+                let w: Vec<u16> = OsStr::new(k).encode_wide().chain(std::iter::once(0)).collect();
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, w.as_ptr());
+            }
+        }
+
+        // Verify config & AppState persistence inside isolated sandbox
+        struct SandboxGuard(PathBuf);
+        impl Drop for SandboxGuard {
+            fn drop(&mut self) {
+                Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let sandbox = std::env::temp_dir().join(format!(
+            "oxidestrap_proto_choice_persist_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&sandbox);
+        fs::create_dir_all(&sandbox).unwrap();
+        let _guard = SandboxGuard(sandbox.clone());
+        Paths::set_test_oxidestrap_dir(Some(sandbox));
+
+        Installer::persist_install_protocol_state(ProtocolRegistrationChoice {
+            register_player: true,
+            register_studio: false,
+        });
+        let saved_cfg = crate::config::AppConfig::load();
+        assert!(saved_cfg.register_player_protocol);
+        assert!(!saved_cfg.register_studio_protocol);
+        let saved_state = AppState::load_raw();
+        assert!(saved_state.is_installed);
+        assert!(saved_state.first_install_prompt_completed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_ensure_bytes_installed_fails_on_exclusive_lock_without_fake_ok() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_excl_lock_bytes_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("OxideStrap.exe");
+        fs::write(&target, b"OLD_PAYLOAD_BYTES").unwrap();
+
+        // Exclusive open with share_mode(0) prevents even NTFS rename
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+
+        let err = Installer::ensure_bytes_installed(b"NEW_DIFFERENT_PAYLOAD", &target)
+            .expect_err("ensure_bytes_installed must return Err when differing locked target cannot be replaced");
+        assert!(err.contains("locked"), "Unexpected error: {}", err);
+
+        drop(_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_protocol_choice_unregisters_unchecked_oxidestrap_protocols() {
+        let exe = Path::new(r"C:\Users\Admin\AppData\Local\OxideStrap\OxideStrap.exe");
+        let root = format!(r"Software\OxideStrapTest\UncheckProto_{}", std::process::id());
+
+        // Start with Both registered
+        Installer::apply_protocol_registration_choice_under(
+            &root,
+            exe,
+            ProtocolRegistrationChoice {
+                register_player: true,
+                register_studio: true,
+            },
+        )
+        .unwrap();
+        assert!(RegistryManager::is_scheme_registered_under(&root, "roblox-player", exe));
+        assert!(RegistryManager::is_scheme_registered_under(&root, "roblox-studio", exe));
+
+        // Uncheck Studio -> Studio protocols must be removed while Player remains registered
+        Installer::apply_protocol_registration_choice_under(
+            &root,
+            exe,
+            ProtocolRegistrationChoice {
+                register_player: true,
+                register_studio: false,
+            },
+        )
+        .unwrap();
+        assert!(RegistryManager::is_scheme_registered_under(&root, "roblox-player", exe));
+        assert!(!RegistryManager::is_scheme_registered_under(&root, "roblox-studio", exe));
+        assert!(!RegistryManager::is_scheme_registered_under(&root, "roblox-studio-auth", exe));
+
+        RegistryManager::cleanup_protocol_keys_under(&root);
     }
 }

@@ -1,9 +1,11 @@
 pub mod app;
+pub mod aurora_volumetric;
 pub mod cursor_overlay;
 pub mod flag_assets;
 pub mod globe_geo;
 pub mod highlighter;
 pub mod i18n;
+pub mod icons;
 pub mod installer_wizard;
 pub mod multi_cursor;
 pub mod overlay_hud;
@@ -21,20 +23,68 @@ pub fn focus_existing_main_window() -> bool {
     }
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, BOOL, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
             ShowWindow, SW_RESTORE, SW_SHOW,
         };
 
-        struct FocusSearch {
+        let self_exe_basename: Vec<u16> = match std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_os_string()))
+        {
+            Some(name) if !name.is_empty() => name.encode_wide().collect(),
+            _ => return false,
+        };
+
+        unsafe fn pid_matches_exe_basename(pid: u32, expected_basename: &[u16]) -> bool {
+            if pid == 0 || pid == 4 || expected_basename.is_empty() {
+                return false;
+            }
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            if ok == 0 || len == 0 {
+                return false;
+            }
+            let wide = &buf[..(len as usize).min(buf.len())];
+            let basename = match wide
+                .iter()
+                .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+            {
+                Some(idx) => &wide[idx + 1..],
+                None => wide,
+            };
+            basename.len() == expected_basename.len()
+                && basename.iter().zip(expected_basename.iter()).all(|(&a, &b)| {
+                    if a <= 0x7F && b <= 0x7F {
+                        (a as u8).eq_ignore_ascii_case(&(b as u8))
+                    } else {
+                        a == b
+                    }
+                })
+        }
+
+        struct FocusSearch<'a> {
             self_pid: u32,
+            self_exe_basename: &'a [u16],
             found: HWND,
         }
 
         unsafe extern "system" fn find_main_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let st = &mut *(lparam as *mut FocusSearch);
+            let st = &mut *(lparam as *mut FocusSearch<'_>);
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid != 0 && pid != st.self_pid {
@@ -42,7 +92,10 @@ pub fn focus_existing_main_window() -> bool {
                 let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
                 if len > 0 {
                     let title = String::from_utf16_lossy(&buf[..len as usize]);
-                    if title.starts_with("OxideStrap - Early Testing") {
+                    if (title.starts_with("OxideStrap (v")
+                        || title.starts_with("OxideStrap - Early Testing"))
+                        && pid_matches_exe_basename(pid, st.self_exe_basename)
+                    {
                         st.found = hwnd;
                         return 0;
                     }
@@ -53,11 +106,12 @@ pub fn focus_existing_main_window() -> bool {
 
         let mut search = FocusSearch {
             self_pid: GetCurrentProcessId(),
+            self_exe_basename: &self_exe_basename,
             found: std::ptr::null_mut(),
         };
         EnumWindows(
             Some(find_main_proc),
-            &mut search as *mut FocusSearch as LPARAM,
+            &mut search as *mut FocusSearch<'_> as LPARAM,
         );
         if !search.found.is_null() {
             if IsIconic(search.found) != 0 {
@@ -92,8 +146,8 @@ fn enumerate_owned_windows_action(hide_window: bool, post_wm_close: bool) {
         use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
         use windows_sys::Win32::System::Threading::GetCurrentProcessId;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-            ShowWindow, SW_HIDE, WM_CLOSE,
+            EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            PostMessageW, ShowWindow, SW_HIDE, WM_CLOSE,
         };
 
         struct WindowActionState {
@@ -113,10 +167,11 @@ fn enumerate_owned_windows_action(hide_window: bool, post_wm_close: bool) {
                     right: 0,
                     bottom: 0,
                 };
-                if GetWindowRect(hwnd, &mut rect) != 0
+                let is_minimized = IsIconic(hwnd) != 0;
+                let has_window_size = GetWindowRect(hwnd, &mut rect) != 0
                     && (rect.right - rect.left) > 50
-                    && (rect.bottom - rect.top) > 50
-                {
+                    && (rect.bottom - rect.top) > 50;
+                if is_minimized || has_window_size {
                     if state.post_wm_close {
                         let _ = PostMessageW(hwnd, WM_CLOSE, 0 as WPARAM, 0 as LPARAM);
                     }
@@ -229,13 +284,29 @@ pub fn handle_anywhere_window_drag(
     is_maximized: &mut bool,
     modal_blocking: bool,
 ) {
-    let double_clicked_top = !modal_blocking
-        && !ctx.is_using_pointer()
-        && ctx.input(|i| {
-            i.pointer
+    let top_drag_rect = titlebar_drag_rect(ctx.screen_rect(), 42.0, 152.0);
+    let (primary_pressed, primary_down, press_origin, latest_pos, double_clicked_in_rect) =
+        ctx.input(|i| {
+            let dbl = i
+                .pointer
                 .button_double_clicked(eframe::egui::PointerButton::Primary)
-                && i.pointer.interact_pos().map_or(false, |p| p.y <= 42.0)
+                && i.pointer
+                    .interact_pos()
+                    .map_or(false, |p| top_drag_rect.contains(p));
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.latest_pos(),
+                dbl,
+            )
         });
+    let using_pointer = ctx.is_using_pointer();
+    let double_click_eligible = *drag_armed || (primary_pressed && !using_pointer);
+    let double_clicked_top = !modal_blocking
+        && double_click_eligible
+        && !using_pointer
+        && double_clicked_in_rect;
     if double_clicked_top {
         *drag_armed = false;
         *is_maximized = !*is_maximized;
@@ -243,19 +314,11 @@ pub fn handle_anywhere_window_drag(
         return;
     }
 
-    let (primary_pressed, primary_down, press_origin, latest_pos) = ctx.input(|i| {
-        (
-            i.pointer.primary_pressed(),
-            i.pointer.primary_down(),
-            i.pointer.press_origin(),
-            i.pointer.latest_pos(),
-        )
-    });
     if evaluate_anywhere_window_drag(
         drag_armed,
         primary_pressed,
         primary_down,
-        ctx.is_using_pointer(),
+        using_pointer,
         modal_blocking,
         press_origin,
         latest_pos,
@@ -579,6 +642,142 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }]);
         }
+    }
+
+    #[test]
+    fn test_top_bar_double_click_maximize_ignores_buttons_and_right_controls() {
+        use eframe::egui;
+
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(780.0, 580.0));
+        let mut drag_armed = false;
+        let mut is_maximized = false;
+        let mut top_btn_rect = egui::Rect::NOTHING;
+        let mut sim_time = 0.0_f64;
+
+        let step = |sim_time: &mut f64,
+                    drag_armed: &mut bool,
+                    is_maximized: &mut bool,
+                    top_btn_rect: &mut egui::Rect,
+                    dt: f64,
+                    events: Vec<egui::Event>|
+         -> Vec<egui::ViewportCommand> {
+            *sim_time += dt;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*sim_time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("test_top").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        *top_btn_rect = ui.button("TabBtn").rect;
+                        ui.add_space(200.0);
+                    });
+                });
+                egui::CentralPanel::default().show(ctx, |_| {});
+                handle_anywhere_window_drag(ctx, drag_armed, is_maximized, false);
+            });
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.commands.clone())
+                .unwrap_or_default()
+        };
+
+        let has_maximize = |cmds: &[egui::ViewportCommand]| {
+            cmds.iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Maximized(_)))
+        };
+
+        let double_click_at = |sim_time: &mut f64,
+                               drag_armed: &mut bool,
+                               is_maximized: &mut bool,
+                               top_btn_rect: &mut egui::Rect,
+                               pt: egui::Pos2|
+         -> bool {
+            let _ = step(sim_time, drag_armed, is_maximized, top_btn_rect, 1.0, vec![egui::Event::PointerMoved(pt)]);
+            let c1 = step(
+                sim_time,
+                drag_armed,
+                is_maximized,
+                top_btn_rect,
+                0.02,
+                vec![egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let c2 = step(
+                sim_time,
+                drag_armed,
+                is_maximized,
+                top_btn_rect,
+                0.02,
+                vec![egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let c3 = step(
+                sim_time,
+                drag_armed,
+                is_maximized,
+                top_btn_rect,
+                0.04,
+                vec![egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let c4 = step(
+                sim_time,
+                drag_armed,
+                is_maximized,
+                top_btn_rect,
+                0.02,
+                vec![egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            has_maximize(&c1) || has_maximize(&c2) || has_maximize(&c3) || has_maximize(&c4)
+        };
+
+        // Warm up layout
+        let _ = step(&mut sim_time, &mut drag_armed, &mut is_maximized, &mut top_btn_rect, 0.016, vec![]);
+        let _ = step(&mut sim_time, &mut drag_armed, &mut is_maximized, &mut top_btn_rect, 0.016, vec![]);
+
+        // 1. Rapidly clicking a top-bar button must NOT toggle maximize
+        let btn_center = top_btn_rect.center();
+        assert!(
+            !double_click_at(&mut sim_time, &mut drag_armed, &mut is_maximized, &mut top_btn_rect, btn_center),
+            "Rapidly clicking a top-bar button must never trigger window maximize"
+        );
+        assert!(!is_maximized);
+
+        // 2. Rapidly clicking inside right-side titlebar button cluster (x > 780 - 152) must NOT toggle maximize
+        assert!(
+            !double_click_at(&mut sim_time, &mut drag_armed, &mut is_maximized, &mut top_btn_rect, pos2(740.0, 16.0)),
+            "Double-clicking right-side titlebar control region must never trigger maximize"
+        );
+        assert!(!is_maximized);
+
+        // 3. Double-clicking empty space in the draggable titlebar DOES toggle maximize cleanly
+        assert!(
+            double_click_at(&mut sim_time, &mut drag_armed, &mut is_maximized, &mut top_btn_rect, pos2(360.0, 16.0)),
+            "Double-clicking empty draggable titlebar space should toggle maximize"
+        );
+        assert!(is_maximized);
     }
 }
 

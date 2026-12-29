@@ -20,6 +20,12 @@ use crate::config::CursorHotspotMode;
 pub const MAX_CURSOR_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CURSOR_ANIM_FRAMES: usize = 60;
 pub const MAX_CURSOR_SINGLE_DIM: u32 = 2048;
+/// Maximum total decoded RGBA8 bytes across all frames of an animated cursor (`.ani`/`.gif`).
+pub const MAX_CURSOR_ANIM_RGBA_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum per-frame dimension for animated cursor frames; oversized frames are downscaled during decode.
+const MAX_CURSOR_ANIM_FRAME_DIM: u32 = 256;
+/// Hard cap on total source GIF frames iterated before stopping to prevent CPU/memory DoS.
+const MAX_GIF_SOURCE_FRAMES: usize = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedCursorFrame {
@@ -197,6 +203,7 @@ pub fn count_gif_frames_capped<R: Read>(mut reader: R, cap: usize) -> Option<usi
 }
 
 /// Fast header-only GIF frame count across an in-memory GIF slice.
+#[allow(dead_code)]
 pub fn count_gif_frames_in_bytes(bytes: &[u8]) -> Option<usize> {
     count_gif_frames_capped(Cursor::new(bytes), usize::MAX)
 }
@@ -517,6 +524,67 @@ pub fn decode_cur_or_ico_bytes(bytes: &[u8]) -> Result<DecodedCursorFrame, Strin
     Err(last_err)
 }
 
+/// Validates a DIB `BI_BITFIELDS` channel mask (must be contiguous non-zero bits).
+fn is_valid_contiguous_mask(mask: u32) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    let shifted = mask >> mask.trailing_zeros();
+    shifted.checked_add(1).map_or(false, |v| (shifted & v) == 0)
+}
+
+#[inline]
+fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    let raw = (pixel & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else if max_val == 0 {
+        0
+    } else {
+        (((raw as u64) * 255 + (max_val as u64) / 2) / (max_val as u64)) as u8
+    }
+}
+
+/// Downscales an oversized animated cursor frame (`> MAX_CURSOR_ANIM_FRAME_DIM`) in place during decode
+/// so animated `.ani`/`.gif` assets stay well within `MAX_CURSOR_ANIM_RGBA_BYTES`.
+fn downscale_anim_frame_if_needed(frame: &mut DecodedCursorFrame) {
+    let max_dim = frame.width.max(frame.height);
+    if max_dim <= MAX_CURSOR_ANIM_FRAME_DIM || frame.width == 0 || frame.height == 0 {
+        return;
+    }
+    let expected = match (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|p| p.checked_mul(4))
+    {
+        Some(n) if frame.rgba.len() >= n => n,
+        _ => return,
+    };
+    let scale = (MAX_CURSOR_ANIM_FRAME_DIM as f64) / (max_dim as f64);
+    let nw = ((frame.width as f64 * scale).round() as u32).max(1);
+    let nh = ((frame.height as f64 * scale).round() as u32).max(1);
+    if let Some(img) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        &frame.rgba[..expected],
+    ) {
+        let resized =
+            image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+        if let Some((hx, hy)) = frame.native_hotspot {
+            let nhx = ((hx as f64 * scale).round() as u32).min(nw.saturating_sub(1)) as u16;
+            let nhy = ((hy as f64 * scale).round() as u32).min(nh.saturating_sub(1)) as u16;
+            frame.native_hotspot = Some((nhx, nhy));
+        }
+        frame.width = nw;
+        frame.height = nh;
+        frame.rgba = resized.into_raw();
+    }
+}
+
 /// Decodes a Windows CUR/ICO DIB payload (`BITMAPINFOHEADER` + XOR color bitmap + 1-bpp AND mask).
 fn decode_ico_dib_payload(
     payload: &[u8],
@@ -536,8 +604,18 @@ fn decode_ico_dib_payload(
     let bi_compression = read_u32_le(payload, 16).ok_or("Missing DIB compression")?;
     let bi_clr_used = read_u32_le(payload, 32).ok_or("Missing DIB color count")?;
 
+    // Validate bit depth BEFORE computing strides or allocating pixel buffers.
+    if !matches!(bi_bpp, 1 | 4 | 8 | 24 | 32) {
+        return Err(format!("Unsupported CUR/ICO bit depth ({}-bpp).", bi_bpp));
+    }
     if bi_compression != 0 && bi_compression != 3 {
         return Err(format!("Unsupported CUR/ICO DIB compression ({}).", bi_compression));
+    }
+    if bi_compression == 3 && bi_bpp != 32 {
+        return Err(format!(
+            "Unsupported CUR/ICO BI_BITFIELDS bit depth ({}-bpp).",
+            bi_bpp
+        ));
     }
 
     let w = if bi_width > 0 { bi_width as u32 } else { entry_w };
@@ -557,6 +635,62 @@ fn decode_ico_dib_payload(
     if w == 0 || h == 0 || w > MAX_CURSOR_SINGLE_DIM || h > MAX_CURSOR_SINGLE_DIM {
         return Err(format!("Invalid CUR/ICO DIB dimensions ({}x{}).", w, h));
     }
+
+    // Parse BI_BITFIELDS masks (either trailing 12 bytes after 40-byte header or inline in V2/V3/V4/V5 header)
+    let bitfield_masks: Option<(u32, u32, u32, u32)> = if bi_compression == 3 {
+        let (r_mask, g_mask, b_mask, mut a_mask) = if header_size == 40 {
+            if payload.len() < 52 {
+                return Err("CUR/ICO BI_BITFIELDS masks are truncated.".to_string());
+            }
+            (
+                read_u32_le(payload, 40).ok_or("Missing R bitmask")?,
+                read_u32_le(payload, 44).ok_or("Missing G bitmask")?,
+                read_u32_le(payload, 48).ok_or("Missing B bitmask")?,
+                0u32,
+            )
+        } else if header_size >= 52 {
+            let a = if header_size >= 56 {
+                read_u32_le(payload, 52).unwrap_or(0)
+            } else {
+                0
+            };
+            (
+                read_u32_le(payload, 40).ok_or("Missing R bitmask")?,
+                read_u32_le(payload, 44).ok_or("Missing G bitmask")?,
+                read_u32_le(payload, 48).ok_or("Missing B bitmask")?,
+                a,
+            )
+        } else {
+            return Err(format!(
+                "Unsupported CUR/ICO BI_BITFIELDS header size ({}).",
+                header_size
+            ));
+        };
+
+        if !is_valid_contiguous_mask(r_mask)
+            || !is_valid_contiguous_mask(g_mask)
+            || !is_valid_contiguous_mask(b_mask)
+            || (r_mask & g_mask) != 0
+            || (r_mask & b_mask) != 0
+            || (g_mask & b_mask) != 0
+        {
+            return Err("Invalid CUR/ICO BI_BITFIELDS RGB color masks.".to_string());
+        }
+        let rgb_union = r_mask | g_mask | b_mask;
+        if a_mask != 0 {
+            if !is_valid_contiguous_mask(a_mask) || (a_mask & rgb_union) != 0 {
+                return Err("Invalid CUR/ICO BI_BITFIELDS alpha mask.".to_string());
+            }
+        } else {
+            let leftover = !rgb_union;
+            if is_valid_contiguous_mask(leftover) {
+                a_mask = leftover;
+            }
+        }
+        Some((r_mask, g_mask, b_mask, a_mask))
+    } else {
+        None
+    };
 
     // Palette (present for <= 8 bpp; BI_BITFIELDS adds 12 bytes of masks if header_size == 40)
     let palette_entries: usize = match bi_bpp {
@@ -617,7 +751,11 @@ fn decode_ico_dib_payload(
         bit != 0
     };
 
-    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let rgba_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("CUR/ICO DIB pixel buffer overflow")?;
+    let mut rgba = vec![0u8; rgba_len];
     let mut any_nonzero_alpha = false;
 
     for y in 0..h as usize {
@@ -627,10 +765,27 @@ fn decode_ico_dib_payload(
             let dst = (y * w as usize + x) * 4;
             match bi_bpp {
                 32 => {
-                    let b = row_slice[x * 4];
-                    let g = row_slice[x * 4 + 1];
-                    let r = row_slice[x * 4 + 2];
-                    let a = row_slice[x * 4 + 3];
+                    let (r, g, b, a) = if let Some((rm, gm, bm, am)) = bitfield_masks {
+                        let px = u32::from_le_bytes([
+                            row_slice[x * 4],
+                            row_slice[x * 4 + 1],
+                            row_slice[x * 4 + 2],
+                            row_slice[x * 4 + 3],
+                        ]);
+                        (
+                            extract_masked_channel(px, rm),
+                            extract_masked_channel(px, gm),
+                            extract_masked_channel(px, bm),
+                            extract_masked_channel(px, am),
+                        )
+                    } else {
+                        (
+                            row_slice[x * 4 + 2],
+                            row_slice[x * 4 + 1],
+                            row_slice[x * 4],
+                            row_slice[x * 4 + 3],
+                        )
+                    };
                     if a != 0 {
                         any_nonzero_alpha = true;
                     }
@@ -722,6 +877,7 @@ pub fn decode_ani_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
     let mut rates: Vec<u32> = Vec::new();
     let mut seq: Vec<u32> = Vec::new();
     let mut raw_frames: Vec<DecodedCursorFrame> = Vec::new();
+    let mut raw_rgba_bytes: usize = 0;
 
     let mut pos = 12usize;
     while pos + 8 <= riff_end {
@@ -768,7 +924,16 @@ pub fn decode_ani_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
                     break;
                 }
                 if sub_id == b"icon" {
-                    let frame = decode_cur_or_ico_bytes(&chunk_data[sub_start..sub_end])?;
+                    let mut frame = decode_cur_or_ico_bytes(&chunk_data[sub_start..sub_end])?;
+                    downscale_anim_frame_if_needed(&mut frame);
+                    let next_bytes = raw_rgba_bytes.saturating_add(frame.rgba.len());
+                    if next_bytes > MAX_CURSOR_ANIM_RGBA_BYTES {
+                        if raw_frames.is_empty() {
+                            return Err("ANI frame exceeds decoded RGBA memory budget.".to_string());
+                        }
+                        break;
+                    }
+                    raw_rgba_bytes = next_bytes;
                     raw_frames.push(frame);
                 }
                 fpos = sub_end + (sub_size & 1);
@@ -818,13 +983,23 @@ pub fn decode_ani_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
             let mut slots: Vec<Option<DecodedCursorFrame>> =
                 raw_frames.into_iter().map(Some).collect();
             let mut out = Vec::with_capacity(step_indices.len());
+            let mut out_rgba_bytes: usize = 0;
             for (step_idx, &frame_idx) in step_indices.iter().enumerate() {
+                let frame_len = slots[frame_idx]
+                    .as_ref()
+                    .map_or(0, |f| f.rgba.len());
+                if !out.is_empty()
+                    && out_rgba_bytes.saturating_add(frame_len) > MAX_CURSOR_ANIM_RGBA_BYTES
+                {
+                    break;
+                }
                 remaining_uses[frame_idx] = remaining_uses[frame_idx].saturating_sub(1);
                 let mut frame = if remaining_uses[frame_idx] == 0 {
                     slots[frame_idx].take().expect("ani frame slot present")
                 } else {
                     slots[frame_idx].as_ref().expect("ani frame slot present").clone()
                 };
+                out_rgba_bytes = out_rgba_bytes.saturating_add(frame.rgba.len());
                 let step_jiffies = rates.get(step_idx).copied().unwrap_or(default_jiffies);
                 frame.delay_ms = jiffies_to_ms(step_jiffies);
                 out.push(frame);
@@ -844,20 +1019,33 @@ pub fn decode_ani_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
 /// Decodes single- or multi-frame GIF bytes using streaming `GifDecoder::into_frames()`,
 /// checking dimensions upfront and subsampling long GIFs one frame at a time without OOM spikes.
 pub fn decode_gif_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
-    let decoder = GifDecoder::new(Cursor::new(bytes))
+    let mut decoder = GifDecoder::new(Cursor::new(bytes))
         .map_err(|e| format!("Failed to decode GIF cursor header: {}", e))?;
     let (gif_w, gif_h) = decoder.dimensions();
     if gif_w == 0 || gif_h == 0 || gif_w > MAX_CURSOR_SINGLE_DIM || gif_h > MAX_CURSOR_SINGLE_DIM {
         return Err(format!("GIF cursor dimensions ({}x{}) out of bounds.", gif_w, gif_h));
     }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CURSOR_SINGLE_DIM);
+    limits.max_image_height = Some(MAX_CURSOR_SINGLE_DIM);
+    limits.max_alloc = Some(MAX_CURSOR_ANIM_RGBA_BYTES as u64);
+    decoder
+        .set_limits(limits)
+        .map_err(|e| format!("GIF cursor exceeds decoder resource limits: {}", e))?;
 
-    let estimated_total = count_gif_frames_in_bytes(bytes).unwrap_or(1).max(1);
+    let estimated_total = count_gif_frames_capped(Cursor::new(bytes), MAX_GIF_SOURCE_FRAMES)
+        .unwrap_or(1)
+        .max(1);
     let stride = ((estimated_total + MAX_CURSOR_ANIM_FRAMES - 1) / MAX_CURSOR_ANIM_FRAMES).max(1);
     let expected_kept = ((estimated_total + stride - 1) / stride).clamp(1, MAX_CURSOR_ANIM_FRAMES);
     let mut frames = Vec::with_capacity(expected_kept);
+    let mut total_rgba_bytes: usize = 0;
     let mut pending_ms: u32 = 0;
 
     for (idx, frame_res) in decoder.into_frames().enumerate() {
+        if idx >= MAX_GIF_SOURCE_FRAMES {
+            break;
+        }
         let frame = frame_res
             .map_err(|e| format!("Failed to decode GIF cursor frames: {}", e))?;
         let (num, den) = frame.delay().numer_denom_ms();
@@ -879,14 +1067,27 @@ pub fn decode_gif_bytes(bytes: &[u8]) -> Result<DecodedCursorAsset, String> {
             if w == 0 || h == 0 || w > MAX_CURSOR_SINGLE_DIM || h > MAX_CURSOR_SINGLE_DIM {
                 return Err(format!("GIF cursor dimensions ({}x{}) out of bounds.", w, h));
             }
-            frames.push(DecodedCursorFrame {
+            let mut decoded_frame = DecodedCursorFrame {
                 width: w,
                 height: h,
                 rgba: rgba_img.into_raw(),
                 delay_ms: pending_ms.clamp(20, 5000),
                 native_hotspot: None,
-            });
+            };
+            downscale_anim_frame_if_needed(&mut decoded_frame);
+            let next_bytes = total_rgba_bytes.saturating_add(decoded_frame.rgba.len());
+            if next_bytes > MAX_CURSOR_ANIM_RGBA_BYTES {
+                if frames.is_empty() {
+                    return Err("GIF cursor exceeds decoded RGBA memory budget.".to_string());
+                }
+                break;
+            }
+            total_rgba_bytes = next_bytes;
+            frames.push(decoded_frame);
             pending_ms = 0;
+            if frames.len() >= MAX_CURSOR_ANIM_FRAMES {
+                break;
+            }
         }
     }
 
@@ -1530,5 +1731,78 @@ mod tests {
             .expect("encode oversized test png");
         let err = decode_cursor_asset_bytes(&oversized_png).unwrap_err();
         assert!(err.contains("out of safe bounds"));
+    }
+
+    #[test]
+    fn test_dib_zero_bpp_rejected_before_allocation_and_bitfields_decoded() {
+        // Malformed 0-bpp DIB header claiming 2048x2048 pixels must be rejected before allocation
+        let mut bad_dib = vec![0u8; 40];
+        bad_dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        bad_dib[4..8].copy_from_slice(&2048i32.to_le_bytes()); // biWidth
+        bad_dib[8..12].copy_from_slice(&4096i32.to_le_bytes()); // biHeight (2 * 2048)
+        bad_dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        bad_dib[14..16].copy_from_slice(&0u16.to_le_bytes()); // biBitCount = 0 (invalid)
+        let err = decode_ico_dib_payload(&bad_dib, 256, 256).unwrap_err();
+        assert!(err.contains("bit depth"), "unexpected err: {}", err);
+
+        // Valid 32-bpp BI_BITFIELDS DIB with swapped R/B masks (0x000000FF = R, 0x0000FF00 = G, 0x00FF0000 = B)
+        let mut bf_dib = vec![0u8; 40 + 12 + 4 + 4];
+        bf_dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bf_dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        bf_dib[8..12].copy_from_slice(&2i32.to_le_bytes()); // 2 * 1
+        bf_dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bf_dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bf_dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        bf_dib[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // R
+        bf_dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        bf_dib[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // B
+        // Pixel: R=0x11, G=0x22, B=0x33, A=0xFF -> little-endian u32 = 0xFF332211
+        bf_dib[52..56].copy_from_slice(&0xFF33_2211u32.to_le_bytes());
+        let (w, h, rgba) = decode_ico_dib_payload(&bf_dib, 1, 1).expect("decode BI_BITFIELDS");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba, vec![0x11, 0x22, 0x33, 0xFF]);
+
+        // Overlapping BI_BITFIELDS masks must be rejected cleanly
+        bf_dib[44..48].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        assert!(decode_ico_dib_payload(&bf_dib, 1, 1).is_err());
+    }
+
+    #[test]
+    fn test_multiframe_gif_and_ani_stay_within_rgba_budget_and_downscale() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame};
+
+        // 4-frame 320x320 GIF (> 256px) must be downscaled to <= 256px and stay well under 32 MiB
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            for i in 0..4u8 {
+                let img = RgbaImage::from_pixel(320, 320, image::Rgba([i * 50, 120, 200, 255]));
+                enc.encode_frame(Frame::from_parts(
+                    img,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(40, 1),
+                ))
+                .unwrap();
+            }
+        }
+        let decoded_gif = decode_gif_bytes(&gif_bytes).expect("decode oversized gif");
+        assert_eq!(decoded_gif.frames.len(), 4);
+        let gif_total_bytes: usize = decoded_gif.frames.iter().map(|f| f.rgba.len()).sum();
+        assert!(gif_total_bytes <= MAX_CURSOR_ANIM_RGBA_BYTES);
+        for f in &decoded_gif.frames {
+            assert!(f.width <= MAX_CURSOR_ANIM_FRAME_DIM && f.height <= MAX_CURSOR_ANIM_FRAME_DIM);
+        }
+
+        // Multi-frame ANI using repeated seq indices stays within MAX_CURSOR_ANIM_RGBA_BYTES
+        let f0 = build_synthetic_cur_32bpp(32, 32, 1, 1, [0, 0, 255, 255], false);
+        let f1 = build_synthetic_cur_32bpp(32, 32, 2, 2, [0, 255, 0, 255], false);
+        let seq: Vec<u32> = (0..80).map(|i| i % 2).collect();
+        let ani = build_synthetic_ani(&[f0, f1], &[6, 6], &seq);
+        let decoded_ani = decode_ani_bytes(&ani).expect("decode multi-frame ani");
+        assert!(decoded_ani.frames.len() <= MAX_CURSOR_ANIM_FRAMES);
+        let ani_total_bytes: usize = decoded_ani.frames.iter().map(|f| f.rgba.len()).sum();
+        assert!(ani_total_bytes <= MAX_CURSOR_ANIM_RGBA_BYTES);
     }
 }

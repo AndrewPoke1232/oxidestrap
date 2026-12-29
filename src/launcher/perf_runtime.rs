@@ -12,8 +12,9 @@
 //! remains 100% compatible with Windows 7 / 8 / 8.1 / 10 / 11 with zero new Cargo dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuSetEntry {
@@ -232,6 +233,23 @@ pub const GUID_OVERLAY_BEST_PERFORMANCE: WinGuid = WinGuid {
     data4: [0x87, 0x37, 0x46, 0x34, 0x5C, 0x09, 0xC2, 0x38],
 };
 
+/// Standard Windows "Balanced" base power scheme (`381B4222-F694-41F0-9685-FF5BB260DF2E`).
+/// Windows 10/11 power mode overlays apply ONLY when Balanced is the active base scheme.
+pub const GUID_BALANCED_POWER_SCHEME: WinGuid = WinGuid {
+    data1: 0x381B4222,
+    data2: 0xF694,
+    data3: 0x41F0,
+    data4: [0x96, 0x85, 0xFF, 0x5B, 0xB2, 0x60, 0xDF, 0x2E],
+};
+
+/// Standard Windows "Power Saver" base power scheme (`A1841308-3541-4FAB-BC81-F71556F20B4A`).
+pub const GUID_POWER_SAVER_SCHEME: WinGuid = WinGuid {
+    data1: 0xA1841308,
+    data2: 0x3541,
+    data3: 0x4FAB,
+    data4: [0xBC, 0x81, 0xF7, 0x15, 0x56, 0xF2, 0x0B, 0x4A],
+};
+
 /// Classic Windows "High Performance" power scheme (`8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C`).
 pub const GUID_MIN_POWER_SAVINGS: WinGuid = WinGuid {
     data1: 0x8C5E7FDA,
@@ -239,6 +257,36 @@ pub const GUID_MIN_POWER_SAVINGS: WinGuid = WinGuid {
     data3: 0x4A96,
     data4: [0x9A, 0x85, 0xA6, 0xE2, 0x3A, 0x8C, 0x63, 0x5C],
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PowerModeAction {
+    UseBalancedOverlay,
+    SwitchPowerSaverToHighPerf,
+    LeaveUntouched,
+}
+
+/// Pure policy classifier for the active Windows base power scheme:
+/// - Balanced -> use Windows 10/11 overlay APIs (`PowerGetActualOverlayScheme` / `PowerSetActiveOverlayScheme`)
+/// - Power Saver -> temporarily switch to High Performance (`GUID_MIN_POWER_SAVINGS`)
+/// - Custom plans (e.g., Atlas Power Scheme), High Performance, Ultimate Performance -> leave completely untouched
+pub(crate) fn classify_active_power_scheme(active_scheme: &WinGuid) -> PowerModeAction {
+    if *active_scheme == GUID_BALANCED_POWER_SCHEME {
+        PowerModeAction::UseBalancedOverlay
+    } else if *active_scheme == GUID_POWER_SAVER_SCHEME {
+        PowerModeAction::SwitchPowerSaverToHighPerf
+    } else {
+        PowerModeAction::LeaveUntouched
+    }
+}
+
+/// Returns `true` when an AC-engaged overlay restoration must be deferred because the host laptop
+/// is currently unplugged on DC battery (avoiding clobbering the user's DC overlay or leaking AC state).
+pub(crate) fn should_defer_ac_overlay_restore(
+    has_saved_overlay: bool,
+    on_ac_power: Option<bool>,
+) -> bool {
+    has_saved_overlay && on_ac_power == Some(false)
+}
 
 pub fn format_win_guid(g: &WinGuid) -> String {
     format!(
@@ -288,6 +336,19 @@ static CACHED_CPU_TOPOLOGY: OnceLock<CpuTopologyReport> = OnceLock::new();
 /// Queries and caches host CPU topology (hybrid P/E cores & L3 cache layout) once per process.
 pub fn detect_cpu_topology() -> &'static CpuTopologyReport {
     CACHED_CPU_TOPOLOGY.get_or_init(probe_cpu_topology_uncached)
+}
+
+/// Returns the cached logical processor count for the host machine (always >= 1).
+#[allow(dead_code)]
+pub fn logical_processor_count() -> usize {
+    let n = detect_cpu_topology().total_logical_processors;
+    if n > 0 {
+        n
+    } else {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+    }
 }
 
 fn probe_cpu_topology_uncached() -> CpuTopologyReport {
@@ -402,6 +463,81 @@ fn query_windows_cpu_sets() -> Vec<CpuSetEntry> {
 }
 
 #[cfg(windows)]
+fn parse_windows_l3_cache_buffer(
+    buf: &[u8],
+    entries: &[CpuSetEntry],
+) -> Vec<((u16, u8), u32)> {
+    use windows_sys::Win32::System::SystemInformation::{
+        RelationCache, CACHE_RELATIONSHIP, GROUP_AFFINITY,
+    };
+
+    let mut out = Vec::new();
+    let limit = buf.len();
+    let min_cache_record = 8 + std::mem::size_of::<CACHE_RELATIONSHIP>();
+    let ga_size = std::mem::size_of::<GROUP_AFFINITY>();
+    let ga_base_rel = min_cache_record - ga_size;
+
+    let mut offset = 0usize;
+    while offset + 8 <= limit {
+        let rel = i32::from_ne_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]);
+        let size = u32::from_ne_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]) as usize;
+        if size < 8 || offset.saturating_add(size) > limit {
+            break;
+        }
+        if rel == RelationCache && size >= min_cache_record {
+            // Read CACHE_RELATIONSHIP directly at offset + 8 (56B total on x64 vs 80B full union)
+            // so single-group AMD X3D L3 records are parsed safely without heap over-read UB.
+            let cache = unsafe {
+                std::ptr::read_unaligned(
+                    buf.as_ptr().add(offset + 8) as *const CACHE_RELATIONSHIP
+                )
+            };
+            if cache.Level == 3 && cache.CacheSize > 0 {
+                let group_count = (cache.GroupCount as usize).max(1);
+                for g_idx in 0..group_count {
+                    let Some(rel_start) = ga_base_rel.checked_add(g_idx.saturating_mul(ga_size))
+                    else {
+                        break;
+                    };
+                    let Some(rel_end) = rel_start.checked_add(ga_size) else {
+                        break;
+                    };
+                    if rel_end > size || offset.saturating_add(rel_end) > limit {
+                        break;
+                    }
+                    let ga = unsafe {
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(offset + rel_start) as *const GROUP_AFFINITY
+                        )
+                    };
+                    let mask = ga.Mask;
+                    let group = ga.Group;
+                    for e in entries {
+                        if e.group == group && (e.logical_index as u32) < usize::BITS {
+                            if (mask & (1usize << e.logical_index)) != 0 {
+                                out.push(((e.group, e.last_level_cache_index), cache.CacheSize));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        offset += size;
+    }
+    out
+}
+
+#[cfg(windows)]
 fn query_windows_l3_cache_sizes(entries: &[CpuSetEntry]) -> Vec<((u16, u8), u32)> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::SystemInformation::{
@@ -414,22 +550,21 @@ fn query_windows_l3_cache_sizes(entries: &[CpuSetEntry]) -> Vec<((u16, u8), u32)
         returned_length: *mut u32,
     ) -> i32;
 
-    let mut out = Vec::new();
     unsafe {
         let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
         if k32.is_null() {
-            return out;
+            return Vec::new();
         }
         let Some(proc_addr) = GetProcAddress(k32, b"GetLogicalProcessorInformationEx\0".as_ptr())
         else {
-            return out;
+            return Vec::new();
         };
         let get_lpi: GetLogicalProcessorInformationExFn = std::mem::transmute(proc_addr);
 
         let mut needed: u32 = 0;
         let _ = get_lpi(RelationCache, std::ptr::null_mut(), &mut needed);
         if needed == 0 || needed > 4 * 1024 * 1024 {
-            return out;
+            return Vec::new();
         }
 
         let mut buf = vec![0u8; needed as usize];
@@ -439,51 +574,12 @@ fn query_windows_l3_cache_sizes(entries: &[CpuSetEntry]) -> Vec<((u16, u8), u32)
             &mut needed,
         ) == 0
         {
-            return out;
+            return Vec::new();
         }
 
-        let mut offset = 0usize;
         let limit = (needed as usize).min(buf.len());
-        while offset + 8 <= limit {
-            let rel = i32::from_ne_bytes([
-                buf[offset],
-                buf[offset + 1],
-                buf[offset + 2],
-                buf[offset + 3],
-            ]);
-            let size = u32::from_ne_bytes([
-                buf[offset + 4],
-                buf[offset + 5],
-                buf[offset + 6],
-                buf[offset + 7],
-            ]) as usize;
-            if size == 0 || offset + size > limit {
-                break;
-            }
-            if rel == RelationCache
-                && size >= std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
-            {
-                let info = std::ptr::read_unaligned(
-                    buf.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX
-                );
-                let cache = info.Anonymous.Cache;
-                if cache.Level == 3 && cache.CacheSize > 0 {
-                    let ga = cache.Anonymous.GroupMask;
-                    let mask = ga.Mask as u64;
-                    let group = ga.Group;
-                    for e in entries {
-                        if e.group == group && e.logical_index < 64 {
-                            if (mask & (1u64 << e.logical_index)) != 0 {
-                                out.push(((e.group, e.last_level_cache_index), cache.CacheSize));
-                            }
-                        }
-                    }
-                }
-            }
-            offset += size;
-        }
+        parse_windows_l3_cache_buffer(&buf[..limit], entries)
     }
-    out
 }
 
 #[cfg(windows)]
@@ -530,8 +626,66 @@ fn cached_set_process_default_cpu_sets() -> Option<SetProcessDefaultCpuSetsFn> {
 }
 
 /// Applies Windows 10/11 soft CPU Set pinning (P-cores on hybrid CPUs or V-Cache CCD on asymmetric X3D)
-/// to a target PID using `OpenProcess(PROCESS_SET_LIMITED_INFORMATION)` + `SetProcessDefaultCpuSets`.
+/// directly onto an already-open process handle (`PROCESS_SET_LIMITED_INFORMATION` or higher) using
+/// cached [`detect_cpu_topology()`]. Safely no-ops on homogeneous CPUs or under test harnesses.
+#[cfg(windows)]
+pub fn apply_cpu_set_pinning_on_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+    if handle.is_null()
+        || handle == INVALID_HANDLE_VALUE
+        || crate::launcher::process::is_test_safety_guard_active()
+        || crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        return false;
+    }
+
+    let topo = detect_cpu_topology();
+    let Some(ids) = topo.strategy.target_cpu_set_ids() else {
+        return false;
+    };
+    let Some(set_cpu_sets) = cached_set_process_default_cpu_sets() else {
+        return false;
+    };
+
+    unsafe { set_cpu_sets(handle, ids.as_ptr(), ids.len() as u32) != 0 }
+}
+
+/// Clears process-default soft CPU Set pinning (`SetProcessDefaultCpuSets(h, NULL, 0)`) on an
+/// already-open handle (`PROCESS_SET_LIMITED_INFORMATION` or higher) when toggled off mid-session.
+#[cfg(windows)]
+pub(crate) fn clear_cpu_set_pinning_on_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+    if handle.is_null()
+        || handle == INVALID_HANDLE_VALUE
+        || crate::launcher::process::is_test_safety_guard_active()
+        || crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        return false;
+    }
+
+    let Some(set_cpu_sets) = cached_set_process_default_cpu_sets() else {
+        return false;
+    };
+
+    unsafe { set_cpu_sets(handle, std::ptr::null(), 0) != 0 }
+}
+
+/// Safe non-Windows stub for [`apply_cpu_set_pinning_on_handle`].
+#[cfg(not(windows))]
+pub fn apply_cpu_set_pinning_on_handle(_handle: *mut core::ffi::c_void) -> bool {
+    false
+}
+
+/// Applies Windows 10/11 soft CPU Set pinning (P-cores on hybrid CPUs or V-Cache CCD on asymmetric X3D)
+/// to a target PID using `OpenProcess(PROCESS_SET_LIMITED_INFORMATION)` + [`apply_cpu_set_pinning_on_handle`].
 /// Safely no-ops on homogeneous CPUs, disabled configs, or test harnesses.
+#[allow(dead_code)]
 pub fn apply_cpu_set_pinning_to_pid(pid: u32, enabled: bool) -> bool {
     if !enabled
         || pid == 0
@@ -543,9 +697,9 @@ pub fn apply_cpu_set_pinning_to_pid(pid: u32, enabled: bool) -> bool {
     }
 
     let topo = detect_cpu_topology();
-    let Some(ids) = topo.strategy.target_cpu_set_ids() else {
+    if topo.strategy.target_cpu_set_ids().is_none() {
         return false;
-    };
+    }
 
     #[cfg(windows)]
     unsafe {
@@ -554,19 +708,18 @@ pub fn apply_cpu_set_pinning_to_pid(pid: u32, enabled: bool) -> bool {
             OpenProcess, PROCESS_SET_LIMITED_INFORMATION,
         };
 
-        let Some(set_cpu_sets) = cached_set_process_default_cpu_sets() else {
+        if cached_set_process_default_cpu_sets().is_none() {
             return false;
-        };
+        }
 
         let handle = OpenProcess(PROCESS_SET_LIMITED_INFORMATION, 0, pid);
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-            let ok = set_cpu_sets(handle, ids.as_ptr(), ids.len() as u32) != 0;
+            let ok = apply_cpu_set_pinning_on_handle(handle);
             CloseHandle(handle);
             return ok;
         }
     }
 
-    let _ = ids;
     false
 }
 
@@ -644,21 +797,37 @@ pub fn opt_out_current_process_timer_throttling() -> bool {
     false
 }
 
-static SUB_MS_TIMER_REFS: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_SUB_MS_TARGET_100NS: AtomicU32 = AtomicU32::new(0);
+#[derive(Debug, Default)]
+struct SubMsTimerState {
+    refs: usize,
+    active_target_100ns: u32,
+}
+
+static SUB_MS_TIMER_STATE: Mutex<SubMsTimerState> = Mutex::new(SubMsTimerState {
+    refs: 0,
+    active_target_100ns: 0,
+});
 
 /// Requests hardware-clamped `0.500ms` (`5000` 100-ns units) kernel timer precision via `ntdll!NtSetTimerResolution`
 /// after opting the current process out of Windows 11 `IGNORE_TIMER_RESOLUTION`.
+/// Serialized under a `Mutex` so failed `NtQueryTimerResolution`/`NtSetTimerResolution` calls never
+/// leak a refcount and concurrent callers never observe `active_target_100ns == 0`.
 pub fn enable_sub_ms_timer() -> Option<u32> {
     if crate::launcher::gpu_driver::is_test_harness_active() {
         return None;
     }
     let _ = opt_out_current_process_timer_throttling();
 
-    let prev = SUB_MS_TIMER_REFS.fetch_add(1, Ordering::SeqCst);
-    if prev > 0 {
-        let cur = ACTIVE_SUB_MS_TARGET_100NS.load(Ordering::SeqCst);
-        return if cur > 0 { Some(cur) } else { None };
+    let mut state = SUB_MS_TIMER_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.refs > 0 {
+        state.refs = state.refs.saturating_add(1);
+        return if state.active_target_100ns > 0 {
+            Some(state.active_target_100ns)
+        } else {
+            None
+        };
     }
 
     #[cfg(windows)]
@@ -689,7 +858,8 @@ pub fn enable_sub_ms_timer() -> Option<u32> {
             let desired = compute_target_timer_resolution_100ns(min_res, max_res);
             let mut actual: u32 = 0;
             if nt_set(desired, 1, &mut actual) == 0 {
-                ACTIVE_SUB_MS_TARGET_100NS.store(desired, Ordering::SeqCst);
+                state.refs = 1;
+                state.active_target_100ns = desired;
                 return Some(actual);
             }
         }
@@ -702,15 +872,16 @@ pub fn disable_sub_ms_timer() {
     if crate::launcher::gpu_driver::is_test_harness_active() {
         return;
     }
-    let released = SUB_MS_TIMER_REFS
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-            Some(v.saturating_sub(1))
-        })
-        .map(|prev| prev == 1)
-        .unwrap_or(false);
-
-    if released {
-        let target = ACTIVE_SUB_MS_TARGET_100NS.swap(0, Ordering::SeqCst);
+    let mut state = SUB_MS_TIMER_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.refs == 0 {
+        return;
+    }
+    state.refs -= 1;
+    if state.refs == 0 {
+        let target = state.active_target_100ns;
+        state.active_target_100ns = 0;
         #[cfg(windows)]
         if target > 0 {
             unsafe {
@@ -727,6 +898,8 @@ pub fn disable_sub_ms_timer() {
                 }
             }
         }
+        #[cfg(not(windows))]
+        let _ = target;
     }
 }
 
@@ -851,14 +1024,10 @@ pub fn is_on_ac_power() -> Option<bool> {
 #[cfg(windows)]
 mod power_api {
     use super::WinGuid;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleHandleA, GetProcAddress, LoadLibraryW,
-    };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
-    type PowerGetEffectiveOverlaySchemeFn = unsafe extern "system" fn(*mut WinGuid) -> u32;
+    type PowerGetOverlaySchemeFn = unsafe extern "system" fn(*mut WinGuid) -> u32;
     type PowerSetActiveOverlaySchemeFn = unsafe extern "system" fn(*const WinGuid) -> u32;
     type PowerGetActiveSchemeFn =
         unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut WinGuid) -> u32;
@@ -867,39 +1036,56 @@ mod power_api {
     type LocalFreeFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void;
 
     fn load_powrprof() -> windows_sys::Win32::Foundation::HMODULE {
-        let wide: Vec<u16> = OsStr::new("powrprof.dll")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe { LoadLibraryW(wide.as_ptr()) }
+        unsafe { crate::launcher::gpu_driver::load_system_dll("powrprof.dll") }
     }
 
-    pub fn try_get_and_set_overlay(target: &WinGuid) -> Option<WinGuid> {
+    pub fn get_active_scheme() -> Option<WinGuid> {
         unsafe {
             let hmod = load_powrprof();
             if hmod.is_null() {
                 return None;
             }
             let res = (|| {
-                let get_p = GetProcAddress(hmod, b"PowerGetEffectiveOverlayScheme\0".as_ptr())
-                    .or_else(|| GetProcAddress(hmod, b"PowerGetActualOverlayScheme\0".as_ptr()))?;
-                let set_p = GetProcAddress(hmod, b"PowerSetActiveOverlayScheme\0".as_ptr())?;
-                let get_fn: PowerGetEffectiveOverlaySchemeFn = std::mem::transmute(get_p);
-                let set_fn: PowerSetActiveOverlaySchemeFn = std::mem::transmute(set_p);
+                let get_p = GetProcAddress(hmod, b"PowerGetActiveScheme\0".as_ptr())?;
+                let get_fn: PowerGetActiveSchemeFn = std::mem::transmute(get_p);
+                let mut raw_ptr: *mut WinGuid = std::ptr::null_mut();
+                if get_fn(std::ptr::null_mut(), &mut raw_ptr) != 0 || raw_ptr.is_null() {
+                    return None;
+                }
+                let scheme = *raw_ptr;
+                let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+                if !k32.is_null() {
+                    if let Some(lf) = GetProcAddress(k32, b"LocalFree\0".as_ptr()) {
+                        let local_free: LocalFreeFn = std::mem::transmute(lf);
+                        let _ = local_free(raw_ptr as *mut core::ffi::c_void);
+                    }
+                }
+                Some(scheme)
+            })();
+            FreeLibrary(hmod);
+            res
+        }
+    }
 
+    /// Queries the current Balanced power overlay, preferring `PowerGetActualOverlayScheme`
+    /// over `PowerGetEffectiveOverlayScheme` so the true user-selected overlay is captured.
+    pub fn get_current_overlay() -> Option<WinGuid> {
+        unsafe {
+            let hmod = load_powrprof();
+            if hmod.is_null() {
+                return None;
+            }
+            let res = (|| {
+                let get_p = GetProcAddress(hmod, b"PowerGetActualOverlayScheme\0".as_ptr())
+                    .or_else(|| GetProcAddress(hmod, b"PowerGetEffectiveOverlayScheme\0".as_ptr()))?;
+                let get_fn: PowerGetOverlaySchemeFn = std::mem::transmute(get_p);
                 let mut prev = WinGuid {
                     data1: 0,
                     data2: 0,
                     data3: 0,
                     data4: [0; 8],
                 };
-                if get_fn(&mut prev) != 0 {
-                    return None;
-                }
-                if prev == *target {
-                    return None;
-                }
-                if set_fn(target as *const WinGuid) == 0 {
+                if get_fn(&mut prev) == 0 {
                     Some(prev)
                 } else {
                     None
@@ -910,7 +1096,7 @@ mod power_api {
         }
     }
 
-    pub fn restore_overlay(prev: &WinGuid) -> bool {
+    pub fn restore_overlay(target: &WinGuid) -> bool {
         unsafe {
             let hmod = load_powrprof();
             if hmod.is_null() {
@@ -920,7 +1106,7 @@ mod power_api {
                 GetProcAddress(hmod, b"PowerSetActiveOverlayScheme\0".as_ptr())
             {
                 let set_fn: PowerSetActiveOverlaySchemeFn = std::mem::transmute(set_p);
-                set_fn(prev as *const WinGuid) == 0
+                set_fn(target as *const WinGuid) == 0
             } else {
                 false
             };
@@ -929,45 +1115,7 @@ mod power_api {
         }
     }
 
-    pub fn try_get_and_set_classic_scheme(target: &WinGuid) -> Option<WinGuid> {
-        unsafe {
-            let hmod = load_powrprof();
-            if hmod.is_null() {
-                return None;
-            }
-            let res = (|| {
-                let get_p = GetProcAddress(hmod, b"PowerGetActiveScheme\0".as_ptr())?;
-                let set_p = GetProcAddress(hmod, b"PowerSetActiveScheme\0".as_ptr())?;
-                let get_fn: PowerGetActiveSchemeFn = std::mem::transmute(get_p);
-                let set_fn: PowerSetActiveSchemeFn = std::mem::transmute(set_p);
-
-                let mut raw_ptr: *mut WinGuid = std::ptr::null_mut();
-                if get_fn(std::ptr::null_mut(), &mut raw_ptr) != 0 || raw_ptr.is_null() {
-                    return None;
-                }
-                let prev = *raw_ptr;
-                let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-                if !k32.is_null() {
-                    if let Some(lf) = GetProcAddress(k32, b"LocalFree\0".as_ptr()) {
-                        let local_free: LocalFreeFn = std::mem::transmute(lf);
-                        let _ = local_free(raw_ptr as *mut core::ffi::c_void);
-                    }
-                }
-                if prev == *target {
-                    return None;
-                }
-                if set_fn(std::ptr::null_mut(), target as *const WinGuid) == 0 {
-                    Some(prev)
-                } else {
-                    None
-                }
-            })();
-            FreeLibrary(hmod);
-            res
-        }
-    }
-
-    pub fn restore_classic_scheme(prev: &WinGuid) -> bool {
+    pub fn restore_classic_scheme(target: &WinGuid) -> bool {
         unsafe {
             let hmod = load_powrprof();
             if hmod.is_null() {
@@ -975,7 +1123,7 @@ mod power_api {
             }
             let ok = if let Some(set_p) = GetProcAddress(hmod, b"PowerSetActiveScheme\0".as_ptr()) {
                 let set_fn: PowerSetActiveSchemeFn = std::mem::transmute(set_p);
-                set_fn(std::ptr::null_mut(), prev as *const WinGuid) == 0
+                set_fn(std::ptr::null_mut(), target as *const WinGuid) == 0
             } else {
                 false
             };
@@ -985,52 +1133,164 @@ mod power_api {
     }
 }
 
+/// Restores saved Windows power mode under an already-held `ConfigFileLock`.
+/// Defers AC overlay restoration while on DC battery so the user's battery overlay is never overwritten,
+/// and only clears `power_mode_managed_by_oxidestrap` when Win32 restoration actually succeeds.
+fn restore_saved_power_mode_under_lock(state: &mut crate::config::AppState) -> bool {
+    if !state.power_mode_managed_by_oxidestrap {
+        return false;
+    }
+
+    if should_defer_ac_overlay_restore(state.saved_power_overlay_guid.is_some(), is_on_ac_power()) {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut all_ok = true;
+        if let Some(ref ov_str) = state.saved_power_overlay_guid {
+            if let Some(guid) = parse_win_guid(ov_str) {
+                if !power_api::restore_overlay(&guid) {
+                    all_ok = false;
+                }
+            }
+        }
+        if let Some(ref sc_str) = state.saved_power_scheme_guid {
+            if let Some(guid) = parse_win_guid(sc_str) {
+                if !power_api::restore_classic_scheme(&guid) {
+                    all_ok = false;
+                }
+            }
+        }
+        if !all_ok {
+            return false;
+        }
+    }
+
+    state.saved_power_overlay_guid = None;
+    state.saved_power_scheme_guid = None;
+    state.power_mode_managed_by_oxidestrap = false;
+    let _ = state.save();
+    true
+}
+
 /// Crash-safe RAII guard that temporarily enables Windows "Best Performance" power mode
 /// (strictly on AC power) while any Roblox Player or Roblox Studio instance is running,
-/// persisting the original GUID in `AppState` and restoring it once the last instance closes.
+/// persisting the original GUID in `AppState` BEFORE mutating OS state and restoring it once idle.
 pub struct SessionPowerGuard {
     active: bool,
 }
 
 impl SessionPowerGuard {
-    pub fn enter(enabled: bool) -> Self {
-        if crate::launcher::gpu_driver::is_test_harness_active()
+    fn try_engage_power_mode(enabled: bool, adopt_if_already_managed: bool) -> bool {
+        if !enabled
+            || crate::launcher::gpu_driver::is_test_harness_active()
             || crate::launcher::process::is_test_safety_guard_active()
-            || !should_engage_best_performance_power(enabled, is_on_ac_power())
         {
-            return Self { active: false };
+            return false;
+        }
+
+        let ac_ok = should_engage_best_performance_power(enabled, is_on_ac_power());
+        if !ac_ok && !adopt_if_already_managed {
+            return false;
         }
 
         #[cfg(windows)]
         {
+            let _lock = crate::config::ConfigFileLock::acquire();
             let mut state = crate::config::AppState::load_raw();
             if state.power_mode_managed_by_oxidestrap {
-                // Another active OxideStrap watcher already saved the original GUID & engaged Best Performance.
-                return Self { active: true };
+                // Another active OxideStrap watcher or pre-launch handoff already saved the
+                // original GUID & engaged Best Performance; adopt without overwriting original GUID.
+                return true;
+            }
+            if !ac_ok {
+                return false;
             }
 
-            if let Some(prev_overlay) =
-                power_api::try_get_and_set_overlay(&GUID_OVERLAY_BEST_PERFORMANCE)
-            {
-                state.saved_power_overlay_guid = Some(format_win_guid(&prev_overlay));
-                state.saved_power_scheme_guid = None;
-                state.power_mode_managed_by_oxidestrap = true;
-                let _ = state.save();
-                return Self { active: true };
-            }
+            let Some(active_scheme) = power_api::get_active_scheme() else {
+                return false;
+            };
 
-            if let Some(prev_scheme) =
-                power_api::try_get_and_set_classic_scheme(&GUID_MIN_POWER_SAVINGS)
-            {
-                state.saved_power_overlay_guid = None;
-                state.saved_power_scheme_guid = Some(format_win_guid(&prev_scheme));
-                state.power_mode_managed_by_oxidestrap = true;
-                let _ = state.save();
-                return Self { active: true };
+            match classify_active_power_scheme(&active_scheme) {
+                PowerModeAction::UseBalancedOverlay => {
+                    if let Some(prev_overlay) = power_api::get_current_overlay() {
+                        if prev_overlay == GUID_OVERLAY_BEST_PERFORMANCE {
+                            return false;
+                        }
+                        // Persist saved GUID BEFORE calling PowerSetActiveOverlayScheme (crash-safe)
+                        state.saved_power_overlay_guid = Some(format_win_guid(&prev_overlay));
+                        state.saved_power_scheme_guid = None;
+                        state.power_mode_managed_by_oxidestrap = true;
+                        let _ = state.save();
+
+                        if power_api::restore_overlay(&GUID_OVERLAY_BEST_PERFORMANCE) {
+                            return true;
+                        }
+                        // Rollback state.json if Win32 mutation failed
+                        state.saved_power_overlay_guid = None;
+                        state.power_mode_managed_by_oxidestrap = false;
+                        let _ = state.save();
+                    }
+                }
+                PowerModeAction::SwitchPowerSaverToHighPerf => {
+                    // Persist saved Power Saver GUID BEFORE switching to High Performance
+                    state.saved_power_overlay_guid = None;
+                    state.saved_power_scheme_guid = Some(format_win_guid(&active_scheme));
+                    state.power_mode_managed_by_oxidestrap = true;
+                    let _ = state.save();
+
+                    if power_api::restore_classic_scheme(&GUID_MIN_POWER_SAVINGS) {
+                        return true;
+                    }
+                    // Rollback state.json if Win32 mutation failed
+                    state.saved_power_scheme_guid = None;
+                    state.power_mode_managed_by_oxidestrap = false;
+                    let _ = state.save();
+                }
+                PowerModeAction::LeaveUntouched => {
+                    // Leave custom power plans (e.g. Atlas Power Scheme), High Performance, and Ultimate Performance untouched.
+                }
             }
         }
 
-        Self { active: false }
+        false
+    }
+
+    /// Engages Windows "Best Performance" power mode (AC power only) and records ownership in
+    /// `AppState` without reverting on return, so `--watch` adopts it via [`SessionPowerGuard::enter`]
+    /// and restores the saved GUID when Roblox exits.
+    #[allow(dead_code)]
+    pub fn engage_power_mode_for_handoff(enabled: bool) -> bool {
+        Self::try_engage_power_mode(enabled, false)
+    }
+
+    pub fn enter(enabled: bool) -> Self {
+        Self {
+            active: Self::try_engage_power_mode(enabled, true),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Immediately restores the saved Windows power mode if the user toggles the setting off mid-session.
+    #[allow(dead_code)]
+    pub fn release_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if crate::launcher::gpu_driver::is_test_harness_active()
+            || crate::launcher::process::is_test_safety_guard_active()
+        {
+            return;
+        }
+        let _lock = crate::config::ConfigFileLock::acquire();
+        let mut state = crate::config::AppState::load_raw();
+        let _ = restore_saved_power_mode_under_lock(&mut state);
     }
 }
 
@@ -1057,29 +1317,9 @@ pub fn recover_stale_power_mode_if_idle() {
         return;
     }
 
+    let _lock = crate::config::ConfigFileLock::acquire();
     let mut state = crate::config::AppState::load_raw();
-    if !state.power_mode_managed_by_oxidestrap {
-        return;
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(ref ov_str) = state.saved_power_overlay_guid {
-            if let Some(guid) = parse_win_guid(ov_str) {
-                let _ = power_api::restore_overlay(&guid);
-            }
-        }
-        if let Some(ref sc_str) = state.saved_power_scheme_guid {
-            if let Some(guid) = parse_win_guid(sc_str) {
-                let _ = power_api::restore_classic_scheme(&guid);
-            }
-        }
-    }
-
-    state.saved_power_overlay_guid = None;
-    state.saved_power_scheme_guid = None;
-    state.power_mode_managed_by_oxidestrap = false;
-    let _ = state.save();
+    let _ = restore_saved_power_mode_under_lock(&mut state);
 }
 
 /// Pure crash-recovery state transition helper used for deterministic testing of `AppState` power recovery.
@@ -1212,6 +1452,7 @@ impl SessionMouseAccelGuard {
 
         #[cfg(windows)]
         {
+            let _lock = crate::config::ConfigFileLock::acquire();
             let mut state = crate::config::AppState::load_raw();
             if state.previous_mouse_params.is_some() {
                 // Another active watcher already snapshotted and disabled pointer acceleration.
@@ -1253,6 +1494,7 @@ impl SessionMouseAccelGuard {
         {
             return;
         }
+        let _lock = crate::config::ConfigFileLock::acquire();
         let mut state = crate::config::AppState::load_raw();
         if let Some(orig) = state.previous_mouse_params.take() {
             #[cfg(windows)]
@@ -1287,6 +1529,7 @@ pub fn recover_stale_mouse_accel_if_idle() {
         return;
     }
 
+    let _lock = crate::config::ConfigFileLock::acquire();
     let mut state = crate::config::AppState::load_raw();
     if let Some(orig) = clear_mouse_accel_recovery_state_if_idle(&mut state, false) {
         #[cfg(windows)]
@@ -1300,6 +1543,8 @@ pub fn recover_stale_mouse_accel_if_idle() {
 /// Pure deterministic recovery gate for session-scoped Windows Game Mode (`AutoGameModeEnabled`).
 /// Pops and returns the saved prior value (`Some(Some(val))` or `Some(None)` if value did not exist)
 /// only once zero Roblox Player and Studio processes are running.
+/// Treats `game_mode_managed_by_oxidestrap || previous_game_mode_enabled.is_some()` as managed for
+/// seamless backward compatibility with pre-upgrade `state.json` snapshots.
 pub fn clear_game_mode_recovery_state_if_idle(
     state: &mut crate::config::AppState,
     any_session_running: bool,
@@ -1307,7 +1552,13 @@ pub fn clear_game_mode_recovery_state_if_idle(
     if any_session_running {
         return None;
     }
-    state.previous_game_mode_enabled.take()
+    let managed =
+        state.game_mode_managed_by_oxidestrap || state.previous_game_mode_enabled.is_some();
+    if !managed {
+        return None;
+    }
+    state.game_mode_managed_by_oxidestrap = false;
+    Some(state.previous_game_mode_enabled.take())
 }
 
 #[cfg(windows)]
@@ -1413,35 +1664,50 @@ pub struct SessionGameModeGuard {
 }
 
 impl SessionGameModeGuard {
-    pub fn enter(enabled: bool) -> Self {
+    /// Engages Windows Game Mode (`AutoGameModeEnabled = 1`) and records the exact prior registry
+    /// value in `AppState` without reverting on return, so `--watch` adopts ownership via
+    /// [`SessionGameModeGuard::enter`] and restores it cleanly when Roblox exits.
+    #[allow(dead_code)]
+    pub fn engage_game_mode_for_handoff(enabled: bool) -> bool {
         if !enabled
             || crate::launcher::gpu_driver::is_test_harness_active()
             || crate::launcher::process::is_test_safety_guard_active()
         {
-            return Self { active: false };
+            return false;
         }
 
         #[cfg(windows)]
         {
+            let _lock = crate::config::ConfigFileLock::acquire();
             let mut state = crate::config::AppState::load_raw();
-            if state.previous_game_mode_enabled.is_some() {
-                return Self { active: true };
+            if state.game_mode_managed_by_oxidestrap || state.previous_game_mode_enabled.is_some() {
+                // Already engaged by an active watcher or pre-launch handoff; adopt without overwriting.
+                return true;
             }
             let orig = game_mode_api::read_game_mode_dword();
             if orig == Some(1) {
-                return Self { active: false };
+                return false;
             }
-            state.previous_game_mode_enabled = Some(orig);
+            // Persist ownership + prior value BEFORE mutating registry (crash-safe)
+            state.game_mode_managed_by_oxidestrap = true;
+            state.previous_game_mode_enabled = orig;
             let _ = state.save();
             if game_mode_api::set_game_mode_dword(1) {
-                return Self { active: true };
+                return true;
             } else {
+                state.game_mode_managed_by_oxidestrap = false;
                 state.previous_game_mode_enabled = None;
                 let _ = state.save();
             }
         }
 
-        Self { active: false }
+        false
+    }
+
+    pub fn enter(enabled: bool) -> Self {
+        Self {
+            active: Self::engage_game_mode_for_handoff(enabled),
+        }
     }
 
     #[allow(dead_code)]
@@ -1459,8 +1725,9 @@ impl SessionGameModeGuard {
         {
             return;
         }
+        let _lock = crate::config::ConfigFileLock::acquire();
         let mut state = crate::config::AppState::load_raw();
-        if let Some(orig) = state.previous_game_mode_enabled.take() {
+        if let Some(orig) = clear_game_mode_recovery_state_if_idle(&mut state, false) {
             #[cfg(windows)]
             {
                 match orig {
@@ -1485,6 +1752,54 @@ impl Drop for SessionGameModeGuard {
     }
 }
 
+/// Pure handoff state transition helper for pre-launch engagement of Windows Power Mode and
+/// Game Mode: records original values only if not already managed, so subsequent `--watch`
+/// adoption never overwrites the pre-session baseline.
+#[allow(dead_code)]
+pub(crate) fn record_prelaunch_handoff_state(
+    state: &mut crate::config::AppState,
+    prev_power_overlay: Option<&WinGuid>,
+    prev_game_mode: Option<Option<u32>>,
+) -> (bool, bool) {
+    let power_adopted_or_set = if state.power_mode_managed_by_oxidestrap {
+        true
+    } else if let Some(ov) = prev_power_overlay {
+        state.saved_power_overlay_guid = Some(format_win_guid(ov));
+        state.saved_power_scheme_guid = None;
+        state.power_mode_managed_by_oxidestrap = true;
+        true
+    } else {
+        false
+    };
+
+    let game_mode_adopted_or_set = if state.game_mode_managed_by_oxidestrap
+        || state.previous_game_mode_enabled.is_some()
+    {
+        true
+    } else if let Some(orig) = prev_game_mode {
+        if orig == Some(1) {
+            false
+        } else {
+            state.game_mode_managed_by_oxidestrap = true;
+            state.previous_game_mode_enabled = orig;
+            true
+        }
+    } else {
+        false
+    };
+
+    (power_adopted_or_set, game_mode_adopted_or_set)
+}
+
+/// Engages Windows "Best Performance" power mode (strictly on AC power) and Windows Game Mode
+/// before spawning Roblox, persisting original values in `AppState` for crash-safe `--watch`
+/// adoption and automatic restoration once Roblox exits.
+#[allow(dead_code)]
+pub fn engage_prelaunch_power_and_game_mode(config: &crate::config::AppConfig) {
+    let _ = SessionPowerGuard::engage_power_mode_for_handoff(config.auto_best_performance_power);
+    let _ = SessionGameModeGuard::engage_game_mode_for_handoff(config.auto_windows_game_mode);
+}
+
 /// Restores the saved pre-session Windows Game Mode registry setting once zero
 /// `RobloxPlayerBeta.exe` and zero `RobloxStudioBeta.exe` processes remain running.
 pub fn recover_stale_game_mode_if_idle() {
@@ -1500,6 +1815,7 @@ pub fn recover_stale_game_mode_if_idle() {
         return;
     }
 
+    let _lock = crate::config::ConfigFileLock::acquire();
     let mut state = crate::config::AppState::load_raw();
     if let Some(orig) = clear_game_mode_recovery_state_if_idle(&mut state, false) {
         #[cfg(windows)]
@@ -1766,9 +2082,13 @@ pub fn compute_mouse_poll_metrics(intervals_ms: &[f64]) -> MousePollResult {
     }
 }
 
+#[cfg(windows)]
+static RAW_MOUSE_BENCH_CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// On-demand Dashboard benchmark measuring live mouse HID polling rate (`Hz`) via a short-lived
-/// message-only Win32 Raw Input window (`RIDEV_INPUTSINK` + `WM_INPUT`), strictly bounded to `duration_ms`
-/// and cleanly unregistered + destroyed before returning. Never runs automatically during gameplay.
+/// message-only Win32 Raw Input window (`RIDEV_INPUTSINK` + `WM_INPUT`), strictly bounded to `duration_ms`.
+/// Snapshots and restores any existing mouse `RAWINPUTDEVICE` registration (preserving `winit`/`eframe`)
+/// and cleanly destroys the temporary window before returning. Never runs automatically during gameplay.
 pub fn measure_mouse_polling_rate_hz(duration_ms: u64) -> MousePollResult {
     if crate::launcher::gpu_driver::is_test_harness_active()
         || crate::launcher::process::is_test_safety_guard_active()
@@ -1790,6 +2110,8 @@ pub fn measure_mouse_polling_rate_hz(duration_ms: u64) -> MousePollResult {
         };
 
         #[repr(C)]
+        #[derive(Clone, Copy)]
+        #[allow(dead_code)]
         struct RawInputDevice {
             us_usage_page: u16,
             us_usage: u16,
@@ -1799,6 +2121,8 @@ pub fn measure_mouse_polling_rate_hz(duration_ms: u64) -> MousePollResult {
 
         type RegisterRawInputDevicesFn =
             unsafe extern "system" fn(*const RawInputDevice, u32, u32) -> i32;
+        type GetRegisteredRawInputDevicesFn =
+            unsafe extern "system" fn(*mut RawInputDevice, *mut u32, u32) -> u32;
 
         const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
         const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
@@ -1825,13 +2149,40 @@ pub fn measure_mouse_polling_rate_hz(duration_ms: u64) -> MousePollResult {
                 return MousePollResult::default();
             };
             let register_raw_input: RegisterRawInputDevicesFn = std::mem::transmute(reg_ptr);
+            let get_raw_input: Option<GetRegisteredRawInputDevicesFn> =
+                GetProcAddress(user32, b"GetRegisteredRawInputDevices\0".as_ptr())
+                    .map(|p| std::mem::transmute(p));
+
+            // Snapshot any prior mouse Raw Input device (e.g. winit/eframe) BEFORE overwriting registration
+            let mut prior_mouse_device: Option<RawInputDevice> = None;
+            if let Some(get_devs) = get_raw_input {
+                let mut count: u32 = 0;
+                let rid_size = std::mem::size_of::<RawInputDevice>() as u32;
+                let _ = get_devs(std::ptr::null_mut(), &mut count, rid_size);
+                if count > 0 && count <= 64 {
+                    let mut existing = vec![
+                        RawInputDevice {
+                            us_usage_page: 0,
+                            us_usage: 0,
+                            dw_flags: 0,
+                            hwnd_target: std::ptr::null_mut(),
+                        };
+                        count as usize
+                    ];
+                    let rc = get_devs(existing.as_mut_ptr(), &mut count, rid_size);
+                    if rc != u32::MAX {
+                        let valid_len = (rc as usize).min(existing.len());
+                        prior_mouse_device = existing[..valid_len].iter().copied().find(|d| {
+                            d.us_usage_page == HID_USAGE_PAGE_GENERIC
+                                && d.us_usage == HID_USAGE_GENERIC_MOUSE
+                        });
+                    }
+                }
+            }
 
             let h_inst = GetModuleHandleW(std::ptr::null());
-            let class_name_str = format!(
-                "OxideStrapRawMouseBench_{}_{}",
-                std::process::id(),
-                Instant::now().elapsed().as_nanos()
-            );
+            let seq = RAW_MOUSE_BENCH_CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+            let class_name_str = format!("OxideStrapRawMouseBench_{}_{}", std::process::id(), seq);
             let class_name: Vec<u16> = OsStr::new(&class_name_str)
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -1888,42 +2239,55 @@ pub fn measure_mouse_polling_rate_hz(duration_ms: u64) -> MousePollResult {
 
             let mut intervals_ms: Vec<f64> = Vec::with_capacity(4096);
             if registered {
-                let _ = SetTimer(hwnd, TIMER_ID, bounded_ms as u32, None);
-                let deadline = Instant::now() + Duration::from_millis(bounded_ms + 150);
-                let mut last_packet: Option<Instant> = None;
-                let mut msg: MSG = std::mem::zeroed();
+                // Only enter blocking GetMessageW loop when SetTimer actually succeeded
+                let timer_set = SetTimer(hwnd, TIMER_ID, bounded_ms as u32, None) != 0;
+                if timer_set {
+                    let deadline = Instant::now() + Duration::from_millis(bounded_ms + 150);
+                    let mut last_packet: Option<Instant> = None;
+                    let mut msg: MSG = std::mem::zeroed();
 
-                while Instant::now() < deadline {
-                    let rc = GetMessageW(&mut msg, hwnd, 0, 0);
-                    if rc <= 0 {
-                        break;
-                    }
-                    if msg.message == WM_TIMER {
-                        break;
-                    }
-                    if msg.message == WM_INPUT {
-                        let now = Instant::now();
-                        if let Some(prev) = last_packet {
-                            intervals_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                    while Instant::now() < deadline {
+                        let rc = GetMessageW(&mut msg, hwnd, 0, 0);
+                        if rc <= 0 {
+                            break;
                         }
-                        last_packet = Some(now);
+                        if msg.message == WM_TIMER {
+                            break;
+                        }
+                        if msg.message == WM_INPUT {
+                            let now = Instant::now();
+                            if let Some(prev) = last_packet {
+                                intervals_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                            }
+                            last_packet = Some(now);
+                        }
+                        DispatchMessageW(&msg);
                     }
-                    DispatchMessageW(&msg);
+
+                    let _ = KillTimer(hwnd, TIMER_ID);
                 }
 
-                let _ = KillTimer(hwnd, TIMER_ID);
-                // MSDN requirement: hwndTarget MUST be NULL when RIDEV_REMOVE is specified.
-                let rid_rem = RawInputDevice {
-                    us_usage_page: HID_USAGE_PAGE_GENERIC,
-                    us_usage: HID_USAGE_GENERIC_MOUSE,
-                    dw_flags: RIDEV_REMOVE,
-                    hwnd_target: std::ptr::null_mut(),
-                };
-                let _ = register_raw_input(
-                    &rid_rem,
-                    1,
-                    std::mem::size_of::<RawInputDevice>() as u32,
-                );
+                // Restore prior process-wide mouse Raw Input target (e.g. winit/eframe) if one existed,
+                // otherwise unregister cleanly with RIDEV_REMOVE + NULL hwndTarget.
+                if let Some(prev_rid) = prior_mouse_device {
+                    let _ = register_raw_input(
+                        &prev_rid,
+                        1,
+                        std::mem::size_of::<RawInputDevice>() as u32,
+                    );
+                } else {
+                    let rid_rem = RawInputDevice {
+                        us_usage_page: HID_USAGE_PAGE_GENERIC,
+                        us_usage: HID_USAGE_GENERIC_MOUSE,
+                        dw_flags: RIDEV_REMOVE,
+                        hwnd_target: std::ptr::null_mut(),
+                    };
+                    let _ = register_raw_input(
+                        &rid_rem,
+                        1,
+                        std::mem::size_of::<RawInputDevice>() as u32,
+                    );
+                }
             }
 
             let _ = DestroyWindow(hwnd);
@@ -2133,26 +2497,50 @@ mod tests {
     #[test]
     fn test_session_game_mode_crash_recovery_and_harness_safety() {
         let mut st = crate::config::AppState::default();
-        st.previous_game_mode_enabled = Some(Some(0));
+        st.game_mode_managed_by_oxidestrap = true;
+        st.previous_game_mode_enabled = Some(0);
 
         // Must NOT clear while any Roblox Player or Studio instance is still alive
         assert!(clear_game_mode_recovery_state_if_idle(&mut st, true).is_none());
-        assert_eq!(st.previous_game_mode_enabled, Some(Some(0)));
+        assert!(st.game_mode_managed_by_oxidestrap);
+        assert_eq!(st.previous_game_mode_enabled, Some(0));
 
         // Once both Player & Studio are idle, pops exact prior DWORD for restoration
         assert_eq!(
             clear_game_mode_recovery_state_if_idle(&mut st, false),
             Some(Some(0))
         );
+        assert!(!st.game_mode_managed_by_oxidestrap);
         assert!(st.previous_game_mode_enabled.is_none());
 
-        // Absent-key snapshot (`Some(None)`) also roundtrips cleanly
-        st.previous_game_mode_enabled = Some(None);
+        // Absent-key snapshot (`managed = true`, `previous = None`) MUST survive serde_json round-trip
+        // (regression test for Option<Option<u32>> JSON null-collapse bug)
+        st.game_mode_managed_by_oxidestrap = true;
+        st.previous_game_mode_enabled = None;
+        let encoded = serde_json::to_string(&st).expect("AppState serialize");
+        let mut decoded: crate::config::AppState =
+            serde_json::from_str(&encoded).expect("AppState deserialize");
+        assert!(decoded.game_mode_managed_by_oxidestrap);
+        assert!(decoded.previous_game_mode_enabled.is_none());
         assert_eq!(
-            clear_game_mode_recovery_state_if_idle(&mut st, false),
+            clear_game_mode_recovery_state_if_idle(&mut decoded, false),
             Some(None)
         );
-        assert!(st.previous_game_mode_enabled.is_none());
+        assert!(!decoded.game_mode_managed_by_oxidestrap);
+        assert!(decoded.previous_game_mode_enabled.is_none());
+
+        // Backward compatibility with legacy pre-upgrade state.json having only `previous_game_mode_enabled: 0`
+        let mut legacy: crate::config::AppState =
+            serde_json::from_str(r#"{"previous_game_mode_enabled": 0}"#)
+                .expect("legacy AppState deserialize");
+        assert!(!legacy.game_mode_managed_by_oxidestrap);
+        assert_eq!(legacy.previous_game_mode_enabled, Some(0));
+        assert_eq!(
+            clear_game_mode_recovery_state_if_idle(&mut legacy, false),
+            Some(Some(0))
+        );
+        assert!(!legacy.game_mode_managed_by_oxidestrap);
+        assert!(legacy.previous_game_mode_enabled.is_none());
 
         // Under test harness, SessionGameModeGuard::enter must NEVER mutate host registry
         let guard = SessionGameModeGuard::enter(true);
@@ -2261,5 +2649,189 @@ mod tests {
         let issues = summarize_latency_bottlenecks(&audit, &fast_timer, &cfg);
         assert_eq!(issues.len(), 1);
         assert!(issues[0].contains("GameDVR"));
+    }
+
+    #[test]
+    fn test_logical_processor_count_handle_pinning_and_prelaunch_handoff_adoption() {
+        assert!(logical_processor_count() >= 1);
+        assert_eq!(
+            logical_processor_count(),
+            detect_cpu_topology().total_logical_processors.max(1)
+        );
+
+        #[cfg(windows)]
+        {
+            assert!(!apply_cpu_set_pinning_on_handle(std::ptr::null_mut()));
+            assert!(!apply_cpu_set_pinning_on_handle(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+            ));
+        }
+
+        // Under test harness, prelaunch handoff helpers never mutate host OS settings
+        let cfg = crate::config::AppConfig::default();
+        engage_prelaunch_power_and_game_mode(&cfg);
+        assert!(!SessionPowerGuard::engage_power_mode_for_handoff(true));
+        assert!(!SessionGameModeGuard::engage_game_mode_for_handoff(true));
+        assert!(!SessionPowerGuard::enter(true).is_active());
+        assert!(!SessionGameModeGuard::enter(true).is_active());
+
+        // Verify deterministic prelaunch handoff -> watcher adoption -> idle restoration lifecycle
+        let original_balanced = WinGuid {
+            data1: 0x381B4222,
+            data2: 0xF694,
+            data3: 0x41F0,
+            data4: [0x96, 0x85, 0xFF, 0x5B, 0xB2, 0x60, 0xDF, 0x2E],
+        };
+        let mut st = crate::config::AppState::default();
+
+        // 1. Pre-launch handoff records original Balanced overlay + GameMode=0
+        assert_eq!(
+            record_prelaunch_handoff_state(&mut st, Some(&original_balanced), Some(Some(0))),
+            (true, true)
+        );
+        assert!(st.power_mode_managed_by_oxidestrap);
+        assert_eq!(
+            st.saved_power_overlay_guid.as_deref(),
+            Some("381B4222-F694-41F0-9685-FF5BB260DF2E")
+        );
+        assert!(st.game_mode_managed_by_oxidestrap);
+        assert_eq!(st.previous_game_mode_enabled, Some(0));
+
+        // 2. Subsequent --watch enter adopts existing state without clobbering original values
+        assert_eq!(
+            record_prelaunch_handoff_state(
+                &mut st,
+                Some(&GUID_OVERLAY_BEST_PERFORMANCE),
+                Some(Some(1))
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            st.saved_power_overlay_guid.as_deref(),
+            Some("381B4222-F694-41F0-9685-FF5BB260DF2E")
+        );
+        assert!(st.game_mode_managed_by_oxidestrap);
+        assert_eq!(st.previous_game_mode_enabled, Some(0));
+
+        // 3. While Roblox is still alive, recovery retains both saved entries
+        assert!(clear_power_recovery_state_if_idle(&mut st, true).is_none());
+        assert!(clear_game_mode_recovery_state_if_idle(&mut st, true).is_none());
+
+        // 4. Once idle, both exact original values are popped for restoration
+        let (restored_ov, restored_sc) = clear_power_recovery_state_if_idle(&mut st, false).unwrap();
+        assert_eq!(restored_ov, Some(original_balanced));
+        assert_eq!(restored_sc, None);
+        assert!(!st.power_mode_managed_by_oxidestrap);
+        assert_eq!(
+            clear_game_mode_recovery_state_if_idle(&mut st, false),
+            Some(Some(0))
+        );
+        assert!(!st.game_mode_managed_by_oxidestrap);
+        assert!(st.previous_game_mode_enabled.is_none());
+    }
+
+    #[test]
+    fn test_power_scheme_policy_and_ac_overlay_dc_deferral() {
+        assert_eq!(
+            classify_active_power_scheme(&GUID_BALANCED_POWER_SCHEME),
+            PowerModeAction::UseBalancedOverlay
+        );
+        assert_eq!(
+            classify_active_power_scheme(&GUID_POWER_SAVER_SCHEME),
+            PowerModeAction::SwitchPowerSaverToHighPerf
+        );
+        assert_eq!(
+            classify_active_power_scheme(&GUID_MIN_POWER_SAVINGS),
+            PowerModeAction::LeaveUntouched
+        );
+        // Custom power scheme (e.g., Atlas Power Scheme) must NEVER be modified
+        let custom_atlas = WinGuid {
+            data1: 0x1111_2222,
+            data2: 0x3333,
+            data3: 0x4444,
+            data4: [0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC],
+        };
+        assert_eq!(
+            classify_active_power_scheme(&custom_atlas),
+            PowerModeAction::LeaveUntouched
+        );
+
+        assert!(should_defer_ac_overlay_restore(true, Some(false)));
+        assert!(!should_defer_ac_overlay_restore(true, Some(true)));
+        assert!(!should_defer_ac_overlay_restore(true, None));
+        assert!(!should_defer_ac_overlay_restore(false, Some(false)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_parse_windows_l3_cache_buffer_56_byte_x3d_records_and_truncation_guard() {
+        use windows_sys::Win32::System::SystemInformation::{
+            RelationCache, CACHE_RELATIONSHIP, GROUP_AFFINITY,
+        };
+
+        let record_size = 8 + std::mem::size_of::<CACHE_RELATIONSHIP>();
+        assert!(
+            record_size <= 56,
+            "Single-group CACHE_RELATIONSHIP record is 56B on 64-bit / 52B on 32-bit (smaller than 80B union)"
+        );
+
+        let build_record = |cache_bytes: u32, group: u16, mask: usize| -> Vec<u8> {
+            let mut rec = vec![0u8; record_size];
+            rec[0..4].copy_from_slice(&RelationCache.to_ne_bytes());
+            rec[4..8].copy_from_slice(&(record_size as u32).to_ne_bytes());
+            let mut cr: CACHE_RELATIONSHIP = unsafe { std::mem::zeroed() };
+            cr.Level = 3;
+            cr.CacheSize = cache_bytes;
+            cr.GroupCount = 0; // Single-group legacy/standard Windows encoding
+            cr.Anonymous.GroupMask = GROUP_AFFINITY {
+                Mask: mask,
+                Group: group,
+                Reserved: [0; 3],
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &cr as *const CACHE_RELATIONSHIP as *const u8,
+                    rec.as_mut_ptr().add(8),
+                    std::mem::size_of::<CACHE_RELATIONSHIP>(),
+                );
+            }
+            rec
+        };
+
+        // Two asymmetric X3D CCDs: logical 0..4 -> 96 MiB L3, logical 4..8 -> 32 MiB L3
+        let mut entries = Vec::new();
+        for i in 0..8u8 {
+            entries.push(CpuSetEntry {
+                id: 256 + i as u32,
+                group: 0,
+                logical_index: i,
+                core_index: i / 2,
+                last_level_cache_index: if i < 4 { 0 } else { 4 },
+                efficiency_class: 0,
+            });
+        }
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_record(96 * 1024 * 1024, 0, 0x0F));
+        buf.extend_from_slice(&build_record(32 * 1024 * 1024, 0, 0xF0));
+
+        let parsed = parse_windows_l3_cache_buffer(&buf, &entries);
+        let strat = classify_cpu_sets(&entries, &parsed);
+        match strat {
+            CpuPinStrategy::PinToVcacheCcd {
+                vcache_ids,
+                vcache_l3_mb,
+                other_l3_mb,
+            } => {
+                assert_eq!(vcache_l3_mb, 96);
+                assert_eq!(other_l3_mb, 32);
+                assert_eq!(vcache_ids, vec![256, 257, 258, 259]);
+            }
+            other => panic!("Expected PinToVcacheCcd from 56B records, got {:?}", other),
+        }
+
+        // Truncated record shorter than `8 + size_of::<CACHE_RELATIONSHIP>()` must be safely skipped
+        let truncated = &buf[..(record_size - 1)];
+        assert!(parse_windows_l3_cache_buffer(truncated, &entries).is_empty());
     }
 }

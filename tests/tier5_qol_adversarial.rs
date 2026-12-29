@@ -1541,7 +1541,7 @@ fn test_tier5_adv_24_studio_uncap_preset_and_save_never_desync_breaking_flags() 
 
     // 1. Switch to Studio FastFlags and click "Uncap Studio FPS (9999)"
     let out0 = run_frame(&ctx, &mut win, size, vec![], egui::Modifiers::NONE);
-    let out_studio = click_text(&ctx, &mut win, size, &out0, "[Studio] Roblox Studio FastFlags");
+    let out_studio = click_text(&ctx, &mut win, size, &out0, "Roblox Studio FastFlags (Independent Profile)");
     let out_uncap = click_text(&ctx, &mut win, size, &out_studio, "Uncap Studio FPS (9999)");
 
     assert!(
@@ -1577,7 +1577,7 @@ fn test_tier5_adv_24_studio_uncap_preset_and_save_never_desync_breaking_flags() 
     let out_manual_ready = run_frame(&ctx, &mut win, size, vec![], egui::Modifiers::NONE);
 
     // Focus the JSON TextEdit (switch to FastFlags Editor & Sync sub-tab), select all, and paste JSON
-    let out_editor = click_text(&ctx, &mut win, size, &out_manual_ready, "[FastFlags Editor & Sync]");
+    let out_editor = click_text(&ctx, &mut win, size, &out_manual_ready, "FastFlags Editor & Sync");
     let _focused_editor = click_text(&ctx, &mut win, size, &out_editor, "\"DFIntTaskSchedulerTargetFps\"");
     let ctrl = egui::Modifiers::COMMAND;
     let _ = run_frame(
@@ -1655,8 +1655,8 @@ fn test_tier5_adv_24_studio_uncap_preset_and_save_never_desync_breaking_flags() 
     );
 
     // Switching Player -> Studio restores the exact synchronized Studio editor text
-    let out_player = click_text(&ctx, &mut win, size, &out_saved, "[Player] Roblox Player FastFlags");
-    let _out_back_studio = click_text(&ctx, &mut win, size, &out_player, "[Studio] Roblox Studio FastFlags");
+    let out_player = click_text(&ctx, &mut win, size, &out_saved, "Roblox Player FastFlags (RobloxPlayerBeta.exe)");
+    let _out_back_studio = click_text(&ctx, &mut win, size, &out_player, "Roblox Studio FastFlags (Independent Profile)");
     assert_eq!(
         FastFlagManager::parse_flags_map_lenient(win.flags_editor_text()).unwrap(),
         disk_map_2
@@ -1797,7 +1797,7 @@ fn test_tier5_adv_25_save_from_json_no_player_studio_isolation_and_sanitization(
         let mut win = MainWindow::new();
         let size = egui::vec2(1200.0, 3200.0);
         let out0 = run_frame(&ctx, &mut win, size, vec![], egui::Modifiers::NONE);
-        let out_ed = click_text(&ctx, &mut win, size, &out0, "[FastFlags Editor & Sync]");
+        let out_ed = click_text(&ctx, &mut win, size, &out0, "FastFlags Editor & Sync");
         let _out_fps = click_text(&ctx, &mut win, size, &out_ed, "+ FPS Counter");
 
         assert_eq!(
@@ -1876,7 +1876,7 @@ fn test_tier5_adv_25_save_from_json_no_player_studio_isolation_and_sanitization(
         let mut win = MainWindow::new();
         let size = egui::vec2(1200.0, 3200.0);
         let out0 = run_frame(&ctx, &mut win, size, vec![], egui::Modifiers::NONE);
-        let out_ed = click_text(&ctx, &mut win, size, &out0, "[FastFlags Editor & Sync]");
+        let out_ed = click_text(&ctx, &mut win, size, &out0, "FastFlags Editor & Sync");
         let _focus_editor = click_text(&ctx, &mut win, size, &out_ed, "\"DFIntTaskSchedulerTargetFps\"");
         let ctrl = egui::Modifiers::COMMAND;
         let _ = run_frame(
@@ -2128,7 +2128,7 @@ fn test_tier5_adv_26_no_player_restart_reload_resave_preserves_player_only_flags
     // 2. Re-save without editing, external disk poll, and Reload from Disk
     let size = egui::vec2(1200.0, 3200.0);
     let out0 = run_frame(&ctx, &mut win, size, vec![]);
-    let out_ed = click_text(&ctx, &mut win, size, &out0, "[FastFlags Editor & Sync]");
+    let out_ed = click_text(&ctx, &mut win, size, &out0, "FastFlags Editor & Sync");
     let after_save = click_text(&ctx, &mut win, size, &out_ed, "Save to ClientAppSettings.json");
     win.check_external_flags_disk_update(&ctx);
     let _after_reload = click_text(&ctx, &mut win, size, &after_save, "Reload from Disk");
@@ -2785,6 +2785,10 @@ fn test_tier5_adv_29_smart_fps_maximize_clears_contradictory_disable_flags() {
             gpu_is_dedicated: true,
             gpu_vendor: "NVIDIA".to_string(),
             max_monitor_hz: 240,
+            vulkan_hw_verified: true,
+            vulkan_api_major: 1,
+            vulkan_api_minor: 3,
+            ..Default::default()
         };
         let mut cfg = AppConfig::default();
         cfg.rendering_api = RenderingApi::Vulkan;
@@ -3178,6 +3182,7 @@ fn test_tier5_adv_31_smart_fps_error_paths_preserve_backup_state() {
         gpu_is_dedicated: false,
         gpu_vendor: "Intel".to_string(),
         max_monitor_hz: 60,
+        ..Default::default()
     };
 
     // 1. Maximize error path: invalid JSON must leave smart_fps_backup == None and config fields untouched
@@ -3241,6 +3246,7 @@ fn test_tier5_adv_32_mixed_case_prefer_flags_scrubbed_across_optimizer_presets_a
         gpu_is_dedicated: false,
         gpu_vendor: "Intel".to_string(),
         max_monitor_hz: 60,
+        ..Default::default()
     };
 
     // 1. SmartFpsOptimizer maximize scrubs mixed-case FFlagDebugGraphicsPreferVulkan & custom_flags
@@ -3370,6 +3376,7 @@ fn test_tier5_adv_33_smart_fps_scrubs_mixed_case_fps_and_alt_enter_keys() {
         gpu_is_dedicated: false,
         gpu_vendor: "Intel".to_string(),
         max_monitor_hz: 60,
+        ..Default::default()
     };
 
     let assert_canonical_single_key =

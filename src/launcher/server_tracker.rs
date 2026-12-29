@@ -43,12 +43,80 @@ impl CachedDatacenterEntry {
 
 struct PersistentDatacenterStore {
     path: PathBuf,
+    disk_sig: Option<(std::time::SystemTime, u64)>,
     entries: HashMap<String, CachedDatacenterEntry>,
 }
 
 static PERSISTENT_DC_CACHE: OnceLock<Mutex<Option<PersistentDatacenterStore>>> = OnceLock::new();
 static RELOC_VERIFY_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static SESSION_VERIFIED_PREFIXES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn cached_datacenter_cache_mutex_handle() -> windows_sys::Win32::Foundation::HANDLE {
+    static DC_MUTEX_HANDLE: OnceLock<isize> = OnceLock::new();
+    let raw = *DC_MUTEX_HANDLE.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name_str = if cfg!(test) {
+            format!(
+                "Local\\OxideStrap_DatacenterCache_Lock_Test_{}\0",
+                std::process::id()
+            )
+        } else {
+            "Local\\OxideStrap_DatacenterCache_Lock\0".to_string()
+        };
+        let name: Vec<u16> = name_str.encode_utf16().collect();
+        unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) as isize }
+    });
+    raw as windows_sys::Win32::Foundation::HANDLE
+}
+
+struct DatacenterCacheFileLock {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    acquired: bool,
+}
+
+impl DatacenterCacheFileLock {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let handle = cached_datacenter_cache_mutex_handle();
+            let mut acquired = false;
+            if !handle.is_null() {
+                let res = unsafe { WaitForSingleObject(handle, 5000) };
+                if res == 0 || res == 0x80 {
+                    acquired = true;
+                }
+            }
+            Self { handle, acquired }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for DatacenterCacheFileLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            unsafe {
+                if !self.handle.is_null() && self.acquired {
+                    ReleaseMutex(self.handle);
+                }
+            }
+        }
+    }
+}
+
+fn file_disk_sig(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
 
 fn persistent_dc_mutex() -> &'static Mutex<Option<PersistentDatacenterStore>> {
     PERSISTENT_DC_CACHE.get_or_init(|| Mutex::new(None))
@@ -85,11 +153,15 @@ fn ensure_persistent_dc_loaded<'a>(
     guard: &'a mut Option<PersistentDatacenterStore>,
 ) -> &'a mut PersistentDatacenterStore {
     let target_path = crate::config::Paths::datacenter_cache_file();
-    let needs_reload = guard.as_ref().map_or(true, |s| s.path != target_path);
+    let cur_sig = file_disk_sig(&target_path);
+    let needs_reload = guard
+        .as_ref()
+        .map_or(true, |s| s.path != target_path || s.disk_sig != cur_sig);
     if needs_reload {
         let entries = load_persistent_dc_map_from_disk(&target_path);
         *guard = Some(PersistentDatacenterStore {
             path: target_path,
+            disk_sig: cur_sig,
             entries,
         });
     }
@@ -149,8 +221,39 @@ fn save_persistent_datacenter_at(
         cache_schema: CURRENT_DATACENTER_CACHE_SCHEMA,
     };
 
-    let serialized_and_path = if let Ok(mut guard) = persistent_dc_mutex().lock() {
-        let store = ensure_persistent_dc_loaded(&mut guard);
+    let _file_lock = DatacenterCacheFileLock::acquire();
+    if let Ok(mut guard) = persistent_dc_mutex().lock() {
+        let target_path = crate::config::Paths::datacenter_cache_file();
+        let cur_sig = file_disk_sig(&target_path);
+        match guard.as_mut() {
+            Some(store) if store.path == target_path => {
+                if store.disk_sig != cur_sig {
+                    // Disk changed externally (e.g., another watcher process): reload-merge before writing
+                    let disk_entries = load_persistent_dc_map_from_disk(&target_path);
+                    for (dk, dv) in disk_entries {
+                        store
+                            .entries
+                            .entry(dk)
+                            .and_modify(|existing| {
+                                if dv.verified_at > existing.verified_at {
+                                    *existing = dv.clone();
+                                }
+                            })
+                            .or_insert(dv);
+                    }
+                    store.disk_sig = cur_sig;
+                }
+            }
+            _ => {
+                let entries = load_persistent_dc_map_from_disk(&target_path);
+                *guard = Some(PersistentDatacenterStore {
+                    path: target_path.clone(),
+                    disk_sig: cur_sig,
+                    entries,
+                });
+            }
+        }
+        let store = guard.as_mut().expect("store initialized");
         store.entries.insert(key, entry);
         if store.entries.len() > DATACENTER_CACHE_MAX_ENTRIES {
             store
@@ -169,20 +272,30 @@ fn save_persistent_datacenter_at(
                 }
             }
         }
-        serde_json::to_string_pretty(&store.entries)
-            .ok()
-            .map(|json| (store.path.clone(), json))
-    } else {
-        None
-    };
-
-    if let Some((path, json)) = serialized_and_path {
-        let _ = crate::config::atomic_write_file_nosync(&path, &json);
+        if let Ok(json) = serde_json::to_string_pretty(&store.entries) {
+            if crate::config::atomic_write_file_nosync(&store.path, &json).is_ok() {
+                store.disk_sig = file_disk_sig(&store.path);
+            }
+        }
     }
 }
 
 fn save_persistent_datacenter(ip: &str, loc: &ServerLocation, is_override: bool) {
     save_persistent_datacenter_at(ip, loc, is_override, current_unix_secs());
+}
+
+fn persist_traceroute_location_if_confident(
+    ip: &str,
+    loc: &ServerLocation,
+    is_anycast: bool,
+    high_conf: bool,
+) -> bool {
+    if !is_anycast && high_conf {
+        save_persistent_datacenter(ip, loc, false);
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -730,6 +843,8 @@ impl ServerTracker {
         if o0 == 0 { return false; }
         // 10.0.0.0/8 (RFC 1918 private)
         if o0 == 10 { return false; }
+        // 100.64.0.0/10 (RFC 6598 Carrier-Grade NAT / Shared Address Space)
+        if o0 == 100 && (64..=127).contains(&o1) { return false; }
         // 127.0.0.0/8 (Loopback)
         if o0 == 127 { return false; }
         // 172.16.0.0/12 (RFC 1918 private)
@@ -760,6 +875,14 @@ impl ServerTracker {
                 STATIC_LOOKUP_CACHE_CAP,
             );
         }
+    }
+
+    /// Non-blocking read of the in-memory `LOCATION_CACHE` for an already-resolved server IP.
+    pub fn get_cached_location(ip: &str) -> Option<ServerLocation> {
+        get_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(ip).cloned())
     }
 
     /// Resolves geolocation metadata (Country, Region/State, City, ISP) with ZERO external GeoIP APIs:
@@ -808,16 +931,14 @@ impl ServerTracker {
         // 4. Tier 2: Native zero-API destination PTR (cloud/datacenter) -> 25-hop parallel TTL traceroute + Windows DnsQuery_W PTR + tail-RTT guard
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             let preferred_edge = get_cached_icmp_winner(ip);
-            if let Some((loc, _high_conf)) =
+            if let Some((loc, high_conf)) =
                 crate::launcher::net_geo::resolve_via_traceroute_ptr_detailed(
                     ip,
                     measured_rtt_ms,
                     preferred_edge.as_deref(),
                 )
             {
-                if !is_anycast {
-                    save_persistent_datacenter(ip, &loc, false);
-                }
+                persist_traceroute_location_if_confident(ip, &loc, is_anycast, high_conf);
                 Self::cache_resolved_location(ip, &loc);
                 return Some(loc);
             }
@@ -941,8 +1062,8 @@ impl ServerTracker {
         });
     }
 
-    /// Checks whether a log line indicates that the player has left an active game back to the menu or disconnected.
-    pub fn is_leave_event(line: &str) -> bool {
+    /// Hard session-exit / menu-return events that unambiguously terminate an active UGC game session.
+    pub fn is_hard_leave_event(line: &str) -> bool {
         line.contains("leaveUGCGameInternal")
             || line.contains("returnToLuaApp")
             || line.contains("returnToLuaAppInternal")
@@ -952,14 +1073,6 @@ impl ServerTracker {
             || line.contains("setStage: (stage:InitializedLuaApp)")
             || line.contains("Entered app session")
             || line.contains("returning from game")
-            || line.contains("Client:Disconnect")
-            || line.contains("Disconnected from server")
-            || line.contains("Disconnection Notification")
-            || line.contains("Connection lost")
-            || line.contains("Closing connection")
-            || line.contains("Closed connection")
-            || line.contains("Stopped ping thread")
-            || line.contains("Ping thread exiting")
             || line.contains("shutDown: (stage:UGCGame)")
             || line.contains("Destroying MegaReplicator")
             || line.contains("Replicator destroyed")
@@ -973,6 +1086,37 @@ impl ServerTracker {
             || line.contains("leaveGame")
             || line.contains("GameEnded")
             || line.contains("game ended")
+    }
+
+    /// Per-socket soft disconnect events that routinely fire for an old server socket during
+    /// teleports or for secondary transport/ping sockets — must NEVER wipe a newly established
+    /// `InGame` IP in the same batch or an active `InGame` server on a different IP.
+    pub fn is_soft_disconnect_event(line: &str) -> bool {
+        line.contains("Client:Disconnect")
+            || line.contains("Disconnected from server")
+            || line.contains("Disconnection Notification")
+            || line.contains("Connection lost")
+            || line.contains("Closing connection")
+            || line.contains("Closed connection")
+            || line.contains("Stopped ping thread")
+            || line.contains("Ping thread exiting")
+    }
+
+    /// Extracts the public IPv4 address referenced on a soft-disconnect line (e.g.
+    /// `Closing connection to 128.116.1.33:58899`) if present.
+    pub fn extract_disconnect_ip(line: &str) -> Option<String> {
+        for token in line.split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '(' || c == ')') {
+            let candidate = token.split(':').next().unwrap_or(token).trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if candidate.contains('.') && Self::is_valid_public_ipv4(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+        None
+    }
+
+    /// Checks whether a log line indicates either a hard leave or soft disconnect event.
+    pub fn is_leave_event(line: &str) -> bool {
+        Self::is_hard_leave_event(line) || Self::is_soft_disconnect_event(line)
     }
 
     /// Checks whether a log line indicates that the client is attempting to join/connect to a game.
@@ -1066,7 +1210,7 @@ impl ServerTracker {
         {
             return None;
         }
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
         let bytes = lower.as_bytes();
         let patterns = ["rtt ", "rtt: ", "ping: ", "ping ", "latency: ", "latency "];
         for pat in patterns {
@@ -1105,7 +1249,7 @@ impl ServerTracker {
             Cow::Borrowed(line)
         };
 
-        let lower = normalized.to_lowercase();
+        let lower = normalized.to_ascii_lowercase();
         let patterns = [
             "\"username\":",
             "\"username\" :",
@@ -1153,7 +1297,7 @@ impl ServerTracker {
         } else {
             Cow::Borrowed(line)
         };
-        let lower = normalized.to_lowercase();
+        let lower = normalized.to_ascii_lowercase();
         let patterns = [
             "\"userid\":",
             "\"userid\" :",
@@ -1183,37 +1327,37 @@ impl ServerTracker {
         None
     }
 
-    /// Helper to decode percent-encoded characters (%3a, %22, %2c, etc.) in log lines
+    /// Helper to decode percent-encoded UTF-8 byte sequences (%3a, %22, %E2%9C%93, etc.) in log lines,
+    /// preserving any incomplete trailing `%` or `%X` sequence verbatim.
     pub fn url_decode_line(s: &str) -> String {
-        let mut result = String::with_capacity(s.len());
-        let mut chars = s.bytes();
+        let raw = s.as_bytes();
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0usize;
 
-        while let Some(b) = chars.next() {
+        while i < raw.len() {
+            let b = raw[i];
             if b == b'%' {
-                let h1 = chars.next();
-                let h2 = chars.next();
-                if let (Some(c1), Some(c2)) = (h1, h2) {
-                    let hex_str = [c1, c2];
-                    if let Ok(hex_val) = std::str::from_utf8(&hex_str) {
-                        if let Ok(byte_val) = u8::from_str_radix(hex_val, 16) {
-                            result.push(byte_val as char);
-                            continue;
-                        }
+                if i + 2 < raw.len() {
+                    if let (Some(h1), Some(h2)) =
+                        ((raw[i + 1] as char).to_digit(16), (raw[i + 2] as char).to_digit(16))
+                    {
+                        out.push(((h1 << 4) | h2) as u8);
+                        i += 3;
+                        continue;
                     }
-                    result.push('%');
-                    result.push(c1 as char);
-                    result.push(c2 as char);
-                } else {
-                    result.push('%');
                 }
+                out.push(b'%');
+                i += 1;
             } else if b == b'+' {
-                result.push(' ');
+                out.push(b' ');
+                i += 1;
             } else {
-                result.push(b as char);
+                out.push(b);
+                i += 1;
             }
         }
 
-        result
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     /// Extracts game instance JobId (UUID) from Roblox client log lines
@@ -1225,7 +1369,7 @@ impl ServerTracker {
         {
             return None;
         }
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
 
         // Pattern 1: Joining game 'UUID' or "UUID" or UUID
         if let Some(idx) = lower.find("joining game ") {
@@ -1273,7 +1417,7 @@ impl ServerTracker {
         if !contains_ascii_ci(line, b"place") {
             return None;
         }
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
 
         // Pattern 1: place 117398147513099 (e.g. from "! Joining game '...' place 12345 at ...")
         if let Some(idx) = lower.find(" place ") {
@@ -1725,31 +1869,14 @@ impl ServerTracker {
                 (Some(rtt), false)
             }
             None => {
-                let count = if let Ok(mut strikes) = Self::unreachable_strikes_cache().lock() {
-                    let next_count = strikes.get(&key).copied().unwrap_or(0).saturating_add(1);
-                    bounded_cache_insert(
-                        &mut strikes,
-                        key.clone(),
-                        next_count,
-                        STATIC_LOOKUP_CACHE_CAP,
-                    );
-                    next_count
-                } else {
-                    2
-                };
-                if count >= 2 {
-                    if let Ok(mut strikes) = Self::unreachable_strikes_cache().lock() {
-                        strikes.remove(&key);
-                    }
-                    (None, true)
-                } else {
-                    (None, false)
-                }
+                // Do NOT auto-prune live servers solely on ICMP timeout (many ISPs/firewalls/VPNs
+                // drop ICMP echo while UDP game traffic remains fully reachable).
+                (None, false)
             }
         }
     }
 
-    pub fn is_job_closed_on_roblox_api(place_id: u64, job_id: &str, timestamp: u64) -> Option<bool> {
+    pub fn is_job_closed_on_roblox_api(place_id: u64, job_id: &str, _timestamp: u64) -> Option<bool> {
         type ServerListCache = HashMap<u64, (u64, bool, Vec<String>)>;
         static SERVER_CACHE: std::sync::OnceLock<std::sync::Mutex<ServerListCache>> = std::sync::OnceLock::new();
         static LAST_SERVERS_API_CALL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
@@ -1759,7 +1886,6 @@ impl ServerTracker {
         let rate_limiter = LAST_SERVERS_API_CALL.get_or_init(|| std::sync::Mutex::new(None));
 
         let now = current_unix_secs();
-        let age_secs = now.saturating_sub(timestamp);
 
         if let Ok(guard) = cache.lock() {
             if let Some((fetched_at, is_complete_page, ids)) = guard.get(&place_id) {
@@ -1767,7 +1893,7 @@ impl ServerTracker {
                     if ids.iter().any(|id| id == job_id) {
                         return Some(false);
                     }
-                    if *is_complete_page || age_secs >= 4 * 3600 {
+                    if *is_complete_page {
                         return Some(true);
                     }
                     return None;
@@ -1806,7 +1932,7 @@ impl ServerTracker {
                         let next_cursor_is_null = val
                             .get("nextPageCursor")
                             .map(|c| c.is_null())
-                            .unwrap_or(true);
+                            .unwrap_or(false);
                         let mut ids = Vec::with_capacity(data.len());
                         for item in data {
                             if let Some(id_str) = item.get("id").and_then(|i| i.as_str()) {
@@ -1830,7 +1956,7 @@ impl ServerTracker {
                         if found {
                             return Some(false);
                         }
-                        if next_cursor_is_null || age_secs >= 4 * 3600 {
+                        if next_cursor_is_null {
                             return Some(true);
                         }
                     }
@@ -1857,6 +1983,7 @@ impl ServerTracker {
         place_id: Option<u64>,
         job_id: Option<&str>,
     ) -> Option<String> {
+        let _cfg_lock = crate::config::ConfigFileLock::acquire();
         let mut state = crate::config::AppState::load_raw();
         let target_pos = if let Some(jid) = job_id.filter(|s| !s.is_empty()) {
             state
@@ -2394,8 +2521,9 @@ impl ActiveServerState {
             .and_then(|s| s.format_hud_reshow_payload(cfg))
     }
 
-    /// Scans a single live Roblox Player log file from start to end and reconstructs the current
-    /// `InGame` `RobloxSession` if the player is still connected to a game server.
+    /// Scans a single live Roblox Player log file from start to end using UTF-8-lossy byte reads
+    /// and reconstructs the current `InGame` `RobloxSession` non-blockingly (cached / Tier 1A /
+    /// history / Tier 2B without synchronous ICMP/traceroute on UI threads).
     pub fn parse_live_log_session(
         log_path: &std::path::Path,
         pid: u32,
@@ -2404,7 +2532,7 @@ impl ActiveServerState {
 
         let file = std::fs::File::open(log_path).ok()?;
         let mut reader = BufReader::with_capacity(16 * 1024, file);
-        let mut line = String::new();
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(512);
         let mut latest_ip: Option<String> = None;
         let mut latest_ping: Option<u32> = None;
         let mut latest_handshake_ping: Option<u32> = None;
@@ -2415,11 +2543,12 @@ impl ActiveServerState {
         let mut pending_handshake: Vec<(String, f64)> = Vec::new();
 
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line).ok()?;
+            raw_buf.clear();
+            let n = reader.read_until(b'\n', &mut raw_buf).ok()?;
             if n == 0 {
                 break;
             }
+            let line = String::from_utf8_lossy(&raw_buf);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -2455,11 +2584,14 @@ impl ActiveServerState {
             if let Some(p) = ServerTracker::extract_ping(trimmed) {
                 latest_ping = Some(p);
             }
-            if ServerTracker::is_leave_event(trimmed) {
+            if ServerTracker::is_hard_leave_event(trimmed) {
                 latest_ip = None;
                 latest_ping = None;
                 latest_handshake_ping = None;
                 latest_job_id = None;
+            } else if ServerTracker::is_soft_disconnect_event(trimmed) {
+                // Soft per-socket disconnects (e.g. old server socket closing during a teleport)
+                // must NEVER wipe a newly established InGame server IP!
             } else if let Some(ip) = ServerTracker::extract_server_ip(trimmed) {
                 latest_ip = Some(ip);
             }
@@ -2474,32 +2606,29 @@ impl ActiveServerState {
                     .map_or(true, |jid| h.job_id.as_deref() == Some(jid))
         });
 
-        let ping_ms = if !crate::launcher::gpu_driver::is_test_harness_active() {
-            ServerTracker::measure_ping(&server_ip)
-                .or_else(|| hist_match.and_then(|h| h.ping_ms))
-                .or(latest_ping)
-                .or(latest_handshake_ping)
-        } else {
-            hist_match
-                .and_then(|h| h.ping_ms)
-                .or(latest_ping)
-                .or(latest_handshake_ping)
-        };
+        // Non-blocking: use history / log / handshake ping without synchronous ICMP on UI thread
+        let ping_ms = hist_match
+            .and_then(|h| h.ping_ms)
+            .or(latest_ping)
+            .or(latest_handshake_ping);
 
+        // Non-blocking: resolve from in-memory cache / persistent DC / Tier 1A / history / Tier 2B
+        // without running synchronous traceroute/PTR probes on the UI thread.
+        let is_anycast = is_roblox_global_anycast_ip(&server_ip);
         let location = if let Ok(cache) = get_cache().lock() {
             cache.get(&server_ip).map(|l| l.formatted_string())
         } else {
             None
         }
         .or_else(|| {
-            if is_roblox_global_anycast_ip(&server_ip) {
+            if is_anycast {
                 None
             } else {
                 lookup_persistent_datacenter(&server_ip).map(|l| l.formatted_string())
             }
         })
         .or_else(|| {
-            if is_roblox_global_anycast_ip(&server_ip) {
+            if is_anycast {
                 None
             } else {
                 lookup_roblox_datacenter(&server_ip).map(|l| l.formatted_string())
@@ -2511,17 +2640,19 @@ impl ActiveServerState {
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| {
-            if is_roblox_global_anycast_ip(&server_ip) {
+            if is_anycast {
                 None
             } else {
                 lookup_roblox_historical_soft_fallback(&server_ip).map(|l| l.formatted_string())
             }
         })
-        .or_else(|| {
-            ServerTracker::resolve_location_with_rtt(&server_ip, ping_ms)
-                .map(|l| l.formatted_string())
-        })
-        .unwrap_or_else(|| "Roblox Global Network (Roblox)".to_string());
+        .unwrap_or_else(|| {
+            if is_anycast {
+                "Roblox Edge Anycast (Roblox)".to_string()
+            } else {
+                "Roblox Global Network (Roblox)".to_string()
+            }
+        });
 
         let resolved_username = latest_username
             .or_else(|| latest_user_id.and_then(ServerTracker::get_cached_username_by_user_id))
@@ -2551,7 +2682,7 @@ impl ActiveServerState {
     /// Live self-healing fallback: when `RobloxPlayerBeta.exe` is genuinely running in-game
     /// but `active_server.json` is missing or empty (e.g. Roblox was launched directly without
     /// OxideStrap, or transient state was cleared externally), reconstructs and persists the
-    /// active session straight from the live Player log file.
+    /// active session straight from the live Player log file matched to its owning PID via TIDs.
     pub fn recover_active_session_from_live_logs() -> Option<Self> {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return None;
@@ -2607,9 +2738,29 @@ impl ActiveServerState {
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
-        let primary_pid = live_pids[0];
-        for (_, log_path) in candidates.into_iter().take(4) {
-            if let Some(session) = Self::parse_live_log_session(&log_path, primary_pid) {
+        // Match candidate logs to owning PIDs via live Win32 thread IDs before claiming
+        let pid_threads: Vec<(u32, HashSet<u32>)> = live_pids
+            .iter()
+            .map(|&pid| (pid, crate::rpc::discord::DiscordRpc::get_process_threads(pid)))
+            .collect();
+
+        for (_, log_path) in candidates.into_iter().take(6) {
+            let log_tids = crate::rpc::discord::LogTailer::extract_log_thread_ids(&log_path);
+            let matched_pid = pid_threads
+                .iter()
+                .find(|(_, tids)| log_tids.iter().any(|t| tids.contains(t)))
+                .map(|(pid, _)| *pid)
+                .or_else(|| {
+                    if live_pids.len() == 1 {
+                        Some(live_pids[0])
+                    } else {
+                        None
+                    }
+                });
+            let Some(owner_pid) = matched_pid else {
+                continue;
+            };
+            if let Some(session) = Self::parse_live_log_session(&log_path, owner_pid) {
                 if let (Some(ref ip), Some(ref loc)) =
                     (&session.server_ip, &session.server_location)
                 {
@@ -2696,18 +2847,25 @@ impl ActiveServerState {
 
         std::fs::write(&tmp_path, &json)?;
 
-        let mut replaced = false;
-        for _ in 0..10 {
-            if std::fs::rename(&tmp_path, &target_path).is_ok() {
-                replaced = true;
-                break;
+        let mut last_err: Option<std::io::Error> = None;
+        for attempt in 0..15u32 {
+            match std::fs::rename(&tmp_path, &target_path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 14 {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
-        if !replaced {
-            let _ = std::fs::write(&target_path, &json);
+        if let Some(err) = last_err {
             let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
         Ok(())
     }
@@ -2908,28 +3066,35 @@ impl ActiveServerState {
     }
 
     pub fn update_session_game_info(pid: u32, job_id: Option<&str>, place_id: Option<u64>) {
-        let _lock = ActiveStateFileLock::acquire();
-        let mut state = Self::load_raw_or_default();
-        let now = current_unix_secs();
-        let session = state.sessions.entry(pid).or_insert_with(|| RobloxSession {
-            pid,
-            status: crate::config::ServerStatus::Connecting,
-            updated_at: now,
-            ..Default::default()
-        });
-        if let Some(jid) = job_id {
-            session.job_id = Some(jid.to_string());
-            state.job_id = Some(jid.to_string());
-        }
-        if let Some(p_id) = place_id {
-            session.place_id = Some(p_id);
-            state.place_id = Some(p_id);
-        }
-        session.updated_at = now;
-        state.sync_primary();
-        let _ = state.save_unlocked();
+        // Release ActiveStateFileLock BEFORE touching AppState (ConfigFileLock) to prevent AB-BA lock inversion
+        let (session_ip, session_job) = {
+            let _lock = ActiveStateFileLock::acquire();
+            let mut state = Self::load_raw_or_default();
+            let now = current_unix_secs();
+            let session = state.sessions.entry(pid).or_insert_with(|| RobloxSession {
+                pid,
+                status: crate::config::ServerStatus::Connecting,
+                updated_at: now,
+                ..Default::default()
+            });
+            if let Some(jid) = job_id {
+                session.job_id = Some(jid.to_string());
+                state.job_id = Some(jid.to_string());
+            }
+            if let Some(p_id) = place_id {
+                session.place_id = Some(p_id);
+                state.place_id = Some(p_id);
+            }
+            session.updated_at = now;
+            let meta = (session.server_ip.clone(), session.job_id.clone());
+            state.sync_primary();
+            let _ = state.save_unlocked();
+            meta
+        };
 
-        // Also persist to AppState on disk so rejoin remains possible after restart
+        // Also persist to AppState on disk under ConfigFileLock, matching server_history entry by
+        // this session's server_ip / job_id instead of blindly mutating server_history[0].
+        let _cfg_lock = crate::config::ConfigFileLock::acquire();
         let mut app_state = crate::config::AppState::load_raw();
         let mut changed = false;
         if let Some(jid) = job_id {
@@ -2940,16 +3105,25 @@ impl ActiveServerState {
             app_state.last_place_id = Some(p_id);
             changed = true;
         }
-        if let Some(first_hist) = app_state.server_history.first_mut() {
+        let target_hist = app_state.server_history.iter_mut().find(|h| {
+            let job_matches = session_job
+                .as_deref()
+                .map_or(false, |jid| h.job_id.as_deref() == Some(jid));
+            let ip_matches = session_ip
+                .as_deref()
+                .map_or(false, |ip| h.server_ip == ip);
+            job_matches || ip_matches
+        });
+        if let Some(hist) = target_hist {
             if let Some(p_id) = place_id {
-                if first_hist.place_id.is_none() {
-                    first_hist.place_id = Some(p_id);
+                if hist.place_id.is_none() {
+                    hist.place_id = Some(p_id);
                     changed = true;
                 }
             }
             if let Some(jid) = job_id {
-                if first_hist.job_id.is_none() {
-                    first_hist.job_id = Some(jid.to_string());
+                if hist.job_id.is_none() {
+                    hist.job_id = Some(jid.to_string());
                     changed = true;
                 }
             }
@@ -2976,15 +3150,20 @@ impl ActiveServerState {
             session.status = crate::config::ServerStatus::InMenu;
             session.updated_at = now;
         } else {
-            state.pid = None;
-            state.ip = None;
-            state.location = None;
-            state.ping_ms = None;
-            state.job_id = None;
-            state.place_id = None;
-            state.status = crate::config::ServerStatus::InMenu;
-            state.updated_at = now;
-            state.sessions.clear();
+            // Prune dead PIDs only; NEVER wipe live sibling multi-instance sessions on None PID
+            state.sessions.retain(|&p, _| {
+                p != 0 && crate::rpc::discord::DiscordRpc::is_process_running(p)
+            });
+            if state.sessions.is_empty() {
+                state.pid = None;
+                state.ip = None;
+                state.location = None;
+                state.ping_ms = None;
+                state.job_id = None;
+                state.place_id = None;
+                state.status = crate::config::ServerStatus::InMenu;
+                state.updated_at = now;
+            }
         }
         state.sync_primary();
         let _ = state.save_unlocked();
@@ -3005,13 +3184,17 @@ impl ActiveServerState {
             session.status = crate::config::ServerStatus::Connecting;
             session.updated_at = now;
         } else {
-            state.pid = None;
-            state.ip = None;
-            state.location = None;
-            state.ping_ms = None;
-            state.status = crate::config::ServerStatus::Connecting;
-            state.updated_at = now;
-            state.sessions.clear();
+            state.sessions.retain(|&p, _| {
+                p != 0 && crate::rpc::discord::DiscordRpc::is_process_running(p)
+            });
+            if state.sessions.is_empty() {
+                state.pid = None;
+                state.ip = None;
+                state.location = None;
+                state.ping_ms = None;
+                state.status = crate::config::ServerStatus::Connecting;
+                state.updated_at = now;
+            }
         }
         state.sync_primary();
         let _ = state.save_unlocked();
@@ -3060,8 +3243,13 @@ impl ActiveServerState {
                     next_ping,
                 )
             } else {
-                state.pid = None;
-                state.sessions.clear();
+                // Prune dead PIDs only; preserve any live sibling multi-instance sessions
+                state.sessions.retain(|&p, _| {
+                    p != 0 && crate::rpc::discord::DiscordRpc::is_process_running(p)
+                });
+                if state.sessions.is_empty() {
+                    state.pid = None;
+                }
                 (
                     state.place_id,
                     state.job_id.clone(),
@@ -3069,12 +3257,14 @@ impl ActiveServerState {
                     ping_ms,
                 )
             };
-            state.ip = Some(ip.to_string());
-            state.location = Some(location.to_string());
-            state.ping_ms = eff_ping;
-            state.username = sess_user.clone();
-            state.status = crate::config::ServerStatus::InGame;
-            state.updated_at = now;
+            if pid.is_some() || state.sessions.is_empty() {
+                state.ip = Some(ip.to_string());
+                state.location = Some(location.to_string());
+                state.ping_ms = eff_ping;
+                state.username = sess_user.clone();
+                state.status = crate::config::ServerStatus::InGame;
+                state.updated_at = now;
+            }
             state.sync_primary();
             let _ = state.save_unlocked();
             (sess_place, sess_job, sess_user, eff_ping)
@@ -4828,5 +5018,94 @@ mod tests {
             .expect("Schema-2 non-Roblox entry with isp: None must stay cached");
         assert_eq!(cached_third_party.city, "Amsterdam");
         assert_eq!(cached_third_party.isp, None);
+    }
+
+    #[test]
+    fn test_unicode_turkish_i_extractors_cgnat_url_decode_teleport_and_dc_confidence() {
+        // 1. Unicode 'İ' (expands under to_lowercase) must never panic in extractors
+        let line_u = "İİİ \"UserName\":\"TestPlayer_99\", userid:12345678, place 987654321, jobId:abcdef12-3456-7890";
+        assert_eq!(
+            ServerTracker::extract_username(line_u).as_deref(),
+            Some("TestPlayer_99")
+        );
+        assert_eq!(ServerTracker::extract_user_id(line_u), Some(12345678));
+        assert_eq!(ServerTracker::extract_place_id(line_u), Some(987654321));
+        assert_eq!(
+            ServerTracker::extract_job_id(line_u).as_deref(),
+            Some("abcdef12-3456-7890")
+        );
+
+        // 2. RFC 6598 CGNAT (100.64.0.0/10) rejected by is_valid_public_ipv4
+        assert!(!ServerTracker::is_valid_public_ipv4("100.64.0.1"));
+        assert!(!ServerTracker::is_valid_public_ipv4("100.127.255.254"));
+        assert!(ServerTracker::is_valid_public_ipv4("100.63.255.254"));
+        assert!(ServerTracker::is_valid_public_ipv4("100.128.0.1"));
+
+        // 3. url_decode_line decodes multi-byte UTF-8 and preserves trailing %X cleanly
+        assert_eq!(
+            ServerTracker::url_decode_line("Hello+%E2%9C%93+100%25%2"),
+            "Hello \u{2713} 100%%2"
+        );
+        assert_eq!(ServerTracker::url_decode_line("trail%"), "trail%");
+
+        // 4. Teleport soft disconnects must NOT wipe a newly established InGame IP in parse_live_log_session
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_st_hardening_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("0.751.0_Player_teleport.log");
+        let mut raw_log = Vec::new();
+        raw_log.extend_from_slice(
+            b"2026-10-06T04:50:36.669Z,10.0,1a2b,6 Client:Disconnect\n\
+              2026-10-06T04:50:36.701Z,10.1,1a2b,6 ! Joining game '04216e0f-0dde-4846' place 117398147513099 at 10.204.7.145\n\
+              2026-10-06T04:50:36.706Z,10.2,1a2b,6 UDMUX Address = 128.116.127.33, Port = 61938\n\
+              2026-10-06T04:50:36.767Z,10.3,1a2b,6 Connection lost\n\
+              2026-10-06T04:50:36.767Z,10.4,1a2b,6 Disconnection Notification. Reason: 285\n\
+              2026-10-06T04:50:36.783Z,10.5,1a2b,6 Closing connection to 128.116.1.33:58899\n\
+              invalid utf8 byte -> \xFF\xFE still alive\n",
+        );
+        std::fs::write(&log_path, raw_log).unwrap();
+
+        let sess = ActiveServerState::parse_live_log_session(&log_path, std::process::id())
+            .expect("teleport soft disconnects and invalid UTF-8 must not wipe InGame session");
+        assert_eq!(sess.server_ip.as_deref(), Some("128.116.127.33"));
+        assert_eq!(sess.job_id.as_deref(), Some("04216e0f-0dde-4846"));
+        assert_eq!(sess.place_id, Some(117398147513099));
+
+        // 5. datacenter_cache skips low-confidence traceroute results
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _dc_guard = TempDirGuard(dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(dir.clone()));
+        reset_geo_caches_for_test();
+        let low_conf_loc = ServerLocation {
+            ip: "198.51.100.77".to_string(),
+            country: "Germany".to_string(),
+            region: "Hesse".to_string(),
+            city: "Frankfurt am Main".to_string(),
+            isp: Some("Transit".to_string()),
+        };
+        assert!(!persist_traceroute_location_if_confident(
+            "198.51.100.77",
+            &low_conf_loc,
+            false,
+            false
+        ));
+        assert!(lookup_persistent_datacenter("198.51.100.77").is_none());
+
+        assert!(persist_traceroute_location_if_confident(
+            "198.51.100.77",
+            &low_conf_loc,
+            false,
+            true
+        ));
+        assert!(lookup_persistent_datacenter("198.51.100.77").is_some());
     }
 }

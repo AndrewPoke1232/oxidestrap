@@ -183,6 +183,44 @@ fn extract_egui_texts(output: &egui::FullOutput) -> String {
     parts.join("\n")
 }
 
+fn count_dashboard_hud_card_images(output: &egui::FullOutput) -> usize {
+    fn is_hud_globe_or_card_rect(rect: egui::Rect) -> bool {
+        let w = rect.width();
+        let h = rect.height();
+        (w >= 64.0 && h >= 64.0 && w <= 96.0 && (w - h).abs() <= 4.0)
+            || (w >= 180.0 && h >= 80.0 && h <= 220.0)
+    }
+    fn walk(shape: &egui::epaint::Shape, count: &mut usize) {
+        match shape {
+            egui::epaint::Shape::Rect(r) => {
+                if r.fill_texture_id != egui::TextureId::Managed(0)
+                    && is_hud_globe_or_card_rect(r.rect)
+                {
+                    *count += 1;
+                }
+            }
+            egui::epaint::Shape::Mesh(m) => {
+                if m.texture_id != egui::TextureId::Managed(0)
+                    && is_hud_globe_or_card_rect(m.calc_bounds())
+                {
+                    *count += 1;
+                }
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    walk(child, count);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut count = 0;
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut count);
+    }
+    count
+}
+
 fn create_headless_ctx() -> egui::Context {
     let ctx = egui::Context::default();
     StyleManager::setup_fonts(&ctx);
@@ -650,7 +688,7 @@ fn t3_03_f01_f04_place_profile_rules_and_profiles_round_trip_backup() {
         let ctx = create_headless_ctx();
         let mut win = MainWindow::new();
         let tab6 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers());
-        let frame = click_text_tall(&ctx, &mut win, &tab6, "[Profiles & Backups]");
+        let frame = click_text_tall(&ctx, &mut win, &tab6, "Profiles & Backups");
         let rendered = extract_egui_texts(&frame);
         assert!(rendered.contains("Export Full Backup (.zip)..."));
         assert!(rendered.contains("Import Full Backup (.zip)..."));
@@ -876,7 +914,7 @@ fn t3_06_f02_f05_safe_mode_preserves_pinned_and_previous_player_version() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
-    let frame = click_text_tall(&ctx, &mut win, &tab7, "[Versions & Rollback]");
+    let frame = click_text_tall(&ctx, &mut win, &tab7, "Versions & Rollback");
     assert!(
         extract_egui_texts(&frame).contains("Rollback to Previous Build")
             || extract_egui_texts(&frame).contains("Re-download & Rollback"),
@@ -1393,7 +1431,7 @@ fn t3_12_f04_f17_zip_imported_mod_pack_archived_and_zip_slip_blocked() {
         let ctx = create_headless_ctx();
         let mut win = MainWindow::new();
         let tab4 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
-        let packs = click_text_tall(&ctx, &mut win, &tab4, "[Mod Packs]");
+        let packs = click_text_tall(&ctx, &mut win, &tab4, "Mod Packs");
         assert!(extract_egui_texts(&packs).contains("Import .zip Pack..."));
     }
 }
@@ -1754,11 +1792,11 @@ fn t3_15_f05_f18_cleaner_never_deletes_pinned_or_previous_player_versions() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab7 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers());
-    let ver_frame = click_text_tall(&ctx, &mut win, &tab7, "[Versions & Rollback]");
+    let ver_frame = click_text_tall(&ctx, &mut win, &tab7, "Versions & Rollback");
     let ver_txt = extract_egui_texts(&ver_frame);
     assert!(ver_txt.contains("Rollback to Previous Build") || ver_txt.contains("Re-download & Rollback"));
 
-    let cache_frame = click_text_tall(&ctx, &mut win, &ver_frame, "[Cache & Storage]");
+    let cache_frame = click_text_tall(&ctx, &mut win, &ver_frame, "Cache & Storage");
     let tab7_txt = extract_egui_texts(&cache_frame);
     assert!(tab7_txt.contains("Logs"));
     assert!(tab7_txt.contains("HTTP / Texture Cache"));
@@ -2253,9 +2291,17 @@ fn t3_21_f08_f20_multi_instance_session_formats_deep_web_and_pair_links() {
     let mut win = MainWindow::new();
     let tab1 = run_window_frame_tall(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
     let tab1_txt = extract_egui_texts(&tab1);
-    assert!(tab1_txt.contains("Focus Window"));
-    assert!(tab1_txt.contains("Copy Server Link"));
-    assert!(tab1_txt.contains("Close This Session"));
+    // Dashboard renders pure info-only active server cards with @username labels and ZERO action buttons
+    assert!(tab1_txt.contains("@AltOne"));
+    assert!(tab1_txt.contains("@AltTwo"));
+    assert!(!tab1_txt.contains("Focus Window"));
+    assert!(!tab1_txt.contains("Copy Server Link"));
+    assert!(!tab1_txt.contains("Close This Session"));
+    assert!(!tab1_txt.contains("Rejoin Last Server"));
+    assert!(
+        count_dashboard_hud_card_images(&tab1) >= 2,
+        "Dashboard must render 2 stacked info-only active server HUD card images"
+    );
 }
 
 // 22. Pairwise: F8 (Multi-Instance Controls) x F21 (High-Ping HUD Alert)
@@ -2274,7 +2320,8 @@ fn t3_22_f08_f21_targeted_session_close_and_high_ping_threshold_alert() {
     assert_eq!(threshold, 150);
 
     let live_pid = std::process::id();
-    let mock_target_pid = 888_002u32;
+    let target_child = BenignChildGuard::spawn_idle();
+    let mock_target_pid = target_child.pid();
     set_mock_roblox_pids(Some(vec![live_pid, mock_target_pid]));
     assert_eq!(find_roblox_pids(), vec![live_pid, mock_target_pid]);
 
@@ -2300,7 +2347,7 @@ fn t3_22_f08_f21_targeted_session_close_and_high_ping_threshold_alert() {
                 "pid": mock_target_pid, "username": null, "user_id": null, "username_verified": false,
                 "server_ip": "128.116.99.9", "server_location": "Sydney, AU",
                 "ping_ms": 265, "job_id": "job-high", "place_id": 1818,
-                "status": "InGame", "updated_at": now, "log_file": null
+                "status": "InGame", "updated_at": now.saturating_sub(1), "log_file": null
             }
         }
     });
@@ -2345,7 +2392,17 @@ fn t3_22_f08_f21_targeted_session_close_and_high_ping_threshold_alert() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab1 = run_window_frame_tall(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
-    assert!(extract_egui_texts(&tab1).contains("Close This Session"));
+    let tab1_txt = extract_egui_texts(&tab1);
+    // Dashboard renders pure info-only active server cards with ZERO session buttons
+    assert!(!tab1_txt.contains("Focus Window"));
+    assert!(!tab1_txt.contains("Copy Server Link"));
+    assert!(!tab1_txt.contains("Close This Session"));
+    assert!(!tab1_txt.contains("Rejoin Last Server"));
+    assert!(!tab1_txt.contains("Not connected (Roblox not running)"));
+    assert!(
+        count_dashboard_hud_card_images(&tab1) >= 2,
+        "Dashboard must render 2 stacked info-only active server HUD card images"
+    );
 
     assert!(!focus_window_by_pid(mock_target_pid));
     assert!(close_session_by_pid(mock_target_pid));
@@ -2653,7 +2710,7 @@ fn t3_27_f11_f12_ctrl_f_palette_focus_and_unified_fastflags_search() {
 
     let tab2 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num2, ctrl_modifiers());
     assert!(extract_egui_texts(&tab2).contains("Performance & FastFlags"));
-    let tab2_ed = click_text_tall(&ctx, &mut win, &tab2, "[FastFlags Editor & Sync]");
+    let tab2_ed = click_text_tall(&ctx, &mut win, &tab2, "FastFlags Editor & Sync");
 
     let _ = send_key_frame_tall(&ctx, &mut win, egui::Key::F, ctrl_modifiers());
     assert!(
@@ -2819,7 +2876,7 @@ fn t3_29_f12_f13_search_matched_preset_mutation_and_json_undo_restore() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab2 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num2, ctrl_modifiers());
-    let tab2_ed = click_text_tall(&ctx, &mut win, &tab2, "[FastFlags Editor & Sync]");
+    let tab2_ed = click_text_tall(&ctx, &mut win, &tab2, "FastFlags Editor & Sync");
     let tab2_txt = extract_egui_texts(&tab2_ed);
     assert!(tab2_txt.contains("Unified FastFlags Search:"));
     assert!(tab2_txt.contains("Undo (Ctrl+Z)"));
@@ -3101,9 +3158,9 @@ fn t3_33_f15_f16_sound_theme_and_conflicting_sound_mod_packs() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab4 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
-    let tab4_fs = click_text_tall(&ctx, &mut win, &tab4, "[Fonts & Sounds]");
+    let tab4_fs = click_text_tall(&ctx, &mut win, &tab4, "Fonts & Sounds");
     assert!(extract_egui_texts(&tab4_fs).contains("Play Test Audio"));
-    let tab4_packs = click_text_tall(&ctx, &mut win, &tab4_fs, "[Mod Packs]");
+    let tab4_packs = click_text_tall(&ctx, &mut win, &tab4_fs, "Mod Packs");
     let tab4_txt = extract_egui_texts(&tab4_packs);
     assert!(tab4_txt.contains("Move Up"));
     assert!(tab4_txt.contains("Move Down"));
@@ -3159,9 +3216,9 @@ fn t3_34_f15_f17_zip_imported_sound_pack_passes_placeholder_validation() {
     let ctx = create_headless_ctx();
     let mut win = MainWindow::new();
     let tab4 = send_key_frame_tall(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers());
-    let tab4_fs = click_text_tall(&ctx, &mut win, &tab4, "[Fonts & Sounds]");
+    let tab4_fs = click_text_tall(&ctx, &mut win, &tab4, "Fonts & Sounds");
     assert!(extract_egui_texts(&tab4_fs).contains("Play Test Audio"));
-    let tab4_packs = click_text_tall(&ctx, &mut win, &tab4_fs, "[Mod Packs]");
+    let tab4_packs = click_text_tall(&ctx, &mut win, &tab4_fs, "Mod Packs");
     assert!(extract_egui_texts(&tab4_packs).contains("Import .zip Pack..."));
 }
 
@@ -3500,7 +3557,7 @@ fn t3_38_f19_f21_server_history_best_ping_vs_high_ping_hud_threshold() {
     let mut win = MainWindow::new();
     let dash = run_window_frame_tall(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE);
     let dash_txt = extract_egui_texts(&dash);
-    assert!(dash_txt.contains("[HIGH PING]"));
+    assert!(dash_txt.contains("HIGH PING"));
     assert!(dash_txt.contains("Visits: 2"));
     assert!(dash_txt.contains("Best: 48 ms"));
 }

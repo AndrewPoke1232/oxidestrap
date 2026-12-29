@@ -1,5 +1,7 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicU8;
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
@@ -15,8 +17,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, OpenProcess, ReleaseMutex,
-    TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenMutexW, OpenProcess,
+    ReleaseMutex, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
@@ -332,11 +334,21 @@ impl Drop for SafeHandle {
 }
 
 
+enum SingletonHandle {
+    Mutex {
+        handle: SafeHandle,
+        owner_tid: Option<u32>,
+    },
+    Event {
+        _handle: SafeHandle,
+    },
+}
+
 static PROCESS_CACHE: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
 static PROCESS_CACHE_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static STUDIO_PROCESS_CACHE: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
-static MULTI_INSTANCE_HANDLES: Mutex<Vec<SafeHandle>> = Mutex::new(Vec::new());
+static MULTI_INSTANCE_HANDLES: Mutex<Vec<SingletonHandle>> = Mutex::new(Vec::new());
 
 /// Returns cached running Roblox PIDs, refreshing at most once per 1500-2000ms.
 /// Fast-path uses OpenProcess/GetExitCodeProcess on cached PIDs to eliminate expensive ToolHelp32 kernel snapshots when processes are alive.
@@ -349,11 +361,13 @@ pub fn get_cached_roblox_pids() -> Vec<u32> {
                 Duration::from_millis(2000)
             };
             if last_check.elapsed() < ttl {
+                if pids.is_empty() {
+                    return Vec::new();
+                }
                 // If we have cached PIDs, verify whether they are still alive via lightweight OpenProcess
-                let all_still_alive = !pids.is_empty()
-                    && pids
-                        .iter()
-                        .all(|&pid| crate::rpc::discord::DiscordRpc::is_process_running(pid));
+                let all_still_alive = pids
+                    .iter()
+                    .all(|&pid| crate::rpc::discord::DiscordRpc::is_process_running(pid));
                 if all_still_alive {
                     return pids.clone();
                 }
@@ -377,10 +391,12 @@ pub fn get_cached_roblox_studio_pids() -> Vec<u32> {
                 Duration::from_millis(2000)
             };
             if last_check.elapsed() < ttl {
-                let all_still_alive = !pids.is_empty()
-                    && pids
-                        .iter()
-                        .all(|&pid| crate::rpc::discord::DiscordRpc::is_process_running(pid));
+                if pids.is_empty() {
+                    return Vec::new();
+                }
+                let all_still_alive = pids
+                    .iter()
+                    .all(|&pid| crate::rpc::discord::DiscordRpc::is_process_running(pid));
                 if all_still_alive {
                     return pids.clone();
                 }
@@ -415,27 +431,32 @@ pub fn invalidate_process_cache() {
     }
 }
 
-/// Helper that configures a permissive SECURITY_ATTRIBUTES struct with a NULL DACL.
+/// Initializes a caller-owned `SECURITY_DESCRIPTOR` with a permissive NULL DACL and returns a
+/// `SECURITY_ATTRIBUTES` pointing into that caller-owned descriptor (preventing dangling stack pointers).
 /// Explicitly grants full access across all integrity levels, low-privilege tokens, and AppContainers.
-fn create_permissive_security_attributes() -> (SECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES) {
-    unsafe {
-        let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
-        InitializeSecurityDescriptor(&mut sd as *mut _ as _, 1);
-        SetSecurityDescriptorDacl(&mut sd as *mut _ as _, 1, std::ptr::null_mut(), 0);
-
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: &mut sd as *mut _ as _,
-            bInheritHandle: 0,
-        };
-        (sd, sa)
+unsafe fn init_permissive_security_attributes(
+    sd: &mut SECURITY_DESCRIPTOR,
+) -> Option<SECURITY_ATTRIBUTES> {
+    *sd = std::mem::zeroed();
+    let sd_ptr = sd as *mut SECURITY_DESCRIPTOR as *mut core::ffi::c_void;
+    if InitializeSecurityDescriptor(sd_ptr, 1) == 0 {
+        return None;
     }
+    if SetSecurityDescriptorDacl(sd_ptr, 1, std::ptr::null_mut(), 0) == 0 {
+        return None;
+    }
+    Some(SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_ptr,
+        bInheritHandle: 0,
+    })
 }
 
 /// Manages multi-instance synchronization objects (`ROBLOX_singletonMutex` and `ROBLOX_singletonEvent`).
 /// When enabled, holding these handles prevents newly spawned RobloxPlayerBeta instances
 /// from detecting an existing instance, enabling concurrent multi-account execution without closing.
-/// Defensively applies permissive NULL DACL security attributes to handle restricted OS tokens or privilege restrictions.
+/// Defensively applies permissive NULL DACL security attributes and passes `bInitialOwner = 0` so
+/// short-lived worker threads can never abandon `ROBLOX_singletonMutex`.
 pub fn set_multi_instance_enabled(enabled: bool) {
     if let Ok(mut guard) = MULTI_INSTANCE_HANDLES.lock() {
         if enabled {
@@ -443,25 +464,32 @@ pub fn set_multi_instance_enabled(enabled: bool) {
                 let mutex_name: Vec<u16> = "ROBLOX_singletonMutex\0".encode_utf16().collect();
                 let event_name: Vec<u16> = "ROBLOX_singletonEvent\0".encode_utf16().collect();
 
-                let (_sd, sa) = create_permissive_security_attributes();
-
                 unsafe {
-                    // 1. Create/acquire ROBLOX_singletonMutex
-                    let mut m_handle = CreateMutexW(&sa, 1, mutex_name.as_ptr());
+                    let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+                    let sa_opt = init_permissive_security_attributes(&mut sd);
+                    let sa_ptr = sa_opt
+                        .as_ref()
+                        .map_or(std::ptr::null(), |sa| sa as *const SECURITY_ATTRIBUTES);
+
+                    // 1. Create/acquire ROBLOX_singletonMutex with bInitialOwner = 0 so exiting
+                    // worker threads never leave the named mutex in an abandoned state.
+                    let mut m_handle = CreateMutexW(sa_ptr, 0, mutex_name.as_ptr());
                     if m_handle.is_null() {
-                        // Fallback to default security or OpenMutexW
-                        m_handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
+                        m_handle = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
                         if m_handle.is_null() {
                             const SYNCHRONIZE: u32 = 0x00100000;
                             m_handle = OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr());
                         }
                     }
                     if !m_handle.is_null() && m_handle != INVALID_HANDLE_VALUE {
-                        guard.push(SafeHandle(m_handle));
+                        guard.push(SingletonHandle::Mutex {
+                            handle: SafeHandle(m_handle),
+                            owner_tid: None,
+                        });
                     }
 
                     // 2. Create/acquire ROBLOX_singletonEvent (must start non-signaled so booting clients do not receive a spurious wakeup signal)
-                    let mut e_handle = CreateEventW(&sa, 1, 0, event_name.as_ptr());
+                    let mut e_handle = CreateEventW(sa_ptr, 1, 0, event_name.as_ptr());
                     if e_handle.is_null() {
                         e_handle = CreateEventW(std::ptr::null(), 1, 0, event_name.as_ptr());
                         if e_handle.is_null() {
@@ -470,15 +498,26 @@ pub fn set_multi_instance_enabled(enabled: bool) {
                         }
                     }
                     if !e_handle.is_null() && e_handle != INVALID_HANDLE_VALUE {
-                        guard.push(SafeHandle(e_handle));
+                        guard.push(SingletonHandle::Event {
+                            _handle: SafeHandle(e_handle),
+                        });
                     }
                 }
             }
         } else {
-            // Release held mutexes if applicable before drop closes handles
-            for handle in guard.iter() {
-                unsafe {
-                    let _ = ReleaseMutex(handle.0);
+            // Release mutexes only when owned by the current thread; never call ReleaseMutex on Event handles.
+            let cur_tid = unsafe { GetCurrentThreadId() };
+            for entry in guard.iter() {
+                if let SingletonHandle::Mutex {
+                    handle,
+                    owner_tid: Some(tid),
+                } = entry
+                {
+                    if *tid == cur_tid {
+                        unsafe {
+                            let _ = ReleaseMutex(handle.0);
+                        }
+                    }
                 }
             }
             guard.clear();
@@ -502,9 +541,14 @@ pub fn acquire_watcher_lock(pid: u32) -> Option<HANDLE> {
     let name: Vec<u16> = format!("Local\\OxideStrap_Watcher_{}\0", pid)
         .encode_utf16()
         .collect();
-    let (_sd, sa) = create_permissive_security_attributes();
     unsafe {
-        let mut handle = CreateMutexW(&sa, 1, name.as_ptr());
+        let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+        let sa_opt = init_permissive_security_attributes(&mut sd);
+        let sa_ptr = sa_opt
+            .as_ref()
+            .map_or(std::ptr::null(), |sa| sa as *const SECURITY_ATTRIBUTES);
+
+        let mut handle = CreateMutexW(sa_ptr, 1, name.as_ptr());
         if handle.is_null() {
             handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         }
@@ -543,7 +587,54 @@ extern "system" {
     fn timeEndPeriod(uPeriod: u32) -> u32;
 }
 
-static HIGH_RES_TIMER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TimerState {
+    period_refs: usize,
+    sub_ms_refs: usize,
+}
+
+impl TimerState {
+    fn on_enable(&mut self, sub_ms_acquired: bool) -> bool {
+        let should_begin_period = self.period_refs == 0;
+        self.period_refs = self.period_refs.saturating_add(1);
+        if sub_ms_acquired {
+            self.sub_ms_refs = self.sub_ms_refs.saturating_add(1);
+        }
+        should_begin_period
+    }
+
+    /// Computes `(sub_ms_releases, should_end_period)` for an explicit-mode or legacy release.
+    fn on_disable(&mut self, explicit_sub_ms: Option<bool>) -> (usize, bool) {
+        let mut sub_ms_releases = 0usize;
+        let release_one_sub_ms = match explicit_sub_ms {
+            Some(true) => self.sub_ms_refs > 0,
+            Some(false) => false,
+            None => self.sub_ms_refs > 0 && self.period_refs <= self.sub_ms_refs,
+        };
+        if release_one_sub_ms {
+            self.sub_ms_refs -= 1;
+            sub_ms_releases += 1;
+        }
+        let mut should_end_period = false;
+        if self.period_refs > 0 {
+            self.period_refs -= 1;
+            if self.period_refs == 0 {
+                should_end_period = true;
+                if self.sub_ms_refs > 0 {
+                    sub_ms_releases += self.sub_ms_refs;
+                    self.sub_ms_refs = 0;
+                }
+            }
+        }
+        (sub_ms_releases, should_end_period)
+    }
+}
+
+#[cfg(windows)]
+static HIGH_RES_TIMER_STATE: Mutex<TimerState> = Mutex::new(TimerState {
+    period_refs: 0,
+    sub_ms_refs: 0,
+});
 
 /// Enables high-resolution Windows timer precision (`timeBeginPeriod(1)` + optional `0.500ms`
 /// `NtSetTimerResolution` after opting the calling watcher out of Windows 11 `IGNORE_TIMER_RESOLUTION`).
@@ -556,14 +647,43 @@ pub fn enable_high_resolution_timer_with_mode(sub_ms: bool) {
     #[cfg(windows)]
     {
         let _ = crate::launcher::perf_runtime::opt_out_current_process_timer_throttling();
-        let prev = HIGH_RES_TIMER_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if prev == 0 {
+        let mut state = HIGH_RES_TIMER_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sub_ms_acquired = if sub_ms {
+            crate::launcher::perf_runtime::enable_sub_ms_timer().is_some()
+        } else {
+            false
+        };
+        if state.on_enable(sub_ms_acquired) {
             unsafe {
                 timeBeginPeriod(1);
             }
         }
-        if sub_ms {
-            let _ = crate::launcher::perf_runtime::enable_sub_ms_timer();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sub_ms;
+    }
+}
+
+/// Disables high-resolution timer precision with explicit sub-ms mode matching the prior
+/// `enable_high_resolution_timer_with_mode(sub_ms)` call so 1ms holders never prematurely cancel 0.5ms holders.
+#[allow(dead_code)]
+pub fn disable_high_resolution_timer_with_mode(sub_ms: bool) {
+    #[cfg(windows)]
+    {
+        let mut state = HIGH_RES_TIMER_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (sub_ms_releases, should_end_period) = state.on_disable(Some(sub_ms));
+        for _ in 0..sub_ms_releases {
+            crate::launcher::perf_runtime::disable_sub_ms_timer();
+        }
+        if should_end_period {
+            unsafe {
+                timeEndPeriod(1);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -573,78 +693,22 @@ pub fn enable_high_resolution_timer_with_mode(sub_ms: bool) {
 }
 
 /// Disables high resolution timer precision (`timeEndPeriod(1)` + sub-ms release) when all Roblox/Studio instances terminate.
+/// Backward-compatible: releases a sub-ms ref only when `period_refs <= sub_ms_refs` so a 1ms caller cannot prematurely cancel a 0.5ms caller.
 pub fn disable_high_resolution_timer() {
     #[cfg(windows)]
     {
-        crate::launcher::perf_runtime::disable_sub_ms_timer();
-        let _ = HIGH_RES_TIMER_COUNT.fetch_update(
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-            |val| {
-                if val > 0 {
-                    Some(val - 1)
-                } else {
-                    Some(0)
-                }
-            },
-        ).map(|prev| {
-            if prev == 1 {
-                unsafe {
-                    timeEndPeriod(1);
-                }
-            }
-        });
-    }
-}
-
-#[cfg(windows)]
-const PROCESS_IO_PRIORITY: u32 = 33;
-#[cfg(windows)]
-const IO_PRIORITY_VERY_LOW: u32 = 0;
-#[cfg(windows)]
-const IO_PRIORITY_NORMAL: u32 = 2;
-
-#[cfg(windows)]
-type NtSetInformationProcessFn = unsafe extern "system" fn(
-    process_handle: HANDLE,
-    process_information_class: u32,
-    process_information: *const core::ffi::c_void,
-    process_information_length: u32,
-) -> i32;
-
-#[cfg(windows)]
-fn cached_nt_set_information_process() -> Option<NtSetInformationProcessFn> {
-    static FN: OnceLock<Option<NtSetInformationProcessFn>> = OnceLock::new();
-    *FN.get_or_init(|| unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
-        if ntdll.is_null() {
-            return None;
+        let mut state = HIGH_RES_TIMER_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (sub_ms_releases, should_end_period) = state.on_disable(None);
+        for _ in 0..sub_ms_releases {
+            crate::launcher::perf_runtime::disable_sub_ms_timer();
         }
-        GetProcAddress(ntdll, b"NtSetInformationProcess\0".as_ptr())
-            .map(|p| std::mem::transmute::<_, NtSetInformationProcessFn>(p))
-    })
-}
-
-/// Applies an unprivileged Windows I/O priority hint (`ProcessIoPriority = 33`) on an open
-/// `PROCESS_SET_INFORMATION` handle (including the `GetCurrentProcess()` pseudo-handle `-1`).
-/// Non-zero `NTSTATUS` values are treated gracefully as non-fatal no-ops returning `false`.
-#[cfg(windows)]
-fn apply_io_priority_on_handle(handle: HANDLE, io_prio: u32) -> bool {
-    if handle.is_null() {
-        return false;
-    }
-    let Some(nt_set) = cached_nt_set_information_process() else {
-        return false;
-    };
-    let prio = io_prio;
-    unsafe {
-        nt_set(
-            handle,
-            PROCESS_IO_PRIORITY,
-            &prio as *const u32 as *const core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        ) == 0
+        if should_end_period {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
     }
 }
 
@@ -707,12 +771,18 @@ pub fn apply_process_qos(pid: u32, elevate_priority: bool) -> bool {
     }
 }
 
-/// Applies full zero-downgrade launch QoS to a target Player or Studio PID:
-/// - Optional `ABOVE_NORMAL_PRIORITY_CLASS` + foreground priority boost
-/// - Windows 11 Efficiency Mode (EcoQoS) & timer-coalescing opt-out
+/// Applies full zero-downgrade launch QoS to a target Player or Studio PID using ONE handle
+/// (`PROCESS_SET_INFORMATION | PROCESS_SET_LIMITED_INFORMATION`):
+/// - Optional `ABOVE_NORMAL_PRIORITY_CLASS` (skipped when `preserve_startup_burst` is true so an
+///   active `HIGH_PRIORITY_CLASS` startup burst is not prematurely overwritten) + priority boost
+/// - Windows 11 Efficiency Mode (EcoQoS) & timer-coalescing opt-out (`ProcessPowerThrottling`)
 /// - Working-set memory priority protection (`MEMORY_PRIORITY_NORMAL = 5`)
-/// - Hybrid CPU P-Core / asymmetric AMD X3D V-Cache CCD soft CPU Set pinning
-pub fn apply_lossless_process_qos(pid: u32, config: &crate::config::AppConfig) -> bool {
+/// - Hybrid CPU P-Core / asymmetric AMD X3D V-Cache CCD soft CPU Set pinning on the same handle
+pub fn apply_lossless_process_qos_with_burst(
+    pid: u32,
+    config: &crate::config::AppConfig,
+    preserve_startup_burst: bool,
+) -> bool {
     if pid == 0 || pid == 4 || TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
         return false;
     }
@@ -721,13 +791,19 @@ pub fn apply_lossless_process_qos(pid: u32, config: &crate::config::AppConfig) -
     unsafe {
         use windows_sys::Win32::System::Threading::{
             OpenProcess, SetPriorityClass, SetProcessPriorityBoost, ABOVE_NORMAL_PRIORITY_CLASS,
-            PROCESS_SET_INFORMATION,
+            PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
         };
 
-        let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        let handle = OpenProcess(
+            PROCESS_SET_INFORMATION | PROCESS_SET_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
             if config.high_priority_process {
-                if SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0 {
+                if !preserve_startup_burst
+                    && SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0
+                {
                     any_ok = true;
                 }
                 let _ = SetProcessPriorityBoost(handle, 0);
@@ -735,19 +811,124 @@ pub fn apply_lossless_process_qos(pid: u32, config: &crate::config::AppConfig) -
             if disable_power_throttling_on_handle(handle) {
                 any_ok = true;
             }
-            if apply_io_priority_on_handle(handle, IO_PRIORITY_NORMAL) {
-                any_ok = true;
-            }
             if config.protect_memory_priority
                 && crate::launcher::perf_runtime::apply_memory_priority_normal_on_handle(handle)
             {
                 any_ok = true;
             }
+            if config.pin_p_cores_enabled
+                && crate::launcher::perf_runtime::apply_cpu_set_pinning_on_handle(handle)
+            {
+                any_ok = true;
+            }
             CloseHandle(handle);
+        } else if config.pin_p_cores_enabled
+            && crate::launcher::perf_runtime::apply_cpu_set_pinning_to_pid(pid, true)
+        {
+            any_ok = true;
         }
     }
-    if crate::launcher::perf_runtime::apply_cpu_set_pinning_to_pid(pid, config.pin_p_cores_enabled) {
-        any_ok = true;
+    #[cfg(not(windows))]
+    {
+        let _ = (config, preserve_startup_burst);
+    }
+    any_ok
+}
+
+/// Applies full zero-downgrade launch QoS to a target Player or Studio PID:
+/// - Optional `ABOVE_NORMAL_PRIORITY_CLASS` + foreground priority boost
+/// - Windows 11 Efficiency Mode (EcoQoS) & timer-coalescing opt-out
+/// - Working-set memory priority protection (`MEMORY_PRIORITY_NORMAL = 5`)
+/// - Hybrid CPU P-Core / asymmetric AMD X3D V-Cache CCD soft CPU Set pinning
+pub fn apply_lossless_process_qos(pid: u32, config: &crate::config::AppConfig) -> bool {
+    apply_lossless_process_qos_with_burst(pid, config, false)
+}
+
+#[cfg(windows)]
+pub(crate) const fn compute_step_down_priority_class(high_priority_enabled: bool) -> u32 {
+    if high_priority_enabled {
+        windows_sys::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS
+    } else {
+        windows_sys::Win32::System::Threading::NORMAL_PRIORITY_CLASS
+    }
+}
+
+/// Steps down a temporary startup `HIGH_PRIORITY_CLASS` burst cleanly to steady-state
+/// `ABOVE_NORMAL_PRIORITY_CLASS` (when `high_priority_enabled` is true) or `NORMAL_PRIORITY_CLASS`
+/// via documented `kernel32!SetPriorityClass`.
+#[allow(dead_code)]
+pub fn step_down_startup_priority_burst(pid: u32, high_priority_enabled: bool) -> bool {
+    if pid == 0
+        || pid == 4
+        || TEST_SAFETY_GUARD.load(Ordering::SeqCst)
+        || crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, SetPriorityClass, PROCESS_SET_INFORMATION,
+        };
+
+        let target_class = compute_step_down_priority_class(high_priority_enabled);
+        let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let ok = SetPriorityClass(handle, target_class) != 0;
+            CloseHandle(handle);
+            return ok;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = high_priority_enabled;
+    }
+    false
+}
+
+/// Reverts a target process's CPU scheduling priority to `NORMAL_PRIORITY_CLASS` and/or clears
+/// process-default soft CPU Set pinning (`SetProcessDefaultCpuSets(h, NULL, 0)`) when the user
+/// toggles high priority or P-core pinning off mid-session.
+#[allow(dead_code)]
+pub fn reset_process_qos_to_normal(
+    pid: u32,
+    reset_priority: bool,
+    reset_cpu_sets: bool,
+) -> bool {
+    if pid == 0
+        || pid == 4
+        || (!reset_priority && !reset_cpu_sets)
+        || is_qos_os_mutation_blocked()
+    {
+        return false;
+    }
+    let mut any_ok = false;
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, SetPriorityClass, NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
+            PROCESS_SET_LIMITED_INFORMATION,
+        };
+
+        let mut access = 0u32;
+        if reset_priority {
+            access |= PROCESS_SET_INFORMATION;
+        }
+        if reset_cpu_sets {
+            access |= PROCESS_SET_LIMITED_INFORMATION;
+        }
+        let handle = OpenProcess(access, 0, pid);
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            if reset_priority && SetPriorityClass(handle, NORMAL_PRIORITY_CLASS) != 0 {
+                any_ok = true;
+            }
+            if reset_cpu_sets
+                && crate::launcher::perf_runtime::clear_cpu_set_pinning_on_handle(handle)
+            {
+                any_ok = true;
+            }
+            CloseHandle(handle);
+        }
     }
     any_ok
 }
@@ -945,23 +1126,26 @@ pub fn set_current_process_eco_qos(enable_execution_speed: bool, ignore_timer_re
     }
 }
 
-/// Restores normal interactive QoS on the CURRENT process (`NORMAL_PRIORITY_CLASS`,
-/// clears `EXECUTION_SPEED`, restores `MEMORY_PRIORITY_NORMAL = 5` and `IO_PRIORITY_NORMAL = 2`).
-/// Ensures GUI/splash/launcher processes spawned from `--tray` never inherit EcoQoS or low I/O priority.
+/// Restores normal interactive QoS on the CURRENT process using documented `kernel32` APIs only:
+/// `PROCESS_MODE_BACKGROUND_END`, `NORMAL_PRIORITY_CLASS`, clearing `ProcessPowerThrottling`
+/// `EXECUTION_SPEED`, and restoring `MEMORY_PRIORITY_NORMAL = 5`.
+/// Ensures GUI/splash/launcher processes spawned from `--tray` never inherit EcoQoS or low priority.
 pub fn restore_current_process_normal_qos() {
     if is_qos_os_mutation_blocked() {
         return;
     }
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, SetPriorityClass, NORMAL_PRIORITY_CLASS,
+            PROCESS_MODE_BACKGROUND_END,
+        };
 
-        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
         let cur = GetCurrentProcess();
+        let _ = SetPriorityClass(cur, PROCESS_MODE_BACKGROUND_END);
         let _ = SetPriorityClass(cur, NORMAL_PRIORITY_CLASS);
         set_current_process_eco_qos(false, false);
         let _ = crate::launcher::perf_runtime::apply_memory_priority_normal_on_handle(cur);
-        let _ = apply_io_priority_on_handle(cur, IO_PRIORITY_NORMAL);
     }
 }
 
@@ -994,7 +1178,6 @@ fn demote_current_process_background_qos(memory_priority: u32) {
         let cur = GetCurrentProcess();
         let _ = SetPriorityClass(cur, BELOW_NORMAL_PRIORITY_CLASS);
         let _ = crate::launcher::perf_runtime::apply_memory_priority_on_handle(cur, memory_priority);
-        let _ = apply_io_priority_on_handle(cur, IO_PRIORITY_VERY_LOW);
     }
     #[cfg(not(windows))]
     {
@@ -1003,7 +1186,7 @@ fn demote_current_process_background_qos(memory_priority: u32) {
 }
 
 /// Demotes OxideStrap's background `--tray` companion process to `BELOW_NORMAL_PRIORITY_CLASS`,
-/// `MEMORY_PRIORITY_VERY_LOW (1)`, `IoPriorityVeryLow (0)`, and full Windows 11 EcoQoS
+/// `MEMORY_PRIORITY_VERY_LOW (1)`, and full Windows 11 EcoQoS
 /// (`EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`) so idle tray RAM and wakeups stay near zero.
 pub fn demote_current_process_for_background_tray() {
     const MEMORY_PRIORITY_VERY_LOW: u32 = 1;
@@ -1011,16 +1194,16 @@ pub fn demote_current_process_for_background_tray() {
     set_current_process_eco_qos(true, true);
 }
 
-/// Demotes OxideStrap's background `--watch` companion process to `BELOW_NORMAL_PRIORITY_CLASS`,
-/// `MEMORY_PRIORITY_LOW (2)`, and `IoPriorityVeryLow (0)` WITHOUT process-wide `EXECUTION_SPEED`
-/// or `IGNORE_TIMER_RESOLUTION` so the in-process cursor overlay and 0.5ms kernel timer stay crisp.
+/// Demotes OxideStrap's background `--watch` companion process to `BELOW_NORMAL_PRIORITY_CLASS`
+/// and `MEMORY_PRIORITY_LOW (2)` WITHOUT process-wide `EXECUTION_SPEED` or
+/// `IGNORE_TIMER_RESOLUTION` so the in-process cursor overlay and 0.5ms kernel timer stay crisp.
 pub fn demote_current_process_for_background_watcher() {
     const MEMORY_PRIORITY_LOW: u32 = 2;
     demote_current_process_background_qos(MEMORY_PRIORITY_LOW);
 }
 
-/// Demotes OxideStrap's short-lived `--notify-overlay` HUD process to `BELOW_NORMAL_PRIORITY_CLASS`,
-/// `MEMORY_PRIORITY_LOW (2)`, and `IoPriorityVeryLow (0)` so toast banners never preempt Roblox.
+/// Demotes OxideStrap's short-lived `--notify-overlay` HUD process to `BELOW_NORMAL_PRIORITY_CLASS`
+/// and `MEMORY_PRIORITY_LOW (2)` so toast banners never preempt Roblox.
 pub fn demote_current_process_for_overlay_hud() {
     const MEMORY_PRIORITY_LOW: u32 = 2;
     demote_current_process_background_qos(MEMORY_PRIORITY_LOW);
@@ -1184,8 +1367,8 @@ pub fn recover_window_swapchain_resize_nudge(pid: u32) -> bool {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WS_MAXIMIZE,
+            GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_ASYNCWINDOWPOS,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WS_MAXIMIZE,
         };
 
         let wins = find_client_windows_for_pid(pid);
@@ -1212,7 +1395,8 @@ pub fn recover_window_swapchain_resize_nudge(pid: u32) -> bool {
 
             if zoomed {
                 let style = GetWindowLongW(hwnd, GWL_STYLE);
-                let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER;
+                let flags =
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS;
                 let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE as i32));
                 let _ = SetWindowPos(hwnd, std::ptr::null_mut(), rect.left, rect.top, w - 1, h, flags);
                 std::thread::sleep(Duration::from_millis(80));
@@ -1221,7 +1405,7 @@ pub fn recover_window_swapchain_resize_nudge(pid: u32) -> bool {
             } else {
                 // Windowed Roblox enforces an 800px minimum width via WM_GETMINMAXINFO; grow +1px
                 // rather than shrinking -1px so default 800px windows actually emit a resize event.
-                let flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER;
+                let flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS;
                 let _ = SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, w + 1, h, flags);
                 std::thread::sleep(Duration::from_millis(80));
                 let _ = SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, w, h, flags);
@@ -1235,6 +1419,70 @@ pub fn recover_window_swapchain_resize_nudge(pid: u32) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+/// Safely terminates `pid` ONLY if the image basename queried on the exact same Win32 process
+/// handle matches `expected_exe_lower` (case-insensitive), eliminating PID-reuse kill races.
+pub fn terminate_process_if_exe_matches(
+    pid: u32,
+    expected_exe_lower: &str,
+    exit_code: u32,
+) -> bool {
+    if pid == 0 || pid == 4 || expected_exe_lower.is_empty() {
+        return false;
+    }
+    if TEST_SAFETY_GUARD.load(Ordering::SeqCst) {
+        if let Ok(mut guard) = MOCK_ROBLOX_PIDS.write() {
+            if let Some(ref mut pids) = *guard {
+                if let Some(pos) = pids.iter().position(|&p| p == pid) {
+                    pids.remove(pos);
+                    return true;
+                }
+            }
+        }
+        eprintln!(
+            "[OxideStrap Test Safety] Guard intercepted attempt to terminate PID {} ({}) without mock authorization; aborting call to Win32 TerminateProcess.",
+            pid, expected_exe_lower
+        );
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut name_buf = [0u16; 512];
+        let mut size = name_buf.len() as u32;
+        let exe_matches = if QueryFullProcessImageNameW(
+            handle,
+            0,
+            name_buf.as_mut_ptr(),
+            &mut size,
+        ) != 0
+            && size > 0
+        {
+            let len = (size as usize).min(name_buf.len());
+            let full_path = String::from_utf16_lossy(&name_buf[..len]);
+            let base = full_path
+                .rsplit(|c| c == '\\' || c == '/')
+                .next()
+                .unwrap_or(&full_path);
+            base.eq_ignore_ascii_case(expected_exe_lower)
+        } else {
+            false
+        };
+        let terminated = if exe_matches {
+            TerminateProcess(handle, exit_code) != 0
+        } else {
+            false
+        };
+        CloseHandle(handle);
+        terminated
     }
 }
 
@@ -1306,7 +1554,7 @@ pub fn close_session_by_pid(pid: u32) -> bool {
     if pid == 0 || pid == 4 {
         return false;
     }
-    let killed = terminate_process_by_pid(pid, 0);
+    let killed = terminate_process_if_exe_matches(pid, "robloxplayerbeta.exe", 0);
     let already_dead = !killed
         && !TEST_SAFETY_GUARD.load(Ordering::SeqCst)
         && !crate::rpc::discord::DiscordRpc::is_process_running(pid);
@@ -1743,11 +1991,13 @@ fn clean_orphan_roblox_processes_with_age(min_age: Duration, enforce_on_exit: bo
     cleaned
 }
 
-fn terminate_non_studio_crash_handlers(crash_pids: &[u32]) -> usize {
+fn terminate_non_studio_crash_handlers_with_studio(
+    crash_pids: &[u32],
+    studio_running: bool,
+) -> usize {
     if crash_pids.is_empty() {
         return 0;
     }
-    let studio_running = !find_roblox_studio_pids().is_empty();
     let studio_dirs = if studio_running {
         crate::launcher::updater::RobloxUpdater::get_all_installed_studio_dirs()
     } else {
@@ -1765,17 +2015,28 @@ fn terminate_non_studio_crash_handlers(crash_pids: &[u32]) -> usize {
     terminated
 }
 
-/// Synchronously clears `--launch-to-tray` holdovers and >=20s abandoned zombies before spawning
-/// a new `RobloxPlayerBeta.exe`, without toggling `ROBLOX_singletonMutex`/`ROBLOX_singletonEvent`.
-pub fn clean_tray_holdover_processes_before_launch() -> usize {
-    invalidate_process_cache();
-    let (pids, crash_pids) = collect_roblox_and_crash_pids();
-    if pids.is_empty() && crash_pids.is_empty() {
+fn terminate_non_studio_crash_handlers(crash_pids: &[u32]) -> usize {
+    if crash_pids.is_empty() {
         return 0;
     }
+    let studio_running = !find_roblox_studio_pids().is_empty();
+    terminate_non_studio_crash_handlers_with_studio(crash_pids, studio_running)
+}
 
-    let mut cleaned = 0;
-    let mut killed_roblox = 0;
+/// Synchronously clears `--launch-to-tray` holdovers and >=20s abandoned zombies before spawning
+/// a new `RobloxPlayerBeta.exe`, without toggling `ROBLOX_singletonMutex`/`ROBLOX_singletonEvent`.
+/// Runs a SINGLE `CreateToolhelp32Snapshot` and populates `PROCESS_CACHE` with the surviving
+/// `RobloxPlayerBeta.exe` PIDs so subsequent `is_roblox_running()` / `get_cached_roblox_pids()`
+/// calls within cache TTL avoid extra kernel snapshots.
+/// Returns `(cleaned_count, remaining_roblox_player_count)`.
+pub fn clean_tray_holdover_processes_before_launch_with_remaining() -> (usize, usize) {
+    let (pids, studio_pids, crash_pids) = find_player_studio_and_crash_pids_single_snapshot();
+    if pids.is_empty() && crash_pids.is_empty() {
+        return (0, 0);
+    }
+
+    let mut cleaned = 0usize;
+    let mut surviving_pids: Vec<u32> = Vec::with_capacity(pids.len());
     let active_pids: std::collections::HashSet<u32> = if pids.is_empty() {
         std::collections::HashSet::new()
     } else {
@@ -1788,6 +2049,7 @@ pub fn clean_tray_holdover_processes_before_launch() -> usize {
     for &pid in &pids {
         let has_visible = process_has_visible_window(pid);
         if has_visible {
+            surviving_pids.push(pid);
             continue;
         }
         if is_tray_launch_process(pid) {
@@ -1797,13 +2059,15 @@ pub fn clean_tray_holdover_processes_before_launch() -> usize {
             );
             if terminate_process_by_pid(pid, 0) {
                 cleaned += 1;
-                killed_roblox += 1;
+                continue;
             }
+            surviving_pids.push(pid);
             continue;
         }
 
         let has_active_session = active_pids.contains(&pid);
         let has_watcher = is_watcher_running(pid);
+        let mut terminated = false;
         if let Some(creation_time) = crate::rpc::discord::DiscordRpc::get_process_creation_time(pid) {
             if let Ok(elapsed) = std::time::SystemTime::now().duration_since(creation_time) {
                 if should_terminate_orphan_player_process_with_mode(
@@ -1821,21 +2085,35 @@ pub fn clean_tray_holdover_processes_before_launch() -> usize {
                     );
                     if terminate_process_by_pid(pid, 0) {
                         cleaned += 1;
-                        killed_roblox += 1;
+                        terminated = true;
                     }
                 }
             }
         }
+        if !terminated {
+            surviving_pids.push(pid);
+        }
     }
 
-    if pids.len() == killed_roblox && !crash_pids.is_empty() {
-        cleaned += terminate_non_studio_crash_handlers(&crash_pids);
+    if surviving_pids.is_empty() && !crash_pids.is_empty() {
+        cleaned += terminate_non_studio_crash_handlers_with_studio(
+            &crash_pids,
+            !studio_pids.is_empty(),
+        );
     }
 
-    if cleaned > 0 {
-        invalidate_process_cache();
+    let remaining = surviving_pids.len();
+    if let Ok(mut guard) = PROCESS_CACHE.lock() {
+        *guard = Some((Instant::now(), surviving_pids));
     }
-    cleaned
+    (cleaned, remaining)
+}
+
+/// Synchronously clears `--launch-to-tray` holdovers and >=20s abandoned zombies before spawning
+/// a new `RobloxPlayerBeta.exe`, without toggling `ROBLOX_singletonMutex`/`ROBLOX_singletonEvent`.
+#[allow(dead_code)]
+pub fn clean_tray_holdover_processes_before_launch() -> usize {
+    clean_tray_holdover_processes_before_launch_with_remaining().0
 }
 
 /// Scans for abandoned headless `RobloxPlayerBeta.exe` processes during periodic ticks
@@ -1947,6 +2225,7 @@ pub fn kill_orphan_crash_handler_processes() -> usize {
 }
 
 /// Terminates all currently active `RobloxCrashHandler.exe` processes.
+#[allow(dead_code)]
 pub fn kill_crash_handler_processes() -> usize {
     let mut terminated = 0;
     for pid in find_roblox_crash_handler_pids() {
@@ -1964,7 +2243,7 @@ pub fn kill_crash_handler_processes() -> usize {
 /// Therefore, this function ALWAYS ensures `RobloxCrashHandler.exe` is intact on disk (restoring any
 /// `.disabled` backup), and when `disable` is true, terminates active `RobloxCrashHandler.exe`
 /// child processes after startup.
-pub fn configure_crash_handler(version_dir: &Path, disable: bool) -> std::io::Result<()> {
+pub fn configure_crash_handler(version_dir: &Path, _disable: bool) -> std::io::Result<()> {
     let target = version_dir.join("RobloxCrashHandler.exe");
     let disabled = version_dir.join("RobloxCrashHandler.exe.disabled");
 
@@ -1982,23 +2261,35 @@ pub fn configure_crash_handler(version_dir: &Path, disable: bool) -> std::io::Re
     // never fails its startup `CrashReportLog` check (`INVAID_HANDLER_PATH`).
     if disabled.is_file() {
         remove_readonly(&disabled);
+        let mut last_err: Option<std::io::Error> = None;
         for _ in 0..5 {
             if !target.exists() {
-                if std::fs::rename(&disabled, &target).is_ok() {
-                    break;
+                match std::fs::rename(&disabled, &target) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
                 }
             } else {
-                if std::fs::remove_file(&disabled).is_ok() {
-                    break;
+                match std::fs::remove_file(&disabled) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
                 }
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-    }
-
-    if disable && !is_roblox_running() {
-        // Only terminate stale crash handler processes if Roblox is not currently running
-        let _ = kill_crash_handler_processes();
+        if disabled.is_file() && !target.exists() {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Failed to restore RobloxCrashHandler.exe from RobloxCrashHandler.exe.disabled",
+                )
+            }));
+        }
     }
 
     Ok(())
@@ -2022,9 +2313,556 @@ pub fn configure_crash_handler_for_installed(disable: bool) -> std::io::Result<(
         }
     }
     if disable && !is_roblox_running() {
-        let _ = kill_crash_handler_processes();
+        let _ = kill_orphan_crash_handler_processes();
     }
     Ok(())
+}
+
+/// Visibility state of a top-level application window on the Windows desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowVisibilityState {
+    Visible,
+    FullyOccluded,
+}
+
+#[derive(Default)]
+struct OcclusionScratch {
+    #[allow(dead_code)]
+    occluders: Vec<[i32; 4]>,
+    remaining: Vec<[i32; 4]>,
+    next: Vec<[i32; 4]>,
+}
+
+thread_local! {
+    static OCCLUSION_SCRATCH: std::cell::RefCell<OcclusionScratch> =
+        std::cell::RefCell::new(OcclusionScratch::default());
+}
+
+/// Exact 2D axis-aligned rectangle subtraction using caller-owned scratch buffers so hot
+/// 150ms Z-order occlusion probes perform zero per-tick heap allocations.
+fn is_rect_fully_covered_with_scratch(
+    target: [i32; 4],
+    occluders: &[[i32; 4]],
+    remaining: &mut Vec<[i32; 4]>,
+    next: &mut Vec<[i32; 4]>,
+) -> bool {
+    const MAX_FRAGMENTS: usize = 64;
+    if target[0] >= target[2] || target[1] >= target[3] {
+        return true;
+    }
+
+    remaining.clear();
+    remaining.push(target);
+
+    for &occ in occluders {
+        if remaining.is_empty() {
+            return true;
+        }
+        if occ[0] >= occ[2] || occ[1] >= occ[3] {
+            continue;
+        }
+        if occ[2] <= target[0]
+            || occ[0] >= target[2]
+            || occ[3] <= target[1]
+            || occ[1] >= target[3]
+        {
+            continue;
+        }
+
+        next.clear();
+        for &r in remaining.iter() {
+            let ix0 = r[0].max(occ[0]);
+            let iy0 = r[1].max(occ[1]);
+            let ix1 = r[2].min(occ[2]);
+            let iy1 = r[3].min(occ[3]);
+
+            if ix0 >= ix1 || iy0 >= iy1 {
+                next.push(r);
+                continue;
+            }
+
+            // Split the uncovered portion of `r` into up to 4 non-overlapping strips:
+            // Top strip
+            if iy0 > r[1] {
+                next.push([r[0], r[1], r[2], iy0]);
+            }
+            // Bottom strip
+            if iy1 < r[3] {
+                next.push([r[0], iy1, r[2], r[3]]);
+            }
+            // Left middle strip
+            if ix0 > r[0] {
+                next.push([r[0], iy0, ix0, iy1]);
+            }
+            // Right middle strip
+            if ix1 < r[2] {
+                next.push([ix1, iy0, r[2], iy1]);
+            }
+
+            if next.len() > MAX_FRAGMENTS {
+                // Conservative fallback under extreme fragmentation: keep rendering as Visible.
+                return false;
+            }
+        }
+        std::mem::swap(remaining, next);
+    }
+
+    remaining.is_empty()
+}
+
+/// Exact 2D axis-aligned rectangle subtraction: returns `true` iff 100% of `target`
+/// (`[left, top, right, bottom]`) is covered by the union of `occluders`.
+/// Caps intermediate fragment count at 64 so pathological overlapping window stacks never blow up
+/// (conservatively returning `false` / visible if the cap would be exceeded).
+#[allow(dead_code)]
+pub fn is_rect_fully_covered(target: [i32; 4], occluders: &[[i32; 4]]) -> bool {
+    OCCLUSION_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let OcclusionScratch {
+            remaining, next, ..
+        } = &mut *scratch;
+        is_rect_fully_covered_with_scratch(target, occluders, remaining, next)
+    })
+}
+
+/// Finds the largest visible top-level window belonging to the current process (`GetCurrentProcessId()`),
+/// returning `0` in test harness mode or when no window exists yet.
+pub fn find_current_process_main_hwnd() -> isize {
+    if cfg!(test)
+        || is_test_safety_guard_active()
+        || crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        return 0;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::BOOL;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        };
+
+        struct MainHwndSearch {
+            pid: u32,
+            best_hwnd: isize,
+            best_area: i64,
+            fallback_iconic: isize,
+        }
+
+        unsafe extern "system" fn enum_main_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut MainHwndSearch);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut w_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut w_pid);
+            if w_pid != ctx.pid {
+                return 1;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            // Ignore click-through layered overlay windows (HUD/cursor overlays)
+            if (ex & WS_EX_TRANSPARENT) != 0 && (ex & WS_EX_LAYERED) != 0 {
+                return 1;
+            }
+            if IsIconic(hwnd) != 0 {
+                if ctx.fallback_iconic == 0 && (ex & WS_EX_TOOLWINDOW) == 0 {
+                    ctx.fallback_iconic = hwnd as isize;
+                }
+                return 1;
+            }
+            let mut rc: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rc) != 0 {
+                let w = (rc.right as i64).saturating_sub(rc.left as i64);
+                let h = (rc.bottom as i64).saturating_sub(rc.top as i64);
+                if w > 0 && h > 0 {
+                    let area = w.saturating_mul(h);
+                    if area > ctx.best_area {
+                        ctx.best_area = area;
+                        ctx.best_hwnd = hwnd as isize;
+                    }
+                }
+            }
+            1
+        }
+
+        let mut ctx = MainHwndSearch {
+            pid: GetCurrentProcessId(),
+            best_hwnd: 0,
+            best_area: 0,
+            fallback_iconic: 0,
+        };
+        let _ = EnumWindows(Some(enum_main_cb), &mut ctx as *mut MainHwndSearch as LPARAM);
+        if ctx.best_hwnd != 0 {
+            ctx.best_hwnd
+        } else {
+            ctx.fallback_iconic
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+#[cfg(windows)]
+unsafe fn query_dwm_or_window_rect(hwnd: HWND) -> Option<[i32; 4]> {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let mut rc: RECT = std::mem::zeroed();
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        &mut rc as *mut RECT as *mut core::ffi::c_void,
+        std::mem::size_of::<RECT>() as u32,
+    ) == 0
+    {
+        return Some([rc.left, rc.top, rc.right, rc.bottom]);
+    }
+    if GetWindowRect(hwnd, &mut rc) != 0 {
+        return Some([rc.left, rc.top, rc.right, rc.bottom]);
+    }
+    None
+}
+
+#[cfg(windows)]
+unsafe fn is_hwnd_dwm_cloaked(hwnd: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    ) == 0
+        && cloaked != 0
+}
+
+/// Exact Win32 Z-order occlusion detector for a top-level `HWND`.
+/// Returns `WindowVisibilityState::FullyOccluded` iff the window is minimized, hidden, cloaked
+/// (e.g. on another Virtual Desktop), off-screen, or 100% covered by opaque higher-Z windows.
+/// Any single visible pixel (unfocused side-by-side, half-covered, 99% covered) returns `Visible`.
+pub fn probe_hwnd_visibility(hwnd: isize) -> WindowVisibilityState {
+    if hwnd == 0
+        || cfg!(test)
+        || is_test_safety_guard_active()
+        || crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        return WindowVisibilityState::Visible;
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{GetWindowRgnBox, COMPLEXREGION, NULLREGION};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetLayeredWindowAttributes, GetSystemMetrics, GetWindow, GetWindowLongW, GWL_EXSTYLE,
+            GW_HWNDPREV, LWA_ALPHA, LWA_COLORKEY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TRANSPARENT,
+        };
+
+        let raw = hwnd as HWND;
+        if IsWindow(raw) == 0 {
+            return WindowVisibilityState::Visible;
+        }
+        if IsIconic(raw) != 0 || IsWindowVisible(raw) == 0 {
+            return WindowVisibilityState::FullyOccluded;
+        }
+        if is_hwnd_dwm_cloaked(raw) {
+            return WindowVisibilityState::FullyOccluded;
+        }
+
+        let Some(self_raw_rect) = query_dwm_or_window_rect(raw) else {
+            return WindowVisibilityState::Visible;
+        };
+
+        // Clip target rect to the Windows virtual desktop so off-screen overhang doesn't fake visibility
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let target_rect = if vw > 0 && vh > 0 {
+            [
+                self_raw_rect[0].max(vx),
+                self_raw_rect[1].max(vy),
+                self_raw_rect[2].min(vx.saturating_add(vw)),
+                self_raw_rect[3].min(vy.saturating_add(vh)),
+            ]
+        } else {
+            self_raw_rect
+        };
+        if target_rect[0] >= target_rect[2] || target_rect[1] >= target_rect[3] {
+            return WindowVisibilityState::FullyOccluded;
+        }
+
+        OCCLUSION_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let OcclusionScratch {
+                occluders,
+                remaining,
+                next,
+            } = &mut *scratch;
+            occluders.clear();
+            let mut prev = GetWindow(raw, GW_HWNDPREV);
+            let mut steps = 0u32;
+
+            while !prev.is_null() && steps < 512 {
+                steps += 1;
+                if IsWindowVisible(prev) != 0
+                    && IsIconic(prev) == 0
+                    && !is_hwnd_dwm_cloaked(prev)
+                {
+                    let ex = GetWindowLongW(prev, GWL_EXSTYLE) as u32;
+                    // Skip click-through windows and DirectComposition/UWP WS_EX_NOREDIRECTIONBITMAP overlays
+                    let mut skip_transparent =
+                        (ex & WS_EX_TRANSPARENT) != 0 || (ex & WS_EX_NOREDIRECTIONBITMAP) != 0;
+
+                    if !skip_transparent && (ex & WS_EX_LAYERED) != 0 {
+                        let mut alpha: u8 = 0;
+                        let mut flags: u32 = 0;
+                        let ok = GetLayeredWindowAttributes(
+                            prev,
+                            std::ptr::null_mut(),
+                            &mut alpha,
+                            &mut flags,
+                        );
+                        // Skip UpdateLayeredWindow (ok == 0), colorkey holes, non-alpha layered, or alpha < 250
+                        if ok == 0
+                            || (flags & LWA_COLORKEY) != 0
+                            || (flags & LWA_ALPHA) == 0
+                            || alpha < 250
+                        {
+                            skip_transparent = true;
+                        }
+                    }
+
+                    // Conservatively skip shaped/non-rectangular windows (complex or empty window region)
+                    if !skip_transparent {
+                        let mut rgn_rc: RECT = std::mem::zeroed();
+                        let rgn_type = GetWindowRgnBox(prev, &mut rgn_rc);
+                        if rgn_type == COMPLEXREGION || rgn_type == NULLREGION {
+                            skip_transparent = true;
+                        }
+                    }
+
+                    if !skip_transparent {
+                        if let Some(occ) = query_dwm_or_window_rect(prev) {
+                            if occ[0] < occ[2]
+                                && occ[1] < occ[3]
+                                && occ[2] > target_rect[0]
+                                && occ[0] < target_rect[2]
+                                && occ[3] > target_rect[1]
+                                && occ[1] < target_rect[3]
+                            {
+                                // Fast-path: single opaque window covers 100% of target_rect
+                                if occ[0] <= target_rect[0]
+                                    && occ[1] <= target_rect[1]
+                                    && occ[2] >= target_rect[2]
+                                    && occ[3] >= target_rect[3]
+                                {
+                                    return WindowVisibilityState::FullyOccluded;
+                                }
+                                occluders.push(occ);
+                            }
+                        }
+                    }
+                }
+                prev = GetWindow(prev, GW_HWNDPREV);
+            }
+
+            if is_rect_fully_covered_with_scratch(target_rect, occluders, remaining, next) {
+                WindowVisibilityState::FullyOccluded
+            } else {
+                WindowVisibilityState::Visible
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        WindowVisibilityState::Visible
+    }
+}
+
+static DISPLAY_POWER_ON_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static DISPLAY_POWER_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+#[cfg(windows)]
+static LAST_CONSOLE_DISPLAY_STATE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// Pure state-transition detector for `GUID_CONSOLE_DISPLAY_STATE` (`0` = Off, `1` = On, `2` = Dimmed).
+/// Returns `true` strictly when display state transitions from `0` (Off) or `2` (Dimmed) -> `1` (On),
+/// ignoring the initial `1` event delivered upon `RegisterPowerSettingNotification`.
+pub(crate) fn record_display_power_state_transition(
+    last_state: &mut Option<u8>,
+    new_state: u8,
+) -> bool {
+    let prev = *last_state;
+    *last_state = Some(new_state);
+    matches!(prev, Some(0) | Some(2)) && new_state == 1
+}
+
+#[cfg(windows)]
+fn run_display_power_on_message_loop() {
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleA, GetModuleHandleW, GetProcAddress,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        RegisterClassExW, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, HWND_MESSAGE, MSG,
+        PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST, WNDCLASSEXW,
+    };
+
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
+        data1: 0x6fe6_9556,
+        data2: 0x704a,
+        data3: 0x47a0,
+        data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
+    };
+
+    #[repr(C)]
+    struct PowerBroadcastSetting {
+        power_setting: GUID,
+        data_length: u32,
+        data: [u8; 1],
+    }
+
+    #[inline]
+    fn guid_eq(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    unsafe extern "system" fn display_power_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_POWERBROADCAST
+            && wparam == PBT_POWERSETTINGCHANGE as WPARAM
+            && lparam != 0
+        {
+            let setting = &*(lparam as *const PowerBroadcastSetting);
+            if setting.data_length >= 1
+                && guid_eq(&setting.power_setting, &GUID_CONSOLE_DISPLAY_STATE)
+            {
+                let new_state = setting.data[0];
+                let prev_raw = LAST_CONSOLE_DISPLAY_STATE.swap(new_state, Ordering::AcqRel);
+                let mut prev_opt = if prev_raw == u8::MAX {
+                    None
+                } else {
+                    Some(prev_raw)
+                };
+                if record_display_power_state_transition(&mut prev_opt, new_state) {
+                    DISPLAY_POWER_ON_GENERATION.fetch_add(1, Ordering::Release);
+                }
+                return 1;
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    type RegisterPowerSettingNotificationFn = unsafe extern "system" fn(
+        h_recipient: HANDLE,
+        power_setting_guid: *const GUID,
+        flags: u32,
+    ) -> HANDLE;
+    type UnregisterPowerSettingNotificationFn =
+        unsafe extern "system" fn(handle: HANDLE) -> i32;
+
+    unsafe {
+        let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if user32.is_null() {
+            return;
+        }
+        let Some(p_reg) = GetProcAddress(user32, b"RegisterPowerSettingNotification\0".as_ptr())
+        else {
+            return;
+        };
+        let register_power: RegisterPowerSettingNotificationFn = std::mem::transmute(p_reg);
+        let unregister_power: Option<UnregisterPowerSettingNotificationFn> =
+            GetProcAddress(user32, b"UnregisterPowerSettingNotification\0".as_ptr())
+                .map(|p| std::mem::transmute(p));
+
+        let class_w: Vec<u16> = "OxideStrapDisplayPowerWatcher\0".encode_utf16().collect();
+        let title_w: Vec<u16> = "OxideStrapDisplayPower\0".encode_utf16().collect();
+        let hinstance = GetModuleHandleW(std::ptr::null());
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(display_power_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_w.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let reg_handle = register_power(
+            hwnd as HANDLE,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+        if reg_handle.is_null() {
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if let Some(unreg) = unregister_power {
+            let _ = unreg(reg_handle);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// Starts (once per process) a lightweight Win32 message-only display power-on listener that
+/// increments the returned generation counter whenever the console display wakes from Off (`0`)
+/// or Dimmed (`2`) -> On (`1`). Returns a static zero counter without spawning any thread in tests.
+pub fn start_display_power_on_watcher() -> &'static AtomicU64 {
+    if cfg!(test)
+        || is_test_safety_guard_active()
+        || crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        return &DISPLAY_POWER_ON_GENERATION;
+    }
+    #[cfg(windows)]
+    {
+        DISPLAY_POWER_WATCHER_STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("oxidestrap-display-power".to_string())
+                .spawn(run_display_power_on_message_loop);
+        });
+    }
+    &DISPLAY_POWER_ON_GENERATION
 }
 
 #[cfg(test)]
@@ -2462,10 +3300,218 @@ mod tests {
         assert_eq!(p_pids, vec![55001, 55002]);
         assert!(s_pids.is_empty());
         assert_eq!(c_pids, vec![55001, 55002]);
+    }
+
+    #[test]
+    fn test_single_snapshot_holdover_cleanup_populates_cache_and_burst_step_down() {
+        let _guard = ProcessTestGuard::acquire_with_safety_guard();
+
+        // Empty snapshot returns (0, 0) and populates PROCESS_CACHE with empty vec
+        set_mock_roblox_pids(Some(Vec::new()));
+        assert_eq!(clean_tray_holdover_processes_before_launch_with_remaining(), (0, 0));
+        assert_eq!(clean_tray_holdover_processes_before_launch(), 0);
+        if let Ok(cache) = PROCESS_CACHE.lock() {
+            assert!(cache.as_ref().map_or(false, |(_, v)| v.is_empty()));
+        }
+        assert!(!is_roblox_running());
+
+        // Non-empty surviving PIDs are reported in `remaining` and stored directly in PROCESS_CACHE
+        set_mock_roblox_pids(Some(vec![77001, 77002]));
+        let (cleaned, remaining) = clean_tray_holdover_processes_before_launch_with_remaining();
+        assert_eq!(cleaned, 0);
+        assert_eq!(remaining, 2);
+        if let Ok(cache) = PROCESS_CACHE.lock() {
+            assert_eq!(
+                cache.as_ref().map(|(_, v)| v.as_slice()),
+                Some(&[77001u32, 77002u32][..])
+            );
+        }
+
+        // Single-handle QoS burst preservation & step-down priority class targets + safety guards
+        let cfg = crate::config::AppConfig::default();
+        assert!(!apply_lossless_process_qos_with_burst(0, &cfg, true));
+        assert!(!apply_lossless_process_qos_with_burst(4, &cfg, false));
+        assert!(!apply_lossless_process_qos_with_burst(std::process::id(), &cfg, true));
+        assert!(!step_down_startup_priority_burst(0, true));
+        assert!(!step_down_startup_priority_burst(4, false));
+        assert!(!step_down_startup_priority_burst(std::process::id(), true));
 
         #[cfg(windows)]
         {
-            assert!(!apply_io_priority_on_handle(std::ptr::null_mut(), IO_PRIORITY_NORMAL));
+            use windows_sys::Win32::System::Threading::{
+                ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+            };
+            assert_eq!(
+                compute_step_down_priority_class(true),
+                ABOVE_NORMAL_PRIORITY_CLASS
+            );
+            assert_eq!(
+                compute_step_down_priority_class(false),
+                NORMAL_PRIORITY_CLASS
+            );
         }
+    }
+
+    #[test]
+    fn test_is_rect_fully_covered_occlusion_geometry_cases() {
+        let target = [100, 100, 1100, 900]; // 1000 x 800 window
+
+        // 0% covered (no occluders or completely disjoint window)
+        assert!(!is_rect_fully_covered(target, &[]));
+        assert!(!is_rect_fully_covered(target, &[[1200, 100, 1800, 900]]));
+
+        // 50% half-covered (left half occluded, right half visible)
+        assert!(!is_rect_fully_covered(target, &[[100, 100, 600, 900]]));
+
+        // 99% covered (1-pixel strip still visible on the right edge)
+        assert!(!is_rect_fully_covered(target, &[[100, 100, 1099, 900]]));
+        // 99% covered (1-pixel strip still visible on the bottom edge)
+        assert!(!is_rect_fully_covered(target, &[[100, 100, 1100, 899]]));
+
+        // 100% covered by a single exact or larger window
+        assert!(is_rect_fully_covered(target, &[[100, 100, 1100, 900]]));
+        assert!(is_rect_fully_covered(target, &[[0, 0, 1920, 1080]]));
+
+        // 100% covered by 2 adjacent tiling windows (horizontal split and vertical split)
+        assert!(is_rect_fully_covered(
+            target,
+            &[[100, 100, 600, 900], [600, 100, 1100, 900]]
+        ));
+        assert!(is_rect_fully_covered(
+            target,
+            &[[100, 100, 1100, 500], [100, 500, 1100, 900]]
+        ));
+
+        // 4 surrounding windows leaving a small center hole visible -> NOT covered
+        assert!(!is_rect_fully_covered(
+            target,
+            &[
+                [100, 100, 1100, 400], // top
+                [100, 600, 1100, 900], // bottom
+                [100, 400, 500, 600],  // left
+                [700, 400, 1100, 600], // right
+            ]
+        ));
+
+        // Plugging the center hole completes 100% occlusion
+        assert!(is_rect_fully_covered(
+            target,
+            &[
+                [100, 100, 1100, 400],
+                [100, 600, 1100, 900],
+                [100, 400, 500, 600],
+                [700, 400, 1100, 600],
+                [500, 400, 700, 600],
+            ]
+        ));
+
+        // Negative virtual-desktop coordinates (secondary monitor to the left of primary)
+        let left_mon = [-1920, 0, -920, 1080];
+        assert!(!is_rect_fully_covered(left_mon, &[[-1920, 0, -1420, 1080]]));
+        assert!(is_rect_fully_covered(
+            left_mon,
+            &[[-1920, 0, -1420, 1080], [-1420, 0, -920, 1080]]
+        ));
+
+        // Degenerate empty target rect has zero visible area
+        assert!(is_rect_fully_covered([100, 100, 100, 200], &[]));
+
+        // Scratch reuse preserves buffer pointer & capacity (zero allocations across repeated ticks)
+        let mut rem = Vec::with_capacity(16);
+        let mut nxt = Vec::with_capacity(16);
+        let rem_ptr = rem.as_ptr();
+        let nxt_ptr = nxt.as_ptr();
+        let hole_occluders = [
+            [100, 100, 1100, 400],
+            [100, 600, 1100, 900],
+            [100, 400, 500, 600],
+            [700, 400, 1100, 600],
+        ];
+        for _ in 0..8 {
+            assert!(!is_rect_fully_covered_with_scratch(
+                target,
+                &hole_occluders,
+                &mut rem,
+                &mut nxt
+            ));
+        }
+        assert_eq!(rem.as_ptr(), rem_ptr);
+        assert_eq!(nxt.as_ptr(), nxt_ptr);
+    }
+
+    #[test]
+    fn test_window_visibility_and_display_power_watcher_test_harness_guards() {
+        let _guard = ProcessTestGuard::acquire();
+        assert_eq!(find_current_process_main_hwnd(), 0);
+        assert_eq!(probe_hwnd_visibility(0), WindowVisibilityState::Visible);
+        assert_eq!(probe_hwnd_visibility(0x1234), WindowVisibilityState::Visible);
+
+        let gen_counter = start_display_power_on_watcher();
+        assert_eq!(gen_counter.load(Ordering::Relaxed), 0);
+
+        // Verify display power-on state machine transitions
+        let mut state: Option<u8> = None;
+        // Initial Windows notification (On=1) does NOT increment wake counter
+        assert!(!record_display_power_state_transition(&mut state, 1));
+        assert!(!record_display_power_state_transition(&mut state, 1));
+        // On -> Dimmed -> On triggers wake increment
+        assert!(!record_display_power_state_transition(&mut state, 2));
+        assert!(record_display_power_state_transition(&mut state, 1));
+        // On -> Off -> On triggers wake increment
+        assert!(!record_display_power_state_transition(&mut state, 0));
+        assert!(record_display_power_state_transition(&mut state, 1));
+        // Off -> Dimmed does NOT trigger wake increment
+        assert!(!record_display_power_state_transition(&mut state, 0));
+        assert!(!record_display_power_state_transition(&mut state, 2));
+        // Dimmed -> On DOES trigger wake increment
+        assert!(record_display_power_state_transition(&mut state, 1));
+    }
+
+    #[test]
+    fn test_hardening_timer_state_symmetry_security_attrs_and_exe_match_termination() {
+        // 1. TimerState symmetry: 1ms caller releasing must NOT prematurely cancel active 0.5ms caller
+        let mut ts = TimerState::default();
+        assert!(ts.on_enable(true)); // Caller A (0.5ms): period=1, sub_ms=1 -> timeBeginPeriod
+        assert!(!ts.on_enable(false)); // Caller B (1ms): period=2, sub_ms=1
+        assert_eq!(ts.on_disable(None), (0, false)); // Legacy release by B: sub_ms preserved (period=1, sub_ms=1)
+        assert_eq!(ts.on_disable(None), (1, true)); // Legacy release by A: releases sub_ms + timeEndPeriod
+        assert_eq!(ts, TimerState { period_refs: 0, sub_ms_refs: 0 });
+        assert_eq!(ts.on_disable(None), (0, false)); // Extra release is safe no-op
+
+        // Explicit mode release symmetry
+        assert!(ts.on_enable(true));
+        assert!(!ts.on_enable(false));
+        assert_eq!(ts.on_disable(Some(false)), (0, false));
+        assert_eq!(ts.on_disable(Some(true)), (1, true));
+
+        // 2. Caller-owned SECURITY_DESCRIPTOR initializes valid lpSecurityDescriptor pointing to caller stack
+        unsafe {
+            let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let sa = init_permissive_security_attributes(&mut sd)
+                .expect("permissive security attributes must initialize");
+            assert_eq!(
+                sa.lpSecurityDescriptor,
+                &mut sd as *mut SECURITY_DESCRIPTOR as *mut core::ffi::c_void
+            );
+            assert_eq!(sa.nLength, std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32);
+        }
+
+        // 3. PID-reuse safe termination rejects mismatched executable names and invalid PIDs
+        let _guard = ProcessTestGuard::acquire();
+        set_test_safety_guard(false);
+        assert!(!terminate_process_if_exe_matches(0, "robloxplayerbeta.exe", 0));
+        assert!(!terminate_process_if_exe_matches(4, "robloxplayerbeta.exe", 0));
+        assert!(!terminate_process_if_exe_matches(999_999_999, "robloxplayerbeta.exe", 0));
+        assert!(!terminate_process_if_exe_matches(
+            std::process::id(),
+            "robloxplayerbeta.exe",
+            0
+        ));
+
+        // 4. Mid-session QoS revert helper respects invalid PIDs and test harness guard
+        assert!(!reset_process_qos_to_normal(0, true, true));
+        assert!(!reset_process_qos_to_normal(4, true, true));
+        assert!(!reset_process_qos_to_normal(std::process::id(), false, false));
+        assert!(!reset_process_qos_to_normal(std::process::id(), true, true));
     }
 }

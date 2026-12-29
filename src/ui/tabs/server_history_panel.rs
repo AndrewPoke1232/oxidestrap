@@ -9,12 +9,43 @@ use crate::config::{atomic_write_file_strict, AppState, ServerHistoryEntry, Serv
 use crate::launcher::server_tracker::ServerTracker;
 use crate::tray::TrayCompanion;
 use crate::ui::app::MainWindow;
+use crate::ui::i18n::{effective_language, tr, tr_owned, tr_str, UiKey};
+use crate::ui::icons::{icon_only_button, icon_small_button, paint_ui_icon, UiIcon};
 use crate::ui::overlay_hud::is_high_ping_alert;
+use crate::ui::style::StyleManager;
 use crate::ui::tabs::{
     pick_server_history_csv_save_file, pick_server_history_json_save_file,
 };
+use crate::ui::themes::ThemePalette;
 
 pub const SERVER_HISTORY_PAGE_SIZE: usize = 20;
+
+/// UTF-8 safe truncation for displayed Server Job IDs (never panics on multibyte chars).
+pub(crate) fn truncate_job_id_display(jid: &str) -> String {
+    if jid.chars().count() > 12 {
+        let prefix: String = jid.chars().take(12).collect();
+        format!("{}...", prefix)
+    } else {
+        jid.to_string()
+    }
+}
+
+/// Resolves the `(place_id, job_id)` pair for joining a Recent Game Servers row.
+/// Never mixes an entry's `place_id` with an unrelated `last_job_id` from a different place.
+pub(crate) fn resolve_history_join_target(
+    entry_place_id: Option<u64>,
+    entry_job_id: Option<&str>,
+    last_place_id: Option<u64>,
+    last_job_id: Option<&str>,
+) -> (Option<u64>, Option<String>) {
+    match entry_place_id {
+        Some(pid) => (Some(pid), entry_job_id.map(|s| s.to_string())),
+        None => (
+            last_place_id,
+            entry_job_id.or(last_job_id).map(|s| s.to_string()),
+        ),
+    }
+}
 
 #[allow(dead_code)]
 pub fn sort_and_filter_server_history<'a>(
@@ -288,6 +319,7 @@ pub fn export_server_history_to_file(
     Ok(count)
 }
 
+#[allow(dead_code)]
 pub fn format_duration_compact(secs: u64) -> String {
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
@@ -302,6 +334,7 @@ pub fn format_duration_compact(secs: u64) -> String {
 }
 
 impl MainWindow {
+    #[allow(dead_code)]
     pub(in crate::ui) fn cached_session_uptime_text(&mut self, pid: u32) -> Option<String> {
         if pid == 0 || crate::launcher::gpu_driver::is_test_harness_active() {
             return None;
@@ -319,8 +352,106 @@ impl MainWindow {
         Some(format_duration_compact(now.saturating_sub(start_secs)))
     }
 
+    pub(in crate::ui) fn poll_history_join_check_result(&mut self) {
+        let completed = self
+            .qol
+            .history_join_check_result
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((place_opt, job_opt, loc, entry_key, server_is_closed)) = completed {
+            self.finish_history_server_join(
+                place_opt,
+                job_opt,
+                loc,
+                entry_key,
+                server_is_closed,
+            );
+        }
+    }
+
+    fn finish_history_server_join(
+        &mut self,
+        place_opt: Option<u64>,
+        job_opt: Option<String>,
+        loc: String,
+        entry_key: String,
+        server_is_closed: bool,
+    ) {
+        let ui_lang = effective_language(&self.config);
+        if server_is_closed {
+            self.selected_server_history.remove(&entry_key);
+            if let Some(removed_entry) = self.state.remove_server_history_by_key(&entry_key) {
+                self.state_disk_cache = None;
+                self.user_mutated_state = true;
+                let desc = format!(
+                    "{} ({} - {})",
+                    removed_entry.display_game_name(),
+                    removed_entry.server_ip,
+                    removed_entry.location
+                );
+                let now = Instant::now();
+                self.removed_closed_servers_log.push((
+                    format!("Closed server automatically removed: {}", desc),
+                    now,
+                ));
+                self.status_msg = Some((
+                    tr_owned(
+                        ui_lang,
+                        &format!(
+                            "Server in {} has ended and was automatically removed.",
+                            loc
+                        ),
+                    ),
+                    true,
+                    now,
+                ));
+            }
+        } else if let Some(pid) = place_opt {
+            let direct_link = if let Some(jid) = job_opt {
+                format!(
+                    "roblox://experiences/start?placeId={}&gameInstanceId={}",
+                    pid, jid
+                )
+            } else {
+                format!("roblox://experiences/start?placeId={}", pid)
+            };
+            let current_exe = std::env::current_exe()
+                .unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
+            let mut cmd = std::process::Command::new(current_exe);
+            cmd.arg(&direct_link);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0000_0020); // NORMAL_PRIORITY_CLASS
+            }
+            if cmd.spawn().is_err() {
+                let _ = open::that(&direct_link);
+            }
+            self.cached_roblox_running = true;
+            self.status_msg = Some((
+                tr_owned(ui_lang, &format!("Joining server in {}...", loc)),
+                false,
+                Instant::now(),
+            ));
+        } else {
+            self.launch_roblox();
+            self.status_msg = Some((
+                tr_owned(
+                    ui_lang,
+                    &format!("Launching Roblox Client (Server {})...", loc),
+                ),
+                false,
+                Instant::now(),
+            ));
+        }
+    }
+
     pub(in crate::ui) fn render_recent_servers_panel(&mut self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
+        self.poll_history_join_check_result();
+        let ui_lang = effective_language(&self.config);
+        let palette = ThemePalette::for_config(&self.config);
+        StyleManager::card_frame(&palette).show(ui, |ui| {
             let history_len = self.state.server_history.len();
             if !self.selected_server_history.is_empty() {
                 let valid_keys: HashSet<String> = self
@@ -335,30 +466,47 @@ impl MainWindow {
             let selected_count = self.selected_server_history.len();
 
             ui.horizontal_wrapped(|ui| {
+                let (hdr_icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                if ui.is_rect_visible(hdr_icon_rect) {
+                    paint_ui_icon(
+                        ui.painter(),
+                        hdr_icon_rect,
+                        UiIcon::History,
+                        palette.accent_primary,
+                    );
+                }
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Recent Game Servers (Server History: {})",
-                        history_len
+                    egui::RichText::new(tr_owned(
+                        ui_lang,
+                        &format!("Recent Game Servers ({})", history_len),
                     ))
                     .strong()
-                    .size(13.0),
+                    .size(13.5)
+                    .color(palette.accent_primary),
                 );
                 ui.colored_label(
-                    egui::Color32::from_rgb(95, 210, 255),
-                    egui::RichText::new("| Live Ping, Favorites & Notes").size(11.0),
+                    palette.accent_secondary,
+                    egui::RichText::new(tr_str(ui_lang, "| Live Ping, Favorites & Notes"))
+                        .size(11.0),
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !self.state.server_history.is_empty() {
                         if ui
-                            .small_button("Clear All")
-                            .on_hover_text("Remove all recorded servers from history")
+                            .small_button(tr_str(ui_lang, "Clear All"))
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Remove all recorded servers from history",
+                            ))
                             .clicked()
                         {
                             self.state.clear_server_history();
+                            self.state_disk_cache = None;
+                            self.user_mutated_state = true;
                             self.selected_server_history.clear();
                             self.status_msg = Some((
-                                "Game server history cleared.".to_string(),
+                                tr_str(ui_lang, "Game server history cleared.").to_string(),
                                 false,
                                 Instant::now(),
                             ));
@@ -366,51 +514,74 @@ impl MainWindow {
 
                         if !self.state.favorite_servers.is_empty()
                             && ui
-                                .small_button("Clear Unstarred")
-                                .on_hover_text("Clear recent servers while preserving all Starred favorites")
+                                .small_button(tr_str(ui_lang, "Clear Unstarred"))
+                                .on_hover_text(tr_str(
+                                    ui_lang,
+                                    "Clear recent servers while preserving all Starred favorites",
+                                ))
                                 .clicked()
                         {
                             let removed = self.state.clear_unstarred_server_history();
+                            self.state_disk_cache = None;
+                            self.user_mutated_state = true;
                             self.selected_server_history.clear();
                             self.status_msg = Some((
-                                format!("Cleared {} unstarred server(s); favorites preserved.", removed),
+                                tr_owned(
+                                    ui_lang,
+                                    &format!(
+                                        "Cleared {} unstarred server(s); favorites preserved.",
+                                        removed
+                                    ),
+                                ),
                                 false,
                                 Instant::now(),
                             ));
                         }
 
                         if selected_count > 0 {
-                            let del_sel_btn = egui::Button::new(
-                                egui::RichText::new(format!("[X] Delete Selected ({})", selected_count))
-                                    .size(11.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(255, 110, 110)),
+                            let del_sel_lbl = tr_owned(
+                                ui_lang,
+                                &format!("Delete Selected ({})", selected_count),
                             );
-                            if ui
-                                .add(del_sel_btn)
-                                .on_hover_text("Delete all checked game servers from history")
-                                .clicked()
+                            if icon_small_button(
+                                ui,
+                                UiIcon::Trash,
+                                egui::Color32::from_rgb(255, 110, 110),
+                                &del_sel_lbl,
+                            )
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Delete all checked game servers from history",
+                            ))
+                            .clicked()
                             {
                                 let keys_to_remove = self.selected_server_history.clone();
                                 let removed_n =
                                     self.state.remove_selected_server_history(&keys_to_remove);
+                                self.state_disk_cache = None;
+                                self.user_mutated_state = true;
                                 self.selected_server_history.clear();
                                 self.status_msg = Some((
-                                    format!(
-                                        "Deleted {} selected game server(s) from history.",
-                                        removed_n
+                                    tr_owned(
+                                        ui_lang,
+                                        &format!(
+                                            "Deleted {} selected game server(s) from history.",
+                                            removed_n
+                                        ),
                                     ),
                                     false,
                                     Instant::now(),
                                 ));
                             }
 
-                            if ui.small_button("Deselect").clicked() {
+                            if ui.small_button(tr_str(ui_lang, "Deselect")).clicked() {
                                 self.selected_server_history.clear();
                             }
                         }
 
-                        if selected_count < history_len && ui.small_button("Select All").clicked() {
+                        if selected_count < history_len
+                            && ui.small_button(tr_str(ui_lang, "Select All")).clicked()
+                        {
                             for e in &self.state.server_history {
                                 self.selected_server_history.insert(e.entry_key());
                             }
@@ -419,28 +590,41 @@ impl MainWindow {
                         let probing = self
                             .history_probe_active
                             .load(std::sync::atomic::Ordering::SeqCst);
-                        let probe_label = if probing { "Probing..." } else { "Refresh Ping" };
+                        let probe_label = if probing {
+                            tr_str(ui_lang, "Probing...")
+                        } else {
+                            tr_str(ui_lang, "Refresh Ping")
+                        };
                         if ui
-                            .add_enabled(
-                                !probing,
-                                egui::Button::new(egui::RichText::new(probe_label).size(11.0)),
-                            )
-                            .on_hover_text(
+                            .add_enabled_ui(!probing, |ui| {
+                                icon_small_button(
+                                    ui,
+                                    UiIcon::Refresh,
+                                    palette.accent_primary,
+                                    probe_label,
+                                )
+                            })
+                            .inner
+                            .on_hover_text(tr_str(
+                                ui_lang,
                                 "Probe all recent servers now for live ping (ms) and remove any closed servers",
-                            )
+                            ))
                             .clicked()
                         {
                             self.spawn_server_history_probe();
                         }
 
                         if ui
-                            .small_button("Export CSV...")
-                            .on_hover_text("Export full or favorites server history as RFC 4180 CSV")
+                            .small_button(tr_str(ui_lang, "Export CSV..."))
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Export full or favorites server history as RFC 4180 CSV",
+                            ))
                             .clicked()
                         {
-                            if let Some(path) =
-                                pick_server_history_csv_save_file(self.qol.history_export_favorites_only)
-                            {
+                            if let Some(path) = pick_server_history_csv_save_file(
+                                self.qol.history_export_favorites_only,
+                            ) {
                                 match export_server_history_to_file(
                                     &path,
                                     &self.state,
@@ -450,7 +634,13 @@ impl MainWindow {
                                 ) {
                                     Ok(n) => {
                                         self.status_msg = Some((
-                                            format!("Exported {} server(s) to CSV: {:?}", n, path),
+                                            tr_owned(
+                                                ui_lang,
+                                                &format!(
+                                                    "Exported {} server(s) to CSV: {:?}",
+                                                    n, path
+                                                ),
+                                            ),
                                             false,
                                             Instant::now(),
                                         ));
@@ -463,13 +653,16 @@ impl MainWindow {
                         }
 
                         if ui
-                            .small_button("Export JSON...")
-                            .on_hover_text("Export full or favorites server history as JSON")
+                            .small_button(tr_str(ui_lang, "Export JSON..."))
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Export full or favorites server history as JSON",
+                            ))
                             .clicked()
                         {
-                            if let Some(path) =
-                                pick_server_history_json_save_file(self.qol.history_export_favorites_only)
-                            {
+                            if let Some(path) = pick_server_history_json_save_file(
+                                self.qol.history_export_favorites_only,
+                            ) {
                                 match export_server_history_to_file(
                                     &path,
                                     &self.state,
@@ -479,7 +672,13 @@ impl MainWindow {
                                 ) {
                                     Ok(n) => {
                                         self.status_msg = Some((
-                                            format!("Exported {} server(s) to JSON: {:?}", n, path),
+                                            tr_owned(
+                                                ui_lang,
+                                                &format!(
+                                                    "Exported {} server(s) to JSON: {:?}",
+                                                    n, path
+                                                ),
+                                            ),
                                             false,
                                             Instant::now(),
                                         ));
@@ -492,13 +691,16 @@ impl MainWindow {
                         }
 
                         let scope_lbl = if self.qol.history_export_favorites_only {
-                            "Export: Favorites"
+                            tr_str(ui_lang, "Export: Favorites")
                         } else {
-                            "Export: All"
+                            tr_str(ui_lang, "Export: All")
                         };
                         if ui
                             .selectable_label(self.qol.history_export_favorites_only, scope_lbl)
-                            .on_hover_text("Toggle export scope between All servers and Favorites Only")
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Toggle export scope between All servers and Favorites Only",
+                            ))
                             .clicked()
                         {
                             self.qol.history_export_favorites_only =
@@ -511,17 +713,26 @@ impl MainWindow {
             if !self.state.server_history.is_empty() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Search / Sort:").size(11.0).weak());
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Search / Sort:"))
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.qol.history_search)
-                            .hint_text("Filter by game, region, username, note, or Place ID...")
+                            .hint_text(tr_str(
+                                ui_lang,
+                                "Filter by game, region, username, note, or Place ID...",
+                            ))
                             .desired_width(210.0),
                     );
                     if self.qol.focus_tab_search_requested {
                         search_resp.request_focus();
                         self.qol.focus_tab_search_requested = false;
                     }
-                    if !self.qol.history_search.is_empty() && ui.small_button("Clear").clicked() {
+                    if !self.qol.history_search.is_empty()
+                        && ui.small_button(tr_str(ui_lang, "Clear")).clicked()
+                    {
                         self.qol.history_search.clear();
                         self.qol.history_page = 0;
                     }
@@ -533,7 +744,10 @@ impl MainWindow {
                         ServerHistorySort::LowestPing,
                     ] {
                         if ui
-                            .selectable_label(self.qol.history_sort == sort_mode, sort_mode.label())
+                            .selectable_label(
+                                self.qol.history_sort == sort_mode,
+                                tr_str(ui_lang, sort_mode.label()),
+                            )
                             .clicked()
                         {
                             self.qol.history_sort = sort_mode;
@@ -543,19 +757,26 @@ impl MainWindow {
 
                     ui.separator();
                     if ui
-                        .selectable_label(self.qol.history_favorites_only, "Favorites Only")
-                        .on_hover_text("Show only starred favorite servers")
+                        .selectable_label(
+                            self.qol.history_favorites_only,
+                            tr_str(ui_lang, "Favorites Only"),
+                        )
+                        .on_hover_text(tr_str(ui_lang, "Show only starred favorite servers"))
                         .clicked()
                     {
                         self.qol.history_favorites_only = !self.qol.history_favorites_only;
                         self.qol.history_page = 0;
                     }
 
-                    ui.label(egui::RichText::new("Max Ping (ms):").size(11.0).weak());
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Max Ping (ms):"))
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut self.qol.history_max_ping_ms)
-                                .hint_text("e.g. 100")
+                                .hint_text("100")
                                 .desired_width(54.0),
                         )
                         .changed()
@@ -570,30 +791,43 @@ impl MainWindow {
             if !self.removed_closed_servers_log.is_empty() {
                 ui.add_space(4.0);
                 let mut clear_notices = false;
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(44, 26, 20))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 95, 55)))
-                    .rounding(5.0)
-                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                let warn_amber = egui::Color32::from_rgb(255, 185, 95);
+                StyleManager::inset_frame(&palette)
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(205, 120, 60),
+                    ))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
+                            let (warn_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(13.0, 13.0),
+                                egui::Sense::hover(),
+                            );
+                            if ui.is_rect_visible(warn_rect) {
+                                paint_ui_icon(
+                                    ui.painter(),
+                                    warn_rect,
+                                    UiIcon::Warning,
+                                    warn_amber,
+                                );
+                            }
                             ui.label(
-                                egui::RichText::new("[Auto-Removed Closed Server]")
+                                egui::RichText::new(tr_str(ui_lang, "Auto-Removed Closed Server"))
                                     .strong()
                                     .size(11.0)
-                                    .color(egui::Color32::from_rgb(255, 185, 95)),
+                                    .color(warn_amber),
                             );
                             if let Some((latest_msg, _)) = self.removed_closed_servers_log.last() {
                                 ui.label(
-                                    egui::RichText::new(latest_msg)
+                                    egui::RichText::new(tr_owned(ui_lang, latest_msg))
                                         .size(11.0)
-                                        .color(egui::Color32::from_rgb(240, 215, 195)),
+                                        .color(palette.text_primary),
                                 );
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Dismiss").clicked() {
+                                    if ui.small_button(tr_str(ui_lang, "Dismiss")).clicked() {
                                         clear_notices = true;
                                     }
                                 },
@@ -613,8 +847,11 @@ impl MainWindow {
 
             if self.state.server_history.is_empty() {
                 ui.colored_label(
-                    egui::Color32::from_rgb(140, 145, 165),
-                    "No active recent servers recorded. Join any Roblox experience and OxideStrap will automatically track its Experience Name, Location, Live Ping (ms), IP, and Instance ID here, and auto-remove servers once they close.",
+                    palette.text_muted,
+                    tr_str(
+                        ui_lang,
+                        "No active recent servers recorded. Join any Roblox experience and OxideStrap will automatically track its Experience Name, Location, Live Ping (ms), IP, and Instance ID here, and auto-remove servers once they close.",
+                    ),
                 );
             } else {
                 let now_secs = std::time::SystemTime::now()
@@ -651,7 +888,8 @@ impl MainWindow {
 
                 if total_filtered > SERVER_HISTORY_PAGE_SIZE {
                     ui.horizontal_wrapped(|ui| {
-                        let show_all_lbl = format!("Show All ({})", total_filtered);
+                        let show_all_lbl =
+                            tr_owned(ui_lang, &format!("Show All ({})", total_filtered));
                         if ui
                             .selectable_label(self.qol.history_show_all, show_all_lbl)
                             .clicked()
@@ -661,20 +899,22 @@ impl MainWindow {
                         if !self.qol.history_show_all {
                             ui.separator();
                             if ui
-                                .add_enabled(self.qol.history_page > 0, egui::Button::new("Prev").small())
+                                .add_enabled(
+                                    self.qol.history_page > 0,
+                                    egui::Button::new(tr_str(ui_lang, "Prev")).small(),
+                                )
                                 .clicked()
                             {
                                 self.qol.history_page = self.qol.history_page.saturating_sub(1);
                             }
-                            ui.weak(format!(
-                                "Page {} / {}",
-                                self.qol.history_page + 1,
-                                total_pages
+                            ui.weak(tr_owned(
+                                ui_lang,
+                                &format!("Page {} / {}", self.qol.history_page + 1, total_pages),
                             ));
                             if ui
                                 .add_enabled(
                                     self.qol.history_page + 1 < total_pages,
-                                    egui::Button::new("Next").small(),
+                                    egui::Button::new(tr_str(ui_lang, "Next")).small(),
                                 )
                                 .clicked()
                             {
@@ -693,7 +933,6 @@ impl MainWindow {
                     &filtered_indices[start..end]
                 };
 
-                let palette = crate::ui::themes::ThemePalette::for_config(&self.config);
                 let mut join_action: Option<(Option<u64>, Option<String>, String, String, u64)> =
                     None;
                 let mut copy_link_action: Option<(String, String)> = None;
@@ -710,7 +949,10 @@ impl MainWindow {
                     .drag_to_scroll(false)
                     .show(ui, |ui| {
                         if visible_indices.is_empty() {
-                            ui.weak("No servers match your current search filter.");
+                            ui.weak(tr_str(
+                                ui_lang,
+                                "No servers match your current search filter.",
+                            ));
                             return;
                         }
                         for (idx, &entry_idx) in visible_indices.iter().enumerate() {
@@ -727,13 +969,13 @@ impl MainWindow {
 
                             let age_secs = now_secs.saturating_sub(entry.timestamp);
                             let age_str = if age_secs < 60 {
-                                "just now".to_string()
+                                tr_str(ui_lang, "just now").to_string()
                             } else if age_secs < 3600 {
-                                format!("{}m ago", age_secs / 60)
+                                tr_owned(ui_lang, &format!("{}m ago", age_secs / 60))
                             } else if age_secs < 86400 {
-                                format!("{}h ago", age_secs / 3600)
+                                tr_owned(ui_lang, &format!("{}h ago", age_secs / 3600))
                             } else {
-                                format!("{}d ago", age_secs / 86400)
+                                tr_owned(ui_lang, &format!("{}d ago", age_secs / 86400))
                             };
 
                             let card_bg = if is_checked {
@@ -751,17 +993,19 @@ impl MainWindow {
                                 palette.card_border
                             };
 
-                            egui::Frame::none()
+                            StyleManager::inset_frame(&palette)
                                 .fill(card_bg)
                                 .stroke(egui::Stroke::new(1.0_f32, card_stroke))
-                                .rounding(6.0)
                                 .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                                 .show(ui, |ui| {
                                     // Row 1: Checkbox + Star + Experience Name + Region + Ping + Age + Username
                                     ui.horizontal_wrapped(|ui| {
                                         if ui
                                             .checkbox(&mut is_checked, "")
-                                            .on_hover_text("Select this server entry for batch deletion")
+                                            .on_hover_text(tr_str(
+                                                ui_lang,
+                                                "Select this server entry for batch deletion",
+                                            ))
                                             .changed()
                                         {
                                             if is_checked {
@@ -771,20 +1015,22 @@ impl MainWindow {
                                             }
                                         }
 
-                                        let star_lbl = if is_fav {
-                                            egui::RichText::new("[*]")
-                                                .strong()
-                                                .color(egui::Color32::from_rgb(255, 215, 75))
+                                        let (star_icon, star_color) = if is_fav {
+                                            (
+                                                UiIcon::StarFilled,
+                                                egui::Color32::from_rgb(255, 215, 75),
+                                            )
                                         } else {
-                                            egui::RichText::new("[ ]")
-                                                .color(egui::Color32::from_rgb(140, 150, 175))
+                                            (UiIcon::StarOutline, palette.text_muted)
                                         };
-                                        if ui
-                                            .small_button(star_lbl)
+                                        if icon_only_button(ui, star_icon, star_color, 20.0)
                                             .on_hover_text(if is_fav {
-                                                "Unstar favorite server"
+                                                tr_str(ui_lang, "Unstar favorite server")
                                             } else {
-                                                "Star favorite server (pins above & protects from Clear Unstarred)"
+                                                tr_str(
+                                                    ui_lang,
+                                                    "Star favorite server (pins above & protects from Clear Unstarred)",
+                                                )
                                             })
                                             .clicked()
                                         {
@@ -795,12 +1041,14 @@ impl MainWindow {
                                             egui::RichText::new(&game_title)
                                                 .strong()
                                                 .size(12.5)
-                                                .color(egui::Color32::from_rgb(240, 245, 255)),
+                                                .color(palette.title_color),
                                         );
                                         ui.label("|");
                                         ui.colored_label(
-                                            egui::Color32::from_rgb(0, 210, 255),
-                                            egui::RichText::new(&entry.location).strong().size(12.0),
+                                            palette.accent_primary,
+                                            egui::RichText::new(&entry.location)
+                                                .strong()
+                                                .size(12.0),
                                         );
                                         ui.label("|");
 
@@ -822,7 +1070,11 @@ impl MainWindow {
                                                 egui::vec2(7.0, 7.0),
                                                 egui::Sense::hover(),
                                             );
-                                            ui.painter().circle_filled(dot_rect.center(), 3.2, ping_color);
+                                            ui.painter().circle_filled(
+                                                dot_rect.center(),
+                                                3.2,
+                                                ping_color,
+                                            );
                                             ui.colored_label(
                                                 ping_color,
                                                 egui::RichText::new(format!("{} ms", ping))
@@ -830,9 +1082,27 @@ impl MainWindow {
                                                     .strong(),
                                             );
                                             if high_ping {
+                                                let warn_red = egui::Color32::from_rgb(255, 95, 95);
+                                                let (warn_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(12.0, 12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                if ui.is_rect_visible(warn_rect) {
+                                                    paint_ui_icon(
+                                                        ui.painter(),
+                                                        warn_rect,
+                                                        UiIcon::Warning,
+                                                        warn_red,
+                                                    );
+                                                }
                                                 ui.colored_label(
-                                                    egui::Color32::from_rgb(255, 95, 95),
-                                                    egui::RichText::new("[HIGH PING]").size(10.5).strong(),
+                                                    warn_red,
+                                                    egui::RichText::new(tr(
+                                                        ui_lang,
+                                                        UiKey::HudBadgeHighPing,
+                                                    ))
+                                                    .size(10.5)
+                                                    .strong(),
                                                 );
                                             }
                                         } else {
@@ -840,21 +1110,27 @@ impl MainWindow {
                                                 .history_probe_active
                                                 .load(std::sync::atomic::Ordering::Relaxed);
                                             ui.colored_label(
-                                                egui::Color32::from_rgb(140, 150, 170),
+                                                palette.text_muted,
                                                 egui::RichText::new(if probing {
-                                                    "Ping: Probing..."
+                                                    tr_str(ui_lang, "Ping: Probing...")
                                                 } else {
-                                                    "Ping: N/A"
+                                                    tr_str(ui_lang, "Ping: N/A")
                                                 })
                                                 .size(11.0),
                                             );
                                         }
 
                                         ui.label("|");
-                                        ui.weak(format!("Visits: {}", entry.visit_count.max(1)));
+                                        ui.weak(tr_owned(
+                                            ui_lang,
+                                            &format!("Visits: {}", entry.visit_count.max(1)),
+                                        ));
                                         if let Some(best_p) = entry.best_ping_ms.or(entry.ping_ms) {
                                             ui.label("|");
-                                            ui.weak(format!("Best: {} ms", best_p));
+                                            ui.weak(tr_owned(
+                                                ui_lang,
+                                                &format!("Best: {} ms", best_p),
+                                            ));
                                         }
 
                                         ui.label("|");
@@ -862,41 +1138,61 @@ impl MainWindow {
                                         if let Some(ref user) = entry.username {
                                             ui.label("|");
                                             ui.colored_label(
-                                                egui::Color32::from_rgb(165, 220, 255),
-                                                egui::RichText::new(format!("User: {}", user))
-                                                    .size(11.0)
-                                                    .strong(),
+                                                palette.accent_secondary,
+                                                egui::RichText::new(tr_owned(
+                                                    ui_lang,
+                                                    &format!("User: {}", user),
+                                                ))
+                                                .size(11.0)
+                                                .strong(),
                                             );
                                         }
                                         if let Some(n) = note_text {
                                             ui.label("|");
                                             ui.colored_label(
                                                 egui::Color32::from_rgb(255, 210, 105),
-                                                egui::RichText::new(format!("Note: {}", n)).size(11.0),
+                                                egui::RichText::new(tr_owned(
+                                                    ui_lang,
+                                                    &format!("Note: {}", n),
+                                                ))
+                                                .size(11.0),
                                             );
                                         }
                                     });
 
                                     // Inline custom note editor if active on this server
-                                    if self.qol.editing_note_key.as_deref() == Some(stable.as_str()) {
+                                    if self.qol.editing_note_key.as_deref()
+                                        == Some(stable.as_str())
+                                    {
                                         ui.add_space(3.0);
                                         ui.horizontal(|ui| {
                                             ui.add_space(22.0);
                                             let note_resp = ui.add(
-                                                egui::TextEdit::singleline(&mut self.qol.editing_note_buf)
-                                                    .hint_text("Custom server label (empty clears)...")
-                                                    .desired_width(240.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut self.qol.editing_note_buf,
+                                                )
+                                                .hint_text(tr_str(
+                                                    ui_lang,
+                                                    "Custom server label (empty clears)...",
+                                                ))
+                                                .desired_width(240.0),
                                             );
                                             let submit = note_resp.lost_focus()
                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                            if ui.small_button("Save Note").clicked() || submit {
+                                            if ui
+                                                .small_button(tr_str(ui_lang, "Save Note"))
+                                                .clicked()
+                                                || submit
+                                            {
                                                 save_note_action = Some((
                                                     entry.clone(),
                                                     self.qol.editing_note_buf.clone(),
                                                 ));
                                                 self.qol.editing_note_key = None;
                                             }
-                                            if ui.small_button("Cancel").clicked()
+                                            if ui
+                                                .small_button(tr_str(ui_lang, "Cancel"))
+                                                .clicked()
                                                 || ui.input(|i| i.key_pressed(egui::Key::Escape))
                                             {
                                                 self.qol.editing_note_key = None;
@@ -906,11 +1202,10 @@ impl MainWindow {
 
                                     ui.add_space(3.0);
 
-                                    let entry_ip_disp =
-                                        ServerTracker::format_server_ip_display(
-                                            &entry.server_ip,
-                                            self.config.hide_server_ip,
-                                        );
+                                    let entry_ip_disp = ServerTracker::format_server_ip_display(
+                                        &entry.server_ip,
+                                        self.config.hide_server_ip,
+                                    );
 
                                     // Row 2: Metadata left
                                     ui.horizontal_wrapped(|ui| {
@@ -919,25 +1214,27 @@ impl MainWindow {
                                             egui::RichText::new(format!("IP: {}", entry_ip_disp))
                                                 .monospace()
                                                 .size(10.5)
-                                                .color(egui::Color32::from_rgb(175, 185, 205)),
+                                                .color(palette.text_muted),
                                         );
                                         if let Some(pid) = entry.place_id {
                                             ui.label("|");
-                                            ui.weak(format!("Place ID: {}", pid));
+                                            ui.weak(tr_owned(
+                                                ui_lang,
+                                                &format!("Place ID: {}", pid),
+                                            ));
                                         }
                                         if let Some(ref jid) = entry.job_id {
-                                            let short_jid = if jid.len() > 12 {
-                                                format!("{}...", &jid[..12])
-                                            } else {
-                                                jid.clone()
-                                            };
+                                            let short_jid = truncate_job_id_display(jid);
                                             ui.label("|");
                                             ui.label(
                                                 egui::RichText::new(format!("Job: {}", short_jid))
                                                     .size(10.0)
-                                                    .weak(),
+                                                    .color(palette.text_muted),
                                             )
-                                            .on_hover_text(format!("Full Server Instance Job ID: {}", jid));
+                                            .on_hover_text(tr_owned(
+                                                ui_lang,
+                                                &format!("Full Server Instance Job ID: {}", jid),
+                                            ));
                                         }
                                     });
 
@@ -947,37 +1244,48 @@ impl MainWindow {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add_space(22.0);
 
-                                        let play_btn = egui::Button::new(
-                                            egui::RichText::new("[>] Join")
-                                                .size(11.5)
-                                                .strong()
-                                                .color(egui::Color32::from_rgb(90, 235, 155)),
-                                        );
                                         let hover_info = match (entry.place_id, &entry.job_id) {
-                                            (Some(pid), Some(jid)) => format!(
-                                                "Launch Roblox directly into this server:\nExperience: {}\nPlace ID: {}\nJob ID: {}\nIP: {}",
-                                                game_title, pid, jid, entry_ip_disp
+                                            (Some(pid), Some(jid)) => tr_owned(
+                                                ui_lang,
+                                                &format!(
+                                                    "Launch Roblox directly into this server:\nExperience: {}\nPlace ID: {}\nJob ID: {}\nIP: {}",
+                                                    game_title, pid, jid, entry_ip_disp
+                                                ),
                                             ),
-                                            (Some(pid), None) => format!(
-                                                "Launch Roblox into {} (Place ID: {}, Server IP: {})",
-                                                game_title, pid, entry_ip_disp
+                                            (Some(pid), None) => tr_owned(
+                                                ui_lang,
+                                                &format!(
+                                                    "Launch Roblox into {} (Place ID: {}, Server IP: {})",
+                                                    game_title, pid, entry_ip_disp
+                                                ),
                                             ),
-                                            _ => format!(
-                                                "Launch Roblox (LastPlaceId fallback for Server IP: {})",
-                                                entry_ip_disp
+                                            _ => tr_owned(
+                                                ui_lang,
+                                                &format!(
+                                                    "Launch Roblox (LastPlaceId fallback for Server IP: {})",
+                                                    entry_ip_disp
+                                                ),
                                             ),
                                         };
-                                        if ui
-                                            .add(play_btn)
-                                            .on_hover_text(hover_info)
-                                            .clicked()
+                                        if icon_small_button(
+                                            ui,
+                                            UiIcon::Play,
+                                            egui::Color32::from_rgb(90, 235, 155),
+                                            tr_str(ui_lang, "Join"),
+                                        )
+                                        .on_hover_text(hover_info)
+                                        .clicked()
                                         {
+                                            let (target_place, target_job) =
+                                                resolve_history_join_target(
+                                                    entry.place_id,
+                                                    entry.job_id.as_deref(),
+                                                    self.state.last_place_id,
+                                                    self.state.last_job_id.as_deref(),
+                                                );
                                             join_action = Some((
-                                                entry.place_id.or(self.state.last_place_id),
-                                                entry
-                                                    .job_id
-                                                    .clone()
-                                                    .or_else(|| self.state.last_job_id.clone()),
+                                                target_place,
+                                                target_job,
                                                 entry.location.clone(),
                                                 key.clone(),
                                                 entry.timestamp,
@@ -991,30 +1299,50 @@ impl MainWindow {
                                                 pid,
                                                 entry.job_id.as_deref(),
                                             );
-                                            if ui
-                                                .button(egui::RichText::new("Copy Link").size(11.0))
-                                                .on_hover_text(
-                                                    "Copy direct roblox:// server join link to clipboard",
-                                                )
-                                                .clicked()
+                                            if icon_small_button(
+                                                ui,
+                                                UiIcon::Link,
+                                                palette.accent_secondary,
+                                                tr_str(ui_lang, "Copy Link"),
+                                            )
+                                            .on_hover_text(tr_str(
+                                                ui_lang,
+                                                "Copy direct roblox:// server join link to clipboard",
+                                            ))
+                                            .clicked()
                                             {
                                                 copy_link_action = Some((
                                                     link,
-                                                    "Server join link copied to clipboard!".to_string(),
+                                                    tr_str(
+                                                        ui_lang,
+                                                        "Server join link copied to clipboard!",
+                                                    )
+                                                    .to_string(),
                                                 ));
                                             }
 
                                             let web_url = format_roblox_web_url(pid);
                                             if ui
-                                                .button(egui::RichText::new("Copy Web URL").size(11.0))
-                                                .on_hover_text(
-                                                    "Copy https://www.roblox.com/games/... URL to clipboard",
+                                                .button(
+                                                    egui::RichText::new(tr_str(
+                                                        ui_lang,
+                                                        "Copy Web URL",
+                                                    ))
+                                                    .size(11.0),
                                                 )
+                                                .on_hover_text(tr_str(
+                                                    ui_lang,
+                                                    "Copy https://www.roblox.com/games/... URL to clipboard",
+                                                ))
                                                 .clicked()
                                             {
                                                 copy_link_action = Some((
                                                     web_url,
-                                                    "Roblox web URL copied to clipboard!".to_string(),
+                                                    tr_str(
+                                                        ui_lang,
+                                                        "Roblox web URL copied to clipboard!",
+                                                    )
+                                                    .to_string(),
                                                 ));
                                             }
 
@@ -1023,24 +1351,42 @@ impl MainWindow {
                                                 entry.job_id.as_deref(),
                                             );
                                             if ui
-                                                .button(egui::RichText::new("Copy placeId:jobId").size(11.0))
-                                                .on_hover_text(
-                                                    "Copy placeId:jobId quick-join token to clipboard",
+                                                .button(
+                                                    egui::RichText::new(tr_str(
+                                                        ui_lang,
+                                                        "Copy placeId:jobId",
+                                                    ))
+                                                    .size(11.0),
                                                 )
+                                                .on_hover_text(tr_str(
+                                                    ui_lang,
+                                                    "Copy placeId:jobId quick-join token to clipboard",
+                                                ))
                                                 .clicked()
                                             {
                                                 copy_link_action = Some((
                                                     pair,
-                                                    "Copied placeId:jobId to clipboard!".to_string(),
+                                                    tr_str(
+                                                        ui_lang,
+                                                        "Copied placeId:jobId to clipboard!",
+                                                    )
+                                                    .to_string(),
                                                 ));
                                             }
                                         }
 
                                         if let Some(pid) = entry.place_id {
-                                            if ui
-                                                .button(egui::RichText::new("Web Page").size(11.0))
-                                                .on_hover_text("Open experience page on roblox.com in browser")
-                                                .clicked()
+                                            if icon_small_button(
+                                                ui,
+                                                UiIcon::ExternalLink,
+                                                palette.accent_secondary,
+                                                tr_str(ui_lang, "Web Page"),
+                                            )
+                                            .on_hover_text(tr_str(
+                                                ui_lang,
+                                                "Open experience page on roblox.com in browser",
+                                            ))
+                                            .clicked()
                                             {
                                                 web_place_action = Some(pid);
                                             }
@@ -1048,32 +1394,47 @@ impl MainWindow {
 
                                         if !self.config.hide_server_ip
                                             && ui
-                                                .button(egui::RichText::new("Copy IP").size(11.0))
-                                                .on_hover_text("Copy server IP address to clipboard")
+                                                .button(
+                                                    egui::RichText::new(tr_str(ui_lang, "Copy IP"))
+                                                        .size(11.0),
+                                                )
+                                                .on_hover_text(tr_str(
+                                                    ui_lang,
+                                                    "Copy server IP address to clipboard",
+                                                ))
                                                 .clicked()
                                         {
                                             copy_ip_action = Some(entry.server_ip.clone());
                                         }
 
-                                        if ui
-                                            .button(egui::RichText::new("Note").size(11.0))
-                                            .on_hover_text("Add or edit a personal label for this server")
-                                            .clicked()
+                                        if icon_small_button(
+                                            ui,
+                                            UiIcon::Edit,
+                                            palette.accent_secondary,
+                                            tr_str(ui_lang, "Note"),
+                                        )
+                                        .on_hover_text(tr_str(
+                                            ui_lang,
+                                            "Add or edit a personal label for this server",
+                                        ))
+                                        .clicked()
                                         {
                                             self.qol.editing_note_key = Some(stable.clone());
                                             self.qol.editing_note_buf =
                                                 note_text.unwrap_or_default().to_string();
                                         }
 
-                                        let remove_btn = egui::Button::new(
-                                            egui::RichText::new("[X] Remove")
-                                                .size(11.0)
-                                                .color(egui::Color32::from_rgb(255, 115, 115)),
-                                        );
-                                        if ui
-                                            .add(remove_btn)
-                                            .on_hover_text("Remove this server from Recent Game Servers")
-                                            .clicked()
+                                        if icon_only_button(
+                                            ui,
+                                            UiIcon::Close,
+                                            egui::Color32::from_rgb(255, 115, 115),
+                                            20.0,
+                                        )
+                                        .on_hover_text(tr_str(
+                                            ui_lang,
+                                            "Remove this server from Recent Game Servers",
+                                        ))
+                                        .clicked()
                                         {
                                             remove_single_key = Some(key.clone());
                                         }
@@ -1085,10 +1446,20 @@ impl MainWindow {
                 if let Some(fav_entry) = toggle_fav_entry {
                     let now_fav = self.state.toggle_server_favorite(&fav_entry);
                     self.state_disk_cache = None;
+                    self.user_mutated_state = true;
                     let msg = if now_fav {
-                        format!("Starred favorite server: {}", fav_entry.display_game_name())
+                        tr_owned(
+                            ui_lang,
+                            &format!(
+                                "Starred favorite server: {}",
+                                fav_entry.display_game_name()
+                            ),
+                        )
                     } else {
-                        format!("Unstarred server: {}", fav_entry.display_game_name())
+                        tr_owned(
+                            ui_lang,
+                            &format!("Unstarred server: {}", fav_entry.display_game_name()),
+                        )
                     };
                     self.status_msg = Some((msg, false, Instant::now()));
                 }
@@ -1096,11 +1467,15 @@ impl MainWindow {
                 if let Some((note_entry, new_note)) = save_note_action {
                     self.state.set_server_note(&note_entry, &new_note);
                     self.state_disk_cache = None;
+                    self.user_mutated_state = true;
                     self.status_msg = Some((
                         if new_note.trim().is_empty() {
-                            "Removed custom server note.".to_string()
+                            tr_str(ui_lang, "Removed custom server note.").to_string()
                         } else {
-                            format!("Saved note for {}.", note_entry.display_game_name())
+                            tr_owned(
+                                ui_lang,
+                                &format!("Saved note for {}.", note_entry.display_game_name()),
+                            )
                         },
                         false,
                         Instant::now(),
@@ -1110,11 +1485,16 @@ impl MainWindow {
                 if let Some(rem_key) = remove_single_key {
                     self.selected_server_history.remove(&rem_key);
                     if let Some(removed_entry) = self.state.remove_server_history_by_key(&rem_key) {
+                        self.state_disk_cache = None;
+                        self.user_mutated_state = true;
                         self.status_msg = Some((
-                            format!(
-                                "Removed server {} ({}) from history.",
-                                removed_entry.display_game_name(),
-                                removed_entry.server_ip
+                            tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Removed server {} ({}) from history.",
+                                    removed_entry.display_game_name(),
+                                    removed_entry.server_ip
+                                ),
                             ),
                             false,
                             Instant::now(),
@@ -1125,7 +1505,10 @@ impl MainWindow {
                 if let Some(ip_str) = copy_ip_action {
                     ui.output_mut(|o| o.copied_text = ip_str.clone());
                     self.status_msg = Some((
-                        format!("Copied server IP {} to clipboard.", ip_str),
+                        tr_owned(
+                            ui_lang,
+                            &format!("Copied server IP {} to clipboard.", ip_str),
+                        ),
                         false,
                         Instant::now(),
                     ));
@@ -1138,88 +1521,69 @@ impl MainWindow {
 
                 if let Some((link, status_label)) = copy_link_action {
                     ui.output_mut(|o| o.copied_text = link);
-                    self.status_msg = Some((
-                        status_label,
-                        false,
-                        Instant::now(),
-                    ));
+                    self.status_msg = Some((status_label, false, Instant::now()));
                 }
 
                 if let Some((place_opt, job_opt, loc, entry_key, entry_ts)) = join_action {
-                    let mut server_is_closed = false;
-                    if let (Some(pid), Some(ref jid)) = (place_opt, &job_opt) {
-                        if pid > 0 && !jid.is_empty() {
-                            let api_closed = ServerTracker::is_job_closed_on_roblox_api(
-                                pid, jid, entry_ts,
-                            );
-                            if api_closed == Some(true)
-                                || (now_secs.saturating_sub(entry_ts) >= 12 * 3600
-                                    && api_closed != Some(false))
-                            {
-                                server_is_closed = true;
-                            }
-                        }
-                    }
-
-                    if server_is_closed {
-                        self.selected_server_history.remove(&entry_key);
-                        if let Some(removed_entry) =
-                            self.state.remove_server_history_by_key(&entry_key)
-                        {
-                            let desc = format!(
-                                "{} ({} - {})",
-                                removed_entry.display_game_name(),
-                                removed_entry.server_ip,
-                                removed_entry.location
-                            );
-                            let now = Instant::now();
-                            self.removed_closed_servers_log.push((
-                                format!("Closed server automatically removed: {}", desc),
-                                now,
-                            ));
-                            self.status_msg = Some((
-                                format!(
-                                    "Server in {} has ended and was automatically removed.",
-                                    loc
-                                ),
+                    let needs_api_check = !crate::launcher::gpu_driver::is_test_harness_active()
+                        && matches!((place_opt, job_opt.as_deref()), (Some(pid), Some(jid)) if pid > 0 && !jid.is_empty());
+                    if needs_api_check {
+                        if self
+                            .qol
+                            .history_join_check_active
+                            .compare_exchange(
+                                false,
                                 true,
-                                now,
-                            ));
-                        }
-                    } else if let Some(pid) = place_opt {
-                        let direct_link = if let Some(jid) = job_opt {
-                            format!(
-                                "roblox://experiences/start?placeId={}&gameInstanceId={}",
-                                pid, jid
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
                             )
-                        } else {
-                            format!("roblox://experiences/start?placeId={}", pid)
-                        };
-                        let current_exe = std::env::current_exe()
-                            .unwrap_or_else(|_| PathBuf::from("OxideStrap.exe"));
-                        let mut cmd = std::process::Command::new(current_exe);
-                        cmd.arg(&direct_link);
-                        #[cfg(windows)]
+                            .is_ok()
                         {
-                            use std::os::windows::process::CommandExt;
-                            cmd.creation_flags(0x0000_0020); // NORMAL_PRIORITY_CLASS
+                            let active_flag =
+                                std::sync::Arc::clone(&self.qol.history_join_check_active);
+                            let result_slot =
+                                std::sync::Arc::clone(&self.qol.history_join_check_result);
+                            let ctx_clone = ui.ctx().clone();
+                            let pid = place_opt.unwrap_or(0);
+                            let jid = job_opt.clone().unwrap_or_default();
+                            let loc_status = loc.clone();
+                            self.status_msg = Some((
+                                tr_owned(
+                                    ui_lang,
+                                    &format!("Checking server status in {}...", loc_status),
+                                ),
+                                false,
+                                Instant::now(),
+                            ));
+                            std::thread::spawn(move || {
+                                let _guard = crate::ui::app::ResetBoolOnDrop(active_flag);
+                                let api_closed = ServerTracker::is_job_closed_on_roblox_api(
+                                    pid, &jid, entry_ts,
+                                );
+                                let server_is_closed = api_closed == Some(true)
+                                    || (now_secs.saturating_sub(entry_ts) >= 12 * 3600
+                                        && api_closed != Some(false));
+                                if let Ok(mut g) = result_slot.lock() {
+                                    *g = Some((
+                                        Some(pid),
+                                        Some(jid),
+                                        loc,
+                                        entry_key,
+                                        server_is_closed,
+                                    ));
+                                }
+                                drop(_guard);
+                                ctx_clone.request_repaint();
+                            });
                         }
-                        if cmd.spawn().is_err() {
-                            let _ = open::that(&direct_link);
-                        }
-                        self.cached_roblox_running = true;
-                        self.status_msg = Some((
-                            format!("Joining server in {}...", loc),
-                            false,
-                            Instant::now(),
-                        ));
                     } else {
-                        self.launch_roblox();
-                        self.status_msg = Some((
-                            format!("Launching Roblox Client (Server {})...", loc),
+                        self.finish_history_server_join(
+                            place_opt,
+                            job_opt,
+                            loc,
+                            entry_key,
                             false,
-                            Instant::now(),
-                        ));
+                        );
                     }
                 }
             }
@@ -1432,5 +1796,44 @@ mod tests {
         assert!(csv_favs.contains("[Hidden by Privacy Mode]"));
         assert!(!csv_favs.contains("203.0.113.42"));
         assert!(!csv_favs.contains("198.51.100.88"));
+    }
+
+    #[test]
+    fn test_truncate_job_id_display_is_utf8_safe() {
+        assert_eq!(truncate_job_id_display("short-id"), "short-id");
+        assert_eq!(truncate_job_id_display("123456789012"), "123456789012");
+        assert_eq!(truncate_job_id_display("1234567890123"), "123456789012...");
+        // Multibyte Japanese + emoji strings where byte index 12 lands mid-codepoint
+        let jp = "日本語テストサーバー識別子ロング";
+        let truncated = truncate_job_id_display(jp);
+        assert_eq!(truncated, "日本語テストサーバー識別...");
+        let emojis = "🚀🎮🔥🌟🎯💎🏆🌈🎵🎉🎈🎁🔮";
+        let truncated_emoji = truncate_job_id_display(emojis);
+        assert_eq!(truncated_emoji, "🚀🎮🔥🌟🎯💎🏆🌈🎵🎉🎈🎁...");
+    }
+
+    #[test]
+    fn test_resolve_history_join_target_never_mixes_unrelated_last_job_id() {
+        // Entry has Place A and NO job_id -> must NOT borrow last_job_id from unrelated Place B
+        let (place, job) =
+            resolve_history_join_target(Some(1111), None, Some(2222), Some("job-from-place-b"));
+        assert_eq!(place, Some(1111));
+        assert_eq!(job, None);
+
+        // Entry has Place A and explicit job_id -> preserves both
+        let (place2, job2) = resolve_history_join_target(
+            Some(1111),
+            Some("job-a"),
+            Some(2222),
+            Some("job-from-place-b"),
+        );
+        assert_eq!(place2, Some(1111));
+        assert_eq!(job2.as_deref(), Some("job-a"));
+
+        // Entry has NO place_id -> falls back to last_place_id + last_job_id
+        let (place3, job3) =
+            resolve_history_join_target(None, None, Some(2222), Some("job-from-place-b"));
+        assert_eq!(place3, Some(2222));
+        assert_eq!(job3.as_deref(), Some("job-from-place-b"));
     }
 }

@@ -16,6 +16,12 @@ use crate::mods::cursor_studio::{
     self, CursorMakerAnimation, CursorMakerShape, CursorMakerSpec,
 };
 use crate::ui::app::MainWindow;
+use crate::ui::i18n::{effective_language, tr_owned, tr_str};
+use crate::ui::icons::{
+    icon_button, icon_heading, icon_small_button, icon_subtab_button, paint_ui_icon, UiIcon,
+};
+use crate::ui::style::StyleManager;
+use crate::ui::themes::{relative_luminance, ThemePalette};
 
 const MAX_CURSOR_PREVIEW_DIM: u32 = 128;
 const CURSOR_STAT_CACHE_TTL: Duration = Duration::from_secs(1);
@@ -132,6 +138,9 @@ impl MainWindow {
     }
 
     pub(in crate::ui) fn render_cursor_theme_section(&mut self, ui: &mut egui::Ui) {
+        let ui_lang = effective_language(&self.config);
+        let palette = ThemePalette::for_config(&self.config);
+
         // --- Mouse Cursor Customization ---
         let prev_cursor_theme = self.config.cursor_theme.clone();
         let prev_cursor_path = self.config.custom_cursor_path.clone();
@@ -144,52 +153,58 @@ impl MainWindow {
         let prev_active_cursor_theme_id = self.config.active_custom_cursor_theme_id.clone();
         let mut cursor_themes_changed = false;
 
-        ui.group(|ui| {
-            ui.label(
-                egui::RichText::new("In-Game Mouse Cursor Theme")
-                    .strong()
-                    .size(13.5),
+        StyleManager::card_frame(&palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &palette,
+                UiIcon::Cursor,
+                tr_str(ui_lang, "In-Game Mouse Cursor Theme"),
             );
             ui.add_space(4.0);
-            ui.label("Customize Roblox's keyboard/mouse cursors cleanly with automatic vanilla backup & restore, including saved multi-state cursor themes that switch live on Hover/ClickDetector, Grab, Text I-Beam, and ShiftLock.");
+            ui.label(tr_str(
+                ui_lang,
+                "Customize Roblox's keyboard/mouse cursors cleanly with automatic vanilla backup & restore, including saved multi-state cursor themes that switch live on Hover/ClickDetector, Grab, Text I-Beam, and ShiftLock.",
+            ));
             ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {
                 ui.radio_value(
                     &mut self.config.cursor_theme,
                     CursorTheme::Default,
-                    "Default (Vanilla Roblox)",
+                    tr_str(ui_lang, "Default (Vanilla Roblox)"),
                 );
                 ui.radio_value(
                     &mut self.config.cursor_theme,
                     CursorTheme::Classic2006,
-                    "Classic 2006 Arrow",
+                    tr_str(ui_lang, "Classic 2006 Arrow"),
                 );
                 ui.radio_value(
                     &mut self.config.cursor_theme,
                     CursorTheme::Classic2013,
-                    "Classic 2013-2021 (Angular)",
+                    tr_str(ui_lang, "Classic 2013-2021 (Angular)"),
                 )
-                .on_hover_text(
+                .on_hover_text(tr_str(
+                    ui_lang,
                     "Authentic 2013-2021 vanilla Roblox dark-gray angular pointer (ArrowCursor & ArrowFarCursor) - the iconic 2019-era Roblox cursor.",
-                );
+                ));
                 ui.radio_value(
                     &mut self.config.cursor_theme,
                     CursorTheme::Classic2013HighContrast,
-                    "Legacy High-Contrast Angular",
+                    tr_str(ui_lang, "Legacy High-Contrast Angular"),
                 )
-                .on_hover_text(
+                .on_hover_text(tr_str(
+                    ui_lang,
                     "Authentic legacy Roblox pure black & pure white high-contrast angular pointer (advCursor-default & advCursor-white).",
-                );
+                ));
                 ui.radio_value(
                     &mut self.config.cursor_theme,
                     CursorTheme::Crosshair,
-                    "Precision Cyan Crosshair",
+                    tr_str(ui_lang, "Precision Cyan Crosshair"),
                 );
                 ui.radio_value(
                     &mut self.config.cursor_theme,
                     CursorTheme::Custom,
-                    "Custom Cursor (.cur, .ani, .gif, .png, .ico)",
+                    tr_str(ui_lang, "Custom Cursor (.cur, .ani, .gif, .png, .ico)"),
                 );
             });
 
@@ -207,12 +222,16 @@ impl MainWindow {
                 ui.add_space(6.0);
                 // --- Saved Multi-State Cursor Themes Row ---
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Cursor Theme:").strong().size(11.5));
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Cursor Theme:"))
+                            .strong()
+                            .size(11.5),
+                    );
                     let selected_label = self
                         .config
                         .active_custom_cursor_theme()
                         .map(|t| t.name.clone())
-                        .unwrap_or_else(|| "Single File (Quick)".to_string());
+                        .unwrap_or_else(|| tr_str(ui_lang, "Single File (Quick)").to_string());
                     egui::ComboBox::from_id_salt("custom_cursor_theme_selector")
                         .selected_text(selected_label)
                         .width(180.0)
@@ -221,7 +240,7 @@ impl MainWindow {
                                 .selectable_value(
                                     &mut self.config.active_custom_cursor_theme_id,
                                     None,
-                                    "Single File (Quick)",
+                                    tr_str(ui_lang, "Single File (Quick)"),
                                 )
                                 .clicked()
                             {
@@ -242,12 +261,17 @@ impl MainWindow {
                             }
                         });
 
-                    if ui
-                        .button("+ New Multi-State Theme")
-                        .on_hover_text(
-                            "Create a saved cursor theme with separate icons/animations for Normal, Hover/ClickDetector, Grab, Text I-Beam, and ShiftLock",
-                        )
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        &palette,
+                        UiIcon::Plus,
+                        tr_str(ui_lang, "New Multi-State Theme"),
+                    )
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Create a saved cursor theme with separate icons/animations for Normal, Hover/ClickDetector, Grab, Text I-Beam, and ShiftLock",
+                    ))
+                    .clicked()
                     {
                         let default_name = format!(
                             "Cursor Theme {}",
@@ -285,23 +309,46 @@ impl MainWindow {
                             .iter()
                             .position(|t| t.id == active_id)
                         {
-                            ui.label(egui::RichText::new("Name:").size(11.0).weak());
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.config.custom_cursor_themes[idx].name,
-                                    )
-                                    .desired_width(135.0)
-                                    .hint_text("Theme Name"),
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Name:"))
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                            );
+                            let rename_resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config.custom_cursor_themes[idx].name,
                                 )
-                                .changed()
+                                .desired_width(135.0)
+                                .hint_text(tr_str(ui_lang, "Theme Name")),
+                            );
+                            if rename_resp.changed() {
+                                self.user_mutated_config_or_flags = true;
+                                self.qol.cursor_rename_dirty_since = Some(Instant::now());
+                                ui.ctx().request_repaint_after(Duration::from_millis(360));
+                            }
+                            if self.qol.cursor_rename_dirty_since.is_some()
+                                && (rename_resp.lost_focus()
+                                    || (rename_resp.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                    || self
+                                        .qol
+                                        .cursor_rename_dirty_since
+                                        .map_or(false, |t| t.elapsed() >= Duration::from_millis(350)))
                             {
+                                self.qol.cursor_rename_dirty_since = None;
                                 cursor_themes_changed = true;
                             }
-                            if ui
-                                .small_button("Delete Theme")
-                                .on_hover_text("Remove this saved custom cursor theme")
-                                .clicked()
+                            if icon_small_button(
+                                ui,
+                                UiIcon::Trash,
+                                egui::Color32::from_rgb(255, 115, 115),
+                                tr_str(ui_lang, "Delete Theme"),
+                            )
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Remove this saved custom cursor theme",
+                            ))
+                            .clicked()
                             {
                                 self.config.custom_cursor_themes.remove(idx);
                                 self.config.active_custom_cursor_theme_id = self
@@ -316,7 +363,14 @@ impl MainWindow {
                         }
                     }
 
-                    if ui.button("Reset to Vanilla Cursor").clicked() {
+                    if icon_button(
+                        ui,
+                        &palette,
+                        UiIcon::Refresh,
+                        tr_str(ui_lang, "Reset to Vanilla Cursor"),
+                    )
+                    .clicked()
+                    {
                         self.config.cursor_theme = CursorTheme::Default;
                         self.config.active_custom_cursor_theme_id = None;
                         self.config.custom_cursor_path = None;
@@ -346,42 +400,49 @@ impl MainWindow {
                                     .as_deref()
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty());
-                                let badge = match slot_path {
+                                let (role_icon, suffix) = match slot_path {
                                     Some(p) => {
                                         let lower = p.to_ascii_lowercase();
                                         if lower.ends_with(".ani") || lower.ends_with(".gif") {
-                                            " [ANIM]"
+                                            (UiIcon::Sparkles, " (GIF/ANI)")
                                         } else {
-                                            " [SET]"
+                                            (UiIcon::Check, "")
                                         }
                                     }
-                                    None => "",
+                                    None => (UiIcon::Cursor, ""),
                                 };
-                                let tab_text = format!("{}{}", role.label(), badge);
-                                ui.selectable_value(
-                                    &mut self.qol.selected_cursor_role,
-                                    role,
-                                    tab_text,
-                                )
-                                .on_hover_text(role.hint());
+                                let tab_text =
+                                    format!("{}{}", tr_str(ui_lang, role.label()), suffix);
+                                let selected = self.qol.selected_cursor_role == role;
+                                if icon_subtab_button(ui, &palette, selected, role_icon, &tab_text)
+                                    .on_hover_text(tr_str(ui_lang, role.hint()))
+                                    .clicked()
+                                {
+                                    self.qol.selected_cursor_role = role;
+                                }
                             }
                         });
 
                         let role = self.qol.selected_cursor_role;
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new(role.hint()).size(10.5).weak());
+                        ui.label(
+                            egui::RichText::new(tr_str(ui_lang, role.hint()))
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
                         ui.add_space(4.0);
 
                         let slot_has_path =
                             self.config.custom_cursor_themes[idx].slot(role).has_path();
                         ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button(format!(
+                            let browse_lbl = tr_owned(
+                                ui_lang,
+                                &format!(
                                     "Browse {} File (.cur, .ani, .gif, .png, .ico)...",
-                                    role.label()
-                                ))
-                                .clicked()
-                            {
+                                    tr_str(ui_lang, role.label())
+                                ),
+                            );
+                            if icon_button(ui, &palette, UiIcon::Download, &browse_lbl).clicked() {
                                 if let Some(p) = super::pick_cursor_file() {
                                     match crate::config::import_cursor_file_for_theme(&p) {
                                         Ok(rel_name) => {
@@ -401,7 +462,15 @@ impl MainWindow {
                                     }
                                 }
                             }
-                            if slot_has_path && ui.button("Clear Slot").clicked() {
+                            if slot_has_path
+                                && icon_small_button(
+                                    ui,
+                                    UiIcon::Close,
+                                    egui::Color32::from_rgb(255, 115, 115),
+                                    tr_str(ui_lang, "Clear Slot"),
+                                )
+                                .clicked()
+                            {
                                 *self.config.custom_cursor_themes[idx].slot_mut(role) =
                                     CursorSlotConfig::default();
                                 cursor_themes_changed = true;
@@ -413,34 +482,61 @@ impl MainWindow {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("{} File:", role.label()))
-                                        .strong()
-                                        .size(11.0),
+                                    egui::RichText::new(tr_owned(
+                                        ui_lang,
+                                        &format!("{} File:", tr_str(ui_lang, role.label())),
+                                    ))
+                                    .strong()
+                                    .size(11.0),
                                 );
                                 ui.monospace(egui::RichText::new(p).size(10.5));
                             });
                         } else if role == CursorRole::Normal {
-                            ui.colored_label(
-                                egui::Color32::YELLOW,
-                                "[!] Pick a Normal cursor file above, or select Hover/Grab/I-Beam/ShiftLock tabs to customize specific states.",
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                let (w_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(13.0, 13.0),
+                                    egui::Sense::hover(),
+                                );
+                                if ui.is_rect_visible(w_rect) {
+                                    paint_ui_icon(
+                                        ui.painter(),
+                                        w_rect,
+                                        UiIcon::Warning,
+                                        egui::Color32::YELLOW,
+                                    );
+                                }
+                                ui.colored_label(
+                                    egui::Color32::YELLOW,
+                                    tr_str(
+                                        ui_lang,
+                                        "Pick a Normal cursor file above, or select Hover/Grab/I-Beam/ShiftLock tabs to customize specific states.",
+                                    ),
+                                );
+                            });
                         } else {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "[Optional] Leave {} empty to keep default behavior, or pick a .cur/.ani/.gif/.png/.ico to switch cursor live in-game.",
-                                    role.label()
+                                egui::RichText::new(tr_owned(
+                                    ui_lang,
+                                    &format!(
+                                        "Optional: Leave {} empty to keep default behavior, or pick a .cur/.ani/.gif/.png/.ico to switch cursor live in-game.",
+                                        tr_str(ui_lang, role.label())
+                                    ),
                                 ))
                                 .size(10.5)
-                                .weak(),
+                                .color(palette.text_muted),
                             );
                         }
                     }
                 } else {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button("Browse Cursor File (.cur, .ani, .gif, .png, .ico)...")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            &palette,
+                            UiIcon::Download,
+                            tr_str(ui_lang, "Browse Cursor File (.cur, .ani, .gif, .png, .ico)..."),
+                        )
+                        .clicked()
                         {
                             if let Some(p) = super::pick_cursor_file() {
                                 self.config.custom_cursor_path =
@@ -456,23 +552,46 @@ impl MainWindow {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new("Selected Cursor File:").strong().size(11.0),
+                                egui::RichText::new(tr_str(ui_lang, "Selected Cursor File:"))
+                                    .strong()
+                                    .size(11.0),
                             );
                             ui.monospace(egui::RichText::new(p).size(10.5));
                         });
                     } else {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            "[!] Click 'Browse Cursor File...' above to pick a .cur, .ani, .gif, .png, .ico, .webp, or .jpg cursor, or click '+ New Multi-State Theme' for Hover/ClickDetector & ShiftLock icons.",
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let (w_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(13.0, 13.0),
+                                egui::Sense::hover(),
+                            );
+                            if ui.is_rect_visible(w_rect) {
+                                paint_ui_icon(
+                                    ui.painter(),
+                                    w_rect,
+                                    UiIcon::Warning,
+                                    egui::Color32::YELLOW,
+                                );
+                            }
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                tr_str(
+                                    ui_lang,
+                                    "Click 'Browse Cursor File...' above to pick a .cur, .ani, .gif, .png, .ico, .webp, or .jpg cursor, or click 'New Multi-State Theme' for Hover/ClickDetector & ShiftLock icons.",
+                                ),
+                            );
+                        });
                     }
                 }
             } else {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("Browse Cursor File (.cur, .ani, .gif, .png, .ico)...")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        &palette,
+                        UiIcon::Download,
+                        tr_str(ui_lang, "Browse Cursor File (.cur, .ani, .gif, .png, .ico)..."),
+                    )
+                    .clicked()
                     {
                         if let Some(p) = super::pick_cursor_file() {
                             self.config.custom_cursor_path = Some(p.to_string_lossy().to_string());
@@ -484,7 +603,13 @@ impl MainWindow {
                         }
                     }
                     if self.config.cursor_theme != CursorTheme::Default
-                        && ui.button("Reset to Vanilla Cursor").clicked()
+                        && icon_button(
+                            ui,
+                            &palette,
+                            UiIcon::Refresh,
+                            tr_str(ui_lang, "Reset to Vanilla Cursor"),
+                        )
+                        .clicked()
                     {
                         self.config.cursor_theme = CursorTheme::Default;
                         self.config.active_custom_cursor_theme_id = None;
@@ -515,17 +640,22 @@ impl MainWindow {
             ui.add_space(4.0);
             ui.checkbox(
                 &mut self.config.monitor_hz_cursor_overlay,
-                "Roblox Studio Monitor-Hz Cursor Overlay (Experimental - Smooth Studio Viewport Cursor)",
+                tr_str(
+                    ui_lang,
+                    "Roblox Studio Monitor-Hz Cursor Overlay (Experimental - Smooth Studio Viewport Cursor)",
+                ),
             )
-            .on_hover_text(
+            .on_hover_text(tr_str(
+                ui_lang,
                 "Roblox Studio only (regular Roblox Player already paces its cursor natively). Draws the cursor (including live animated .ani and .gif cursors with your exact hotspot) inside a click-through DWM VBlank-synced overlay at your monitor's full refresh rate (60-360+ Hz) whenever Studio hides the OS cursor inside Play-Solo / Run 3D viewports, even if viewport FPS drops to 20-30 FPS. Stays visible and pinned smoothly during Right-Click camera orbit (LockCurrentPosition), follows free right-click drags, and stays hidden over Studio UI panels (Ribbon, Explorer, Properties, Script Editor, Edit mode), Shift-Lock, and First-Person. Note: pure external Win32 mode cannot detect custom script MouseIcon overrides (if a script changes Mouse.Icon to a custom rbxassetid:// image, toggle this off or use SystemCursors). Takes full effect on next Roblox Studio launch.",
-            );
+            ));
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(tr_str(
+                    ui_lang,
                     "Experimental (Roblox Studio only, external Win32): decouples Studio Play-Solo viewport cursor motion from low viewport FPS synced to monitor Hz (zero hooks, zero Studio plugins) and plays animated .ani/.gif custom cursors live.",
-                )
+                ))
                 .size(10.5)
-                .weak(),
+                .color(palette.text_muted),
             );
         });
 
@@ -548,8 +678,7 @@ impl MainWindow {
         let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
         if self.qol.cursor_config_dirty && !pointer_down {
             self.qol.cursor_config_dirty = false;
-            let _ = self.config.save();
-            self.last_saved_config = self.config.clone();
+            self.save_config_if_autosave();
             let studio_res = AssetModManager::sync_studio_cursor_overlay_to_installed(&self.config);
             let player_res = AssetModManager::apply_cursor_theme_to_installed(&self.config);
             match (player_res, studio_res) {
@@ -557,12 +686,24 @@ impl MainWindow {
                     self.status_msg = Some((
                         if self.config.monitor_hz_cursor_overlay != prev_cursor_overlay {
                             if self.config.monitor_hz_cursor_overlay {
-                                "Enabled Roblox Studio Monitor-Hz Cursor Overlay (applies on next Studio launch)!".to_string()
+                                tr_str(
+                                    ui_lang,
+                                    "Enabled Roblox Studio Monitor-Hz Cursor Overlay (applies on next Studio launch)!",
+                                )
+                                .to_string()
                             } else {
-                                "Disabled Roblox Studio Monitor-Hz Cursor Overlay and restored vanilla Studio cursors!".to_string()
+                                tr_str(
+                                    ui_lang,
+                                    "Disabled Roblox Studio Monitor-Hz Cursor Overlay and restored vanilla Studio cursors!",
+                                )
+                                .to_string()
                             }
                         } else {
-                            "Cursor theme & click-point hotspot synced to Roblox client!".to_string()
+                            tr_str(
+                                ui_lang,
+                                "Cursor theme & click-point hotspot synced to Roblox client!",
+                            )
+                            .to_string()
                         },
                         false,
                         Instant::now(),
@@ -570,7 +711,10 @@ impl MainWindow {
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     self.status_msg = Some((
-                        format!("Cursor setting saved (applies on next launch: {})", e),
+                        tr_owned(
+                            ui_lang,
+                            &format!("Cursor setting saved (applies on next launch: {})", e),
+                        ),
                         false,
                         Instant::now(),
                     ));
@@ -580,58 +724,106 @@ impl MainWindow {
     }
 
     pub(in crate::ui) fn render_mod_packs_section(&mut self, ui: &mut egui::Ui) {
+        let ui_lang = effective_language(&self.config);
+        let palette = ThemePalette::for_config(&self.config);
+
         // --- Custom Mod Directory & Modular Mod Packs Manager ---
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("Custom Mod Directory").strong().size(13.0));
+        StyleManager::card_frame(&palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &palette,
+                UiIcon::FolderClean,
+                tr_str(ui_lang, "Custom Mod Directory"),
+            );
             ui.add_space(4.0);
-            ui.label("Drop custom textures, fonts, sounds, cursors, or .zip mod packs anywhere on the Mods & Assets tab or OxideStrap mods folder to have them automatically installed and mirrored into Roblox on launch.");
+            ui.label(tr_str(
+                ui_lang,
+                "Drop custom textures, fonts, sounds, cursors, or .zip mod packs anywhere on the Mods & Assets tab or OxideStrap mods folder to have them automatically installed and mirrored into Roblox on launch.",
+            ));
             ui.add_space(6.0);
-            if ui.button("Open Mods Folder").clicked() {
+            if icon_button(
+                ui,
+                &palette,
+                UiIcon::FolderClean,
+                tr_str(ui_lang, "Open Mods Folder"),
+            )
+            .clicked()
+            {
                 if let Err(e) = AssetModManager::open_mods_folder() {
                     self.status_msg = Some((e, true, Instant::now()));
                 }
             }
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(tr_str(
+                    ui_lang,
                     "Note: Custom fonts, sounds, and cursors configured in the other sub-tabs are managed automatically without manual file copying.",
-                )
+                ))
                 .size(11.0)
-                .weak(),
+                .color(palette.text_muted),
             );
         });
 
         ui.add_space(12.0);
         let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
-        if !pointer_down && self.mod_packs_cache.2.elapsed() >= Duration::from_secs(5) {
+        if !pointer_down
+            && self
+                .mod_packs_cache
+                .2
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
+        {
             let (packs, conflicts) = AssetModManager::scan_mod_packs(&self.config);
-            self.mod_packs_cache = (packs, conflicts, Instant::now());
+            self.mod_packs_cache = (packs, conflicts, Some(Instant::now()));
         }
 
         let is_hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
 
         let group_stroke = if is_hovering_files {
-            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0, 210, 255))
+            egui::Stroke::new(1.5_f32, palette.accent_primary)
         } else {
-            ui.visuals().widgets.noninteractive.bg_stroke
+            egui::Stroke::new(1.0_f32, palette.card_border)
         };
 
-        egui::Frame::group(ui.style())
+        StyleManager::card_frame(&palette)
             .stroke(group_stroke)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    let (pkg_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                    if ui.is_rect_visible(pkg_rect) {
+                        paint_ui_icon(
+                            ui.painter(),
+                            pkg_rect,
+                            UiIcon::Package,
+                            palette.accent_primary,
+                        );
+                    }
                     ui.label(
-                        egui::RichText::new("Toggleable Mod Packs & Conflict Checker")
-                            .strong()
-                            .size(13.5),
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "Toggleable Mod Packs & Conflict Checker",
+                        ))
+                        .strong()
+                        .size(13.5)
+                        .color(palette.accent_primary),
                     );
-                    if ui.small_button("Import .zip Pack...").clicked() {
+                    if icon_small_button(
+                        ui,
+                        UiIcon::Package,
+                        palette.accent_primary,
+                        tr_str(ui_lang, "Import .zip Pack..."),
+                    )
+                    .clicked()
+                    {
                         if let Some(zip_path) = super::pick_mod_pack_zip_file() {
                             match AssetModManager::import_mod_pack_from_zip(&zip_path) {
                                 Ok(pack) => {
-                                    self.refresh_mod_packs_after_mutation(Some(format!(
-                                        "Imported mod pack '{}' ({} file(s)).",
-                                        pack.name, pack.file_count
+                                    self.refresh_mod_packs_after_mutation(Some(tr_owned(
+                                        ui_lang,
+                                        &format!(
+                                            "Imported mod pack '{}' ({} file(s)).",
+                                            pack.name, pack.file_count
+                                        ),
                                     )));
                                 }
                                 Err(e) => {
@@ -640,11 +832,25 @@ impl MainWindow {
                             }
                         }
                     }
-                    if ui.small_button("Rescan Packs").clicked() {
+                    if icon_small_button(
+                        ui,
+                        UiIcon::Refresh,
+                        palette.accent_secondary,
+                        tr_str(ui_lang, "Rescan Packs"),
+                    )
+                    .clicked()
+                    {
                         let (packs, conflicts) = AssetModManager::scan_mod_packs(&self.config);
-                        self.mod_packs_cache = (packs, conflicts, Instant::now());
+                        self.mod_packs_cache = (packs, conflicts, Some(Instant::now()));
                     }
-                    if ui.small_button("Open Mod Packs Folder").clicked() {
+                    if icon_small_button(
+                        ui,
+                        UiIcon::FolderClean,
+                        palette.accent_secondary,
+                        tr_str(ui_lang, "Open Mod Packs Folder"),
+                    )
+                    .clicked()
+                    {
                         let dir = crate::config::Paths::mod_packs_dir();
                         let _ = std::fs::create_dir_all(&dir);
                         let _ = open::that(dir);
@@ -652,19 +858,35 @@ impl MainWindow {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(
+                    egui::RichText::new(tr_str(
+                        ui_lang,
                         "Organize custom skyboxes, textures, sounds, and UI files as independent folders under mods/packs/<PackName>/, reorder priority (#1 wins conflicts), or drag & drop .zip packs, folders, or asset files here.",
-                    )
+                    ))
                     .size(11.0)
-                    .weak(),
+                    .color(palette.text_muted),
                 );
 
                 if is_hovering_files {
                     ui.add_space(4.0);
-                    ui.colored_label(
-                        egui::Color32::from_rgb(0, 215, 255),
-                        "[DROP HERE] Release .zip mod pack, folder, or asset files to install into mods/packs/",
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        let (dl_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        if ui.is_rect_visible(dl_rect) {
+                            paint_ui_icon(
+                                ui.painter(),
+                                dl_rect,
+                                UiIcon::Download,
+                                palette.accent_primary,
+                            );
+                        }
+                        ui.colored_label(
+                            palette.accent_primary,
+                            tr_str(
+                                ui_lang,
+                                "Drop Here: Release .zip mod pack, folder, or asset files to install into mods/packs/",
+                            ),
+                        );
+                    });
                 }
 
                 ui.add_space(6.0);
@@ -672,17 +894,27 @@ impl MainWindow {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_mod_pack_name_input)
-                            .hint_text("New pack folder name (e.g. DarkSkyPack)...")
+                            .hint_text(tr_str(
+                                ui_lang,
+                                "New pack folder name (e.g. DarkSkyPack)...",
+                            ))
                             .desired_width(220.0),
                     );
-                    if ui.small_button("Create Mod Pack").clicked() {
+                    if icon_small_button(
+                        ui,
+                        UiIcon::Plus,
+                        palette.accent_primary,
+                        tr_str(ui_lang, "Create Mod Pack"),
+                    )
+                    .clicked()
+                    {
                         let raw_name = self.new_mod_pack_name_input.clone();
                         match AssetModManager::create_mod_pack(&raw_name) {
                             Ok(path) => {
                                 self.new_mod_pack_name_input.clear();
-                                self.refresh_mod_packs_after_mutation(Some(format!(
-                                    "Created mod pack folder at {}",
-                                    path.display()
+                                self.refresh_mod_packs_after_mutation(Some(tr_owned(
+                                    ui_lang,
+                                    &format!("Created mod pack folder at {}", path.display()),
                                 )));
                                 let _ = open::that(&path);
                             }
@@ -696,32 +928,49 @@ impl MainWindow {
                 let conflicts_snapshot = self.mod_packs_cache.1.clone();
                 if !conflicts_snapshot.is_empty() {
                     ui.add_space(6.0);
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 190, 75),
-                        format!(
-                            "[!] Asset Conflict Detected ({} overlapping file(s)) - highest priority (#1) wins:",
-                            conflicts_snapshot.len(),
-                        ),
-                    );
+                    let warn_amber = egui::Color32::from_rgb(255, 190, 75);
+                    ui.horizontal_wrapped(|ui| {
+                        let (w_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        if ui.is_rect_visible(w_rect) {
+                            paint_ui_icon(ui.painter(), w_rect, UiIcon::Warning, warn_amber);
+                        }
+                        ui.colored_label(
+                            warn_amber,
+                            tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Asset Conflict Detected ({} overlapping file(s)) - highest priority (#1) wins:",
+                                    conflicts_snapshot.len(),
+                                ),
+                            ),
+                        );
+                    });
                     for c in conflicts_snapshot.iter().take(6) {
                         let winner = c.winner().unwrap_or("Unknown");
                         let overridden: Vec<&str> =
                             c.packs.iter().skip(1).map(String::as_str).collect();
                         ui.label(
-                            egui::RichText::new(format!(
-                                "  {} -> Conflict Winner: {} (overrides {})",
-                                c.rel_path,
-                                winner,
-                                overridden.join(", ")
+                            egui::RichText::new(tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "  {} -> Conflict Winner: {} (overrides {})",
+                                    c.rel_path,
+                                    winner,
+                                    overridden.join(", ")
+                                ),
                             ))
                             .size(11.0)
                             .color(egui::Color32::from_rgb(255, 210, 115)),
                         );
                     }
                     if conflicts_snapshot.len() > 6 {
-                        ui.weak(format!(
-                            "  ... and {} more overlapping asset path(s).",
-                            conflicts_snapshot.len() - 6
+                        ui.weak(tr_owned(
+                            ui_lang,
+                            &format!(
+                                "  ... and {} more overlapping asset path(s).",
+                                conflicts_snapshot.len() - 6
+                            ),
                         ));
                     }
                 }
@@ -729,7 +978,10 @@ impl MainWindow {
                 ui.add_space(6.0);
                 let packs_snapshot = self.mod_packs_cache.0.clone();
                 if packs_snapshot.is_empty() {
-                    ui.weak("No mod packs created yet in mods/packs/. Import a .zip pack, drop files here, or create one above.");
+                    ui.weak(tr_str(
+                        ui_lang,
+                        "No mod packs created yet in mods/packs/. Import a .zip pack, drop files here, or create one above.",
+                    ));
                 } else {
                     let mut pack_toggled = false;
                     let mut pending_move: Option<(String, isize)> = None;
@@ -739,7 +991,10 @@ impl MainWindow {
                         let mut is_enabled = pack.enabled;
                         let win_count = conflicts_snapshot
                             .iter()
-                            .filter(|c| c.winner().map_or(false, |w| w.eq_ignore_ascii_case(&pack.name)))
+                            .filter(|c| {
+                                c.winner()
+                                    .map_or(false, |w| w.eq_ignore_ascii_case(&pack.name))
+                            })
                             .count();
                         let overridden_count = conflicts_snapshot
                             .iter()
@@ -756,9 +1011,9 @@ impl MainWindow {
                                 egui::RichText::new(format!("#{}", idx + 1))
                                     .strong()
                                     .color(if idx == 0 {
-                                        egui::Color32::from_rgb(0, 215, 255)
+                                        palette.accent_primary
                                     } else {
-                                        egui::Color32::from_rgb(175, 185, 205)
+                                        palette.text_muted
                                     }),
                             );
                             if ui
@@ -779,34 +1034,104 @@ impl MainWindow {
                                 }
                                 pack_toggled = true;
                             }
-                            ui.weak(format!(
-                                "({} file(s), {})",
-                                pack.file_count,
-                                RobloxCleaner::format_bytes(pack.total_bytes)
+                            ui.weak(tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "({} file(s), {})",
+                                    pack.file_count,
+                                    RobloxCleaner::format_bytes(pack.total_bytes)
+                                ),
                             ));
                             if win_count > 0 {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(80, 230, 140),
-                                    format!("[Winner: {}]", win_count),
-                                );
+                                let ok_green = egui::Color32::from_rgb(80, 230, 140);
+                                egui::Frame::none()
+                                    .fill(palette.pill_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, ok_green))
+                                    .rounding(4.0)
+                                    .inner_margin(egui::Margin::symmetric(5.0, 1.5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            let (ic_r, _) = ui.allocate_exact_size(
+                                                egui::vec2(11.0, 11.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            if ui.is_rect_visible(ic_r) {
+                                                paint_ui_icon(
+                                                    ui.painter(),
+                                                    ic_r,
+                                                    UiIcon::Check,
+                                                    ok_green,
+                                                );
+                                            }
+                                            ui.colored_label(
+                                                ok_green,
+                                                egui::RichText::new(tr_owned(
+                                                    ui_lang,
+                                                    &format!("Winner: {}", win_count),
+                                                ))
+                                                .size(10.5),
+                                            );
+                                        });
+                                    });
                             }
                             if overridden_count > 0 {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 190, 75),
-                                    format!("[Overridden: {}]", overridden_count),
-                                );
+                                let warn_amber = egui::Color32::from_rgb(255, 190, 75);
+                                egui::Frame::none()
+                                    .fill(palette.pill_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, warn_amber))
+                                    .rounding(4.0)
+                                    .inner_margin(egui::Margin::symmetric(5.0, 1.5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            let (ic_r, _) = ui.allocate_exact_size(
+                                                egui::vec2(11.0, 11.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            if ui.is_rect_visible(ic_r) {
+                                                paint_ui_icon(
+                                                    ui.painter(),
+                                                    ic_r,
+                                                    UiIcon::Warning,
+                                                    warn_amber,
+                                                );
+                                            }
+                                            ui.colored_label(
+                                                warn_amber,
+                                                egui::RichText::new(tr_owned(
+                                                    ui_lang,
+                                                    &format!("Overridden: {}", overridden_count),
+                                                ))
+                                                .size(10.5),
+                                            );
+                                        });
+                                    });
                             }
                             if ui
-                                .add_enabled(idx > 0, egui::Button::new("Move Up").small())
+                                .add_enabled_ui(idx > 0, |ui| {
+                                    icon_small_button(
+                                        ui,
+                                        UiIcon::ChevronUp,
+                                        palette.accent_secondary,
+                                        tr_str(ui_lang, "Move Up"),
+                                    )
+                                })
+                                .inner
                                 .clicked()
                             {
                                 pending_move = Some((pack.name.clone(), -1));
                             }
                             if ui
-                                .add_enabled(
-                                    idx + 1 < total_packs,
-                                    egui::Button::new("Move Down").small(),
-                                )
+                                .add_enabled_ui(idx + 1 < total_packs, |ui| {
+                                    icon_small_button(
+                                        ui,
+                                        UiIcon::ChevronDown,
+                                        palette.accent_secondary,
+                                        tr_str(ui_lang, "Move Down"),
+                                    )
+                                })
+                                .inner
                                 .clicked()
                             {
                                 pending_move = Some((pack.name.clone(), 1));
@@ -817,9 +1142,12 @@ impl MainWindow {
                     if let Some((pack_name, delta)) = pending_move {
                         if AssetModManager::move_mod_pack(&mut self.config, &pack_name, delta) {
                             let dir_label = if delta < 0 { "up" } else { "down" };
-                            self.refresh_mod_packs_after_mutation(Some(format!(
-                                "Moved mod pack '{}' {} in priority order.",
-                                pack_name, dir_label
+                            self.refresh_mod_packs_after_mutation(Some(tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Moved mod pack '{}' {} in priority order.",
+                                    pack_name, dir_label
+                                ),
                             )));
                         }
                     } else if pack_toggled {
@@ -832,23 +1160,32 @@ impl MainWindow {
                     if ui
                         .checkbox(
                             &mut self.config.apply_mods_to_studio,
-                            "Also apply enabled mods to Roblox Studio on launch",
+                            tr_str(
+                                ui_lang,
+                                "Also apply enabled mods to Roblox Studio on launch",
+                            ),
                         )
                         .changed()
-                        && self.config.autosave_enabled
                     {
-                        let _ = self.config.save();
-                        self.last_saved_config = self.config.clone();
+                        let _ = AssetModManager::sync_studio_cursor_overlay_to_installed(
+                            &self.config,
+                        );
+                        self.save_config_if_autosave();
                     }
 
                     ui.separator();
 
-                    if ui
-                        .button("Reset All Mods to Vanilla")
-                        .on_hover_text(
-                            "Restores default Roblox font, default death sound, vanilla cursor, and disables toggleable mod packs",
-                        )
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        &palette,
+                        UiIcon::Refresh,
+                        tr_str(ui_lang, "Reset All Mods to Vanilla"),
+                    )
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Restores default Roblox font, default death sound, vanilla cursor, and disables toggleable mod packs",
+                    ))
+                    .clicked()
                     {
                         self.audio_preview.stop();
                         self.config.font_theme = crate::config::FontTheme::Default;
@@ -875,17 +1212,22 @@ impl MainWindow {
                                 self.config.disabled_mod_packs.push(pack.name.clone());
                             }
                         }
-                        let _ = self.config.save();
-                        self.last_saved_config = self.config.clone();
+                        self.save_config_checked();
                         crate::ui::style::StyleManager::apply_preview_font(ui.ctx(), &self.config);
                         let _ = AssetModManager::apply_font_theme_to_installed(&self.config);
                         let _ = AssetModManager::apply_sound_theme_to_installed(&self.config);
                         let _ = AssetModManager::apply_cursor_theme_to_installed(&self.config);
-                        let _ = AssetModManager::sync_studio_cursor_overlay_to_installed(&self.config);
+                        let _ = AssetModManager::sync_studio_cursor_overlay_to_installed(
+                            &self.config,
+                        );
                         let (packs, conflicts) = AssetModManager::scan_mod_packs(&self.config);
-                        self.mod_packs_cache = (packs, conflicts, Instant::now());
+                        self.mod_packs_cache = (packs, conflicts, Some(Instant::now()));
                         self.status_msg = Some((
-                            "Restored vanilla Roblox font, sound, cursor, and disabled active mod packs.".to_string(),
+                            tr_str(
+                                ui_lang,
+                                "Restored vanilla Roblox font, sound, cursor, and disabled active mod packs.",
+                            )
+                            .to_string(),
                             false,
                             Instant::now(),
                         ));
@@ -897,11 +1239,8 @@ impl MainWindow {
     fn refresh_mod_packs_after_mutation(&mut self, status: Option<String>) {
         AssetModManager::sync_mod_pack_order(&mut self.config);
         let (packs, conflicts) = AssetModManager::scan_mod_packs(&self.config);
-        self.mod_packs_cache = (packs, conflicts, Instant::now());
-        if self.config.autosave_enabled {
-            let _ = self.config.save();
-            self.last_saved_config = self.config.clone();
-        }
+        self.mod_packs_cache = (packs, conflicts, Some(Instant::now()));
+        self.save_config_if_autosave();
         if let Some(msg) = status {
             self.status_msg = Some((msg, false, Instant::now()));
         }
@@ -954,13 +1293,20 @@ impl MainWindow {
         }
 
         if !imported_names.is_empty() {
+            let ui_lang = effective_language(&self.config);
             let msg = if errors.is_empty() {
-                format!("Installed mod pack(s): {}", imported_names.join(", "))
+                tr_owned(
+                    ui_lang,
+                    &format!("Installed mod pack(s): {}", imported_names.join(", ")),
+                )
             } else {
-                format!(
-                    "Installed: {} (Errors: {})",
-                    imported_names.join(", "),
-                    errors.join("; ")
+                tr_owned(
+                    ui_lang,
+                    &format!(
+                        "Installed: {} (Errors: {})",
+                        imported_names.join(", "),
+                        errors.join("; ")
+                    ),
                 )
             };
             self.refresh_mod_packs_after_mutation(Some(msg));
@@ -1105,38 +1451,50 @@ impl MainWindow {
     }
 
     fn render_cursor_maker_card(window: &mut MainWindow, ui: &mut egui::Ui) -> bool {
+        let ui_lang = effective_language(&window.config);
+        let palette = ThemePalette::for_config(&window.config);
         let mut applied_cursor = false;
 
         if !window.qol.cursor_maker_open {
             window.cursor_maker_preview = None;
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(18, 24, 36))
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    egui::Color32::from_rgb(48, 72, 108),
-                ))
-                .rounding(6.0)
-                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("Cursor & Crosshair Maker")
-                                .strong()
-                                .size(12.5)
-                                .color(egui::Color32::from_rgb(0, 225, 255)),
+            StyleManager::card_frame(&palette).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (sp_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    if ui.is_rect_visible(sp_rect) {
+                        paint_ui_icon(
+                            ui.painter(),
+                            sp_rect,
+                            UiIcon::Sparkles,
+                            palette.accent_primary,
                         );
-                        ui.label(
-                            egui::RichText::new(
-                                "Make your own static or animated crosshair or custom-colored classic arrow right here (no image editor needed).",
-                            )
-                            .size(11.0)
-                            .weak(),
-                        );
-                        if ui.button("Open Cursor Maker").clicked() {
-                            window.qol.cursor_maker_open = true;
-                        }
-                    });
+                    }
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Cursor & Crosshair Maker"))
+                            .strong()
+                            .size(12.5)
+                            .color(palette.accent_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "Make your own static or animated crosshair or custom-colored classic arrow right here (no image editor needed).",
+                        ))
+                        .size(11.0)
+                        .color(palette.text_muted),
+                    );
+                    if icon_button(
+                        ui,
+                        &palette,
+                        UiIcon::Sparkles,
+                        tr_str(ui_lang, "Open Cursor Maker"),
+                    )
+                    .clicked()
+                    {
+                        window.qol.cursor_maker_open = true;
+                    }
                 });
+            });
             return false;
         }
 
@@ -1144,528 +1502,622 @@ impl MainWindow {
             && window.config.active_custom_cursor_theme().is_some();
         let active_role = window.qol.selected_cursor_role;
 
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(16, 21, 32))
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                egui::Color32::from_rgb(48, 84, 124),
-            ))
-            .rounding(6.0)
-            .inner_margin(egui::Margin::same(10.0))
-            .show(ui, |ui| {
-                // Header row
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Cursor & Crosshair Maker")
-                            .strong()
-                            .size(13.0)
-                            .color(egui::Color32::from_rgb(0, 225, 255)),
+        StyleManager::card_frame(&palette).show(ui, |ui| {
+            // Header row
+            ui.horizontal_wrapped(|ui| {
+                let (sp_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                if ui.is_rect_visible(sp_rect) {
+                    paint_ui_icon(
+                        ui.painter(),
+                        sp_rect,
+                        UiIcon::Sparkles,
+                        palette.accent_primary,
                     );
-                    ui.label(
-                        egui::RichText::new(
-                            "Pick a starter or tweak the 3 simple steps below, then click Apply.",
-                        )
-                        .size(11.0)
-                        .weak(),
+                }
+                ui.label(
+                    egui::RichText::new(tr_str(ui_lang, "Cursor & Crosshair Maker"))
+                        .strong()
+                        .size(13.0)
+                        .color(palette.accent_primary),
+                );
+                ui.label(
+                    egui::RichText::new(tr_str(
+                        ui_lang,
+                        "Pick a starter or tweak the 3 simple steps below, then click Apply.",
+                    ))
+                    .size(11.0)
+                    .color(palette.text_muted),
+                );
+                if icon_small_button(
+                    ui,
+                    UiIcon::Close,
+                    palette.text_muted,
+                    tr_str(ui_lang, "Hide Maker"),
+                )
+                .clicked()
+                {
+                    window.qol.cursor_maker_open = false;
+                    window.cursor_maker_preview = None;
+                }
+            });
+
+            if !window.qol.cursor_maker_open {
+                return;
+            }
+
+            ui.add_space(6.0);
+
+            // Quick 1-click starters row
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(tr_str(ui_lang, "Quick Starters:"))
+                        .strong()
+                        .size(11.0),
+                );
+                if ui
+                    .small_button(tr_str(ui_lang, "Pro Cyan +"))
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Clean cyan 4-line crosshair with center dot and outline",
+                    ))
+                    .clicked()
+                {
+                    window.config.cursor_maker_spec = CursorMakerSpec::preset_pro_cyan_crosshair();
+                }
+                if ui
+                    .small_button(tr_str(ui_lang, "Minimal White Dot"))
+                    .on_hover_text(tr_str(ui_lang, "Crisp white center dot with dark border"))
+                    .clicked()
+                {
+                    window.config.cursor_maker_spec = CursorMakerSpec::preset_minimal_white_dot();
+                }
+                if ui
+                    .small_button(tr_str(ui_lang, "Spinning Neon X"))
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Smoothly spinning neon green X-crosshair (animated GIF)",
+                    ))
+                    .clicked()
+                {
+                    window.config.cursor_maker_spec = CursorMakerSpec::preset_spinning_neon_ring();
+                }
+                if ui
+                    .small_button(tr_str(ui_lang, "Custom 2019 Arrow"))
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Sharp 2013-2021 angular pointer that you can recolor or animate",
+                    ))
+                    .clicked()
+                {
+                    window.config.cursor_maker_spec = CursorMakerSpec::preset_classic_2019_arrow();
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Ensure deterministic single-texture preview cache is up to date
+            let spec_sanitized = window.config.cursor_maker_spec.sanitized();
+            let sig = spec_sanitized.cache_signature();
+            let needs_rebuild = window
+                .cursor_maker_preview
+                .as_ref()
+                .map_or(true, |c| c.sig != sig);
+            if needs_rebuild {
+                let count = spec_sanitized.frame_count();
+                let binary_alpha = spec_sanitized.is_animated();
+                let mut frames = Vec::with_capacity(count);
+                for i in 0..count {
+                    let (w, h, rgba) =
+                        cursor_studio::render_frame_rgba(&spec_sanitized, i, count, binary_alpha);
+                    frames.push(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &rgba,
+                    )));
+                }
+                if let Some(cache) = window.cursor_maker_preview.as_mut() {
+                    cache.sig = sig;
+                    cache.frames = frames;
+                    cache.anim_idx = 0;
+                    cache.anim_last_step = Instant::now();
+                    cache.tex.set(
+                        Arc::clone(&cache.frames[0]),
+                        egui::TextureOptions::NEAREST,
                     );
-                    if ui.small_button("Hide Maker").clicked() {
-                        window.qol.cursor_maker_open = false;
-                        window.cursor_maker_preview = None;
-                    }
-                });
-
-                if !window.qol.cursor_maker_open {
-                    return;
-                }
-
-                ui.add_space(6.0);
-
-                // Quick 1-click starters row
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Quick Starters:").strong().size(11.0));
-                    if ui
-                        .small_button("Pro Cyan +")
-                        .on_hover_text("Clean cyan 4-line crosshair with center dot and outline")
-                        .clicked()
-                    {
-                        window.config.cursor_maker_spec =
-                            CursorMakerSpec::preset_pro_cyan_crosshair();
-                    }
-                    if ui
-                        .small_button("Minimal White Dot")
-                        .on_hover_text("Crisp white center dot with dark border")
-                        .clicked()
-                    {
-                        window.config.cursor_maker_spec =
-                            CursorMakerSpec::preset_minimal_white_dot();
-                    }
-                    if ui
-                        .small_button("Spinning Neon X")
-                        .on_hover_text("Smoothly spinning neon green X-crosshair (animated GIF)")
-                        .clicked()
-                    {
-                        window.config.cursor_maker_spec =
-                            CursorMakerSpec::preset_spinning_neon_ring();
-                    }
-                    if ui
-                        .small_button("Custom 2019 Arrow")
-                        .on_hover_text(
-                            "Sharp 2013-2021 angular pointer that you can recolor or animate",
-                        )
-                        .clicked()
-                    {
-                        window.config.cursor_maker_spec =
-                            CursorMakerSpec::preset_classic_2019_arrow();
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Ensure deterministic single-texture preview cache is up to date
-                let spec_sanitized = window.config.cursor_maker_spec.sanitized();
-                let sig = spec_sanitized.cache_signature();
-                let needs_rebuild = window
-                    .cursor_maker_preview
-                    .as_ref()
-                    .map_or(true, |c| c.sig != sig);
-                if needs_rebuild {
-                    let count = spec_sanitized.frame_count();
-                    let binary_alpha = spec_sanitized.is_animated();
-                    let mut frames = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let (w, h, rgba) =
-                            cursor_studio::render_frame_rgba(&spec_sanitized, i, count, binary_alpha);
-                        frames.push(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-                            [w as usize, h as usize],
-                            &rgba,
-                        )));
-                    }
-                    if let Some(cache) = window.cursor_maker_preview.as_mut() {
-                        cache.sig = sig;
-                        cache.frames = frames;
-                        cache.anim_idx = 0;
-                        cache.anim_last_step = Instant::now();
-                        cache.tex.set(
-                            Arc::clone(&cache.frames[0]),
-                            egui::TextureOptions::NEAREST,
-                        );
-                        cache.last_uploaded_frame_idx = 0;
-                    } else {
-                        let tex = ui.ctx().load_texture(
-                            "cursor_maker_live_preview",
-                            Arc::clone(&frames[0]),
-                            egui::TextureOptions::NEAREST,
-                        );
-                        window.cursor_maker_preview = Some(CursorMakerPreviewCache {
-                            sig,
-                            frames,
-                            tex,
-                            last_uploaded_frame_idx: 0,
-                            anim_idx: 0,
-                            anim_last_step: Instant::now(),
-                        });
-                    }
-                }
-
-                // Step live preview animation without unnecessary GPU uploads or unfocused repaints
-                let maker_tex_id = if let Some(cache) = window.cursor_maker_preview.as_mut() {
-                    if spec_sanitized.is_animated() && cache.frames.len() > 1 {
-                        let delay_ms = spec_sanitized.frame_delay_ms().clamp(25, 250) as u64;
-                        if cache.anim_last_step.elapsed().as_millis() as u64 >= delay_ms {
-                            cache.anim_idx = (cache.anim_idx + 1) % cache.frames.len();
-                            cache.anim_last_step = Instant::now();
-                        }
-                        let should_animate = ui.ctx().input(|i| {
-                            i.viewport().focused.unwrap_or(true) || i.pointer.has_pointer()
-                        });
-                        if should_animate {
-                            ui.ctx()
-                                .request_repaint_after(Duration::from_millis(delay_ms.min(60)));
-                        }
-                    } else {
-                        cache.anim_idx = 0;
-                    }
-                    let idx = cache.anim_idx.min(cache.frames.len().saturating_sub(1));
-                    if idx != cache.last_uploaded_frame_idx {
-                        cache.tex.set(
-                            Arc::clone(&cache.frames[idx]),
-                            egui::TextureOptions::NEAREST,
-                        );
-                        cache.last_uploaded_frame_idx = idx;
-                    }
-                    Some(cache.tex.id())
+                    cache.last_uploaded_frame_idx = 0;
                 } else {
-                    None
-                };
+                    let tex = ui.ctx().load_texture(
+                        "cursor_maker_live_preview",
+                        Arc::clone(&frames[0]),
+                        egui::TextureOptions::NEAREST,
+                    );
+                    window.cursor_maker_preview = Some(CursorMakerPreviewCache {
+                        sig,
+                        frames,
+                        tex,
+                        last_uploaded_frame_idx: 0,
+                        anim_idx: 0,
+                        anim_last_step: Instant::now(),
+                    });
+                }
+            }
 
-                let mut apply_clicked = false;
-                let mut reset_clicked = false;
+            // Step live preview animation without unnecessary GPU uploads or unfocused repaints
+            let maker_tex_id = if let Some(cache) = window.cursor_maker_preview.as_mut() {
+                if spec_sanitized.is_animated() && cache.frames.len() > 1 {
+                    let delay_ms = spec_sanitized.frame_delay_ms().clamp(25, 250) as u64;
+                    if cache.anim_last_step.elapsed().as_millis() as u64 >= delay_ms {
+                        cache.anim_idx = (cache.anim_idx + 1) % cache.frames.len();
+                        cache.anim_last_step = Instant::now();
+                    }
+                    let should_animate = ui.ctx().input(|i| {
+                        i.viewport().focused.unwrap_or(true) || i.pointer.has_pointer()
+                    });
+                    if should_animate {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_millis(delay_ms.min(60)));
+                    }
+                } else {
+                    cache.anim_idx = 0;
+                }
+                let idx = cache.anim_idx.min(cache.frames.len().saturating_sub(1));
+                if idx != cache.last_uploaded_frame_idx {
+                    cache.tex.set(
+                        Arc::clone(&cache.frames[idx]),
+                        egui::TextureOptions::NEAREST,
+                    );
+                    cache.last_uploaded_frame_idx = idx;
+                }
+                Some(cache.tex.id())
+            } else {
+                None
+            };
 
-                ui.horizontal_top(|ui| {
-                    // --- LEFT COLUMN: Live Zoomed Preview + Apply Button ---
-                    ui.vertical(|ui| {
-                        ui.set_width(188.0);
-                        ui.label(egui::RichText::new("Live Preview (2x Zoom)").strong().size(11.5));
-                        ui.add_space(4.0);
+            let mut apply_clicked = false;
+            let mut reset_clicked = false;
 
-                        let box_size = egui::vec2(128.0, 128.0);
-                        let (rect, _resp) = ui.allocate_exact_size(box_size, egui::Sense::hover());
-                        let (bg_col, grid_col) = match window.qol.cursor_maker_bg {
-                            1 => (
-                                egui::Color32::from_rgb(232, 236, 244),
-                                egui::Color32::from_rgb(214, 220, 232),
-                            ),
-                            2 => (
-                                egui::Color32::from_rgb(106, 166, 224),
-                                egui::Color32::from_rgb(92, 152, 212),
-                            ),
-                            _ => (
-                                egui::Color32::from_rgb(22, 26, 36),
-                                egui::Color32::from_rgb(30, 36, 50),
-                            ),
-                        };
-                        let painter = ui.painter_at(rect);
-                        painter.rect_filled(rect, 6.0, bg_col);
-                        let tile = 16.0_f32;
-                        for gy in 0..8 {
-                            for gx in 0..8 {
-                                if (gx + gy) % 2 == 1 {
-                                    let r = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            rect.left() + gx as f32 * tile,
-                                            rect.top() + gy as f32 * tile,
-                                        ),
-                                        egui::vec2(tile, tile),
-                                    );
-                                    painter.rect_filled(r, 0.0, grid_col);
-                                }
+            ui.horizontal_top(|ui| {
+                // --- LEFT COLUMN: Live Zoomed Preview + Apply Button ---
+                ui.vertical(|ui| {
+                    ui.set_width(188.0);
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Live Preview (2x Zoom)"))
+                            .strong()
+                            .size(11.5),
+                    );
+                    ui.add_space(4.0);
+
+                    let box_size = egui::vec2(128.0, 128.0);
+                    let (rect, _resp) = ui.allocate_exact_size(box_size, egui::Sense::hover());
+                    let (bg_col, grid_col) = match window.qol.cursor_maker_bg {
+                        1 => (
+                            egui::Color32::from_rgb(232, 236, 244),
+                            egui::Color32::from_rgb(214, 220, 232),
+                        ),
+                        2 => (
+                            egui::Color32::from_rgb(106, 166, 224),
+                            egui::Color32::from_rgb(92, 152, 212),
+                        ),
+                        _ => (
+                            egui::Color32::from_rgb(22, 26, 36),
+                            egui::Color32::from_rgb(30, 36, 50),
+                        ),
+                    };
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 6.0, bg_col);
+                    let tile = 16.0_f32;
+                    for gy in 0..8 {
+                        for gx in 0..8 {
+                            if (gx + gy) % 2 == 1 {
+                                let r = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        rect.left() + gx as f32 * tile,
+                                        rect.top() + gy as f32 * tile,
+                                    ),
+                                    egui::vec2(tile, tile),
+                                );
+                                painter.rect_filled(r, 0.0, grid_col);
                             }
                         }
+                    }
 
-                        if let Some(tex_id) = maker_tex_id {
-                            let uv = egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            );
-                            painter.image(tex_id, rect, uv, egui::Color32::WHITE);
-                        }
+                    if let Some(tex_id) = maker_tex_id {
+                        let uv =
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                        painter.image(tex_id, rect, uv, egui::Color32::WHITE);
+                    }
 
-                        if window.qol.cursor_maker_show_hotspot {
-                            let c = rect.center();
-                            let hs_stroke = egui::Stroke::new(
-                                1.0_f32,
-                                egui::Color32::from_rgba_unmultiplied(255, 70, 85, 215),
-                            );
-                            painter.line_segment(
-                                [egui::pos2(c.x - 7.0, c.y), egui::pos2(c.x - 2.0, c.y)],
-                                hs_stroke,
-                            );
-                            painter.line_segment(
-                                [egui::pos2(c.x + 2.0, c.y), egui::pos2(c.x + 7.0, c.y)],
-                                hs_stroke,
-                            );
-                            painter.line_segment(
-                                [egui::pos2(c.x, c.y - 7.0), egui::pos2(c.x, c.y - 2.0)],
-                                hs_stroke,
-                            );
-                            painter.line_segment(
-                                [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x, c.y + 7.0)],
-                                hs_stroke,
-                            );
-                        }
-                        painter.rect_stroke(
-                            rect,
-                            6.0,
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(65, 84, 118)),
+                    if window.qol.cursor_maker_show_hotspot {
+                        let c = rect.center();
+                        let hs_stroke = egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(255, 70, 85, 215),
                         );
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Backdrop:").size(10.5).weak());
-                            ui.selectable_value(&mut window.qol.cursor_maker_bg, 0, "Dark");
-                            ui.selectable_value(&mut window.qol.cursor_maker_bg, 1, "Bright");
-                            ui.selectable_value(&mut window.qol.cursor_maker_bg, 2, "Sky");
-                        });
-                        ui.checkbox(
-                            &mut window.qol.cursor_maker_show_hotspot,
-                            "Show Click Point (+)",
-                        )
-                        .on_hover_text(
-                            "Shows the exact pixel where your mouse clicks land in Roblox (always locked cleanly to center).",
+                        painter.line_segment(
+                            [egui::pos2(c.x - 7.0, c.y), egui::pos2(c.x - 2.0, c.y)],
+                            hs_stroke,
                         );
+                        painter.line_segment(
+                            [egui::pos2(c.x + 2.0, c.y), egui::pos2(c.x + 7.0, c.y)],
+                            hs_stroke,
+                        );
+                        painter.line_segment(
+                            [egui::pos2(c.x, c.y - 7.0), egui::pos2(c.x, c.y - 2.0)],
+                            hs_stroke,
+                        );
+                        painter.line_segment(
+                            [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x, c.y + 7.0)],
+                            hs_stroke,
+                        );
+                    }
+                    painter.rect_stroke(
+                        rect,
+                        6.0,
+                        egui::Stroke::new(1.0_f32, palette.card_border),
+                    );
 
-                        ui.add_space(4.0);
-                        if spec_sanitized.is_animated() {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(100, 235, 190),
-                                format!(
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr_str(ui_lang, "Backdrop:"))
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                        ui.selectable_value(
+                            &mut window.qol.cursor_maker_bg,
+                            0,
+                            tr_str(ui_lang, "Dark"),
+                        );
+                        ui.selectable_value(
+                            &mut window.qol.cursor_maker_bg,
+                            1,
+                            tr_str(ui_lang, "Bright"),
+                        );
+                        ui.selectable_value(
+                            &mut window.qol.cursor_maker_bg,
+                            2,
+                            tr_str(ui_lang, "Sky"),
+                        );
+                    });
+                    ui.checkbox(
+                        &mut window.qol.cursor_maker_show_hotspot,
+                        tr_str(ui_lang, "Show Click Point (+)"),
+                    )
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Shows the exact pixel where your mouse clicks land in Roblox (always locked cleanly to center).",
+                    ));
+
+                    ui.add_space(4.0);
+                    if spec_sanitized.is_animated() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(100, 235, 190),
+                            tr_owned(
+                                ui_lang,
+                                &format!(
                                     "Output: Animated GIF ({} frames)",
                                     spec_sanitized.frame_count()
                                 ),
-                            );
-                            ui.label(
-                                egui::RichText::new("Plays smoothly in Roblox & Studio")
-                                    .size(10.0)
-                                    .weak(),
-                            );
-                        } else {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(155, 205, 255),
-                                "Output: Still Picture (PNG)",
-                            );
-                            ui.label(
-                                egui::RichText::new("Zero extra CPU usage in-game")
-                                    .size(10.0)
-                                    .weak(),
-                            );
-                        }
+                            ),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr_str(
+                                ui_lang,
+                                "Plays smoothly in Roblox & Studio",
+                            ))
+                            .size(10.0)
+                            .color(palette.text_muted),
+                        );
+                    } else {
+                        ui.colored_label(
+                            palette.accent_secondary,
+                            tr_str(ui_lang, "Output: Still Picture (PNG)"),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr_str(ui_lang, "Zero extra CPU usage in-game"))
+                                .size(10.0)
+                                .color(palette.text_muted),
+                        );
+                    }
 
-                        ui.add_space(6.0);
-                        let apply_label = if is_multi_state {
-                            format!("Apply to \"{}\" Slot", active_role.label())
-                        } else {
-                            "Use This Cursor in Roblox".to_string()
-                        };
-                        let apply_btn = egui::Button::new(
-                            egui::RichText::new(apply_label)
-                                .strong()
-                                .color(egui::Color32::from_rgb(10, 16, 24)),
+                    ui.add_space(6.0);
+                    let apply_label = if is_multi_state {
+                        tr_owned(
+                            ui_lang,
+                            &format!(
+                                "Apply to \"{}\" Slot",
+                                tr_str(ui_lang, active_role.label())
+                            ),
                         )
-                        .fill(egui::Color32::from_rgb(0, 215, 245))
-                        .min_size(egui::vec2(180.0, 28.0));
-                        if ui
-                            .add(apply_btn)
-                            .on_hover_text(
-                                "Saves your custom cursor and activates it immediately in Roblox Player & Studio.",
-                            )
-                            .clicked()
-                        {
-                            apply_clicked = true;
-                        }
-                        ui.add_space(4.0);
-                        if ui
-                            .small_button("Reset Maker")
-                            .on_hover_text("Reset the Cursor Maker sliders back to default")
-                            .clicked()
-                        {
-                            reset_clicked = true;
-                        }
-                    });
-
-                    ui.add_space(10.0);
-
-                    // --- RIGHT COLUMN: 3 Plain-English Steps ---
-                    ui.vertical(|ui| {
-                        let spec = &mut window.config.cursor_maker_spec;
-
-                        // STEP 1: Shape
-                        ui.label(
-                            egui::RichText::new("Step 1: Choose a Shape")
-                                .strong()
-                                .size(11.5),
-                        );
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for shape in CursorMakerShape::ALL {
-                                ui.selectable_value(&mut spec.shape, shape, shape.label())
-                                    .on_hover_text(shape.hint());
-                            }
-                        });
-                        ui.label(egui::RichText::new(spec.shape.hint()).size(10.5).weak());
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-
-                        // STEP 2: Size & Color (only show sliders relevant to the selected shape)
-                        ui.label(
-                            egui::RichText::new("Step 2: Adjust Size & Color")
-                                .strong()
-                                .size(11.5),
-                        );
-                        ui.add_space(3.0);
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Color:").size(11.0));
-                            for (name, rgb) in CursorMakerSpec::COLOR_SWATCHES {
-                                let col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                let selected = spec.color_rgb == rgb;
-                                let text_col = if (rgb[0] as u32 * 299
-                                    + rgb[1] as u32 * 587
-                                    + rgb[2] as u32 * 114)
-                                    / 1000
-                                    > 140
-                                {
-                                    egui::Color32::from_rgb(16, 20, 28)
-                                } else {
-                                    egui::Color32::WHITE
-                                };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(name).size(10.5).color(text_col),
-                                )
-                                .fill(col)
-                                .stroke(if selected {
-                                    egui::Stroke::new(2.0_f32, egui::Color32::WHITE)
-                                } else {
-                                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 70, 90))
-                                });
-                                if ui.add(btn).clicked() {
-                                    spec.color_rgb = rgb;
-                                }
-                            }
-                            ui.label(egui::RichText::new("Custom:").size(10.5).weak());
-                            ui.color_edit_button_srgb(&mut spec.color_rgb);
-                        });
-
-                        ui.add_space(4.0);
-
-                        if spec.shape.uses_arm_length() {
-                            ui.add(
-                                egui::Slider::new(&mut spec.arm_length, 3..=18)
-                                    .text("Line Length")
-                                    .suffix(" px"),
-                            );
-                        }
-                        if spec.shape.uses_thickness() {
-                            ui.add(
-                                egui::Slider::new(&mut spec.thickness, 1..=5)
-                                    .text("Line Thickness")
-                                    .suffix(" px"),
-                            );
-                        }
-                        if spec.shape.uses_center_gap() {
-                            ui.add(
-                                egui::Slider::new(&mut spec.center_gap, 0..=12)
-                                    .text("Center Gap")
-                                    .suffix(" px"),
-                            );
-                        }
-                        if spec.shape.uses_ring_radius() {
-                            ui.add(
-                                egui::Slider::new(&mut spec.ring_radius, 5..=20)
-                                    .text("Circle Size")
-                                    .suffix(" px"),
-                            );
-                        }
-                        if spec.shape.uses_arrow_scale() {
-                            ui.add(
-                                egui::Slider::new(&mut spec.arrow_scale, 70..=135)
-                                    .text("Arrow Size")
-                                    .suffix("%"),
-                            );
-                        }
-                        if spec.shape == CursorMakerShape::Dot {
-                            ui.add(
-                                egui::Slider::new(&mut spec.dot_size, 1..=6)
-                                    .text("Dot Size")
-                                    .suffix(" px"),
-                            );
-                        }
-
-                        if spec.shape.uses_center_dot_toggle() || spec.shape.uses_t_shape() {
-                            ui.horizontal_wrapped(|ui| {
-                                if spec.shape.uses_center_dot_toggle() {
-                                    ui.checkbox(&mut spec.show_center_dot, "Show Center Dot");
-                                    if spec.show_center_dot {
-                                        ui.add(
-                                            egui::Slider::new(&mut spec.dot_size, 1..=5)
-                                                .text("Dot Size")
-                                                .suffix(" px"),
-                                        );
-                                    }
-                                }
-                                if spec.shape.uses_t_shape() {
-                                    ui.checkbox(&mut spec.t_shape, "Hide Top Line (T-Shape)")
-                                        .on_hover_text(
-                                            "Hides the top crosshair arm so it never blocks targets above your aim point.",
-                                        );
-                                }
-                            });
-                        }
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(
-                                &mut spec.outline,
-                                "Outline (easier to see on bright maps)",
-                            );
-                            if spec.outline {
-                                ui.add(
-                                    egui::Slider::new(&mut spec.outline_thickness, 1..=3)
-                                        .text("Width")
-                                        .suffix(" px"),
-                                );
-                                ui.label(egui::RichText::new("Outline Color:").size(10.5).weak());
-                                ui.color_edit_button_srgb(&mut spec.outline_rgb);
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-
-                        // STEP 3: Optional Animation
-                        ui.label(
-                            egui::RichText::new("Step 3: Animate It (Optional)")
-                                .strong()
-                                .size(11.5),
-                        );
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for anim in CursorMakerAnimation::ALL {
-                                ui.selectable_value(&mut spec.animation, anim, anim.label())
-                                    .on_hover_text(anim.hint());
-                            }
-                        });
-                        ui.label(egui::RichText::new(spec.animation.hint()).size(10.5).weak());
-
-                        if spec.is_animated() {
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Slider::new(&mut spec.anim_speed, 0.5..=2.5)
-                                    .step_by(0.1)
-                                    .text("Animation Speed")
-                                    .suffix("x"),
-                            );
-                            if spec.animation.uses_strength() {
-                                let mut strength_pct =
-                                    (spec.anim_strength * 100.0).round().clamp(20.0, 150.0) as u32;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut strength_pct, 20..=150)
-                                            .text("Effect Strength")
-                                            .suffix("%"),
-                                    )
-                                    .changed()
-                                {
-                                    spec.anim_strength = (strength_pct as f32) / 100.0;
-                                }
-                            }
-                        }
-                    });
+                    } else {
+                        tr_str(ui_lang, "Use This Cursor in Roblox").to_string()
+                    };
+                    let apply_fg = if relative_luminance(palette.accent_primary) > 0.35 {
+                        egui::Color32::from_rgb(10, 16, 24)
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    let apply_btn = egui::Button::new(
+                        egui::RichText::new(apply_label).strong().color(apply_fg),
+                    )
+                    .fill(palette.accent_primary)
+                    .min_size(egui::vec2(180.0, 28.0));
+                    if ui
+                        .add(apply_btn)
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Saves your custom cursor and activates it immediately in Roblox Player & Studio.",
+                        ))
+                        .clicked()
+                    {
+                        apply_clicked = true;
+                    }
+                    ui.add_space(4.0);
+                    if icon_small_button(
+                        ui,
+                        UiIcon::Refresh,
+                        palette.text_muted,
+                        tr_str(ui_lang, "Reset Maker"),
+                    )
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Reset the Cursor Maker sliders back to default",
+                    ))
+                    .clicked()
+                    {
+                        reset_clicked = true;
+                    }
                 });
 
-                if reset_clicked {
-                    window.config.cursor_maker_spec = CursorMakerSpec::default();
-                }
+                ui.add_space(10.0);
 
-                if apply_clicked {
-                    match window.apply_cursor_maker_to_active_target() {
-                        Ok(_rel_name) => {
-                            applied_cursor = true;
+                // --- RIGHT COLUMN: 3 Plain-English Steps ---
+                ui.vertical(|ui| {
+                    let spec = &mut window.config.cursor_maker_spec;
+
+                    // STEP 1: Shape
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Step 1: Choose a Shape"))
+                            .strong()
+                            .size(11.5),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for shape in CursorMakerShape::ALL {
+                            ui.selectable_value(
+                                &mut spec.shape,
+                                shape,
+                                tr_str(ui_lang, shape.label()),
+                            )
+                            .on_hover_text(tr_str(ui_lang, shape.hint()));
                         }
-                        Err(e) => {
-                            window.status_msg = Some((e, true, Instant::now()));
+                    });
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, spec.shape.hint()))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // STEP 2: Size & Color (only show sliders relevant to the selected shape)
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Step 2: Adjust Size & Color"))
+                            .strong()
+                            .size(11.5),
+                    );
+                    ui.add_space(3.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(tr_str(ui_lang, "Color:")).size(11.0));
+                        for (name, rgb) in CursorMakerSpec::COLOR_SWATCHES {
+                            let col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let selected = spec.color_rgb == rgb;
+                            let text_col = if (rgb[0] as u32 * 299
+                                + rgb[1] as u32 * 587
+                                + rgb[2] as u32 * 114)
+                                / 1000
+                                > 140
+                            {
+                                egui::Color32::from_rgb(16, 20, 28)
+                            } else {
+                                egui::Color32::WHITE
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(tr_str(ui_lang, name))
+                                    .size(10.5)
+                                    .color(text_col),
+                            )
+                            .fill(col)
+                            .stroke(if selected {
+                                egui::Stroke::new(2.0_f32, egui::Color32::WHITE)
+                            } else {
+                                egui::Stroke::new(1.0_f32, palette.card_border)
+                            });
+                            if ui.add(btn).clicked() {
+                                spec.color_rgb = rgb;
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(tr_str(ui_lang, "Custom:"))
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                        ui.color_edit_button_srgb(&mut spec.color_rgb);
+                    });
+
+                    ui.add_space(4.0);
+
+                    if spec.shape.uses_arm_length() {
+                        ui.add(
+                            egui::Slider::new(&mut spec.arm_length, 3..=18)
+                                .text(tr_str(ui_lang, "Line Length"))
+                                .suffix(" px"),
+                        );
+                    }
+                    if spec.shape.uses_thickness() {
+                        ui.add(
+                            egui::Slider::new(&mut spec.thickness, 1..=5)
+                                .text(tr_str(ui_lang, "Line Thickness"))
+                                .suffix(" px"),
+                        );
+                    }
+                    if spec.shape.uses_center_gap() {
+                        ui.add(
+                            egui::Slider::new(&mut spec.center_gap, 0..=12)
+                                .text(tr_str(ui_lang, "Center Gap"))
+                                .suffix(" px"),
+                        );
+                    }
+                    if spec.shape.uses_ring_radius() {
+                        ui.add(
+                            egui::Slider::new(&mut spec.ring_radius, 5..=20)
+                                .text(tr_str(ui_lang, "Circle Size"))
+                                .suffix(" px"),
+                        );
+                    }
+                    if spec.shape.uses_arrow_scale() {
+                        ui.add(
+                            egui::Slider::new(&mut spec.arrow_scale, 70..=135)
+                                .text(tr_str(ui_lang, "Arrow Size"))
+                                .suffix("%"),
+                        );
+                    }
+                    if spec.shape == CursorMakerShape::Dot {
+                        ui.add(
+                            egui::Slider::new(&mut spec.dot_size, 1..=6)
+                                .text(tr_str(ui_lang, "Dot Size"))
+                                .suffix(" px"),
+                        );
+                    }
+
+                    if spec.shape.uses_center_dot_toggle() || spec.shape.uses_t_shape() {
+                        ui.horizontal_wrapped(|ui| {
+                            if spec.shape.uses_center_dot_toggle() {
+                                ui.checkbox(
+                                    &mut spec.show_center_dot,
+                                    tr_str(ui_lang, "Show Center Dot"),
+                                );
+                                if spec.show_center_dot {
+                                    ui.add(
+                                        egui::Slider::new(&mut spec.dot_size, 1..=5)
+                                            .text(tr_str(ui_lang, "Dot Size"))
+                                            .suffix(" px"),
+                                    );
+                                }
+                            }
+                            if spec.shape.uses_t_shape() {
+                                ui.checkbox(
+                                    &mut spec.t_shape,
+                                    tr_str(ui_lang, "Hide Top Line (T-Shape)"),
+                                )
+                                .on_hover_text(tr_str(
+                                    ui_lang,
+                                    "Hides the top crosshair arm so it never blocks targets above your aim point.",
+                                ));
+                            }
+                        });
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut spec.outline,
+                            tr_str(ui_lang, "Outline (easier to see on bright maps)"),
+                        );
+                        if spec.outline {
+                            ui.add(
+                                egui::Slider::new(&mut spec.outline_thickness, 1..=3)
+                                    .text(tr_str(ui_lang, "Width"))
+                                    .suffix(" px"),
+                            );
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Outline Color:"))
+                                    .size(10.5)
+                                    .color(palette.text_muted),
+                            );
+                            ui.color_edit_button_srgb(&mut spec.outline_rgb);
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // STEP 3: Optional Animation
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, "Step 3: Animate It (Optional)"))
+                            .strong()
+                            .size(11.5),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for anim in CursorMakerAnimation::ALL {
+                            ui.selectable_value(
+                                &mut spec.animation,
+                                anim,
+                                tr_str(ui_lang, anim.label()),
+                            )
+                            .on_hover_text(tr_str(ui_lang, anim.hint()));
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(tr_str(ui_lang, spec.animation.hint()))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
+
+                    if spec.is_animated() {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Slider::new(&mut spec.anim_speed, 0.5..=2.5)
+                                .step_by(0.1)
+                                .text(tr_str(ui_lang, "Animation Speed"))
+                                .suffix("x"),
+                        );
+                        if spec.animation.uses_strength() {
+                            let mut strength_pct =
+                                (spec.anim_strength * 100.0).round().clamp(20.0, 150.0) as u32;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut strength_pct, 20..=150)
+                                        .text(tr_str(ui_lang, "Effect Strength"))
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                spec.anim_strength = (strength_pct as f32) / 100.0;
+                            }
                         }
                     }
-                }
+                });
             });
+
+            if reset_clicked {
+                window.config.cursor_maker_spec = CursorMakerSpec::default();
+            }
+
+            if apply_clicked {
+                match window.apply_cursor_maker_to_active_target() {
+                    Ok(_rel_name) => {
+                        applied_cursor = true;
+                    }
+                    Err(e) => {
+                        window.status_msg = Some((e, true, Instant::now()));
+                    }
+                }
+            }
+        });
 
         applied_cursor
     }
 
     fn render_cursor_live_preview(window: &mut MainWindow, ui: &mut egui::Ui) -> bool {
+        let ui_lang = effective_language(&window.config);
+        let palette = ThemePalette::for_config(&window.config);
         let active_role = window.active_preview_cursor_role();
         let key = window.cursor_preview_cache_key();
         let needs_reload = window
@@ -1735,542 +2187,580 @@ impl MainWindow {
         let mut slot_cfg = window.read_editable_cursor_slot(active_role);
         let orig_slot_cfg = slot_cfg.clone();
 
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(16, 20, 30))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 58, 82)))
-            .rounding(6.0)
-            .inner_margin(egui::Margin::same(8.0))
-            .show(ui, |ui| {
-                match window.cursor_preview_cache.as_mut().map(|(_, r)| r) {
-                    Some(Ok(data)) if !data.frames.is_empty() => {
-                        // Advance animated preview clock cleanly when .ani or .gif is playing
-                        if data.is_animated && data.anim_playing {
-                            let cur_delay = data.frames[data.anim_idx % data.frames.len()]
-                                .delay_ms
-                                .clamp(20, 5000);
-                            let elapsed_ms = data.anim_last_step.elapsed().as_millis() as u64;
-                            if elapsed_ms >= cur_delay as u64 {
-                                data.anim_idx = (data.anim_idx + 1) % data.frames.len();
-                                data.anim_last_step = Instant::now();
-                            }
-                            let should_animate = ui.ctx().input(|i| {
-                                i.viewport().focused.unwrap_or(true) || i.pointer.has_pointer()
-                            });
-                            if should_animate {
-                                ui.ctx().request_repaint_after(Duration::from_millis(
-                                    (cur_delay as u64).min(60),
-                                ));
-                            }
-                        } else if !data.is_animated {
-                            data.anim_idx = 0;
-                        } else {
-                            data.anim_idx = slot_cfg.frame_index.min(data.frames.len() - 1);
+        StyleManager::inset_frame(&palette).show(ui, |ui| {
+            match window.cursor_preview_cache.as_mut().map(|(_, r)| r) {
+                Some(Ok(data)) if !data.frames.is_empty() => {
+                    // Advance animated preview clock cleanly when .ani or .gif is playing
+                    if data.is_animated && data.anim_playing {
+                        let cur_delay = data.frames[data.anim_idx % data.frames.len()]
+                            .delay_ms
+                            .clamp(20, 5000);
+                        let elapsed_ms = data.anim_last_step.elapsed().as_millis() as u64;
+                        if elapsed_ms >= cur_delay as u64 {
+                            data.anim_idx = (data.anim_idx + 1) % data.frames.len();
+                            data.anim_last_step = Instant::now();
                         }
-
-                        if slot_cfg.frame_index >= data.frames.len() {
-                            slot_cfg.frame_index = 0;
+                        let should_animate = ui.ctx().input(|i| {
+                            i.viewport().focused.unwrap_or(true) || i.pointer.has_pointer()
+                        });
+                        if should_animate {
+                            ui.ctx().request_repaint_after(Duration::from_millis(
+                                (cur_delay as u64).min(60),
+                            ));
                         }
+                    } else if !data.is_animated {
+                        data.anim_idx = 0;
+                    } else {
+                        data.anim_idx = slot_cfg.frame_index.min(data.frames.len() - 1);
+                    }
 
-                        let display_idx = data.anim_idx.min(data.frames.len() - 1);
-                        if display_idx != data.last_uploaded_frame_idx {
-                            data.tex.set(
-                                Arc::clone(&data.frames[display_idx].image),
-                                egui::TextureOptions::LINEAR,
-                            );
-                            data.last_uploaded_frame_idx = display_idx;
-                        }
-                        let fw = data.frames[display_idx].width.max(1);
-                        let fh = data.frames[display_idx].height.max(1);
-                        let native_hs = data.frames[display_idx].native_hotspot;
-                        let auto_hs = data.frames[display_idx].auto_hotspot_px;
-                        let tex_id = data.tex.id();
+                    if slot_cfg.frame_index >= data.frames.len() {
+                        slot_cfg.frame_index = 0;
+                    }
 
-                        // Resolve effective click-point hotspot in source frame pixels
-                        let (src_hx, src_hy) = if !is_custom {
-                            (fw / 2, fh / 2)
-                        } else {
-                            match slot_cfg.hotspot_mode {
-                                CursorHotspotMode::Auto => auto_hs,
-                                CursorHotspotMode::TopLeft => (0, 0),
-                                CursorHotspotMode::Center => (fw / 2, fh / 2),
-                                CursorHotspotMode::Custom => {
-                                    let nx = slot_cfg.hotspot_x.clamp(0.0, 1.0);
-                                    let ny = slot_cfg.hotspot_y.clamp(0.0, 1.0);
-                                    (
-                                        (nx * fw.saturating_sub(1) as f32).round() as u32,
-                                        (ny * fh.saturating_sub(1) as f32).round() as u32,
-                                    )
-                                }
-                            }
-                        };
-
-                        // Compute effective scaled dimensions & baked Roblox canvas preview info
-                        let max_dim = fw.max(fh);
-                        let desired_max = if is_custom && slot_cfg.size_px > 0 {
-                            slot_cfg.size_px.clamp(16, 96)
-                        } else if is_custom && max_dim > 80 {
-                            48
-                        } else {
-                            max_dim
-                        };
-                        let scale_f = (desired_max as f32) / (max_dim as f32);
-                        let scaled_w = ((fw as f32) * scale_f).round().max(1.0);
-                        let scaled_h = ((fh as f32) * scale_f).round().max(1.0);
-                        let scaled_hx = ((src_hx as f32) * scale_f).round().min(scaled_w - 1.0);
-                        let scaled_hy = ((src_hy as f32) * scale_f).round().min(scaled_h - 1.0);
-
-                        let baked_half = (scaled_hx as u32)
-                            .max((scaled_w as u32).saturating_sub(scaled_hx as u32))
-                            .max(scaled_hy as u32)
-                            .max((scaled_h as u32).saturating_sub(scaled_hy as u32))
-                            .clamp(16, 96);
-                        let baked_canvas = baked_half * 2;
-
-                        let draw_size = egui::vec2(
-                            (scaled_w / ppp).min(96.0),
-                            (scaled_h / ppp).min(96.0),
+                    let display_idx = data.anim_idx.min(data.frames.len() - 1);
+                    if display_idx != data.last_uploaded_frame_idx {
+                        data.tex.set(
+                            Arc::clone(&data.frames[display_idx].image),
+                            egui::TextureOptions::LINEAR,
                         );
-                        let hotspot_norm = [
-                            (scaled_hx / scaled_w).clamp(0.0, 1.0),
-                            (scaled_hy / scaled_h).clamp(0.0, 1.0),
-                        ];
+                        data.last_uploaded_frame_idx = display_idx;
+                    }
+                    let fw = data.frames[display_idx].width.max(1);
+                    let fh = data.frames[display_idx].height.max(1);
+                    let native_hs = data.frames[display_idx].native_hotspot;
+                    let auto_hs = data.frames[display_idx].auto_hotspot_px;
+                    let tex_id = data.tex.id();
 
-                        let hit_flash = data
-                            .last_test_click
-                            .map_or(false, |t| t.elapsed() < Duration::from_millis(450));
-                        if hit_flash {
-                            ui.ctx().request_repaint_after(Duration::from_millis(60));
+                    // Resolve effective click-point hotspot in source frame pixels
+                    let (src_hx, src_hy) = if !is_custom {
+                        (fw / 2, fh / 2)
+                    } else {
+                        match slot_cfg.hotspot_mode {
+                            CursorHotspotMode::Auto => auto_hs,
+                            CursorHotspotMode::TopLeft => (0, 0),
+                            CursorHotspotMode::Center => (fw / 2, fh / 2),
+                            CursorHotspotMode::Custom => {
+                                let nx = slot_cfg.hotspot_x.clamp(0.0, 1.0);
+                                let ny = slot_cfg.hotspot_y.clamp(0.0, 1.0);
+                                (
+                                    (nx * fw.saturating_sub(1) as f32).round() as u32,
+                                    (ny * fh.saturating_sub(1) as f32).round() as u32,
+                                )
+                            }
+                        }
+                    };
+
+                    // Compute effective scaled dimensions & baked Roblox canvas preview info
+                    let max_dim = fw.max(fh);
+                    let desired_max = if is_custom && slot_cfg.size_px > 0 {
+                        slot_cfg.size_px.clamp(16, 96)
+                    } else if is_custom && max_dim > 80 {
+                        48
+                    } else {
+                        max_dim
+                    };
+                    let scale_f = (desired_max as f32) / (max_dim as f32);
+                    let scaled_w = ((fw as f32) * scale_f).round().max(1.0);
+                    let scaled_h = ((fh as f32) * scale_f).round().max(1.0);
+                    let scaled_hx = ((src_hx as f32) * scale_f).round().min(scaled_w - 1.0);
+                    let scaled_hy = ((src_hy as f32) * scale_f).round().min(scaled_h - 1.0);
+
+                    let baked_half = (scaled_hx as u32)
+                        .max((scaled_w as u32).saturating_sub(scaled_hx as u32))
+                        .max(scaled_hy as u32)
+                        .max((scaled_h as u32).saturating_sub(scaled_hy as u32))
+                        .clamp(16, 96);
+                    let baked_canvas = baked_half * 2;
+
+                    let draw_size =
+                        egui::vec2((scaled_w / ppp).min(96.0), (scaled_h / ppp).min(96.0));
+                    let hotspot_norm = [
+                        (scaled_hx / scaled_w).clamp(0.0, 1.0),
+                        (scaled_hy / scaled_h).clamp(0.0, 1.0),
+                    ];
+
+                    let hit_flash = data
+                        .last_test_click
+                        .map_or(false, |t| t.elapsed() < Duration::from_millis(450));
+                    if hit_flash {
+                        ui.ctx().request_repaint_after(Duration::from_millis(60));
+                    }
+
+                    // Row 1: Dark & Light Hover + Live Click-Accuracy Test Pads
+                    ui.horizontal_wrapped(|ui| {
+                        let swatches = [
+                            (
+                                tr_str(ui_lang, "Dark (Hover & Click Target)"),
+                                egui::Color32::from_rgb(20, 24, 34),
+                                palette.card_border,
+                            ),
+                            (
+                                tr_str(ui_lang, "Light (Hover & Click Target)"),
+                                egui::Color32::from_rgb(220, 226, 236),
+                                egui::Color32::from_rgb(140, 152, 174),
+                            ),
+                        ];
+                        let pad_size = egui::vec2(
+                            (draw_size.x + 88.0).max(152.0),
+                            (draw_size.y + 46.0).max(112.0),
+                        );
+                        for (swatch_label, fill, border) in swatches {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(pad_size, egui::Sense::click());
+                            let painter = ui.painter().with_clip_rect(rect);
+                            painter.rect_filled(rect, egui::Rounding::same(5.0), fill);
+                            painter.rect_stroke(
+                                rect,
+                                egui::Rounding::same(5.0),
+                                egui::Stroke::new(1.0_f32, border),
+                            );
+
+                            let label_color = if fill.r() > 128 {
+                                egui::Color32::from_rgb(52, 60, 76)
+                            } else {
+                                egui::Color32::from_rgb(145, 160, 185)
+                            };
+                            painter.text(
+                                egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
+                                egui::Align2::LEFT_TOP,
+                                swatch_label,
+                                egui::FontId::proportional(9.5),
+                                label_color,
+                            );
+
+                            // Mini live Click-Test target button centered inside the pad
+                            let btn_rect = egui::Rect::from_center_size(
+                                rect.center() + egui::vec2(0.0, 6.0),
+                                egui::vec2(72.0, 22.0),
+                            );
+                            let hover_on_btn =
+                                resp.hover_pos().map_or(false, |p| btn_rect.contains(p));
+                            if resp.clicked() && hover_on_btn {
+                                data.test_clicks = data.test_clicks.saturating_add(1);
+                                data.last_test_click = Some(Instant::now());
+                            }
+                            let btn_fill = if hit_flash {
+                                egui::Color32::from_rgb(40, 195, 110)
+                            } else if hover_on_btn {
+                                palette.selection_fill
+                            } else if fill.r() > 128 {
+                                egui::Color32::from_rgb(185, 195, 212)
+                            } else {
+                                palette.button_fill
+                            };
+                            painter.rect_filled(btn_rect, egui::Rounding::same(4.0), btn_fill);
+                            painter.rect_stroke(
+                                btn_rect,
+                                egui::Rounding::same(4.0),
+                                egui::Stroke::new(1.0_f32, palette.accent_primary),
+                            );
+                            let btn_txt = if hit_flash {
+                                tr_owned(ui_lang, &format!("Hit! #{}", data.test_clicks))
+                            } else {
+                                tr_str(ui_lang, "Click Me").to_string()
+                            };
+                            let btn_txt_color = if hit_flash || hover_on_btn || fill.r() <= 128 {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgb(20, 26, 38)
+                            };
+                            painter.text(
+                                btn_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                btn_txt,
+                                egui::FontId::proportional(10.5),
+                                btn_txt_color,
+                            );
+
+                            let active_hover = resp.hovered();
+                            let anchor_pos = if active_hover {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                                resp.hover_pos().unwrap_or(rect.center())
+                            } else {
+                                rect.left_bottom() + egui::vec2(26.0, -24.0)
+                            };
+
+                            // Place sprite so its resolved click tip sits directly under the mouse
+                            let min_pos = anchor_pos
+                                - egui::vec2(
+                                    draw_size.x * hotspot_norm[0],
+                                    draw_size.y * hotspot_norm[1],
+                                );
+                            let img_rect = egui::Rect::from_min_size(min_pos, draw_size);
+                            painter.image(tex_id, img_rect, uv_full, egui::Color32::WHITE);
                         }
 
-                        // Row 1: Dark & Light Hover + Live Click-Accuracy Test Pads
-                        ui.horizontal_wrapped(|ui| {
-                            let swatches = [
-                                (
-                                    "Dark (Hover & Click Target)",
-                                    egui::Color32::from_rgb(20, 24, 34),
-                                    egui::Color32::from_rgb(56, 70, 96),
-                                ),
-                                (
-                                    "Light (Hover & Click Target)",
-                                    egui::Color32::from_rgb(220, 226, 236),
-                                    egui::Color32::from_rgb(140, 152, 174),
-                                ),
-                            ];
-                            let pad_size = egui::vec2(
-                                (draw_size.x + 88.0).max(152.0),
-                                (draw_size.y + 46.0).max(112.0),
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr_owned(
+                                    ui_lang,
+                                    &format!(
+                                        "Live Cursor Preview - {} ({})",
+                                        tr_str(ui_lang, active_role.label()),
+                                        data.format_label
+                                    ),
+                                ))
+                                .strong()
+                                .size(12.0)
+                                .color(palette.accent_primary),
                             );
-                            for (swatch_label, fill, border) in swatches {
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    pad_size,
-                                    egui::Sense::click(),
-                                );
-                                let painter = ui.painter().with_clip_rect(rect);
-                                painter.rect_filled(rect, egui::Rounding::same(5.0), fill);
-                                painter.rect_stroke(
-                                    rect,
-                                    egui::Rounding::same(5.0),
-                                    egui::Stroke::new(1.0_f32, border),
-                                );
-
-                                let label_color = if fill.r() > 128 {
-                                    egui::Color32::from_rgb(52, 60, 76)
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} ({} x {} px)",
+                                    data.source_label, fw, fh
+                                ))
+                                .size(11.0),
+                            );
+                            if is_custom {
+                                let baked_info = if data.is_animated {
+                                    tr_owned(
+                                        ui_lang,
+                                        &format!(
+                                            "Live Animated Overlay: Auto-enabled for Player & Studio ({} frames, Windowed & Fullscreen)",
+                                            data.frames.len()
+                                        ),
+                                    )
+                                } else if data.theme_has_overlay {
+                                    tr_str(
+                                        ui_lang,
+                                        "Live Multi-State Overlay: Switches cleanly between slots in Player & Studio",
+                                    )
+                                    .to_string()
                                 } else {
-                                    egui::Color32::from_rgb(145, 160, 185)
+                                    tr_owned(
+                                        ui_lang,
+                                        &format!(
+                                            "Baked Roblox PNG: {} x {} px (click tip centered at {}, {})",
+                                            baked_canvas, baked_canvas, baked_half, baked_half
+                                        ),
+                                    )
                                 };
-                                painter.text(
-                                    egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
-                                    egui::Align2::LEFT_TOP,
-                                    swatch_label,
-                                    egui::FontId::proportional(9.5),
-                                    label_color,
+                                ui.label(
+                                    egui::RichText::new(baked_info)
+                                        .size(10.5)
+                                        .color(egui::Color32::from_rgb(140, 235, 185)),
                                 );
-
-                                // Mini live Click-Test target button centered inside the pad
-                                let btn_rect = egui::Rect::from_center_size(
-                                    rect.center() + egui::vec2(0.0, 6.0),
-                                    egui::vec2(72.0, 22.0),
-                                );
-                                let hover_on_btn = resp
-                                    .hover_pos()
-                                    .map_or(false, |p| btn_rect.contains(p));
-                                if resp.clicked() && hover_on_btn {
-                                    data.test_clicks = data.test_clicks.saturating_add(1);
-                                    data.last_test_click = Some(Instant::now());
-                                }
-                                let btn_fill = if hit_flash {
-                                    egui::Color32::from_rgb(40, 195, 110)
-                                } else if hover_on_btn {
-                                    egui::Color32::from_rgb(0, 155, 225)
-                                } else if fill.r() > 128 {
-                                    egui::Color32::from_rgb(185, 195, 212)
-                                } else {
-                                    egui::Color32::from_rgb(38, 48, 68)
-                                };
-                                painter.rect_filled(btn_rect, egui::Rounding::same(4.0), btn_fill);
-                                painter.rect_stroke(
-                                    btn_rect,
-                                    egui::Rounding::same(4.0),
-                                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0, 210, 255)),
-                                );
-                                let btn_txt = if hit_flash {
-                                    format!("Hit! #{}", data.test_clicks)
-                                } else {
-                                    "Click Me".to_string()
-                                };
-                                let btn_txt_color = if hit_flash || hover_on_btn || fill.r() <= 128 {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgb(20, 26, 38)
-                                };
-                                painter.text(
-                                    btn_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    btn_txt,
-                                    egui::FontId::proportional(10.5),
-                                    btn_txt_color,
-                                );
-
-                                let active_hover = resp.hovered();
-                                let anchor_pos = if active_hover {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                                    resp.hover_pos().unwrap_or(rect.center())
-                                } else {
-                                    rect.left_bottom() + egui::vec2(26.0, -24.0)
-                                };
-
-                                // Place sprite so its resolved click tip sits directly under the mouse
-                                let min_pos = anchor_pos
-                                    - egui::vec2(
-                                        draw_size.x * hotspot_norm[0],
-                                        draw_size.y * hotspot_norm[1],
-                                    );
-                                let img_rect = egui::Rect::from_min_size(min_pos, draw_size);
-                                painter.image(tex_id, img_rect, uv_full, egui::Color32::WHITE);
                             }
+                            ui.label(
+                                egui::RichText::new(tr_str(
+                                    ui_lang,
+                                    "Hover Dark or Light and aim your cursor tip at 'Click Me' to verify alignment live!",
+                                ))
+                                .size(10.5)
+                                .color(palette.text_muted),
+                            );
+                        });
+                    });
+
+                    // Row 2: Interactive Click-Point (Hotspot), Size & Frame Adjuster (Custom Cursor only)
+                    if is_custom {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Click-Point (Hotspot) & Size Adjuster ({}) -- Click or drag on the cursor below to set the exact click tip",
+                                    tr_str(ui_lang, active_role.label())
+                                ),
+                            ))
+                            .strong()
+                            .size(11.5)
+                            .color(palette.accent_secondary),
+                        );
+                        ui.add_space(5.0);
+
+                        let mut pending_custom_px: Option<(u32, u32)> = None;
+
+                        ui.horizontal_wrapped(|ui| {
+                            // Zoomed interactive 144x144 checkerboard alignment canvas
+                            let editor_box = 144.0_f32;
+                            let (ed_rect, ed_resp) = ui.allocate_exact_size(
+                                egui::vec2(editor_box, editor_box),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let ed_painter = ui.painter().with_clip_rect(ed_rect);
+
+                            // Checkerboard transparency grid
+                            let cell = 12.0_f32;
+                            let cols = (editor_box / cell).ceil() as usize;
+                            for r in 0..cols {
+                                for c in 0..cols {
+                                    let col = if (r + c) % 2 == 0 {
+                                        egui::Color32::from_rgb(38, 44, 56)
+                                    } else {
+                                        egui::Color32::from_rgb(54, 62, 78)
+                                    };
+                                    let cell_rect = egui::Rect::from_min_size(
+                                        ed_rect.min
+                                            + egui::vec2(c as f32 * cell, r as f32 * cell),
+                                        egui::vec2(cell, cell),
+                                    );
+                                    ed_painter.rect_filled(cell_rect, egui::Rounding::ZERO, col);
+                                }
+                            }
+
+                            // Fit cursor frame cleanly inside padded alignment square
+                            let inner_max = editor_box - 12.0;
+                            let fit_scale = (inner_max / fw as f32).min(inner_max / fh as f32);
+                            let sprite_rect = egui::Rect::from_center_size(
+                                ed_rect.center(),
+                                egui::vec2(fw as f32 * fit_scale, fh as f32 * fit_scale),
+                            );
+                            ed_painter.image(tex_id, sprite_rect, uv_full, egui::Color32::WHITE);
+                            ed_painter.rect_stroke(
+                                sprite_rect,
+                                egui::Rounding::ZERO,
+                                egui::Stroke::new(1.0_f32, palette.button_stroke),
+                            );
+
+                            // Click or drag anywhere inside editor box to place the exact click tip
+                            if ed_resp.clicked() || ed_resp.dragged() {
+                                if let Some(pos) = ed_resp.interact_pointer_pos() {
+                                    let rx = ((pos.x - sprite_rect.left()) / sprite_rect.width())
+                                        .clamp(0.0, 1.0);
+                                    let ry = ((pos.y - sprite_rect.top()) / sprite_rect.height())
+                                        .clamp(0.0, 1.0);
+                                    let px = (rx * fw.saturating_sub(1) as f32).round() as u32;
+                                    let py = (ry * fh.saturating_sub(1) as f32).round() as u32;
+                                    pending_custom_px = Some((px, py));
+                                }
+                            }
+
+                            // Draw bright high-contrast click-point crosshair on top of the zoomed sprite
+                            let cur_x_frac = if fw > 1 {
+                                src_hx as f32 / (fw - 1) as f32
+                            } else {
+                                0.5
+                            };
+                            let cur_y_frac = if fh > 1 {
+                                src_hy as f32 / (fh - 1) as f32
+                            } else {
+                                0.5
+                            };
+                            let cross_pos = egui::pos2(
+                                sprite_rect.left() + cur_x_frac * sprite_rect.width(),
+                                sprite_rect.top() + cur_y_frac * sprite_rect.height(),
+                            );
+                            let cross_shadow = egui::Stroke::new(3.0_f32, egui::Color32::BLACK);
+                            let cross_fg =
+                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 65, 95));
+                            let arm = 10.0_f32;
+                            ed_painter.line_segment(
+                                [
+                                    cross_pos - egui::vec2(arm, 0.0),
+                                    cross_pos + egui::vec2(arm, 0.0),
+                                ],
+                                cross_shadow,
+                            );
+                            ed_painter.line_segment(
+                                [
+                                    cross_pos - egui::vec2(0.0, arm),
+                                    cross_pos + egui::vec2(0.0, arm),
+                                ],
+                                cross_shadow,
+                            );
+                            ed_painter.line_segment(
+                                [
+                                    cross_pos - egui::vec2(arm, 0.0),
+                                    cross_pos + egui::vec2(arm, 0.0),
+                                ],
+                                cross_fg,
+                            );
+                            ed_painter.line_segment(
+                                [
+                                    cross_pos - egui::vec2(0.0, arm),
+                                    cross_pos + egui::vec2(0.0, arm),
+                                ],
+                                cross_fg,
+                            );
+                            ed_painter.circle_stroke(
+                                cross_pos,
+                                4.0,
+                                egui::Stroke::new(1.5_f32, palette.accent_primary),
+                            );
+                            ed_painter.rect_stroke(
+                                ed_rect,
+                                egui::Rounding::same(4.0),
+                                egui::Stroke::new(1.2_f32, palette.card_border),
+                            );
 
                             ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Live Cursor Preview -- {} [{}]",
-                                        active_role.label(),
-                                        data.format_label
-                                    ))
-                                    .strong()
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(0, 215, 255)),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} ({} x {} px)",
-                                        data.source_label, fw, fh
+                                let native_note = if slot_cfg.hotspot_mode
+                                    == CursorHotspotMode::Auto
+                                    && native_hs.is_some()
+                                {
+                                    " (Native .cur/.ani header)"
+                                } else {
+                                    ""
+                                };
+                                ui.monospace(
+                                    egui::RichText::new(tr_owned(
+                                        ui_lang,
+                                        &format!(
+                                            "Click Point: ({}, {}) px{}",
+                                            src_hx, src_hy, native_note
+                                        ),
                                     ))
                                     .size(11.0),
                                 );
-                                if is_custom {
-                                    let baked_info = if data.is_animated {
-                                        format!(
-                                            "Live Animated Overlay: Auto-enabled for Player & Studio ({} frames, Windowed & Fullscreen)",
-                                            data.frames.len()
-                                        )
-                                    } else if data.theme_has_overlay {
-                                        "Live Multi-State Overlay: Switches cleanly between slots in Player & Studio".to_string()
-                                    } else {
-                                        format!(
-                                            "Baked Roblox PNG: {} x {} px (click tip centered at {}, {})",
-                                            baked_canvas, baked_canvas, baked_half, baked_half
-                                        )
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(baked_info)
-                                            .size(10.5)
-                                            .color(egui::Color32::from_rgb(140, 235, 185)),
+
+                                // Preset buttons
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(
+                                        &mut slot_cfg.hotspot_mode,
+                                        CursorHotspotMode::Auto,
+                                        tr_str(ui_lang, "Auto"),
                                     );
-                                }
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Hover Dark or Light and aim your cursor tip at 'Click Me' to verify alignment live!",
+                                    ui.selectable_value(
+                                        &mut slot_cfg.hotspot_mode,
+                                        CursorHotspotMode::TopLeft,
+                                        tr_str(ui_lang, "Top-Left (0,0)"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut slot_cfg.hotspot_mode,
+                                        CursorHotspotMode::Center,
+                                        tr_str(ui_lang, "Center"),
+                                    );
+                                    if ui.small_button(tr_str(ui_lang, "Up")).clicked() {
+                                        pending_custom_px =
+                                            Some((src_hx, src_hy.saturating_sub(1)));
+                                    }
+                                    if ui.small_button(tr_str(ui_lang, "Down")).clicked() {
+                                        pending_custom_px =
+                                            Some((src_hx, src_hy.saturating_add(1)));
+                                    }
+                                    if ui.small_button(tr_str(ui_lang, "Left")).clicked() {
+                                        pending_custom_px =
+                                            Some((src_hx.saturating_sub(1), src_hy));
+                                    }
+                                    if ui.small_button(tr_str(ui_lang, "Right")).clicked() {
+                                        pending_custom_px =
+                                            Some((src_hx.saturating_add(1), src_hy));
+                                    }
+                                });
+
+                                // Fine X / Y pixel sliders
+                                let mut edit_hx = src_hx;
+                                let mut edit_hy = src_hy;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut edit_hx, 0..=fw.saturating_sub(1))
+                                            .text(tr_str(ui_lang, "Tip X (px)")),
                                     )
-                                    .size(10.5)
-                                    .weak(),
-                                );
+                                    .changed()
+                                {
+                                    pending_custom_px = Some((edit_hx, src_hy));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut edit_hy, 0..=fh.saturating_sub(1))
+                                            .text(tr_str(ui_lang, "Tip Y (px)")),
+                                    )
+                                    .changed()
+                                {
+                                    pending_custom_px = Some((src_hx, edit_hy));
+                                }
+
+                                // Cursor size override (Auto vs 16-96px)
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut auto_size = slot_cfg.size_px == 0;
+                                    if ui
+                                        .checkbox(&mut auto_size, tr_str(ui_lang, "Auto Size"))
+                                        .changed()
+                                    {
+                                        slot_cfg.size_px =
+                                            if auto_size { 0 } else { desired_max.clamp(16, 96) };
+                                    }
+                                    if !auto_size {
+                                        let mut sz_px = slot_cfg.size_px.clamp(16, 96);
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut sz_px, 16..=96).text("px"),
+                                            )
+                                            .changed()
+                                        {
+                                            slot_cfg.size_px = sz_px;
+                                        }
+                                    }
+                                });
+
+                                // Animated .ani / .gif frame controls
+                                if data.is_animated {
+                                    let total_frames = data.frames.len();
+                                    ui.horizontal_wrapped(|ui| {
+                                        let (play_icon, play_lbl) = if data.anim_playing {
+                                            (UiIcon::Pause, tr_str(ui_lang, "Pause"))
+                                        } else {
+                                            (UiIcon::Play, tr_str(ui_lang, "Play"))
+                                        };
+                                        if icon_small_button(
+                                            ui,
+                                            play_icon,
+                                            palette.accent_primary,
+                                            play_lbl,
+                                        )
+                                        .clicked()
+                                        {
+                                            data.anim_playing = !data.anim_playing;
+                                            data.anim_last_step = Instant::now();
+                                        }
+                                        let mut static_frame_1 =
+                                            (slot_cfg.frame_index + 1).clamp(1, total_frames);
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut static_frame_1,
+                                                    1..=total_frames,
+                                                )
+                                                .text(tr_str(ui_lang, "Preview Frame")),
+                                            )
+                                            .on_hover_text(tr_str(
+                                                ui_lang,
+                                                "Inspect individual frames here. Animated .ani and .gif cursors automatically play all frames live in both Roblox Player and Roblox Studio (windowed or fullscreen) with live hot-reload.",
+                                            ))
+                                            .changed()
+                                        {
+                                            slot_cfg.frame_index = static_frame_1 - 1;
+                                            data.anim_playing = false;
+                                            data.anim_idx = static_frame_1 - 1;
+                                        }
+                                    });
+                                }
                             });
                         });
 
-                        // Row 2: Interactive Click-Point (Hotspot), Size & Frame Adjuster (Custom Cursor only)
-                        if is_custom {
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Click-Point (Hotspot) & Size Adjuster ({}) -- Click or drag on the cursor below to set the exact click tip",
-                                    active_role.label()
-                                ))
-                                .strong()
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(120, 220, 255)),
-                            );
-                            ui.add_space(5.0);
-
-                            let mut pending_custom_px: Option<(u32, u32)> = None;
-
-                            ui.horizontal_wrapped(|ui| {
-                                // Zoomed interactive 144x144 checkerboard alignment canvas
-                                let editor_box = 144.0_f32;
-                                let (ed_rect, ed_resp) = ui.allocate_exact_size(
-                                    egui::vec2(editor_box, editor_box),
-                                    egui::Sense::click_and_drag(),
-                                );
-                                let ed_painter = ui.painter().with_clip_rect(ed_rect);
-
-                                // Checkerboard transparency grid
-                                let cell = 12.0_f32;
-                                let cols = (editor_box / cell).ceil() as usize;
-                                for r in 0..cols {
-                                    for c in 0..cols {
-                                        let col = if (r + c) % 2 == 0 {
-                                            egui::Color32::from_rgb(38, 44, 56)
-                                        } else {
-                                            egui::Color32::from_rgb(54, 62, 78)
-                                        };
-                                        let cell_rect = egui::Rect::from_min_size(
-                                            ed_rect.min
-                                                + egui::vec2(c as f32 * cell, r as f32 * cell),
-                                            egui::vec2(cell, cell),
-                                        );
-                                        ed_painter.rect_filled(cell_rect, egui::Rounding::ZERO, col);
-                                    }
-                                }
-
-                                // Fit cursor frame cleanly inside padded alignment square
-                                let inner_max = editor_box - 12.0;
-                                let fit_scale = (inner_max / fw as f32).min(inner_max / fh as f32);
-                                let sprite_rect = egui::Rect::from_center_size(
-                                    ed_rect.center(),
-                                    egui::vec2(fw as f32 * fit_scale, fh as f32 * fit_scale),
-                                );
-                                ed_painter.image(tex_id, sprite_rect, uv_full, egui::Color32::WHITE);
-                                ed_painter.rect_stroke(
-                                    sprite_rect,
-                                    egui::Rounding::ZERO,
-                                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 110, 140)),
-                                );
-
-                                // Click or drag anywhere inside editor box to place the exact click tip
-                                if ed_resp.clicked() || ed_resp.dragged() {
-                                    if let Some(pos) = ed_resp.interact_pointer_pos() {
-                                        let rx = ((pos.x - sprite_rect.left()) / sprite_rect.width())
-                                            .clamp(0.0, 1.0);
-                                        let ry = ((pos.y - sprite_rect.top()) / sprite_rect.height())
-                                            .clamp(0.0, 1.0);
-                                        let px = (rx * fw.saturating_sub(1) as f32).round() as u32;
-                                        let py = (ry * fh.saturating_sub(1) as f32).round() as u32;
-                                        pending_custom_px = Some((px, py));
-                                    }
-                                }
-
-                                // Draw bright high-contrast click-point crosshair on top of the zoomed sprite
-                                let cur_x_frac = if fw > 1 {
-                                    src_hx as f32 / (fw - 1) as f32
-                                } else {
-                                    0.5
-                                };
-                                let cur_y_frac = if fh > 1 {
-                                    src_hy as f32 / (fh - 1) as f32
-                                } else {
-                                    0.5
-                                };
-                                let cross_pos = egui::pos2(
-                                    sprite_rect.left() + cur_x_frac * sprite_rect.width(),
-                                    sprite_rect.top() + cur_y_frac * sprite_rect.height(),
-                                );
-                                let cross_shadow = egui::Stroke::new(3.0_f32, egui::Color32::BLACK);
-                                let cross_fg =
-                                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 65, 95));
-                                let arm = 10.0_f32;
-                                ed_painter.line_segment(
-                                    [cross_pos - egui::vec2(arm, 0.0), cross_pos + egui::vec2(arm, 0.0)],
-                                    cross_shadow,
-                                );
-                                ed_painter.line_segment(
-                                    [cross_pos - egui::vec2(0.0, arm), cross_pos + egui::vec2(0.0, arm)],
-                                    cross_shadow,
-                                );
-                                ed_painter.line_segment(
-                                    [cross_pos - egui::vec2(arm, 0.0), cross_pos + egui::vec2(arm, 0.0)],
-                                    cross_fg,
-                                );
-                                ed_painter.line_segment(
-                                    [cross_pos - egui::vec2(0.0, arm), cross_pos + egui::vec2(0.0, arm)],
-                                    cross_fg,
-                                );
-                                ed_painter.circle_stroke(
-                                    cross_pos,
-                                    4.0,
-                                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0, 235, 255)),
-                                );
-                                ed_painter.rect_stroke(
-                                    ed_rect,
-                                    egui::Rounding::same(4.0),
-                                    egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(70, 95, 130)),
-                                );
-
-                                ui.vertical(|ui| {
-                                    let native_note = if slot_cfg.hotspot_mode
-                                        == CursorHotspotMode::Auto
-                                        && native_hs.is_some()
-                                    {
-                                        " (Native .cur/.ani header)"
-                                    } else {
-                                        ""
-                                    };
-                                    ui.monospace(
-                                        egui::RichText::new(format!(
-                                            "Click Point: ({}, {}) px{}",
-                                            src_hx, src_hy, native_note
-                                        ))
-                                        .size(11.0),
-                                    );
-
-                                    // Preset buttons
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.selectable_value(
-                                            &mut slot_cfg.hotspot_mode,
-                                            CursorHotspotMode::Auto,
-                                            "Auto",
-                                        );
-                                        ui.selectable_value(
-                                            &mut slot_cfg.hotspot_mode,
-                                            CursorHotspotMode::TopLeft,
-                                            "Top-Left (0,0)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut slot_cfg.hotspot_mode,
-                                            CursorHotspotMode::Center,
-                                            "Center",
-                                        );
-                                        if ui.small_button("Up").clicked() {
-                                            pending_custom_px =
-                                                Some((src_hx, src_hy.saturating_sub(1)));
-                                        }
-                                        if ui.small_button("Down").clicked() {
-                                            pending_custom_px =
-                                                Some((src_hx, src_hy.saturating_add(1)));
-                                        }
-                                        if ui.small_button("Left").clicked() {
-                                            pending_custom_px =
-                                                Some((src_hx.saturating_sub(1), src_hy));
-                                        }
-                                        if ui.small_button("Right").clicked() {
-                                            pending_custom_px =
-                                                Some((src_hx.saturating_add(1), src_hy));
-                                        }
-                                    });
-
-                                    // Fine X / Y pixel sliders
-                                    let mut edit_hx = src_hx;
-                                    let mut edit_hy = src_hy;
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut edit_hx, 0..=fw.saturating_sub(1))
-                                                .text("Tip X (px)"),
-                                        )
-                                        .changed()
-                                    {
-                                        pending_custom_px = Some((edit_hx, src_hy));
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut edit_hy, 0..=fh.saturating_sub(1))
-                                                .text("Tip Y (px)"),
-                                        )
-                                        .changed()
-                                    {
-                                        pending_custom_px = Some((src_hx, edit_hy));
-                                    }
-
-                                    // Cursor size override (Auto vs 16-96px)
-                                    ui.horizontal_wrapped(|ui| {
-                                        let mut auto_size = slot_cfg.size_px == 0;
-                                        if ui.checkbox(&mut auto_size, "Auto Size").changed() {
-                                            slot_cfg.size_px =
-                                                if auto_size { 0 } else { desired_max.clamp(16, 96) };
-                                        }
-                                        if !auto_size {
-                                            let mut sz_px = slot_cfg.size_px.clamp(16, 96);
-                                            if ui
-                                                .add(
-                                                    egui::Slider::new(&mut sz_px, 16..=96)
-                                                        .text("px"),
-                                                )
-                                                .changed()
-                                            {
-                                                slot_cfg.size_px = sz_px;
-                                            }
-                                        }
-                                    });
-
-                                    // Animated .ani / .gif frame controls
-                                    if data.is_animated {
-                                        let total_frames = data.frames.len();
-                                        ui.horizontal_wrapped(|ui| {
-                                            let play_lbl =
-                                                if data.anim_playing { "Pause" } else { "Play" };
-                                            if ui.small_button(play_lbl).clicked() {
-                                                data.anim_playing = !data.anim_playing;
-                                                data.anim_last_step = Instant::now();
-                                            }
-                                            let mut static_frame_1 =
-                                                (slot_cfg.frame_index + 1).clamp(1, total_frames);
-                                            if ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut static_frame_1,
-                                                        1..=total_frames,
-                                                    )
-                                                    .text("Preview Frame"),
-                                                )
-                                                .on_hover_text(
-                                                    "Inspect individual frames here. Animated .ani and .gif cursors automatically play all frames live in both Roblox Player and Roblox Studio (windowed or fullscreen) with live hot-reload.",
-                                                )
-                                                .changed()
-                                            {
-                                                slot_cfg.frame_index = static_frame_1 - 1;
-                                                data.anim_playing = false;
-                                                data.anim_idx = static_frame_1 - 1;
-                                            }
-                                        });
-                                    }
-                                });
-                            });
-
-                            if let Some((new_x, new_y)) = pending_custom_px {
-                                let cx = new_x.min(fw.saturating_sub(1));
-                                let cy = new_y.min(fh.saturating_sub(1));
-                                slot_cfg.hotspot_mode = CursorHotspotMode::Custom;
-                                slot_cfg.hotspot_x = if fw > 1 {
-                                    (cx as f32) / ((fw - 1) as f32)
-                                } else {
-                                    0.0
-                                };
-                                slot_cfg.hotspot_y = if fh > 1 {
-                                    (cy as f32) / ((fh - 1) as f32)
-                                } else {
-                                    0.0
-                                };
-                            }
+                        if let Some((new_x, new_y)) = pending_custom_px {
+                            let cx = new_x.min(fw.saturating_sub(1));
+                            let cy = new_y.min(fh.saturating_sub(1));
+                            slot_cfg.hotspot_mode = CursorHotspotMode::Custom;
+                            slot_cfg.hotspot_x = if fw > 1 {
+                                (cx as f32) / ((fw - 1) as f32)
+                            } else {
+                                0.0
+                            };
+                            slot_cfg.hotspot_y = if fh > 1 {
+                                (cy as f32) / ((fh - 1) as f32)
+                            } else {
+                                0.0
+                            };
                         }
                     }
-                    Some(Err(err_msg)) => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(255, 195, 85),
-                            format!("Cursor preview unavailable: {}", err_msg),
-                        );
-                    }
-                    _ => {}
                 }
-            });
+                Some(Err(err_msg)) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 195, 85),
+                        tr_owned(
+                            ui_lang,
+                            &format!("Cursor preview unavailable: {}", err_msg),
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        });
 
         if slot_cfg != orig_slot_cfg {
             window.write_editable_cursor_slot(active_role, slot_cfg);
@@ -2669,7 +3159,13 @@ mod tests {
 
         // Force animation step to frame 1 and re-render -> must reuse the exact same TextureHandle
         if let Some((_, Ok(ref mut data))) = window.cursor_preview_cache {
-            data.anim_last_step = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            data.anim_last_step = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(|| {
+                    let t = std::time::Instant::now();
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    t
+                });
         }
         let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
             eframe::egui::CentralPanel::default().show(ctx, |ui| {

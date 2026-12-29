@@ -835,15 +835,34 @@ pub fn export_to_cursors_dir(spec: &CursorMakerSpec, slot_tag: &str) -> Result<S
 
     let rel_name = format!("maker_{}.{}", safe_tag, ext);
     let target = dir.join(&rel_name);
-    let tmp = dir.join(format!(".tmp_{}_{}", std::process::id(), rel_name));
+    let seq = {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    let tmp = dir.join(format!(".tmp_{}_{}_{}", std::process::id(), seq, rel_name));
     fs::write(&tmp, &bytes).map_err(|e| format!("Failed to write generated cursor: {}", e))?;
-    if target.exists() {
-        let _ = fs::remove_file(&target);
+
+    // Direct atomic replace (MoveFileExW MOVEFILE_REPLACE_EXISTING via fs::rename on Windows)
+    // with short retry so a transient file lock never destroys both old and new cursor files.
+    let mut last_err = None;
+    for attempt in 0..6u32 {
+        match fs::rename(&tmp, &target) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
     }
-    fs::rename(&tmp, &target).map_err(|e| {
+    if let Some(e) = last_err {
         let _ = fs::remove_file(&tmp);
-        format!("Failed to finalize generated cursor: {}", e)
-    })?;
+        return Err(format!("Failed to finalize generated cursor: {}", e));
+    }
 
     // Remove the stale opposite format (e.g. old .png when switching to animated .gif) to prevent clutter
     let alt_ext = if ext == "gif" { "png" } else { "gif" };

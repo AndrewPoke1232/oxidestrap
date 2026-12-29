@@ -131,7 +131,12 @@ impl TrayCompanion {
     }
 
     pub fn format_join_uri(place_id: u64, job_id: Option<&str>) -> String {
-        match job_id.map(str::trim).filter(|s| !s.is_empty()) {
+        match job_id.map(str::trim).filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        }) {
             Some(jid) => format!(
                 "roblox://experiences/start?placeId={}&gameInstanceId={}",
                 place_id, jid
@@ -140,8 +145,57 @@ impl TrayCompanion {
         }
     }
 
+    /// Copies UTF-16 code units into a fixed-size Win32 buffer (`NOTIFYICONDATAW::szTip`),
+    /// always NUL-terminating and never splitting a UTF-16 surrogate pair across the boundary.
+    pub(crate) fn copy_utf16_tip_no_surrogate_split(text: &str, dest: &mut [u16]) {
+        dest.fill(0);
+        let max_units = dest.len().saturating_sub(1);
+        let mut pos = 0usize;
+        let mut buf = [0u16; 2];
+        for ch in text.chars() {
+            let encoded = ch.encode_utf16(&mut buf);
+            if pos + encoded.len() > max_units {
+                break;
+            }
+            for &u in encoded.iter() {
+                dest[pos] = u;
+                pos += 1;
+            }
+        }
+    }
+
     pub fn escape_win32_menu_label(raw: &str) -> String {
         raw.replace('&', "&&")
+    }
+
+    #[cfg(windows)]
+    fn wide_menu_label(raw: &str) -> Vec<u16> {
+        format!("{}\0", Self::escape_win32_menu_label(raw))
+            .encode_utf16()
+            .collect()
+    }
+
+    pub fn format_tray_status_label(
+        lang: crate::ui::i18n::AppLanguage,
+        in_game_location: Option<&str>,
+        ping_ms: Option<u32>,
+        is_running: bool,
+    ) -> String {
+        if let Some(loc) = in_game_location {
+            let clean_loc = if loc.trim().is_empty() {
+                crate::ui::i18n::tr(lang, crate::ui::i18n::UiKey::HudStatusInGame)
+            } else {
+                loc.trim()
+            };
+            match ping_ms {
+                Some(ms) => format!("OxideStrap | {} ({} ms)", clean_loc, ms),
+                None => format!("OxideStrap | {}", clean_loc),
+            }
+        } else if is_running {
+            crate::ui::i18n::tr_str(lang, "OxideStrap | Roblox Active").to_string()
+        } else {
+            crate::ui::i18n::tr_str(lang, "OxideStrap | Ready").to_string()
+        }
     }
 
     pub fn build_dynamic_menu_model(
@@ -151,6 +205,7 @@ impl TrayCompanion {
     ) -> TrayDynamicMenuModel {
         let mut model = TrayDynamicMenuModel::default();
         let active_name = cfg.active_profile_name.as_deref();
+        let ui_lang = crate::ui::i18n::effective_language(cfg);
 
         let presets = [
             crate::profiles::BuiltInPreset::BalancedDefault,
@@ -164,9 +219,10 @@ impl TrayCompanion {
                 break;
             }
             let disp = preset.display_name();
+            let localized_disp = crate::ui::i18n::tr_str(ui_lang, disp);
             model.profiles.push(TrayProfileMenuItem {
                 cmd_id: Self::CMD_PROFILE_BASE + idx,
-                label: format!("Preset: {}", disp),
+                label: format!("Preset: {}", localized_disp),
                 checked: active_name == Some(disp),
                 action: TrayProfileAction::BuiltIn(preset),
             });
@@ -199,7 +255,7 @@ impl TrayCompanion {
             let uri = Self::format_join_uri(place_id, entry.job_id.as_deref());
             let mut label = entry.display_game_name();
             if !entry.location.trim().is_empty() {
-                label.push_str(&format!(" — {}", entry.location.trim()));
+                label.push_str(&format!(" \u{2014} {}", entry.location.trim()));
             }
             if let Some(ping) = entry.ping_ms {
                 label.push_str(&format!(" ({} ms)", ping));
@@ -213,17 +269,29 @@ impl TrayCompanion {
 
     pub fn apply_profile_action(action: &TrayProfileAction) -> Result<String, String> {
         crate::profiles::ProfileManager::reconcile_auto_profile_restore_if_idle();
-        let mut cfg = crate::config::AppConfig::load();
-        let msg = match action {
-            TrayProfileAction::BuiltIn(preset) => preset.apply_to_config(&mut cfg).to_string(),
-            TrayProfileAction::SavedProfile(name) => {
-                cfg = crate::profiles::ProfileManager::load_profile(name, &cfg)?;
-                format!("Loaded profile '{}'.", name)
-            }
+        let (cfg, msg) = {
+            let _lock = crate::config::ConfigFileLock::acquire();
+            let mut cfg = crate::config::AppConfig::try_load_unlocked()
+                .map_err(|e| format!("Failed to load configuration safely: {}", e))?;
+            let msg = match action {
+                TrayProfileAction::BuiltIn(preset) => preset.apply_to_config(&mut cfg).to_string(),
+                TrayProfileAction::SavedProfile(name) => {
+                    cfg = crate::profiles::ProfileManager::load_profile(name, &cfg)?;
+                    format!("Loaded profile '{}'.", name)
+                }
+            };
+            cfg.save_unlocked()
+                .map_err(|e| format!("Failed to save profile configuration: {}", e))?;
+            (cfg, msg)
         };
-        cfg.save()
-            .map_err(|e| format!("Failed to save profile configuration: {}", e))?;
         crate::fastflags::manager::FastFlagManager::apply_profile_to_installed_player(&cfg);
+        let _ = crate::mods::asset_manager::AssetModManager::sync_studio_cursor_overlay_to_installed(&cfg);
+        if !crate::launcher::process::is_roblox_running() {
+            let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings_for_target_xml_only(
+                cfg.target_fps,
+                false,
+            );
+        }
         Ok(msg)
     }
 
@@ -231,6 +299,7 @@ impl TrayCompanion {
         crate::launcher::server_tracker::ActiveServerState::load_hud_reshow_payload(cfg)
     }
 
+    #[allow(dead_code)]
     pub fn clean_cache_with_summary(
         base_dir: Option<&std::path::Path>,
     ) -> (crate::launcher::cleaner::CleanerResult, String) {
@@ -349,7 +418,7 @@ impl TrayCompanion {
 
     #[cfg(windows)]
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-        use std::cell::RefCell;
+        use std::cell::{Cell, RefCell};
         use windows_sys::Win32::Foundation::{
             CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
         };
@@ -362,11 +431,11 @@ impl TrayCompanion {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
             DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
-            PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-            CW_USEDEFAULT, HICON, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-            MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-            WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-            WNDCLASSW, WS_OVERLAPPED,
+            PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+            TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, MF_CHECKED, MF_GRAYED,
+            MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+            TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+            WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
         };
 
         const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
@@ -386,7 +455,37 @@ impl TrayCompanion {
 
         thread_local! {
             static TRAY_HICON: RefCell<Option<(HICON, bool)>> = const { RefCell::new(None) };
+            static TRAY_TIP_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
+            static WM_TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+            static TRAY_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
             static LAST_TRAY_MENU_MODEL: RefCell<Option<crate::tray::TrayDynamicMenuModel>> = const { RefCell::new(None) };
+        }
+
+        unsafe fn add_tray_icon(hwnd: HWND, retries: usize) -> bool {
+            let hicon = TRAY_HICON.with(|c| c.borrow().map(|(h, _)| h).unwrap_or(std::ptr::null_mut()));
+            let tip_text = TRAY_TIP_TEXT.with(|c| c.borrow().clone());
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+            nid.uCallbackMessage = WM_TRAY_CALLBACK;
+            nid.hIcon = hicon;
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let mut tip_buf = [0u16; 128];
+            TrayCompanion::copy_utf16_tip_no_surrogate_split(&tip_text, &mut tip_buf);
+            nid.szTip = tip_buf;
+
+            for attempt in 0..retries.max(1) {
+                if Shell_NotifyIconW(NIM_ADD, &mut nid) != 0 {
+                    Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
+                    return true;
+                }
+                if attempt + 1 < retries {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            false
         }
 
         unsafe fn spawn_self_with_args(args: &[&str]) {
@@ -420,15 +519,40 @@ impl TrayCompanion {
                         TrayCompanion::CMD_FPS_240 => 240,
                         _ => crate::config::UNLIMITED_FPS,
                     };
-                    let mut cfg = crate::config::AppConfig::load();
-                    cfg.target_fps = new_fps;
-                    let _ = cfg.save();
-                    spawn_self_with_args(&["--sync-settings"]);
+                    let saved_ok = {
+                        let _lock = crate::config::ConfigFileLock::acquire();
+                        match crate::config::AppConfig::try_load_unlocked() {
+                            Ok(mut cfg) => {
+                                cfg.target_fps = new_fps;
+                                cfg.save_unlocked().is_ok()
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[OxideStrap Tray] Refusing FPS save after config load failure: {}",
+                                    e
+                                );
+                                false
+                            }
+                        }
+                    };
+                    if saved_ok {
+                        spawn_self_with_args(&["--sync-settings"]);
+                    }
                 }
                 TrayCompanion::CMD_TOGGLE_PRIVACY => {
-                    let mut cfg = crate::config::AppConfig::load();
-                    cfg.hide_server_ip = !cfg.hide_server_ip;
-                    let _ = cfg.save();
+                    let _lock = crate::config::ConfigFileLock::acquire();
+                    match crate::config::AppConfig::try_load_unlocked() {
+                        Ok(mut cfg) => {
+                            cfg.hide_server_ip = !cfg.hide_server_ip;
+                            let _ = cfg.save_unlocked();
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[OxideStrap Tray] Refusing privacy toggle after config load failure: {}",
+                                e
+                            );
+                        }
+                    }
                 }
                 TrayCompanion::CMD_REJOIN_LAST => {
                     if let Some(uri) = TrayCompanion::latest_rejoin_uri() {
@@ -461,10 +585,21 @@ impl TrayCompanion {
                 }
                 TrayCompanion::CMD_CLEAN_CACHE => {
                     std::thread::spawn(|| {
-                        let (_res, summary) = TrayCompanion::clean_cache_with_summary(None);
+                        let cfg = crate::config::AppConfig::load();
+                        let ui_lang = crate::ui::i18n::effective_language(&cfg);
+                        let (_res, summary) =
+                            TrayCompanion::clean_cache_with_config_and_summary(None, &cfg);
                         if !crate::launcher::gpu_driver::is_test_harness_active() {
+                            let title = if ui_lang == crate::ui::i18n::AppLanguage::English {
+                                "OxideStrap Cache Cleaned".to_string()
+                            } else {
+                                format!(
+                                    "OxideStrap - {}",
+                                    crate::ui::i18n::tr_str(ui_lang, "Clean Cache & Logs")
+                                )
+                            };
                             crate::launcher::notification::OsNotifier::send_notification(
-                                "OxideStrap Cache Cleaned",
+                                &title,
                                 &summary,
                             );
                         }
@@ -477,9 +612,11 @@ impl TrayCompanion {
                         })
                     });
                     if let Some(action) = action_opt {
-                        if TrayCompanion::apply_profile_action(&action).is_ok() {
-                            spawn_self_with_args(&["--sync-settings"]);
-                        }
+                        std::thread::spawn(move || {
+                            if let Err(e) = TrayCompanion::apply_profile_action(&action) {
+                                eprintln!("[OxideStrap Tray] Failed to apply profile action: {}", e);
+                            }
+                        });
                     }
                 }
                 cmd if (TrayCompanion::CMD_FAV_SERVER_BASE..=TrayCompanion::CMD_FAV_SERVER_MAX).contains(&cmd) => {
@@ -506,12 +643,31 @@ impl TrayCompanion {
             lparam: LPARAM,
         ) -> LRESULT {
             const TPM_RETURNCMD_FLAG: u32 = 0x0100;
+            let taskbar_created = WM_TASKBAR_CREATED.with(|c| c.get());
+            if taskbar_created != 0 && msg == taskbar_created {
+                let _ = add_tray_icon(hwnd, 5);
+                return 0;
+            }
             match msg {
                 WM_TRAY_CALLBACK => {
                     let event = (lparam as u32) & 0xFFFF;
                     if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                         spawn_self_with_args(&[]);
                     } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                        // Guard TrackPopupMenu re-entrancy so rapid double-right-click
+                        // never re-enters or clears LAST_TRAY_MENU_MODEL while a menu is open.
+                        if TRAY_MENU_OPEN.with(|open| open.get()) {
+                            return 0;
+                        }
+                        struct MenuOpenGuard;
+                        impl Drop for MenuOpenGuard {
+                            fn drop(&mut self) {
+                                TRAY_MENU_OPEN.with(|open| open.set(false));
+                            }
+                        }
+                        TRAY_MENU_OPEN.with(|open| open.set(true));
+                        let _menu_guard = MenuOpenGuard;
+
                         let mut pt: POINT = std::mem::zeroed();
                         GetCursorPos(&mut pt);
                         let hmenu = CreatePopupMenu();
@@ -530,61 +686,78 @@ impl TrayCompanion {
                                 &[]
                             };
 
-                            let status_line = if let Some(s) = active_sessions.iter().find(|s| s.status == crate::config::ServerStatus::InGame) {
-                                let loc = s.server_location.as_deref().unwrap_or("In Game");
-                                match s.ping_ms {
-                                    Some(ms) => format!("OxideStrap | {} ({} ms)", loc, ms),
-                                    None => format!("OxideStrap | {}", loc),
-                                }
-                            } else if is_running {
-                                "OxideStrap | Roblox Active".to_string()
+                            let ui_lang = crate::ui::i18n::effective_language(&cfg);
+                            let status_line = if let Some(s) = active_sessions
+                                .iter()
+                                .find(|s| s.status == crate::config::ServerStatus::InGame)
+                            {
+                                let fallback_in_game = crate::ui::i18n::tr(
+                                    ui_lang,
+                                    crate::ui::i18n::UiKey::HudStatusInGame,
+                                );
+                                let loc = s.server_location.as_deref().unwrap_or(fallback_in_game);
+                                TrayCompanion::format_tray_status_label(
+                                    ui_lang,
+                                    Some(loc),
+                                    s.ping_ms,
+                                    is_running,
+                                )
                             } else {
-                                "OxideStrap | Ready".to_string()
+                                TrayCompanion::format_tray_status_label(
+                                    ui_lang,
+                                    None,
+                                    None,
+                                    is_running,
+                                )
                             };
-                            let status_lbl: Vec<u16> = format!("{}\0", status_line).encode_utf16().collect();
+                            let status_lbl = TrayCompanion::wide_menu_label(&status_line);
                             AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, status_lbl.as_ptr());
                             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-                            let ui_lang = crate::ui::i18n::effective_language(&cfg);
-                            let open_lbl: Vec<u16> = format!(
-                                "{}\0",
-                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayOpenOxideStrap)
-                            )
-                            .encode_utf16()
-                            .collect();
+                            let open_lbl = TrayCompanion::wide_menu_label(crate::ui::i18n::tr(
+                                ui_lang,
+                                crate::ui::i18n::UiKey::TrayOpenOxideStrap,
+                            ));
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_OPEN_DASHBOARD, open_lbl.as_ptr());
 
-                            let play_lbl: Vec<u16> = format!(
-                                "{}\0",
-                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayLaunchRoblox)
-                            )
-                            .encode_utf16()
-                            .collect();
+                            let play_lbl = TrayCompanion::wide_menu_label(crate::ui::i18n::tr(
+                                ui_lang,
+                                crate::ui::i18n::UiKey::TrayLaunchRoblox,
+                            ));
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_LAUNCH_PLAYER, play_lbl.as_ptr());
 
-                            let studio_lbl: Vec<u16> = format!(
-                                "{}\0",
-                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayLaunchStudio)
-                            )
-                            .encode_utf16()
-                            .collect();
+                            let studio_lbl = TrayCompanion::wide_menu_label(crate::ui::i18n::tr(
+                                ui_lang,
+                                crate::ui::i18n::UiKey::TrayLaunchStudio,
+                            ));
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_LAUNCH_STUDIO, studio_lbl.as_ptr());
 
                             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
                             for (cmd_id, fps_val, lbl) in [
-                                (TrayCompanion::CMD_FPS_60, 60u32, "Target FPS: 60\0"),
-                                (TrayCompanion::CMD_FPS_144, 144u32, "Target FPS: 144\0"),
-                                (TrayCompanion::CMD_FPS_240, 240u32, "Target FPS: 240\0"),
-                                (TrayCompanion::CMD_FPS_UNCAPPED, crate::config::UNLIMITED_FPS, "Target FPS: Uncapped\0"),
+                                (TrayCompanion::CMD_FPS_60, 60u32, "Target FPS: 60"),
+                                (TrayCompanion::CMD_FPS_144, 144u32, "Target FPS: 144"),
+                                (TrayCompanion::CMD_FPS_240, 240u32, "Target FPS: 240"),
+                                (
+                                    TrayCompanion::CMD_FPS_UNCAPPED,
+                                    crate::config::UNLIMITED_FPS,
+                                    "Target FPS: Uncapped",
+                                ),
                             ] {
                                 let checked = if cfg.target_fps == fps_val { MF_CHECKED } else { MF_UNCHECKED };
-                                let w: Vec<u16> = lbl.encode_utf16().collect();
+                                let w = TrayCompanion::wide_menu_label(
+                                    crate::ui::i18n::tr_str(ui_lang, lbl),
+                                );
                                 AppendMenuW(hmenu, MF_STRING | checked, cmd_id, w.as_ptr());
                             }
 
                             let priv_checked = if cfg.hide_server_ip { MF_CHECKED } else { MF_UNCHECKED };
-                            let priv_lbl: Vec<u16> = "Streamer Privacy Mode (Hide Server IP)\0".encode_utf16().collect();
+                            let priv_lbl = TrayCompanion::wide_menu_label(
+                                crate::ui::i18n::tr_str(
+                                    ui_lang,
+                                    "Streamer Privacy Mode (Hide Server IP)",
+                                ),
+                            );
                             AppendMenuW(hmenu, MF_STRING | priv_checked, TrayCompanion::CMD_TOGGLE_PRIVACY, priv_lbl.as_ptr());
 
                             let saved_profiles = crate::profiles::ProfileManager::list_profiles();
@@ -604,15 +777,12 @@ impl TrayCompanion {
                                         added_saved_sep = true;
                                     }
                                     let chk = if item.checked { MF_CHECKED } else { MF_UNCHECKED };
-                                    let lbl_w: Vec<u16> = format!(
-                                        "{}\0",
-                                        TrayCompanion::escape_win32_menu_label(&item.label)
-                                    )
-                                    .encode_utf16()
-                                    .collect();
+                                    let lbl_w = TrayCompanion::wide_menu_label(&item.label);
                                     AppendMenuW(hsub_profiles, MF_STRING | chk, item.cmd_id, lbl_w.as_ptr());
                                 }
-                                let sub_lbl: Vec<u16> = "Switch Profile / Preset\0".encode_utf16().collect();
+                                let sub_lbl = TrayCompanion::wide_menu_label(
+                                    crate::ui::i18n::tr_str(ui_lang, "Switch Profile / Preset"),
+                                );
                                 if AppendMenuW(hmenu, MF_POPUP, hsub_profiles as usize, sub_lbl.as_ptr()) == 0 {
                                     DestroyMenu(hsub_profiles);
                                 }
@@ -621,20 +791,22 @@ impl TrayCompanion {
                             let hsub_favs = CreatePopupMenu();
                             if !hsub_favs.is_null() {
                                 if dyn_model.favorites.is_empty() {
-                                    let empty_lbl: Vec<u16> = "No Favorite Servers Yet\0".encode_utf16().collect();
+                                    let empty_lbl = TrayCompanion::wide_menu_label(
+                                        crate::ui::i18n::tr_str(ui_lang, "No Favorite Servers Yet"),
+                                    );
                                     AppendMenuW(hsub_favs, MF_STRING | MF_GRAYED, 0, empty_lbl.as_ptr());
                                 } else {
                                     for fav in &dyn_model.favorites {
-                                        let lbl_w: Vec<u16> = format!(
-                                            "{}\0",
-                                            TrayCompanion::escape_win32_menu_label(&fav.label)
-                                        )
-                                        .encode_utf16()
-                                        .collect();
+                                        let lbl_w = TrayCompanion::wide_menu_label(&fav.label);
                                         AppendMenuW(hsub_favs, MF_STRING, fav.cmd_id, lbl_w.as_ptr());
                                     }
                                 }
-                                let fav_sub_lbl: Vec<u16> = "Favorite Servers (1-Click Join)\0".encode_utf16().collect();
+                                let fav_sub_lbl = TrayCompanion::wide_menu_label(
+                                    crate::ui::i18n::tr_str(
+                                        ui_lang,
+                                        "Favorite Servers (1-Click Join)",
+                                    ),
+                                );
                                 if AppendMenuW(hmenu, MF_POPUP, hsub_favs as usize, fav_sub_lbl.as_ptr()) == 0 {
                                     DestroyMenu(hsub_favs);
                                 }
@@ -647,10 +819,14 @@ impl TrayCompanion {
                             } else {
                                 MF_STRING | MF_GRAYED
                             };
-                            let rejoin_lbl: Vec<u16> = "Rejoin Last Server\0".encode_utf16().collect();
+                            let rejoin_lbl = TrayCompanion::wide_menu_label(
+                                crate::ui::i18n::tr_str(ui_lang, "Rejoin Last Server"),
+                            );
                             AppendMenuW(hmenu, rejoin_flags, TrayCompanion::CMD_REJOIN_LAST, rejoin_lbl.as_ptr());
 
-                            let copy_lbl: Vec<u16> = "Copy Current / Last Server Link\0".encode_utf16().collect();
+                            let copy_lbl = TrayCompanion::wide_menu_label(
+                                crate::ui::i18n::tr_str(ui_lang, "Copy Current / Last Server Link"),
+                            );
                             AppendMenuW(hmenu, rejoin_flags, TrayCompanion::CMD_COPY_LINK, copy_lbl.as_ptr());
 
                             let hud_payload_opt = active_server
@@ -664,27 +840,27 @@ impl TrayCompanion {
                             } else {
                                 MF_STRING | MF_GRAYED
                             };
-                            let hud_lbl: Vec<u16> = format!(
-                                "{}\0",
-                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayShowActiveServerHud)
-                            )
-                            .encode_utf16()
-                            .collect();
+                            let hud_lbl = TrayCompanion::wide_menu_label(crate::ui::i18n::tr(
+                                ui_lang,
+                                crate::ui::i18n::UiKey::TrayShowActiveServerHud,
+                            ));
                             AppendMenuW(hmenu, hud_flags, TrayCompanion::CMD_SHOW_SERVER_HUD, hud_lbl.as_ptr());
 
-                            let clean_lbl: Vec<u16> = "Clean Cache & Logs\0".encode_utf16().collect();
+                            let clean_lbl = TrayCompanion::wide_menu_label(
+                                crate::ui::i18n::tr_str(ui_lang, "Clean Cache & Logs"),
+                            );
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_CLEAN_CACHE, clean_lbl.as_ptr());
 
-                            let kill_lbl: Vec<u16> = "Kill All Roblox Processes\0".encode_utf16().collect();
+                            let kill_lbl = TrayCompanion::wide_menu_label(
+                                crate::ui::i18n::tr_str(ui_lang, "Kill All Roblox Processes"),
+                            );
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_KILL_ROBLOX, kill_lbl.as_ptr());
 
                             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-                            let quit_lbl: Vec<u16> = format!(
-                                "{}\0",
-                                crate::ui::i18n::tr(ui_lang, crate::ui::i18n::UiKey::TrayQuit)
-                            )
-                            .encode_utf16()
-                            .collect();
+                            let quit_lbl = TrayCompanion::wide_menu_label(crate::ui::i18n::tr(
+                                ui_lang,
+                                crate::ui::i18n::UiKey::TrayQuit,
+                            ));
                             AppendMenuW(hmenu, MF_STRING, TrayCompanion::CMD_QUIT_TRAY, quit_lbl.as_ptr());
 
                             SetForegroundWindow(hwnd);
@@ -777,27 +953,31 @@ impl TrayCompanion {
                 return Ok(());
             }
 
+            let taskbar_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            let taskbar_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+            WM_TASKBAR_CREATED.with(|c| c.set(taskbar_msg));
+
             let (hicon, should_destroy) = crate::launcher::notification::OsNotifier::load_app_hicon();
             TRAY_HICON.with(|cell| {
                 *cell.borrow_mut() = Some((hicon, should_destroy));
             });
 
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TRAY_UID;
-            nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-            nid.uCallbackMessage = WM_TRAY_CALLBACK;
-            nid.hIcon = hicon;
-            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let tip: Vec<u16> = "OxideStrap - Tray Companion\0".encode_utf16().collect();
-            for (i, &w) in tip.iter().take(127).enumerate() {
-                nid.szTip[i] = w;
-            }
+            let startup_cfg = crate::config::AppConfig::load();
+            let startup_lang = crate::ui::i18n::effective_language(&startup_cfg);
+            let tip_text = if startup_lang == crate::ui::i18n::AppLanguage::English {
+                "OxideStrap - Tray Companion".to_string()
+            } else {
+                format!(
+                    "OxideStrap - {}",
+                    crate::ui::i18n::tr_str(startup_lang, "Persistent System Tray Companion")
+                )
+            };
+            TRAY_TIP_TEXT.with(|cell| {
+                *cell.borrow_mut() = tip_text;
+            });
 
-            if Shell_NotifyIconW(NIM_ADD, &mut nid) != 0 {
-                Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
-            }
+            // Retry initial NIM_ADD with short backoff at Windows startup in case Explorer is still initializing
+            let _ = add_tray_icon(hwnd, 10);
 
             // Trim startup working-set pages once tray registration is complete before sleeping on GetMessageW
             crate::launcher::process::trim_current_process_working_set();
@@ -1069,5 +1249,112 @@ mod tests {
 
         drop(_g);
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn test_tray_localized_menu_labels_preserve_english_and_translate_other_languages() {
+        use crate::ui::i18n::AppLanguage;
+
+        assert_eq!(
+            TrayCompanion::format_tray_status_label(AppLanguage::English, None, None, false),
+            "OxideStrap | Ready"
+        );
+        assert_eq!(
+            TrayCompanion::format_tray_status_label(AppLanguage::English, None, None, true),
+            "OxideStrap | Roblox Active"
+        );
+        assert_eq!(
+            TrayCompanion::format_tray_status_label(
+                AppLanguage::English,
+                Some("Tokyo, Japan"),
+                Some(24),
+                true,
+            ),
+            "OxideStrap | Tokyo, Japan (24 ms)"
+        );
+
+        let es_ready =
+            TrayCompanion::format_tray_status_label(AppLanguage::Spanish, None, None, false);
+        assert_ne!(es_ready, "OxideStrap | Ready");
+        assert!(es_ready.contains("OxideStrap"));
+
+        for key in [
+            "Target FPS: 60",
+            "Target FPS: 144",
+            "Target FPS: 240",
+            "Target FPS: Uncapped",
+            "Streamer Privacy Mode (Hide Server IP)",
+            "Switch Profile / Preset",
+            "No Favorite Servers Yet",
+            "Favorite Servers (1-Click Join)",
+            "Rejoin Last Server",
+            "Copy Current / Last Server Link",
+            "Clean Cache & Logs",
+            "Kill All Roblox Processes",
+        ] {
+            assert_eq!(crate::ui::i18n::tr_str(AppLanguage::English, key), key);
+            assert_ne!(
+                crate::ui::i18n::tr_str(AppLanguage::Spanish, key),
+                key,
+                "Expected Spanish tray localization for {:?}",
+                key
+            );
+            assert_ne!(
+                crate::ui::i18n::tr_str(AppLanguage::Japanese, key),
+                key,
+                "Expected Japanese tray localization for {:?}",
+                key
+            );
+        }
+
+        assert_eq!(
+            TrayCompanion::escape_win32_menu_label("Clean Cache & Logs"),
+            "Clean Cache && Logs"
+        );
+
+        let mut es_cfg = AppConfig::default();
+        es_cfg.auto_sync_windows_language = false;
+        es_cfg.ui_language = AppLanguage::Spanish;
+        let es_model = TrayCompanion::build_dynamic_menu_model(&es_cfg, &AppState::default(), &[]);
+        assert_ne!(es_model.profiles[1].label, "Preset: Competitive FPS");
+    }
+
+    #[test]
+    fn test_tray_format_join_uri_rejects_injection_and_tip_preserves_surrogates() {
+        // Reject query/argument injection characters in job_id
+        for bad in [
+            "abc&placeId=999",
+            "abc=123",
+            "abc?foo=bar",
+            "abc def",
+            "abc\"--flag",
+            "abc/def",
+            "abc\0def",
+        ] {
+            assert_eq!(
+                TrayCompanion::format_join_uri(1818, Some(bad)),
+                "roblox://experiences/start?placeId=1818",
+                "Malicious job_id {:?} must be rejected",
+                bad
+            );
+        }
+        // Valid job_id chars ([A-Za-z0-9-_.]) pass cleanly
+        assert_eq!(
+            TrayCompanion::format_join_uri(1818, Some("job_123-abc.456")),
+            "roblox://experiences/start?placeId=1818&gameInstanceId=job_123-abc.456"
+        );
+
+        // Surrogate-pair boundary safety: 126 ASCII chars + 1 emoji (2 UTF-16 units) into [u16; 128]
+        // Max non-NUL units = 127, so emoji (needs 2 units at indices 126..128) must NOT be split!
+        let mut tip_buf = [0xFFFFu16; 128];
+        let mut s = "A".repeat(126);
+        s.push('\u{1F680}'); // Rocket emoji: surrogate pair (0xD83D, 0xDE80)
+        TrayCompanion::copy_utf16_tip_no_surrogate_split(&s, &mut tip_buf);
+        let nul_pos = tip_buf.iter().position(|&u| u == 0).expect("must be NUL terminated");
+        assert_eq!(nul_pos, 126, "High surrogate must not be emitted without its low surrogate");
+        assert!(
+            String::from_utf16(&tip_buf[..nul_pos]).is_ok(),
+            "Resulting UTF-16 slice must always be valid UTF-16"
+        );
     }
 }

@@ -245,6 +245,45 @@ pub fn evaluate_executable_recommendation(
     }
 }
 
+fn detect_arch_via_is_wow64_process2() -> Option<NativeOsArch> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+
+    type IsWow64Process2Fn =
+        unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> i32;
+
+    let kernel32_w: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+    unsafe {
+        let hmod = GetModuleHandleW(kernel32_w.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc_fn = GetProcAddress(hmod, b"IsWow64Process2\0".as_ptr())?;
+        let is_wow64_process2: IsWow64Process2Fn = std::mem::transmute(proc_fn);
+        let mut process_machine: u16 = 0;
+        let mut native_machine: u16 = 0;
+        if is_wow64_process2(
+            GetCurrentProcess(),
+            &mut process_machine,
+            &mut native_machine,
+        ) != 0
+        {
+            return match native_machine {
+                IMAGE_FILE_MACHINE_ARM64 => Some(NativeOsArch::Arm64),
+                IMAGE_FILE_MACHINE_AMD64 => Some(NativeOsArch::X64),
+                IMAGE_FILE_MACHINE_I386 => Some(NativeOsArch::X32),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 fn detect_native_os_arch_and_cores() -> (NativeOsArch, u32) {
     use windows_sys::Win32::System::SystemInformation::{GetNativeSystemInfo, SYSTEM_INFO};
 
@@ -253,8 +292,15 @@ fn detect_native_os_arch_and_cores() -> (NativeOsArch, u32) {
         GetNativeSystemInfo(&mut sys_info);
     }
 
-    let arch_code = unsafe { sys_info.Anonymous.Anonymous.wProcessorArchitecture };
     let cores = sys_info.dwNumberOfProcessors.max(1);
+
+    // Prefer IsWow64Process2 first so x86/x64 processes running under Windows ARM64 Prism/WoW64
+    // accurately detect NativeOsArch::Arm64 (0xAA64) before falling back to GetNativeSystemInfo.
+    if let Some(arch) = detect_arch_via_is_wow64_process2() {
+        return (arch, cores);
+    }
+
+    let arch_code = unsafe { sys_info.Anonymous.Anonymous.wProcessorArchitecture };
 
     // PROCESSOR_ARCHITECTURE_AMD64 = 9
     // PROCESSOR_ARCHITECTURE_ARM64 = 12
@@ -290,6 +336,21 @@ fn detect_native_os_arch_and_cores() -> (NativeOsArch, u32) {
     };
 
     (arch, cores)
+}
+
+fn decode_reg_utf16_string(buf: &[u16], byte_size: u32) -> Option<String> {
+    let u16_len = (byte_size as usize / 2).min(buf.len());
+    let trimmed_len = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    let s = String::from_utf16_lossy(&buf[..trimmed_len]);
+    let clean = s.trim().to_string();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
 }
 
 fn query_registry_cpu_and_os_strings(os_info: &OsInfo) -> (String, String, Option<u32>, String) {
@@ -351,12 +412,7 @@ fn query_registry_cpu_and_os_strings(os_info: &OsInfo) -> (String, String, Optio
                 &mut size,
             );
             if status == 0 && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) {
-                let len = (size as usize / 2).saturating_sub(1);
-                let s = String::from_utf16_lossy(&buf[..len]);
-                let clean = s.trim_matches('\0').trim().to_string();
-                if !clean.is_empty() {
-                    return Some(clean);
-                }
+                return decode_reg_utf16_string(&buf, size);
             }
             None
         }
@@ -464,5 +520,28 @@ mod tests {
         assert!(!x64_ok_32, "64-bit executable must be marked incompatible on 32-bit OS");
         assert!(x32_ok_32);
         assert!(reason_32.contains("dist\\x32\\OxideStrap.exe"));
+    }
+
+    #[test]
+    fn test_decode_reg_utf16_string_no_truncation_and_clamped_bounds() {
+        // Non-NUL-terminated registry string must NOT lose its final character
+        let no_nul: Vec<u16> = "Windows 11 Pro".encode_utf16().collect();
+        assert_eq!(
+            decode_reg_utf16_string(&no_nul, (no_nul.len() * 2) as u32).as_deref(),
+            Some("Windows 11 Pro")
+        );
+
+        // NUL-terminated string with trailing garbage after NUL stops at first NUL
+        let with_nul: Vec<u16> = "AMD Ryzen\0GARBAGE".encode_utf16().collect();
+        assert_eq!(
+            decode_reg_utf16_string(&with_nul, (with_nul.len() * 2) as u32).as_deref(),
+            Some("AMD Ryzen")
+        );
+
+        // Oversized byte_size larger than buffer clamps cleanly without panic
+        assert_eq!(
+            decode_reg_utf16_string(&no_nul, 999_999).as_deref(),
+            Some("Windows 11 Pro")
+        );
     }
 }

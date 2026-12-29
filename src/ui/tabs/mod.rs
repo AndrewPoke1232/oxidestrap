@@ -9,7 +9,7 @@ pub mod themes_panel;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::config::ServerHistorySort;
 use crate::launcher::cleaner::CleanerReport;
@@ -68,37 +68,25 @@ pub(in crate::ui) enum SettingsSubTab {
 /// Shared theme-consistent segmented pill bar for sub-sections inside top-level tabs.
 pub(in crate::ui) fn render_subtab_bar<T: Copy + PartialEq>(
     ui: &mut eframe::egui::Ui,
+    palette: &crate::ui::themes::ThemePalette,
     current: &mut T,
-    items: &[(T, &str)],
+    items: &[(T, crate::ui::icons::UiIcon, &str)],
 ) -> bool {
     let mut changed = false;
-    eframe::egui::Frame::none()
-        .fill(eframe::egui::Color32::from_rgb(18, 22, 34))
-        .stroke(eframe::egui::Stroke::new(
-            1.0_f32,
-            eframe::egui::Color32::from_rgb(44, 56, 82),
-        ))
-        .rounding(6.0)
-        .inner_margin(eframe::egui::Margin::symmetric(8.0, 5.0))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for &(val, label) in items {
-                    let selected = *current == val;
-                    let text = eframe::egui::RichText::new(label)
-                        .size(12.0)
-                        .strong()
-                        .color(if selected {
-                            eframe::egui::Color32::from_rgb(0, 225, 255)
-                        } else {
-                            eframe::egui::Color32::from_rgb(180, 192, 212)
-                        });
-                    if ui.selectable_label(selected, text).clicked() && !selected {
-                        *current = val;
-                        changed = true;
-                    }
+    crate::ui::style::StyleManager::subtab_bar_frame(palette).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for &(val, icon, label) in items {
+                let selected = *current == val;
+                if crate::ui::icons::icon_subtab_button(ui, palette, selected, icon, label)
+                    .clicked()
+                    && !selected
+                {
+                    *current = val;
+                    changed = true;
                 }
-            });
+            }
         });
+    });
     changed
 }
 
@@ -123,11 +111,12 @@ pub(in crate::ui) struct QolUiState {
     pub editing_note_key: Option<String>,
     pub editing_note_buf: String,
     // Active Session Uptime Cache (PID -> unix start seconds)
+    #[allow(dead_code)]
     pub pid_start_secs: HashMap<u32, Option<u64>>,
     // FastFlags Inspector & Cached Diagnostics
     pub inspector_filter: String,
     pub inspector_open: bool,
-    pub cached_log_crash: (Option<String>, Instant),
+    pub cached_log_crash: (Option<String>, Option<Instant>),
     pub cached_log_crash_fp: Option<u64>,
     pub cached_diag_hash: u64,
     pub cached_diag_report: DiagnosticReport,
@@ -136,10 +125,11 @@ pub(in crate::ui) struct QolUiState {
     pub custom_font_size: f32,
     // Developer Console QoL
     pub wrap_log_lines: bool,
+    pub dev_console_wrap_show_all: bool,
     // Cleaner & Version TTL Caches (avoid blocking disk scans per frame)
     pub cached_cleaner_report: Option<CleanerReport>,
-    pub cached_studio_info: (Option<RobloxStudioInfo>, Instant),
-    pub cached_player_versions: (Vec<InstalledPlayerVersion>, Instant),
+    pub cached_studio_info: (Option<RobloxStudioInfo>, Option<Instant>),
+    pub cached_player_versions: (Vec<InstalledPlayerVersion>, Option<Instant>),
     // Per-Game Auto-Profiles (PlaceId rules)
     pub selected_rule_profile: Option<String>,
     pub place_rule_input: String,
@@ -162,7 +152,7 @@ pub(in crate::ui) struct QolUiState {
     pub active_theme_visual_sig: String,
     // Crash Reports viewer & TTL cache
     pub dev_console_show_crash_reports: bool,
-    pub cached_crash_reports: (Vec<crate::launcher::crash_reports::CrashReport>, Instant),
+    pub cached_crash_reports: (Vec<crate::launcher::crash_reports::CrashReport>, Option<Instant>),
     pub selected_crash_report_id: Option<String>,
     pub crash_submit_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub crash_submit_target_id: Option<String>,
@@ -174,6 +164,15 @@ pub(in crate::ui) struct QolUiState {
             )>,
         >,
     >,
+    // Background server history Join closed-check (never blocks UI thread)
+    pub history_join_check_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub history_join_check_result: std::sync::Arc<
+        std::sync::Mutex<Option<(Option<u64>, Option<String>, String, String, bool)>>,
+    >,
+    // Debounced text-input disk save timestamps
+    pub channel_dirty_since: Option<Instant>,
+    pub cursor_rename_dirty_since: Option<Instant>,
+    pub flags_live_autosave_since: Option<Instant>,
     // Custom Cursor Hotspot / Size editor pending disk apply (debounced while dragging)
     pub cursor_config_dirty: bool,
     pub selected_cursor_role: crate::config::CursorRole,
@@ -191,7 +190,6 @@ pub(in crate::ui) struct QolUiState {
 
 impl Default for QolUiState {
     fn default() -> Self {
-        let expired = Instant::now() - Duration::from_secs(60);
         Self {
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -212,7 +210,7 @@ impl Default for QolUiState {
             pid_start_secs: HashMap::new(),
             inspector_filter: String::new(),
             inspector_open: false,
-            cached_log_crash: (None, expired),
+            cached_log_crash: (None, None),
             cached_log_crash_fp: None,
             cached_diag_hash: u64::MAX,
             cached_diag_report: DiagnosticReport::default(),
@@ -220,9 +218,10 @@ impl Default for QolUiState {
                 .to_string(),
             custom_font_size: 14.0,
             wrap_log_lines: false,
+            dev_console_wrap_show_all: false,
             cached_cleaner_report: None,
-            cached_studio_info: (None, expired),
-            cached_player_versions: (Vec::new(), expired),
+            cached_studio_info: (None, None),
+            cached_player_versions: (Vec::new(), None),
             selected_rule_profile: None,
             place_rule_input: String::new(),
             window_drag_armed: false,
@@ -239,11 +238,18 @@ impl Default for QolUiState {
             custom_theme_seed_input: String::new(),
             active_theme_visual_sig: String::new(),
             dev_console_show_crash_reports: false,
-            cached_crash_reports: (Vec::new(), expired),
+            cached_crash_reports: (Vec::new(), None),
             selected_crash_report_id: None,
             crash_submit_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             crash_submit_target_id: None,
             crash_submit_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            history_join_check_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+            history_join_check_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            channel_dirty_since: None,
+            cursor_rename_dirty_since: None,
+            flags_live_autosave_since: None,
             cursor_config_dirty: false,
             selected_cursor_role: crate::config::CursorRole::Normal,
             cursor_maker_open: false,

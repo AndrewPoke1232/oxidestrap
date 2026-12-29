@@ -136,6 +136,30 @@ impl OsNotifier {
         Self::send_notification_with_options(title, message, true, true);
     }
 
+    fn dispatch_windows_toast_sync(title: &str, message: &str) {
+        let cfg = crate::config::AppConfig::load();
+        let ui_lang = crate::ui::i18n::effective_language(&cfg);
+        let title_owned = localize_desktop_notification_title(title, ui_lang);
+        let formal_msg = format_alert_message_with_formal_options(
+            title,
+            message,
+            cfg.overlay_show_formal_country_name,
+            cfg.overlay_show_formal_state_name,
+        );
+        let message_owned = localize_desktop_notification_message(&formal_msg, ui_lang);
+        Self::ensure_icons_persisted();
+        #[cfg(windows)]
+        {
+            if is_wpn_service_available() {
+                Self::ensure_aumid_registered();
+                if Self::send_winrt_toast(&title_owned, &message_owned) {
+                    return;
+                }
+            }
+        }
+        Self::send_tray_balloon(&title_owned, &message_owned);
+    }
+
     /// Dispatches server/event notifications selectively to:
     /// - `windows_toast`: Native Windows 10/11 WinRT Toast Notification (or Win32 tray balloon fallback)
     /// - `top_right_overlay`: Custom non-activating, click-through Top-Right HUD Overlay (`OxideStrapHudBanner`)
@@ -154,27 +178,33 @@ impl OsNotifier {
         }
 
         if windows_toast {
-            let cfg = crate::config::AppConfig::load();
             let title_owned = title.to_string();
-            let message_owned = format_alert_message_with_formal_options(
-                title,
-                message,
-                cfg.overlay_show_formal_country_name,
-                cfg.overlay_show_formal_state_name,
-            );
+            let message_owned = message.to_string();
             std::thread::spawn(move || {
-                Self::ensure_icons_persisted();
-                #[cfg(windows)]
-                {
-                    if is_wpn_service_available() {
-                        Self::ensure_aumid_registered();
-                        if Self::send_winrt_toast(&title_owned, &message_owned) {
-                            return;
-                        }
-                    }
-                }
-                Self::send_tray_balloon(&title_owned, &message_owned);
+                Self::dispatch_windows_toast_sync(&title_owned, &message_owned);
             });
+        }
+    }
+
+    /// Synchronous/blocking notification dispatch for pre-exit alerts (e.g., `--watch` crash notices)
+    /// so process exit never kills a notification mid-flight or leaks a ghost tray icon.
+    pub fn send_notification_sync(
+        title: &str,
+        message: &str,
+        windows_toast: bool,
+        top_right_overlay: bool,
+    ) {
+        if !windows_toast && !top_right_overlay {
+            return;
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return;
+        }
+        if top_right_overlay {
+            Self::show_topmost_overlay_banner(title, message);
+        }
+        if windows_toast {
+            Self::dispatch_windows_toast_sync(title, message);
         }
     }
 
@@ -553,15 +583,43 @@ impl OsNotifier {
         #[cfg(windows)]
         {
             unsafe {
+                use windows_sys::Win32::Foundation::HWND;
                 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
                 use windows_sys::Win32::UI::Shell::{
-                    Shell_NotifyIconW, NOTIFYICONDATAW, NIF_INFO, NIF_TIP, NIF_ICON, NIF_MESSAGE,
-                    NIIF_USER, NIIF_LARGE_ICON, NIM_ADD, NIM_MODIFY, NIM_DELETE, NIM_SETVERSION,
+                    Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+                    NIIF_LARGE_ICON, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
                     NOTIFYICON_VERSION_4,
                 };
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    CreateWindowExW, DestroyIcon, DestroyWindow, CW_USEDEFAULT, WS_OVERLAPPED,
+                    CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW,
+                    MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, HICON, HWND_MESSAGE,
+                    MSG, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
                 };
+
+                struct TrayBalloonGuard {
+                    hwnd: HWND,
+                    hicon: HICON,
+                    should_destroy_icon: bool,
+                    nid: NOTIFYICONDATAW,
+                    added: bool,
+                }
+
+                impl Drop for TrayBalloonGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            if self.added {
+                                self.nid.uFlags = 0;
+                                Shell_NotifyIconW(NIM_DELETE, &mut self.nid);
+                            }
+                            if self.should_destroy_icon && !self.hicon.is_null() {
+                                DestroyIcon(self.hicon);
+                            }
+                            if !self.hwnd.is_null() {
+                                DestroyWindow(self.hwnd);
+                            }
+                        }
+                    }
+                }
 
                 let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
                 let window_name: Vec<u16> = "OxideStrapNotify\0".encode_utf16().collect();
@@ -571,12 +629,12 @@ impl OsNotifier {
                     0,
                     class_name.as_ptr(),
                     window_name.as_ptr(),
-                    WS_OVERLAPPED,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
                     0,
                     0,
-                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
                     std::ptr::null_mut(),
                     hinstance,
                     std::ptr::null(),
@@ -599,50 +657,69 @@ impl OsNotifier {
                 nid.hBalloonIcon = hicon;
                 nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
 
-                // szInfoTitle is [u16; 64]
-                let title_wide: Vec<u16> = title.encode_utf16().take(63).collect();
-                for (i, &w) in title_wide.iter().enumerate() {
-                    nid.szInfoTitle[i] = w;
-                }
+                // Truncate by whole Unicode scalar values tracking UTF-16 code units (never split surrogate pairs).
+                // Use aligned stack buffers before assigning into NOTIFYICONDATAW (packed on 32-bit i686).
+                let mut title_buf = [0u16; 64];
+                let mut info_buf = [0u16; 256];
+                let mut tip_buf = [0u16; 128];
+                copy_str_to_utf16_buf(title, &mut title_buf);
+                copy_str_to_utf16_buf(message, &mut info_buf);
+                copy_str_to_utf16_buf("OxideStrap", &mut tip_buf);
+                nid.szInfoTitle = title_buf;
+                nid.szInfo = info_buf;
+                nid.szTip = tip_buf;
 
-                // szInfo is [u16; 256]
-                let msg_wide: Vec<u16> = message.encode_utf16().take(255).collect();
-                for (i, &w) in msg_wide.iter().enumerate() {
-                    nid.szInfo[i] = w;
-                }
-
-                // szTip is [u16; 128]
-                let tip_wide: Vec<u16> = "OxideStrap\0".encode_utf16().take(127).collect();
-                for (i, &w) in tip_wide.iter().enumerate() {
-                    nid.szTip[i] = w;
-                }
+                let mut guard = TrayBalloonGuard {
+                    hwnd,
+                    hicon,
+                    should_destroy_icon: should_destroy,
+                    nid,
+                    added: false,
+                };
 
                 // Attempt combined NIM_ADD with NIF_INFO
-                let mut added = Shell_NotifyIconW(NIM_ADD, &mut nid);
+                let mut added = Shell_NotifyIconW(NIM_ADD, &mut guard.nid);
                 if added == 0 {
                     // Fallback for older Shell versions: Two-stage add then modify
-                    nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-                    added = Shell_NotifyIconW(NIM_ADD, &mut nid);
+                    guard.nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+                    added = Shell_NotifyIconW(NIM_ADD, &mut guard.nid);
                     if added != 0 {
-                        Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
-                        nid.uFlags = NIF_INFO | NIF_ICON;
-                        Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+                        guard.added = true;
+                        Shell_NotifyIconW(NIM_SETVERSION, &mut guard.nid);
+                        guard.nid.uFlags = NIF_INFO | NIF_ICON;
+                        Shell_NotifyIconW(NIM_MODIFY, &mut guard.nid);
                     }
                 } else {
-                    Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
+                    guard.added = true;
+                    Shell_NotifyIconW(NIM_SETVERSION, &mut guard.nid);
                 }
 
-                if added != 0 {
-                    // Display notification banner then clean up tray icon
-                    std::thread::sleep(Duration::from_millis(5000));
-                    nid.uFlags = 0;
-                    Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                if guard.added {
+                    // Pump Win32 messages during balloon display so Shell callbacks are processed cleanly
+                    // and TrayBalloonGuard::drop guarantees NIM_DELETE + DestroyIcon + DestroyWindow.
+                    let wait_ms = if crate::launcher::gpu_driver::is_test_harness_active() {
+                        50
+                    } else {
+                        5000
+                    };
+                    let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+                    let mut msg: MSG = std::mem::zeroed();
+                    loop {
+                        while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                            if msg.message == WM_QUIT {
+                                return true;
+                            }
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                            break;
+                        };
+                        let slice_ms = (rem.as_millis() as u32).clamp(1, 250);
+                        MsgWaitForMultipleObjects(0, std::ptr::null(), 0, slice_ms, QS_ALLINPUT);
+                    }
                 }
-                if should_destroy && !hicon.is_null() {
-                    DestroyIcon(hicon);
-                }
-                DestroyWindow(hwnd);
-                added != 0
+                guard.added
             }
         }
         #[cfg(not(windows))]
@@ -728,6 +805,67 @@ pub fn format_alert_message_with_formal_location(
     format_alert_message_with_formal_options(title, message, show_formal_country_name, false)
 }
 
+/// Localizes a Windows Toast / Win32 tray balloon notification title for `lang`,
+/// preserving the exact input string unchanged when `lang` is English.
+pub fn localize_desktop_notification_title(
+    title: &str,
+    lang: crate::ui::i18n::AppLanguage,
+) -> String {
+    if lang == crate::ui::i18n::AppLanguage::English || title.is_empty() {
+        return title.to_string();
+    }
+    if title.eq_ignore_ascii_case("OxideStrap - Connected to Server") {
+        return format!(
+            "OxideStrap - {}",
+            crate::ui::i18n::tr(lang, crate::ui::i18n::UiKey::HudBadgeServerConnected)
+        );
+    }
+    if let Some(suffix) = title.strip_prefix("OxideStrap - ") {
+        let tr_suffix = crate::ui::i18n::tr_owned(lang, suffix);
+        return format!("OxideStrap - {}", tr_suffix);
+    }
+    crate::ui::i18n::tr_owned(lang, title)
+}
+
+/// Localizes a Windows Toast / Win32 tray balloon notification body line-by-line for `lang`
+/// (including dynamic `"Server IP: ..."` prefixes), preserving English output verbatim.
+pub fn localize_desktop_notification_message(
+    message: &str,
+    lang: crate::ui::i18n::AppLanguage,
+) -> String {
+    if lang == crate::ui::i18n::AppLanguage::English || message.is_empty() {
+        return message.to_string();
+    }
+    message
+        .split('\n')
+        .map(|line| crate::ui::i18n::tr_owned(lang, line))
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+/// Copies `s` into a fixed-size NUL-terminated UTF-16 Win32 buffer (`szInfoTitle`/`szInfo`/`szTip`)
+/// strictly by whole Unicode scalar values so surrogate pairs are never split across the boundary.
+#[allow(dead_code)]
+pub(crate) fn copy_str_to_utf16_buf(s: &str, dst: &mut [u16]) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    let max_units = dst.len() - 1;
+    let mut pos = 0usize;
+    let mut tmp = [0u16; 2];
+    for c in s.chars() {
+        let units = c.len_utf16();
+        if pos + units > max_units {
+            break;
+        }
+        let encoded = c.encode_utf16(&mut tmp);
+        dst[pos..pos + encoded.len()].copy_from_slice(encoded);
+        pos += encoded.len();
+    }
+    dst[pos] = 0;
+    pos
+}
+
 /// Escapes special XML characters to prevent malformed WinRT Toast payloads.
 pub fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -738,6 +876,7 @@ pub fn escape_xml(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\u{FFFE}' | '\u{FFFF}' => {}
             c if c.is_control() && c != '\t' && c != '\n' && c != '\r' => {}
             _ => out.push(c),
         }
@@ -937,6 +1076,57 @@ mod tests {
                 false
             ),
             raw
+        );
+    }
+
+    #[test]
+    fn test_localize_desktop_notification_preserves_english_and_localizes_non_english() {
+        use crate::ui::i18n::AppLanguage;
+
+        let title = "OxideStrap - Connected to Server";
+        let msg = "United States of America - California, Los Angeles\nServer IP: 128.116.63.1 (22 ms)";
+
+        assert_eq!(
+            localize_desktop_notification_title(title, AppLanguage::English),
+            title
+        );
+        assert_eq!(
+            localize_desktop_notification_message(msg, AppLanguage::English),
+            msg
+        );
+
+        let es_title = localize_desktop_notification_title(title, AppLanguage::Spanish);
+        assert!(es_title.starts_with("OxideStrap - "));
+        assert_ne!(es_title, title);
+
+        let de_msg = localize_desktop_notification_message(msg, AppLanguage::German);
+        assert!(de_msg.contains("128.116.63.1 (22 ms)"));
+        assert!(!de_msg.contains("Server IP:"));
+    }
+
+    #[test]
+    fn test_utf16_truncation_never_splits_surrogate_pairs_and_escape_xml_strips_nonchars() {
+        // 62 ASCII chars + 4-byte emoji (2 UTF-16 units) into [u16; 64] (63 usable units + NUL):
+        // 62 + 2 = 64 > 63 -> emoji must be omitted rather than leaving a lone high surrogate!
+        let s = format!("{}\u{1F680}", "A".repeat(62));
+        let mut buf = [0u16; 64];
+        let written = copy_str_to_utf16_buf(&s, &mut buf);
+        assert_eq!(written, 62);
+        assert_eq!(buf[62], 0);
+        assert!(String::from_utf16(&buf[..written]).is_ok());
+
+        // 61 ASCII chars + emoji -> 61 + 2 = 63 <= 63 -> full surrogate pair fits cleanly
+        let s_fit = format!("{}\u{1F680}", "A".repeat(61));
+        let mut buf_fit = [0u16; 64];
+        let written_fit = copy_str_to_utf16_buf(&s_fit, &mut buf_fit);
+        assert_eq!(written_fit, 63);
+        assert_eq!(buf_fit[63], 0);
+        assert_eq!(String::from_utf16(&buf_fit[..written_fit]).unwrap(), s_fit);
+
+        // XML 1.0 illegal non-characters U+FFFE and U+FFFF must be stripped
+        assert_eq!(
+            escape_xml("Ok\u{FFFE}Mid\u{FFFF}End"),
+            "OkMidEnd"
         );
     }
 }

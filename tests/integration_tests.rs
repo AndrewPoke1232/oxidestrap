@@ -2220,10 +2220,11 @@ fn test_feature_storage_cleaner_safety_rules() {
     assert!(!RobloxCleaner::is_safe_to_delete(std::path::Path::new("C:\\Roblox\\user_credentials.bin")));
     assert!(RobloxCleaner::is_safe_to_delete(std::path::Path::new("C:\\Roblox\\logs\\player.log")));
     assert!(RobloxCleaner::is_safe_to_delete(std::path::Path::new("C:\\Roblox\\http\\cache.dat")));
-    assert!(RobloxCleaner::is_safe_to_delete(std::path::Path::new("C:\\Roblox\\LocalStorage\\cache.dat")));
+    // LocalStorage holds persistent Roblox/WebView2/Studio settings and MUST be protected
+    assert!(!RobloxCleaner::is_safe_to_delete(std::path::Path::new("C:\\Roblox\\LocalStorage\\cache.dat")));
     assert!(RobloxCleaner::is_safe_to_delete(std::path::Path::new("C:\\Roblox\\crash.dmp")));
 
-    // 2. Real filesystem test: verify clean() purges LocalStorage, http, crash dumps, and stale logs
+    // 2. Real filesystem test: verify clean() purges http, crash dumps, and stale logs while protecting LocalStorage
     let temp_root = std::env::temp_dir().join(format!("oxidestrap_feature_storage_clean_test_{}_{:?}", std::process::id(), std::thread::current().id()));
     let logs_dir = temp_root.join("logs");
     let http_dir = temp_root.join("http");
@@ -2239,12 +2240,12 @@ fn test_feature_storage_cleaner_safety_rules() {
     let stale_log = logs_dir.join("stale.log");
     fs::write(&stale_log, "stale log entry content").unwrap();
 
-    // Create http cache, local storage cache, and crash dump
+    // Create http cache, local storage file (protected), and crash dump
     let http_file = http_dir.join("asset_cache.dat");
     fs::write(&http_file, "cached texture asset data").unwrap();
 
     let storage_file = local_storage_dir.join("rbx_local.dat");
-    fs::write(&storage_file, "local storage cache data").unwrap();
+    fs::write(&storage_file, "local storage persistent data").unwrap();
 
     let dump_file = temp_root.join("crash_report.dmp");
     fs::write(&dump_file, "crash minidump binary bytes").unwrap();
@@ -2255,10 +2256,10 @@ fn test_feature_storage_cleaner_safety_rules() {
 
     // Run cleaner with 0 threshold so all eligible log files are cleaned
     let res = RobloxCleaner::clean_with_age(Some(&temp_root), Duration::from_secs(0));
-    assert!(res.files_deleted >= 4, "Must delete stale log, http, LocalStorage, and crash dump");
+    assert!(res.files_deleted >= 3, "Must delete stale log, http, and crash dump");
     assert!(res.bytes_freed > 0);
     assert!(!http_file.exists(), "HTTP cache file must be deleted");
-    assert!(!storage_file.exists(), "LocalStorage cache file must be deleted");
+    assert!(storage_file.exists(), "LocalStorage persistent files must strictly NEVER be deleted!");
     assert!(!dump_file.exists(), "Crash dump must be deleted");
     assert!(settings_file.exists(), "ClientAppSettings.json must strictly NEVER be deleted!");
 
@@ -2973,7 +2974,7 @@ fn test_fps_differentiation_zero_vs_uncapped_and_xml() {
     let roblox_dir = temp_root.join("Roblox");
     let _ = std::fs::create_dir_all(&roblox_dir);
     let xml_file = roblox_dir.join("GlobalBasicSettings_13.xml");
-    let initial_xml = "<Settings><Properties><int name=\"FramerateCap\">60</int></Properties></Settings>";
+    let initial_xml = "<roblox version=\"4\">\n\t<Item class=\"UserGameSettings\" referent=\"RBX0\">\n\t\t<Properties>\n\t\t\t<int name=\"FramerateCap\">60</int>\n\t\t\t<float name=\"MasterVolume\">0.75</float>\n\t\t</Properties>\n\t</Item>\n</roblox>";
     std::fs::write(&xml_file, initial_xml).unwrap();
 
     // Target FPS 0 clamps native XML FramerateCap to 1 so Roblox's LuaApp startup scheduler does not freeze white
@@ -2981,6 +2982,7 @@ fn test_fps_differentiation_zero_vs_uncapped_and_xml() {
     let xml_zero = std::fs::read_to_string(&xml_file).unwrap();
     assert!(xml_zero.contains("<int name=\"FramerateCap\">1</int>"), "XML must clamp 0 FPS target to 1 to prevent startup hang");
     assert!(!xml_zero.contains("<int name=\"FramerateCap\">0</int>"), "XML must never write FramerateCap=0");
+    assert!(xml_zero.contains("<float name=\"MasterVolume\">0.75</float>"), "Existing user XML settings must stay intact");
 
     // Target FPS UNLIMITED_FPS writes 9999 to XML
     FastFlagManager::update_global_basic_settings_at(UNLIMITED_FPS, &xml_file).unwrap();
@@ -2992,14 +2994,12 @@ fn test_fps_differentiation_zero_vs_uncapped_and_xml() {
     let xml_broken = std::fs::read_to_string(&xml_file).unwrap();
     assert!(xml_broken.contains("<int name=\"FramerateCap\">9999</int>"), "XML must normalize 2147483647 to 9999");
 
-    // Missing GlobalBasicSettings_13.xml on fresh Roblox install is created atomically
+    // Missing GlobalBasicSettings_13.xml on fresh Roblox install must NOT be fabricated as a stub
+    // (Roblox initializes its full ~80-property UserGameSettings schema natively)
     let fresh_xml = roblox_dir.join("GlobalBasicSettings_13_Fresh.xml");
     assert!(!fresh_xml.exists());
     FastFlagManager::update_global_basic_settings_at(9999, &fresh_xml).unwrap();
-    assert!(fresh_xml.is_file(), "Missing XML must be created when parent Roblox dir exists");
-    let fresh_content = std::fs::read_to_string(&fresh_xml).unwrap();
-    assert!(fresh_content.contains("<Item class=\"UserGameSettings\""));
-    assert!(fresh_content.contains("<int name=\"FramerateCap\">9999</int>"));
+    assert!(!fresh_xml.exists(), "Missing XML must never be fabricated as a minimal stub");
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }
@@ -3055,13 +3055,14 @@ fn test_monitor_hz_vsync_bypass_and_cleaner_session_protection() {
     assert_eq!(synced_cfg.target_fps, 240);
     assert!(synced_cfg.custom_flags.is_empty(), "FPS guard preset flags must not leak into custom_flags");
 
-    // 5. RobloxCleaner must protect appStorage.json (login session) and GlobalBasicSettings XML files
+    // 5. RobloxCleaner must protect LocalStorage, appStorage.json (login session), and GlobalBasicSettings XML files
     assert!(!RobloxCleaner::is_safe_to_delete(Path::new(r"C:\Roblox\LocalStorage\appStorage.json")));
     assert!(!RobloxCleaner::is_safe_to_delete(Path::new(r"C:\Roblox\GlobalBasicSettings_13.xml")));
     assert!(!RobloxCleaner::is_safe_to_delete(Path::new(r"C:\Roblox\GlobalBasicSettings_13_Studio.xml")));
     assert!(!RobloxCleaner::is_safe_to_delete(Path::new(r"C:\Roblox\GlobalSettings_13.xml")));
     assert!(!RobloxCleaner::is_safe_to_delete(Path::new(r"C:\Roblox\frm.cfg")));
-    assert!(RobloxCleaner::is_safe_to_delete(Path::new(r"C:\Roblox\LocalStorage\memProfStorage29200.json")));
+    assert!(!RobloxCleaner::is_safe_to_delete(Path::new(r"C:\Roblox\LocalStorage\memProfStorage29200.json")));
+    assert!(RobloxCleaner::is_safe_to_delete(Path::new(r"C:\Roblox\http\temp_cache.tmp")));
 }
 
 #[test]

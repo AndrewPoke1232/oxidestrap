@@ -286,7 +286,7 @@ fn find_latest_roblox_log_with_proc_state(
 
     match filter {
         LogTargetFilter::StudioOnly => latest_studio.map(|(p, _)| p),
-        LogTargetFilter::PlayerOnly => latest_player.or(latest_any).map(|(p, _)| p),
+        LogTargetFilter::PlayerOnly => latest_player.map(|(p, _)| p),
         LogTargetFilter::Auto => {
             if studio_running && !player_running {
                 if let Some((studio_path, _)) = latest_studio {
@@ -419,6 +419,90 @@ fn wait_for_poll_or_stop(
     }
 }
 
+/// Scans the skipped prefix (`0..skip_offset`, capped to the last 16 MiB) for join/leave
+/// transitions so initial >512 KB tail attach preserves accurate `in_game_session` state
+/// without dropping live Luau `[Output]` lines.
+fn infer_in_game_state_from_prefix(
+    file: &mut File,
+    path: &Path,
+    skip_offset: u64,
+    in_game_session: &mut bool,
+    running_flag: &AtomicBool,
+) {
+    if !running_flag.load(Ordering::Relaxed) {
+        return;
+    }
+    const MAX_PREFIX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+    let scan_start = skip_offset.saturating_sub(MAX_PREFIX_SCAN_BYTES);
+    if file.seek(SeekFrom::Start(scan_start)).is_err() {
+        return;
+    }
+
+    let mut remaining = skip_offset.saturating_sub(scan_start);
+    let mut buf = Vec::new();
+    let mut saw_transition = false;
+    let mut skip_first_partial = scan_start > 0;
+
+    while remaining > 0 && running_flag.load(Ordering::Relaxed) {
+        let to_read = remaining.min(READ_CHUNK_BYTES as u64);
+        let prev_len = buf.len();
+        let n = match file.by_ref().take(to_read).read_to_end(&mut buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        remaining = remaining.saturating_sub(n as u64);
+
+        let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            if buf.len() >= MAX_INITIAL_TAIL_BYTES as usize {
+                buf.clear();
+                skip_first_partial = false;
+            } else if buf.len() == prev_len {
+                break;
+            }
+            continue;
+        };
+        let valid_len = last_nl + 1;
+        let start_trim = if skip_first_partial {
+            skip_first_partial = false;
+            buf[..valid_len]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| p + 1)
+                .unwrap_or(valid_len)
+        } else {
+            0
+        };
+        if valid_len > start_trim {
+            let text = String::from_utf8_lossy(&buf[start_trim..valid_len]);
+            for line in text.lines() {
+                let prev = *in_game_session;
+                update_in_game_state(line, in_game_session);
+                if *in_game_session != prev {
+                    saw_transition = true;
+                }
+            }
+        }
+        buf.drain(..valid_len);
+    }
+
+    // Fallback: if the scanned prefix had no explicit join/leave marker for a live Player log,
+    // consult ActiveServerState only when an active InGame session exists.
+    if !saw_transition
+        && !*in_game_session
+        && classify_log_file(path) == LogSourceType::Player
+        && !crate::launcher::gpu_driver::is_test_harness_active()
+    {
+        if let Some(active) = crate::launcher::server_tracker::ActiveServerState::load() {
+            if active.status == crate::config::ServerStatus::InGame {
+                *in_game_session = true;
+            }
+        }
+    }
+}
+
 fn tail_log_file_chunked(
     path: &Path,
     file_offset: &mut u64,
@@ -451,8 +535,13 @@ fn tail_log_file_chunked(
     // without parsing and discarding megabytes of stale history.
     let mut skipped_prefix = false;
     if *file_offset == 0 && file_len > MAX_INITIAL_TAIL_BYTES {
-        *file_offset = file_len - MAX_INITIAL_TAIL_BYTES;
+        let skip_to = file_len - MAX_INITIAL_TAIL_BYTES;
+        infer_in_game_state_from_prefix(&mut file, path, skip_to, in_game_session, running_flag);
+        *file_offset = skip_to;
         skipped_prefix = true;
+    }
+    if !running_flag.load(Ordering::Relaxed) {
+        return;
     }
     if file.seek(SeekFrom::Start(*file_offset)).is_err() {
         return;
@@ -476,7 +565,25 @@ fn tail_log_file_chunked(
 
         // Advance strictly up to the last newline to guarantee zero split lines
         let Some(last_nl) = read_buffer.iter().rposition(|&b| b == b'\n') else {
-            if read_buffer.len() == before_len {
+            if read_buffer.len() >= MAX_INITIAL_TAIL_BYTES as usize {
+                // Single line exceeded 512 KB without '\n': emit chunk and advance offset so tailing never stalls
+                let chunk_len = read_buffer.len();
+                skipped_prefix = false;
+                *file_offset += chunk_len as u64;
+                if max_capacity > 0 {
+                    let text = String::from_utf8_lossy(&read_buffer[..chunk_len]);
+                    if let Some(entry) = process_log_stream_line(&text, in_game_session) {
+                        if let Ok(mut lock) = entries_ref.write() {
+                            if lock.len() >= max_capacity {
+                                lock.pop_front();
+                            }
+                            lock.push_back(Arc::new(entry));
+                            generation_ref.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
+                read_buffer.clear();
+            } else if read_buffer.len() == before_len {
                 break;
             }
             continue;
@@ -665,7 +772,8 @@ impl LogMirror {
                 let mut file_offset: u64 = 0;
                 let mut in_game_session = false;
                 let mut read_buffer: Vec<u8> = Vec::new();
-                let mut last_scan = Instant::now() - Duration::from_secs(15);
+                let mut last_scan: Option<Instant> = None;
+                let mut last_dir_enum: Option<Instant> = None;
                 let mut last_dir_cache: Option<(
                     PathBuf,
                     Option<std::time::SystemTime>,
@@ -708,14 +816,14 @@ impl LogMirror {
                             continue;
                         }
                         deferred_idle_flag.store(false, Ordering::Release);
-                        last_scan = Instant::now() - Duration::from_secs(15);
+                        last_scan = None;
                     }
 
                     let (scan_interval, _) = log_watcher_cadence(active_mode);
 
                     // Periodically re-check for newly created log files or explicit filter switch
-                    if forced || last_scan.elapsed() >= scan_interval {
-                        last_scan = Instant::now();
+                    if forced || last_scan.map_or(true, |t| t.elapsed() >= scan_interval) {
+                        last_scan = Some(Instant::now());
                         let logs_dir = crate::config::Paths::roblox_logs_dir();
                         let active_filter = filter_ref
                             .read()
@@ -735,7 +843,12 @@ impl LogMirror {
                             }
                         };
 
+                        let periodic_ui_refresh = active_mode
+                            && last_dir_enum
+                                .map_or(true, |t| t.elapsed() >= Duration::from_secs(5));
+
                         let can_skip_dir_enum = !forced
+                            && !periodic_ui_refresh
                             && current_path.is_some()
                             && dir_mtime.is_some()
                             && last_dir_cache.as_ref().map_or(
@@ -749,6 +862,7 @@ impl LogMirror {
                             );
 
                         if !can_skip_dir_enum {
+                            last_dir_enum = Some(Instant::now());
                             last_dir_cache =
                                 Some((logs_dir.clone(), dir_mtime, active_filter, proc_state));
                             let newest_opt = find_latest_roblox_log_with_proc_state(
@@ -785,17 +899,19 @@ impl LogMirror {
                         }
                     }
 
-                    if let Some(ref path) = current_path {
-                        tail_log_file_chunked(
-                            path,
-                            &mut file_offset,
-                            &mut in_game_session,
-                            &mut read_buffer,
-                            &entries_ref,
-                            &generation_ref,
-                            &running_flag,
-                            max_capacity,
-                        );
+                    if running_flag.load(Ordering::Relaxed) {
+                        if let Some(ref path) = current_path {
+                            tail_log_file_chunked(
+                                path,
+                                &mut file_offset,
+                                &mut in_game_session,
+                                &mut read_buffer,
+                                &entries_ref,
+                                &generation_ref,
+                                &running_flag,
+                                max_capacity,
+                            );
+                        }
                     }
 
                     let sleep_active = ui_active_flag.load(Ordering::Relaxed);
@@ -2406,5 +2522,92 @@ mod tests {
         let start = Instant::now();
         mirror.stop();
         assert!(start.elapsed() < Duration::from_millis(550));
+    }
+
+    #[test]
+    fn test_overlong_single_line_advances_offset_and_skipped_prefix_preserves_in_game_luau() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_log_overlong_and_prefix_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Overlong >512 KB single line with zero '\n' must emit & advance without stalling
+        let overlong_path = dir.join("0.751.0_Player_overlong.log");
+        let mut payload = b"2026-12-23T01:00:00.000Z,1.000,1a2b,1 [FLog::Graphics] ".to_vec();
+        payload.resize((MAX_INITIAL_TAIL_BYTES as usize) + 4096, b'X');
+        std::fs::write(&overlong_path, &payload).unwrap();
+
+        let entries = RwLock::new(VecDeque::new());
+        let generation = AtomicU64::new(0);
+        let running = AtomicBool::new(true);
+        let mut offset = 0u64;
+        let mut in_game = true;
+        let mut read_buf = Vec::new();
+        tail_log_file_chunked(
+            &overlong_path,
+            &mut offset,
+            &mut in_game,
+            &mut read_buf,
+            &entries,
+            &generation,
+            &running,
+            16,
+        );
+        assert_eq!(offset, payload.len() as u64);
+        assert_eq!(entries.read().unwrap().len(), 1);
+
+        // 2. Large (>512 KB) log where '! Joining game' appears in skipped prefix must keep in_game=true
+        // so subsequent Luau [Output] lines in the tail are captured instead of dropped
+        let prefix_path = dir.join("0.751.0_Player_prefix_ingame.log");
+        {
+            let mut f = File::create(&prefix_path).unwrap();
+            writeln!(
+                f,
+                "2026-12-23T01:00:00.000Z,1.000,1a2b,6,Info [FLog::Output] ! Joining game 'abc' place 123"
+            )
+            .unwrap();
+            for i in 0..7000u32 {
+                writeln!(
+                    f,
+                    "2026-12-23T01:00:01.000Z,{}.000,1a2b,6,Info [FLog::Output] Live Luau message {:05} padding_0123456789abcdef0123456789",
+                    i, i
+                )
+                .unwrap();
+            }
+        }
+        let entries2 = RwLock::new(VecDeque::new());
+        let generation2 = AtomicU64::new(0);
+        let mut offset2 = 0u64;
+        let mut in_game2 = false;
+        let mut read_buf2 = Vec::new();
+        tail_log_file_chunked(
+            &prefix_path,
+            &mut offset2,
+            &mut in_game2,
+            &mut read_buf2,
+            &entries2,
+            &generation2,
+            &running,
+            64,
+        );
+        assert!(in_game2, "in_game_session must be initialized from skipped prefix");
+        let guard2 = entries2.read().unwrap();
+        assert_eq!(guard2.len(), 64);
+        assert!(guard2.back().unwrap().message.contains("Live Luau message 06999"));
+        assert!(guard2.back().unwrap().in_game);
+
+        // 3. PlayerOnly filter must ignore Studio logs (no Studio fallback)
+        let studio_only_dir = dir.join("studio_only");
+        std::fs::create_dir_all(&studio_only_dir).unwrap();
+        let studio_log = studio_only_dir.join("0.751.0_Studio_XYZ_last.log");
+        std::fs::write(&studio_log, "studio log").unwrap();
+        assert_eq!(
+            find_latest_roblox_log_with_filter(&studio_only_dir, LogTargetFilter::PlayerOnly),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

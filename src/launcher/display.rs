@@ -20,14 +20,31 @@ pub fn normalize_hz(hz: u32) -> u32 {
     match hz {
         0 => 60,
         59 => 60,
+        74 => 75,
+        99 => 100,
         119 => 120,
         143 => 144,
         164 => 165,
+        169 => 170,
         179 => 180,
         239 => 240,
+        279 => 280,
+        299 => 300,
         359 => 360,
+        479 => 480,
+        539 => 540,
         other => other,
     }
+}
+
+/// Returns `true` when `DISPLAY_DEVICEW.StateFlags` identifies an active physical/desktop
+/// display adapter (`DISPLAY_DEVICE_ACTIVE = 0x1`) and NOT a mirroring/virtual pseudo-driver
+/// (`DISPLAY_DEVICE_MIRRORING_DRIVER = 0x8`).
+fn is_usable_display_adapter(state_flags: u32) -> bool {
+    const DISPLAY_DEVICE_ACTIVE_FLAG: u32 = 0x0000_0001;
+    const DISPLAY_DEVICE_MIRRORING_DRIVER_FLAG: u32 = 0x0000_0008;
+    (state_flags & DISPLAY_DEVICE_ACTIVE_FLAG) != 0
+        && (state_flags & DISPLAY_DEVICE_MIRRORING_DRIVER_FLAG) == 0
 }
 
 /// Queries the desktop display device context (DC) via GDI `GetDeviceCaps(VREFRESH)`.
@@ -110,11 +127,11 @@ impl DisplayManager {
                     break;
                 }
 
-                // Check DISPLAY_DEVICE_ACTIVE (0x1)
-                let is_active = (display_device.StateFlags & 0x00000001) != 0;
+                // Check DISPLAY_DEVICE_ACTIVE (0x1) and skip DISPLAY_DEVICE_MIRRORING_DRIVER (0x8)
+                let is_usable = is_usable_display_adapter(display_device.StateFlags);
                 let is_primary = (display_device.StateFlags & 0x00000004) != 0;
 
-                if is_active {
+                if is_usable {
                     // Query refresh rate via EnumDisplaySettingsExW/EnumDisplaySettingsW
                     let hz = query_display_settings(display_device.DeviceName.as_ptr())
                         .unwrap_or(fallback_hz)
@@ -193,13 +210,30 @@ mod tests {
         assert_eq!(normalize_hz(0), 60);
         assert_eq!(normalize_hz(59), 60);
         assert_eq!(normalize_hz(60), 60);
+        assert_eq!(normalize_hz(74), 75);
+        assert_eq!(normalize_hz(99), 100);
         assert_eq!(normalize_hz(119), 120);
         assert_eq!(normalize_hz(143), 144);
         assert_eq!(normalize_hz(164), 165);
+        assert_eq!(normalize_hz(169), 170);
         assert_eq!(normalize_hz(179), 180);
         assert_eq!(normalize_hz(239), 240);
+        assert_eq!(normalize_hz(279), 280);
+        assert_eq!(normalize_hz(299), 300);
         assert_eq!(normalize_hz(359), 360);
+        assert_eq!(normalize_hz(479), 480);
+        assert_eq!(normalize_hz(539), 540);
         assert_eq!(normalize_hz(500), 500);
+    }
+
+    #[test]
+    fn test_mirroring_driver_adapter_filtered_out() {
+        assert!(is_usable_display_adapter(0x0000_0001));
+        assert!(is_usable_display_adapter(0x0000_0005)); // active + primary
+        assert!(!is_usable_display_adapter(0x0000_0000)); // inactive
+        assert!(!is_usable_display_adapter(0x0000_0008)); // mirroring only
+        assert!(!is_usable_display_adapter(0x0000_0009)); // active + mirroring
+        assert!(!is_usable_display_adapter(0x0000_000D)); // active + primary + mirroring
     }
 
     #[test]

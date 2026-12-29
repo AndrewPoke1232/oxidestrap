@@ -19,25 +19,99 @@ const CLOSEUP_ZOOM: f32 = 2.75;
 const EARTH_LAND_MASK: &[u8; (LAND_MASK_W * LAND_MASK_H) / 8] =
     include_bytes!("../../assets/earth_land_mask_256x128.bin");
 
-/// Embedded Zstandard-compressed OXGA v3 vector atlas (182 KB) containing 233 country
-/// polygons, 12,656 internal Admin-1 state/province border polylines, and 674 unified
-/// lake-free 50m landmass outer rings from Natural Earth.
+/// Embedded Zstandard-compressed OXGA v5 vector atlas (~192 KB) containing 233 country
+/// polygons, 12,655 internal Admin-1 state/province border polylines, 674 unified
+/// lake-free 50m landmass outer rings, 1 carved Lake Michigan water cutout ring, and
+/// 395 single-stroke lake-free international land boundary polylines from Natural Earth.
 const WORLD_BORDERS_ATLAS_ZST: &[u8] =
     include_bytes!("../../assets/world_borders_atlas.zst");
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct CountryGeom {
     iso2: [u8; 2],
-    rings: Vec<Vec<(f32, f32)>>,       // (lon_deg, lat_deg)
-    ring_bboxes: Vec<(f32, f32, f32, f32)>,
-    state_lines: Vec<Vec<(f32, f32)>>, // (lon_deg, lat_deg)
+    rings_start: u32,
+    rings_len: u32,
+    ring_bboxes_start: u32,
+    state_lines_start: u32,
+    state_lines_len: u32,
     bbox: (f32, f32, f32, f32),
 }
 
 struct WorldBordersAtlas {
+    points: Vec<(f32, f32)>,                // single flat (lon_deg, lat_deg) buffer
+    rings: Vec<(u32, u32)>,                 // (start_idx, len) pairs into `points`
+    ring_bboxes: Vec<(f32, f32, f32, f32)>, // flat bboxes for country/land/water/border rings
     countries: Vec<CountryGeom>,
-    pub land_rings: Vec<Vec<(f32, f32)>>,
-    pub land_ring_bboxes: Vec<(f32, f32, f32, f32)>,
+    land_rings: (u32, u32),
+    land_ring_bboxes: (u32, u32),
+    water_cutouts: (u32, u32),
+    water_cutout_bboxes: (u32, u32),
+    border_lines: (u32, u32),
+    border_line_bboxes: (u32, u32),
+}
+
+impl WorldBordersAtlas {
+    #[inline]
+    fn ring_slice(&self, ring_idx: usize) -> &[(f32, f32)] {
+        let (start, len) = self.rings[ring_idx];
+        let s = start as usize;
+        &self.points[s..s + len as usize]
+    }
+
+    #[inline]
+    fn range_indices(range: (u32, u32)) -> std::ops::Range<usize> {
+        let s = range.0 as usize;
+        s..s + range.1 as usize
+    }
+
+    #[inline]
+    fn country_ring_indices(&self, c: &CountryGeom) -> std::ops::Range<usize> {
+        Self::range_indices((c.rings_start, c.rings_len))
+    }
+
+    #[inline]
+    fn country_ring_bboxes(&self, c: &CountryGeom) -> &[(f32, f32, f32, f32)] {
+        let s = c.ring_bboxes_start as usize;
+        &self.ring_bboxes[s..s + c.rings_len as usize]
+    }
+
+    #[inline]
+    fn country_state_line_indices(&self, c: &CountryGeom) -> std::ops::Range<usize> {
+        Self::range_indices((c.state_lines_start, c.state_lines_len))
+    }
+
+    #[inline]
+    fn land_ring_indices(&self) -> std::ops::Range<usize> {
+        Self::range_indices(self.land_rings)
+    }
+
+    #[inline]
+    fn land_ring_bboxes(&self) -> &[(f32, f32, f32, f32)] {
+        let s = self.land_ring_bboxes.0 as usize;
+        &self.ring_bboxes[s..s + self.land_ring_bboxes.1 as usize]
+    }
+
+    #[inline]
+    fn water_cutout_indices(&self) -> std::ops::Range<usize> {
+        Self::range_indices(self.water_cutouts)
+    }
+
+    #[inline]
+    fn water_cutout_bboxes(&self) -> &[(f32, f32, f32, f32)] {
+        let s = self.water_cutout_bboxes.0 as usize;
+        &self.ring_bboxes[s..s + self.water_cutout_bboxes.1 as usize]
+    }
+
+    #[inline]
+    fn border_line_indices(&self) -> std::ops::Range<usize> {
+        Self::range_indices(self.border_lines)
+    }
+
+    #[inline]
+    fn border_line_bboxes(&self) -> &[(f32, f32, f32, f32)] {
+        let s = self.border_line_bboxes.0 as usize;
+        &self.ring_bboxes[s..s + self.border_line_bboxes.1 as usize]
+    }
 }
 
 static WORLD_ATLAS: OnceLock<WorldBordersAtlas> = OnceLock::new();
@@ -54,13 +128,65 @@ fn read_i16_le(buf: &[u8], off: &mut usize) -> Option<i16> {
     Some(i16::from_le_bytes([slice[0], slice[1]]))
 }
 
+fn read_geo_block_into(
+    raw: &[u8],
+    off: &mut usize,
+    item_count: u16,
+    min_pts: usize,
+    points: &mut Vec<(f32, f32)>,
+    rings: &mut Vec<(u32, u32)>,
+    ring_bboxes: &mut Vec<(f32, f32, f32, f32)>,
+) -> ((u32, u32), (u32, u32)) {
+    let rings_start = rings.len() as u32;
+    let bboxes_start = ring_bboxes.len() as u32;
+    for _ in 0..item_count {
+        let Some(pt_count) = read_u16_le(raw, off) else {
+            break;
+        };
+        let pt_start = points.len();
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for _ in 0..pt_count {
+            let (Some(qx), Some(qy)) = (read_i16_le(raw, off), read_i16_le(raw, off)) else {
+                break;
+            };
+            let lon = qx as f32 * 0.01;
+            let lat = qy as f32 * 0.01;
+            min_x = min_x.min(lon);
+            min_y = min_y.min(lat);
+            max_x = max_x.max(lon);
+            max_y = max_y.max(lat);
+            points.push((lon, lat));
+        }
+        let added = points.len() - pt_start;
+        if added >= min_pts {
+            rings.push((pt_start as u32, added as u32));
+            ring_bboxes.push((min_x, min_y, max_x, max_y));
+        } else {
+            points.truncate(pt_start);
+        }
+    }
+    let rings_len = rings.len() as u32 - rings_start;
+    let bboxes_len = ring_bboxes.len() as u32 - bboxes_start;
+    ((rings_start, rings_len), (bboxes_start, bboxes_len))
+}
+
 fn decode_world_atlas() -> WorldBordersAtlas {
     let empty = || WorldBordersAtlas {
+        points: Vec::new(),
+        rings: Vec::new(),
+        ring_bboxes: Vec::new(),
         countries: Vec::new(),
-        land_rings: Vec::new(),
-        land_ring_bboxes: Vec::new(),
+        land_rings: (0, 0),
+        land_ring_bboxes: (0, 0),
+        water_cutouts: (0, 0),
+        water_cutout_bboxes: (0, 0),
+        border_lines: (0, 0),
+        border_line_bboxes: (0, 0),
     };
-    let mut raw = Vec::with_capacity(280 * 1024);
+    let mut raw = Vec::with_capacity(320 * 1024);
     let Ok(mut decoder) = ruzstd::StreamingDecoder::new(&WORLD_BORDERS_ATLAS_ZST[..]) else {
         return empty();
     };
@@ -83,8 +209,28 @@ fn decode_world_atlas() -> WorldBordersAtlas {
     } else {
         0
     };
+    let water_cutout_count = if version >= 4 {
+        match read_u16_le(&raw, &mut off) {
+            Some(n) => n,
+            None => return empty(),
+        }
+    } else {
+        0
+    };
+    let border_line_count = if version >= 5 {
+        match read_u16_le(&raw, &mut off) {
+            Some(n) => n,
+            None => return empty(),
+        }
+    } else {
+        0
+    };
 
+    let mut points = Vec::with_capacity(72_000);
+    let mut rings = Vec::with_capacity(15_000);
+    let mut ring_bboxes = Vec::with_capacity(2_300);
     let mut countries = Vec::with_capacity(country_count as usize);
+
     for _ in 0..country_count {
         let Some(iso_slice) = raw.get(off..off + 2) else {
             break;
@@ -98,8 +244,8 @@ fn decode_world_atlas() -> WorldBordersAtlas {
             break;
         };
 
-        let mut rings = Vec::with_capacity(ring_count as usize);
-        let mut ring_bboxes = Vec::with_capacity(ring_count as usize);
+        let c_rings_start = rings.len() as u32;
+        let c_bboxes_start = ring_bboxes.len() as u32;
         let mut c_min_x = f32::INFINITY;
         let mut c_min_y = f32::INFINITY;
         let mut c_max_x = f32::NEG_INFINITY;
@@ -109,7 +255,7 @@ fn decode_world_atlas() -> WorldBordersAtlas {
             let Some(pt_count) = read_u16_le(&raw, &mut off) else {
                 break;
             };
-            let mut pts = Vec::with_capacity(pt_count as usize);
+            let pt_start = points.len();
             let mut min_x = f32::INFINITY;
             let mut min_y = f32::INFINITY;
             let mut max_x = f32::NEG_INFINITY;
@@ -125,81 +271,101 @@ fn decode_world_atlas() -> WorldBordersAtlas {
                 min_y = min_y.min(lat);
                 max_x = max_x.max(lon);
                 max_y = max_y.max(lat);
-                pts.push((lon, lat));
+                points.push((lon, lat));
             }
-            if pts.len() >= 3 {
+            let added = points.len() - pt_start;
+            if added >= 3 {
                 c_min_x = c_min_x.min(min_x);
                 c_min_y = c_min_y.min(min_y);
                 c_max_x = c_max_x.max(max_x);
                 c_max_y = c_max_y.max(max_y);
                 ring_bboxes.push((min_x, min_y, max_x, max_y));
-                rings.push(pts);
+                rings.push((pt_start as u32, added as u32));
+            } else {
+                points.truncate(pt_start);
             }
         }
+        let c_rings_len = rings.len() as u32 - c_rings_start;
 
-        let mut state_lines = Vec::with_capacity(state_count as usize);
+        let c_states_start = rings.len() as u32;
         for _ in 0..state_count {
             let Some(pt_count) = read_u16_le(&raw, &mut off) else {
                 break;
             };
-            let mut pts = Vec::with_capacity(pt_count as usize);
+            let pt_start = points.len();
             for _ in 0..pt_count {
                 let (Some(qx), Some(qy)) = (read_i16_le(&raw, &mut off), read_i16_le(&raw, &mut off))
                 else {
                     break;
                 };
-                pts.push((qx as f32 * 0.01, qy as f32 * 0.01));
+                points.push((qx as f32 * 0.01, qy as f32 * 0.01));
             }
-            if pts.len() >= 2 {
-                state_lines.push(pts);
+            let added = points.len() - pt_start;
+            if added >= 2 {
+                rings.push((pt_start as u32, added as u32));
+            } else {
+                points.truncate(pt_start);
             }
         }
+        let c_states_len = rings.len() as u32 - c_states_start;
 
-        if !rings.is_empty() {
+        if c_rings_len > 0 {
             countries.push(CountryGeom {
                 iso2,
-                rings,
-                ring_bboxes,
-                state_lines,
+                rings_start: c_rings_start,
+                rings_len: c_rings_len,
+                ring_bboxes_start: c_bboxes_start,
+                state_lines_start: c_states_start,
+                state_lines_len: c_states_len,
                 bbox: (c_min_x, c_min_y, c_max_x, c_max_y),
             });
         }
     }
 
-    let mut land_rings = Vec::with_capacity(land_ring_count as usize);
-    let mut land_ring_bboxes = Vec::with_capacity(land_ring_count as usize);
-    for _ in 0..land_ring_count {
-        let Some(pt_count) = read_u16_le(&raw, &mut off) else {
-            break;
-        };
-        let mut pts = Vec::with_capacity(pt_count as usize);
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for _ in 0..pt_count {
-            let (Some(qx), Some(qy)) = (read_i16_le(&raw, &mut off), read_i16_le(&raw, &mut off))
-            else {
-                break;
-            };
-            let lon = qx as f32 * 0.01;
-            let lat = qy as f32 * 0.01;
-            min_x = min_x.min(lon);
-            min_y = min_y.min(lat);
-            max_x = max_x.max(lon);
-            max_y = max_y.max(lat);
-            pts.push((lon, lat));
-        }
-        if pts.len() >= 3 {
-            land_ring_bboxes.push((min_x, min_y, max_x, max_y));
-            land_rings.push(pts);
-        }
-    }
+    let (land_rings, land_ring_bboxes) = read_geo_block_into(
+        &raw,
+        &mut off,
+        land_ring_count,
+        3,
+        &mut points,
+        &mut rings,
+        &mut ring_bboxes,
+    );
+    let (water_cutouts, water_cutout_bboxes) = read_geo_block_into(
+        &raw,
+        &mut off,
+        water_cutout_count,
+        3,
+        &mut points,
+        &mut rings,
+        &mut ring_bboxes,
+    );
+    let (border_lines, border_line_bboxes) = read_geo_block_into(
+        &raw,
+        &mut off,
+        border_line_count,
+        2,
+        &mut points,
+        &mut rings,
+        &mut ring_bboxes,
+    );
+
+    points.shrink_to_fit();
+    rings.shrink_to_fit();
+    ring_bboxes.shrink_to_fit();
+    countries.shrink_to_fit();
 
     WorldBordersAtlas {
+        points,
+        rings,
+        ring_bboxes,
         countries,
         land_rings,
         land_ring_bboxes,
+        water_cutouts,
+        water_cutout_bboxes,
+        border_lines,
+        border_line_bboxes,
     }
 }
 
@@ -537,7 +703,7 @@ fn country_centroid_from_atlas(iso2: [u8; 2]) -> Option<(f32, f32)> {
     let country = atlas.countries.iter().find(|c| c.iso2 == iso2)?;
     // Use the largest polygon ring (index 0, sorted by descending area) so overseas islands
     // don't pull the centroid out into the ocean.
-    let &(x0, y0, x1, y1) = country.ring_bboxes.first()?;
+    let &(x0, y0, x1, y1) = atlas.country_ring_bboxes(country).first()?;
     Some((0.5 * (y0 + y1), 0.5 * (x0 + x1)))
 }
 
@@ -593,8 +759,8 @@ fn point_in_ring(px: f32, py: f32, ring: &[(f32, f32)]) -> bool {
     for i in 0..n {
         let (xi, yi) = ring[i];
         let (xj, yj) = ring[j];
-        let intersects = ((yi > py) != (yj > py))
-            && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-12) + xi);
+        let intersects =
+            ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
         if intersects {
             inside = !inside;
         }
@@ -625,8 +791,15 @@ fn find_country_iso2_by_coords(lat: f32, lon: f32) -> Option<[u8; 2]> {
         if lon < x0 || lon > x1 || lat < y0 || lat > y1 {
             continue;
         }
-        for (ring, &(rx0, ry0, rx1, ry1)) in c.rings.iter().zip(c.ring_bboxes.iter()) {
-            if lon >= rx0 && lon <= rx1 && lat >= ry0 && lat <= ry1 && point_in_ring(lon, lat, ring)
+        for (ring_idx, &(rx0, ry0, rx1, ry1)) in atlas
+            .country_ring_indices(c)
+            .zip(atlas.country_ring_bboxes(c).iter())
+        {
+            if lon >= rx0
+                && lon <= rx1
+                && lat >= ry0
+                && lat <= ry1
+                && point_in_ring(lon, lat, atlas.ring_slice(ring_idx))
             {
                 return Some(c.iso2);
             }
@@ -639,7 +812,8 @@ fn find_country_iso2_by_coords(lat: f32, lon: f32) -> Option<[u8; 2]> {
         if lon < x0 - 1.5 || lon > x1 + 1.5 || lat < y0 - 1.5 || lat > y1 + 1.5 {
             continue;
         }
-        for ring in &c.rings {
+        for ring_idx in atlas.country_ring_indices(c) {
+            let ring = atlas.ring_slice(ring_idx);
             let n = ring.len();
             for i in 0..n {
                 let (ax, ay) = ring[i];
@@ -786,6 +960,7 @@ fn draw_aa_segment_clipped(
 }
 
 /// Fills projected 2D polygon rings cleanly with 2x2 supersampled anti-aliasing inside `clip`.
+/// Uses per-scanline vertical bbox culling so carving 400+ worldwide lake water cutouts stays fast.
 fn fill_projected_rings_clipped(
     dst: &mut [u8],
     phys_w: usize,
@@ -817,10 +992,31 @@ fn fill_projected_rings_clipped(
         .collect();
 
     const SUB: [(f32, f32); 4] = [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)];
+    let mut row_active: Vec<usize> = Vec::with_capacity(rings_px.len().min(32));
     for py_i in y0..y1 {
         let py_c = py_i as f32 + 0.5;
+        let py_lo = py_c - 0.30;
+        let py_hi = py_c + 0.30;
+        row_active.clear();
+        let mut row_min_x = f32::INFINITY;
+        let mut row_max_x = f32::NEG_INFINITY;
+        for (idx, &(bx0, by0, bx1, by1)) in bboxes.iter().enumerate() {
+            if by1 >= py_lo && by0 <= py_hi {
+                row_active.push(idx);
+                row_min_x = row_min_x.min(bx0);
+                row_max_x = row_max_x.max(bx1);
+            }
+        }
+        if row_active.is_empty() {
+            continue;
+        }
+        let px_start = x0.max((row_min_x - 1.0).floor().max(0.0) as usize);
+        let px_end = x1.min((row_max_x + 1.0).ceil().max(0.0) as usize);
+        if px_start >= px_end {
+            continue;
+        }
         let row_off = py_i * phys_w;
-        for px_i in x0..x1 {
+        for px_i in px_start..px_end {
             let px_c = px_i as f32 + 0.5;
             let clip_cov = clip.coverage(px_c, py_c);
             if clip_cov <= 0.0 {
@@ -830,10 +1026,15 @@ fn fill_projected_rings_clipped(
             for &(ox, oy) in &SUB {
                 let sx = px_c + ox;
                 let sy = py_c + oy;
-                // All atlas rings are solid landmass outer rings (no holes): union short-circuits fast.
+                // Union short-circuits cleanly across overlapping/adjacent polygons.
                 let mut inside = false;
-                for (ring, &(bx0, by0, bx1, by1)) in rings_px.iter().zip(bboxes.iter()) {
-                    if sx >= bx0 && sx <= bx1 && sy >= by0 && sy <= by1 && point_in_ring(sx, sy, ring)
+                for &idx in &row_active {
+                    let (bx0, by0, bx1, by1) = bboxes[idx];
+                    if sx >= bx0
+                        && sx <= bx1
+                        && sy >= by0
+                        && sy <= by1
+                        && point_in_ring(sx, sy, &rings_px[idx])
                     {
                         inside = true;
                         break;
@@ -848,6 +1049,44 @@ fn fill_projected_rings_clipped(
                 blend_premul_bgra(dst, (row_off + px_i) * 4, rgb, cov);
             }
         }
+    }
+}
+
+/// Returns true when geographic `(lon, lat)` falls inside any carved lake water cutout.
+#[inline]
+fn point_in_any_water_cutout(atlas: &WorldBordersAtlas, lon: f32, lat: f32) -> bool {
+    atlas
+        .water_cutout_indices()
+        .zip(atlas.water_cutout_bboxes().iter())
+        .any(|(ring_idx, &(x0, y0, x1, y1))| {
+            lon >= x0
+                && lon <= x1
+                && lat >= y0
+                && lat <= y1
+                && point_in_ring(lon, lat, atlas.ring_slice(ring_idx))
+        })
+}
+
+/// Rotation-invariant perpendicular thickness (`2 * area / perimeter`) of a projected 2D ring in
+/// physical pixels. Prevents border strokes from choking slender diagonal/rift lakes like Baikal.
+#[inline]
+fn projected_ring_thickness_px(pts: &[(f32, f32)]) -> f32 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut area2 = 0.0_f32;
+    let mut perim = 0.0_f32;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        area2 += a.0 * b.1 - b.0 * a.1;
+        perim += (b.0 - a.0).hypot(b.1 - a.1);
+    }
+    if perim <= 1e-4 {
+        0.0
+    } else {
+        area2.abs() / perim
     }
 }
 
@@ -886,6 +1125,23 @@ impl CountryGlobeFrame {
     }
 }
 
+#[inline]
+fn wrap_lon_deg(lon: f32) -> f32 {
+    (lon + 180.0).rem_euclid(360.0) - 180.0
+}
+
+#[inline]
+fn wrap_delta_deg(delta: f32) -> f32 {
+    (delta + 180.0).rem_euclid(360.0) - 180.0
+}
+
+#[inline]
+fn lon_span_overlaps_wrapped(wx0: f32, wx1: f32, bx0: f32, bx1: f32) -> bool {
+    (wx1 >= bx0 && wx0 <= bx1)
+        || (wx1 + 360.0 >= bx0 && wx0 + 360.0 <= bx1)
+        || (wx1 - 360.0 >= bx0 && wx0 - 360.0 <= bx1)
+}
+
 fn select_country_globe_cluster(
     country: &CountryGeom,
     target_coords: (f32, f32),
@@ -893,17 +1149,24 @@ fn select_country_globe_cluster(
     ppp: f32,
     custom_zoom: Option<f32>,
 ) -> (Vec<usize>, CountryGlobeFrame) {
-    let (t_lat, t_lon) = target_coords;
+    let atlas = world_atlas();
+    let ring_base = country.rings_start as usize;
+    let ring_bboxes = atlas.country_ring_bboxes(country);
+    let t_lat = target_coords.0;
+    let t_lon = wrap_lon_deg(target_coords.1);
 
-    // 1. Pick anchor ring: ring containing target, else nearest ring to target
+    let ring_bbox_rel_to = |x0: f32, x1: f32, ref_lon: f32| -> (f32, f32) {
+        let mid = 0.5 * (x0 + x1);
+        let half = 0.5 * (x1 - x0);
+        let rel_mid = wrap_delta_deg(mid - ref_lon);
+        (rel_mid - half, rel_mid + half)
+    };
+
+    // 1. Pick anchor ring: ring containing target, else nearest ring to target (antimeridian-safe)
     let mut anchor_idx = 0usize;
     let mut found_inside = false;
-    for (idx, (ring, &(x0, y0, x1, y1))) in country
-        .rings
-        .iter()
-        .zip(country.ring_bboxes.iter())
-        .enumerate()
-    {
+    for (idx, &(x0, y0, x1, y1)) in ring_bboxes.iter().enumerate() {
+        let ring = atlas.ring_slice(ring_base + idx);
         if t_lon >= x0 && t_lon <= x1 && t_lat >= y0 && t_lat <= y1 && point_in_ring(t_lon, t_lat, ring)
         {
             anchor_idx = idx;
@@ -913,10 +1176,11 @@ fn select_country_globe_cluster(
     }
     if !found_inside {
         let mut best_d2 = f32::INFINITY;
-        for (idx, &(x0, y0, x1, y1)) in country.ring_bboxes.iter().enumerate() {
-            let clamped_x = t_lon.clamp(x0, x1);
+        for (idx, &(x0, y0, x1, y1)) in ring_bboxes.iter().enumerate() {
+            let (rx0, rx1) = ring_bbox_rel_to(x0, x1, t_lon);
+            let dx = 0.0_f32.clamp(rx0, rx1);
             let clamped_y = t_lat.clamp(y0, y1);
-            let d2 = (t_lon - clamped_x).powi(2) + (t_lat - clamped_y).powi(2);
+            let d2 = dx * dx + (t_lat - clamped_y).powi(2);
             if d2 < best_d2 {
                 best_d2 = d2;
                 anchor_idx = idx;
@@ -924,48 +1188,57 @@ fn select_country_globe_cluster(
         }
     }
 
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = country.ring_bboxes[anchor_idx];
-    let anchor_span = (max_x - min_x).max(max_y - min_y);
+    let (ax0, mut min_y, ax1, mut max_y) = ring_bboxes[anchor_idx];
+    let (mut rel_min_x, mut rel_max_x) = ring_bbox_rel_to(ax0, ax1, t_lon);
+    let anchor_span = (rel_max_x - rel_min_x).max(max_y - min_y);
     let anchor_max_y = max_y;
 
-    // 2. Iteratively attach nearby archipelago/coastal rings (gap <= 3.2 deg) while skipping
-    //    distant overseas territories and high-latitude detachments (e.g. Alaska when on Lower 48).
-    let mut included = vec![false; country.rings.len()];
+    // 2. Iteratively attach nearby archipelago/coastal rings (gap <= 3.2 deg) in wrapped
+    //    longitude coordinates relative to `t_lon` so antimeridian nations (Fiji, Russia) stay
+    //    contiguous instead of collapsing onto 0° longitude, while skipping distant overseas territories.
+    let mut included = vec![false; country.rings_len as usize];
     included[anchor_idx] = true;
     let mut changed = true;
     while changed {
         changed = false;
-        for (idx, &(rx0, ry0, rx1, ry1)) in country.ring_bboxes.iter().enumerate() {
+        for (idx, &(bx0, by0, bx1, by1)) in ring_bboxes.iter().enumerate() {
             if included[idx] {
                 continue;
             }
-            let gap_x = (rx0 - max_x).max(min_x - rx1).max(0.0);
-            let gap_y = (ry0 - max_y).max(min_y - ry1).max(0.0);
+            let cluster_mid_x = 0.5 * (rel_min_x + rel_max_x);
+            let rmid = 0.5 * (bx0 + bx1);
+            let rhalf = 0.5 * (bx1 - bx0);
+            let rel_mid = cluster_mid_x + wrap_delta_deg(rmid - (t_lon + cluster_mid_x));
+            let rx0 = rel_mid - rhalf;
+            let rx1 = rel_mid + rhalf;
+
+            let gap_x = (rx0 - rel_max_x).max(rel_min_x - rx1).max(0.0);
+            let gap_y = (by0 - max_y).max(min_y - by1).max(0.0);
             if gap_x <= 3.2 && gap_y <= 3.2 {
-                if anchor_span > 25.0 && ry0 > anchor_max_y + 1.5 {
+                if anchor_span > 25.0 && by0 > anchor_max_y + 1.5 {
                     continue;
                 }
-                let next_min_x = min_x.min(rx0);
-                let next_max_x = max_x.max(rx1);
-                if next_max_x - next_min_x > 160.0 {
+                let next_min_x = rel_min_x.min(rx0);
+                let next_max_x = rel_max_x.max(rx1);
+                if next_max_x - next_min_x > 175.0 {
                     continue;
                 }
                 included[idx] = true;
-                min_x = next_min_x;
-                min_y = min_y.min(ry0);
-                max_x = next_max_x;
-                max_y = max_y.max(ry1);
+                rel_min_x = next_min_x;
+                min_y = min_y.min(by0);
+                rel_max_x = next_max_x;
+                max_y = max_y.max(by1);
                 changed = true;
             }
         }
     }
 
-    min_x = min_x.min(t_lon - 0.4);
-    max_x = max_x.max(t_lon + 0.4);
+    rel_min_x = rel_min_x.min(-0.4);
+    rel_max_x = rel_max_x.max(0.4);
     min_y = min_y.min(t_lat - 0.4);
     max_y = max_y.max(t_lat + 0.4);
 
-    let base_cam_lon = 0.5 * (min_x + max_x);
+    let base_cam_lon = wrap_lon_deg(t_lon + 0.5 * (rel_min_x + rel_max_x));
     let base_cam_lat = (0.5 * (min_y + max_y)).clamp(-75.0, 75.0);
 
     let indices: Vec<usize> = included
@@ -981,7 +1254,7 @@ fn select_country_globe_cluster(
     let mut p_min_y = f32::INFINITY;
     let mut p_max_y = f32::NEG_INFINITY;
     for &idx in &indices {
-        for &(lon, lat) in &country.rings[idx] {
+        for &(lon, lat) in atlas.ring_slice(ring_base + idx) {
             if let Some((nx, ny)) = project_lat_lon_to_globe(lat, lon, base_cam_lat, base_cam_lon) {
                 p_min_x = p_min_x.min(nx);
                 p_max_x = p_max_x.max(nx);
@@ -1010,7 +1283,7 @@ fn select_country_globe_cluster(
 
     let mut max_rho = 0.025_f32;
     for &idx in &indices {
-        for &(lon, lat) in &country.rings[idx] {
+        for &(lon, lat) in atlas.ring_slice(ring_base + idx) {
             if let Some((nx, ny)) = project_lat_lon_to_globe(lat, lon, base_cam_lat, base_cam_lon) {
                 max_rho = max_rho.max((nx - base_center_nx).hypot(ny - base_center_ny));
             }
@@ -1029,7 +1302,7 @@ fn select_country_globe_cluster(
         let eff_zoom = (auto_zoom * mult).clamp(1.0, 24.0);
         let focus_t = ((mult - 1.0) / 1.5).clamp(0.0, 1.0);
         let eff_lat = base_cam_lat + (t_lat - base_cam_lat) * focus_t;
-        let eff_lon = base_cam_lon + (t_lon - base_cam_lon) * focus_t;
+        let eff_lon = wrap_lon_deg(base_cam_lon + wrap_delta_deg(t_lon - base_cam_lon) * focus_t);
         let eff_cnx = base_center_nx * (1.0 - focus_t);
         let eff_cny = base_center_ny * (1.0 - focus_t);
         (eff_lat, eff_lon, eff_cnx, eff_cny, eff_zoom)
@@ -1050,7 +1323,7 @@ fn select_country_globe_cluster(
             cx: globe_rect.center().x * ppp,
             cy: globe_rect.center().y * ppp,
             radius,
-            cluster_bbox: (min_x, min_y, max_x, max_y),
+            cluster_bbox: (t_lon + rel_min_x, min_y, t_lon + rel_max_x, max_y),
         },
     )
 }
@@ -1082,17 +1355,17 @@ fn lat_lon_to_cam_xyz(
     (x, y, z)
 }
 
-/// Clips a closed geographic polygon ring cleanly against the visible orthographic hemisphere
-/// (`z >= 0`) and projects it to screen pixels, tracing smooth arcs along the globe limb whenever
-/// a continent wraps past the horizon (zero straight-chord limb artifacts).
-fn project_ring_hemisphere_clipped(
+#[allow(clippy::too_many_arguments)]
+fn project_ring_hemisphere_clipped_shifted(
     ring: &[(f32, f32)],
     sin_p0: f32,
     cos_p0: f32,
     cam_lon: f32,
-    cx: f32,
-    cy: f32,
+    proj_cx: f32,
+    proj_cy: f32,
     zoomed_r: f32,
+    clip_cx: f32,
+    clip_cy: f32,
     clip_r: f32,
 ) -> Option<Vec<(f32, f32)>> {
     if ring.len() < 3 {
@@ -1121,8 +1394,8 @@ fn project_ring_hemisphere_clipped(
     let mut max_y = f32::NEG_INFINITY;
 
     let mut push_norm = |nx: f32, ny: f32| {
-        let px = cx + nx * zoomed_r;
-        let py = cy - ny * zoomed_r;
+        let px = proj_cx + nx * zoomed_r;
+        let py = proj_cy - ny * zoomed_r;
         min_x = min_x.min(px);
         min_y = min_y.min(py);
         max_x = max_x.max(px);
@@ -1186,14 +1459,90 @@ fn project_ring_hemisphere_clipped(
 
     // Use 2D bbox overlap with the circular globe lens so zooming deep inside a continent keeps it.
     if out.len() >= 3
-        && max_x >= cx - clip_r
-        && min_x <= cx + clip_r
-        && max_y >= cy - clip_r
-        && min_y <= cy + clip_r
+        && max_x >= clip_cx - clip_r
+        && min_x <= clip_cx + clip_r
+        && max_y >= clip_cy - clip_r
+        && min_y <= clip_cy + clip_r
     {
         Some(out)
     } else {
         None
+    }
+}
+
+/// Clips a closed geographic polygon ring cleanly against the visible orthographic hemisphere
+/// (`z >= 0`) and projects it to screen pixels, tracing smooth arcs along the globe limb whenever
+/// a continent wraps past the horizon (zero straight-chord limb artifacts).
+fn project_ring_hemisphere_clipped(
+    ring: &[(f32, f32)],
+    sin_p0: f32,
+    cos_p0: f32,
+    cam_lon: f32,
+    cx: f32,
+    cy: f32,
+    zoomed_r: f32,
+    clip_r: f32,
+) -> Option<Vec<(f32, f32)>> {
+    project_ring_hemisphere_clipped_shifted(
+        ring, sin_p0, cos_p0, cam_lon, cx, cy, zoomed_r, cx, cy, clip_r,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_polyline_hemisphere_clipped_shifted(
+    line: &[(f32, f32)],
+    sin_p0: f32,
+    cos_p0: f32,
+    cam_lon: f32,
+    proj_cx: f32,
+    proj_cy: f32,
+    zoomed_r: f32,
+    clip_cx: f32,
+    clip_cy: f32,
+    clip_r: f32,
+    out_segs: &mut Vec<((f32, f32), (f32, f32))>,
+) {
+    if line.len() < 2 {
+        return;
+    }
+    let frame_r = clip_r * 1.18;
+    let mut prev = lat_lon_to_cam_xyz(line[0].1, line[0].0, sin_p0, cos_p0, cam_lon);
+    for &(lon, lat) in &line[1..] {
+        let curr = lat_lon_to_cam_xyz(lat, lon, sin_p0, cos_p0, cam_lon);
+        let p_in = prev.2 >= 0.0;
+        let c_in = curr.2 >= 0.0;
+        if p_in && c_in {
+            let ax = proj_cx + prev.0 * zoomed_r;
+            let ay = proj_cy - prev.1 * zoomed_r;
+            let bx = proj_cx + curr.0 * zoomed_r;
+            let by = proj_cy - curr.1 * zoomed_r;
+            if (ax - clip_cx).hypot(ay - clip_cy) <= frame_r
+                || (bx - clip_cx).hypot(by - clip_cy) <= frame_r
+            {
+                out_segs.push(((ax, ay), (bx, by)));
+            }
+        } else if p_in != c_in {
+            let denom = prev.2 - curr.2;
+            if denom.abs() > 1e-6 {
+                let t = (prev.2 / denom).clamp(0.0, 1.0);
+                let ix = prev.0 + t * (curr.0 - prev.0);
+                let iy = prev.1 + t * (curr.1 - prev.1);
+                let len = ix.hypot(iy).max(1e-5);
+                let hx = proj_cx + (ix / len) * zoomed_r;
+                let hy = proj_cy - (iy / len) * zoomed_r;
+                let (vx, vy) = if p_in {
+                    (proj_cx + prev.0 * zoomed_r, proj_cy - prev.1 * zoomed_r)
+                } else {
+                    (proj_cx + curr.0 * zoomed_r, proj_cy - curr.1 * zoomed_r)
+                };
+                if (vx - clip_cx).hypot(vy - clip_cy) <= frame_r
+                    || (hx - clip_cx).hypot(hy - clip_cy) <= frame_r
+                {
+                    out_segs.push(((vx, vy), (hx, hy)));
+                }
+            }
+        }
+        prev = curr;
     }
 }
 
@@ -1210,44 +1559,9 @@ fn project_polyline_hemisphere_clipped(
     clip_r: f32,
     out_segs: &mut Vec<((f32, f32), (f32, f32))>,
 ) {
-    if line.len() < 2 {
-        return;
-    }
-    let frame_r = clip_r * 1.18;
-    let mut prev = lat_lon_to_cam_xyz(line[0].1, line[0].0, sin_p0, cos_p0, cam_lon);
-    for &(lon, lat) in &line[1..] {
-        let curr = lat_lon_to_cam_xyz(lat, lon, sin_p0, cos_p0, cam_lon);
-        let p_in = prev.2 >= 0.0;
-        let c_in = curr.2 >= 0.0;
-        if p_in && c_in {
-            let ax = cx + prev.0 * zoomed_r;
-            let ay = cy - prev.1 * zoomed_r;
-            let bx = cx + curr.0 * zoomed_r;
-            let by = cy - curr.1 * zoomed_r;
-            if (ax - cx).hypot(ay - cy) <= frame_r || (bx - cx).hypot(by - cy) <= frame_r {
-                out_segs.push(((ax, ay), (bx, by)));
-            }
-        } else if p_in != c_in {
-            let denom = prev.2 - curr.2;
-            if denom.abs() > 1e-6 {
-                let t = (prev.2 / denom).clamp(0.0, 1.0);
-                let ix = prev.0 + t * (curr.0 - prev.0);
-                let iy = prev.1 + t * (curr.1 - prev.1);
-                let len = ix.hypot(iy).max(1e-5);
-                let hx = cx + (ix / len) * zoomed_r;
-                let hy = cy - (iy / len) * zoomed_r;
-                let (vx, vy) = if p_in {
-                    (cx + prev.0 * zoomed_r, cy - prev.1 * zoomed_r)
-                } else {
-                    (cx + curr.0 * zoomed_r, cy - curr.1 * zoomed_r)
-                };
-                if (vx - cx).hypot(vy - cy) <= frame_r || (hx - cx).hypot(hy - cy) <= frame_r {
-                    out_segs.push(((vx, vy), (hx, hy)));
-                }
-            }
-        }
-        prev = curr;
-    }
+    project_polyline_hemisphere_clipped_shifted(
+        line, sin_p0, cos_p0, cam_lon, cx, cy, zoomed_r, cx, cy, clip_r, out_segs,
+    );
 }
 
 #[inline]
@@ -1371,13 +1685,20 @@ fn paint_vector_sphere_static_bgra(
     };
 
     let mut land_rings_px: Vec<Vec<(f32, f32)>> = Vec::new();
-    if !atlas.land_rings.is_empty() {
-        for (ring, &bbox) in atlas.land_rings.iter().zip(atlas.land_ring_bboxes.iter()) {
+    if atlas.land_rings.1 > 0 {
+        for (ring_idx, &bbox) in atlas.land_ring_indices().zip(atlas.land_ring_bboxes().iter()) {
             if eff_zoom > 1.15 && !bbox_near_camera(bbox, cam_lat, cam_lon, lat_pad, lon_pad) {
                 continue;
             }
             if let Some(ppts) = project_ring_hemisphere_clipped(
-                ring, sin_p0, cos_p0, cam_lon, cx, cy, zoomed_r, radius,
+                atlas.ring_slice(ring_idx),
+                sin_p0,
+                cos_p0,
+                cam_lon,
+                cx,
+                cy,
+                zoomed_r,
+                radius,
             ) {
                 land_rings_px.push(ppts);
             }
@@ -1389,9 +1710,16 @@ fn paint_vector_sphere_static_bgra(
             {
                 continue;
             }
-            for ring in &country.rings {
+            for ring_idx in atlas.country_ring_indices(country) {
                 if let Some(ppts) = project_ring_hemisphere_clipped(
-                    ring, sin_p0, cos_p0, cam_lon, cx, cy, zoomed_r, radius,
+                    atlas.ring_slice(ring_idx),
+                    sin_p0,
+                    cos_p0,
+                    cam_lon,
+                    cx,
+                    cy,
+                    zoomed_r,
+                    radius,
                 ) {
                     land_rings_px.push(ppts);
                 }
@@ -1411,49 +1739,118 @@ fn paint_vector_sphere_static_bgra(
         y1,
     );
 
-    // 3. Political overlays (GlobeCloseUp only): active-country highlight + national/state borders.
-    //    WorldGlobe intentionally skips this entire stage for a pure borderless landmass sphere.
-    if cfg.style != OverlayGlobeStyle::WorldGlobe {
+    // Project visible carved water cutouts (e.g. Lake Michigan) once for both sphere styles.
+    let mut water_cutouts_px: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut visible_cutout_ring_indices: Vec<usize> = Vec::new();
+    for (ring_idx, &bbox) in atlas
+        .water_cutout_indices()
+        .zip(atlas.water_cutout_bboxes().iter())
+    {
+        if eff_zoom > 1.15 && !bbox_near_camera(bbox, cam_lat, cam_lon, lat_pad, lon_pad) {
+            continue;
+        }
+        if let Some(ppts) = project_ring_hemisphere_clipped(
+            atlas.ring_slice(ring_idx),
+            sin_p0,
+            cos_p0,
+            cam_lon,
+            cx,
+            cy,
+            zoomed_r,
+            radius,
+        ) {
+            water_cutouts_px.push(ppts);
+            visible_cutout_ring_indices.push(ring_idx);
+        }
+    }
+
+    // 3. Water cutouts + political overlays:
+    //    - WorldGlobe: carve water_cutouts in ocean_rgb with ZERO border stroke (pure borderless).
+    //    - GlobeCloseUp: fill active-country highlight, carve water_cutouts in ocean_rgb BEFORE
+    //      borders, then draw state lines and national borders (including water_cutout shoreline).
+    if cfg.style == OverlayGlobeStyle::WorldGlobe {
+        if !water_cutouts_px.is_empty() {
+            fill_projected_rings_clipped(
+                dst_bgra,
+                phys_w,
+                phys_h,
+                &water_cutouts_px,
+                colors.ocean_rgb,
+                clip,
+                x0,
+                x1,
+                y0,
+                y1,
+            );
+        }
+    } else {
         let active_iso = country_iso2
             .or_else(|| target_coords.and_then(|(la, lo)| find_country_iso2_by_coords(la, lo)));
 
         let mut border_segs: Vec<((f32, f32), (f32, f32))> = Vec::new();
         let mut state_segs: Vec<((f32, f32), (f32, f32))> = Vec::new();
 
-        for country in &atlas.countries {
-            if eff_zoom > 1.15
-                && !bbox_near_camera(country.bbox, cam_lat, cam_lon, lat_pad, lon_pad)
-            {
-                continue;
-            }
-
-            let is_active = active_iso == Some(country.iso2);
-            if is_active {
-                let mut active_rings_px: Vec<Vec<(f32, f32)>> = Vec::new();
-                for ring in &country.rings {
-                    if let Some(ppts) = project_ring_hemisphere_clipped(
-                        ring, sin_p0, cos_p0, cam_lon, cx, cy, zoomed_r, radius,
-                    ) {
-                        active_rings_px.push(ppts);
+        if let Some(iso) = active_iso {
+            if let Some(country) = atlas.countries.iter().find(|c| c.iso2 == iso) {
+                if eff_zoom <= 1.15
+                    || bbox_near_camera(country.bbox, cam_lat, cam_lon, lat_pad, lon_pad)
+                {
+                    let mut active_rings_px: Vec<Vec<(f32, f32)>> = Vec::new();
+                    for ring_idx in atlas.country_ring_indices(country) {
+                        if let Some(ppts) = project_ring_hemisphere_clipped(
+                            atlas.ring_slice(ring_idx),
+                            sin_p0,
+                            cos_p0,
+                            cam_lon,
+                            cx,
+                            cy,
+                            zoomed_r,
+                            radius,
+                        ) {
+                            active_rings_px.push(ppts);
+                        }
+                    }
+                    if !active_rings_px.is_empty() {
+                        fill_projected_rings_clipped(
+                            dst_bgra,
+                            phys_w,
+                            phys_h,
+                            &active_rings_px,
+                            colors.highlight_land_rgb,
+                            clip,
+                            x0,
+                            x1,
+                            y0,
+                            y1,
+                        );
+                    }
+                    if cfg.show_state_borders {
+                        for sline_idx in atlas.country_state_line_indices(country) {
+                            project_polyline_hemisphere_clipped(
+                                atlas.ring_slice(sline_idx),
+                                sin_p0,
+                                cos_p0,
+                                cam_lon,
+                                cx,
+                                cy,
+                                zoomed_r,
+                                radius,
+                                &mut state_segs,
+                            );
+                        }
                     }
                 }
-                if !active_rings_px.is_empty() {
-                    fill_projected_rings_clipped(
-                        dst_bgra,
-                        phys_w,
-                        phys_h,
-                        &active_rings_px,
-                        colors.highlight_land_rgb,
-                        clip,
-                        x0,
-                        x1,
-                        y0,
-                        y1,
-                    );
-                }
             }
+        }
 
-            for ring in &country.rings {
+        if atlas.border_lines.1 > 0 {
+            // Lake-free ocean coastlines (from unified 50m land_rings) + single-stroke
+            // international land borders (zero Caspian or shared-lake shoreline outlines).
+            for (ring_idx, &bbox) in atlas.land_ring_indices().zip(atlas.land_ring_bboxes().iter()) {
+                if eff_zoom > 1.15 && !bbox_near_camera(bbox, cam_lat, cam_lon, lat_pad, lon_pad) {
+                    continue;
+                }
+                let ring = atlas.ring_slice(ring_idx);
                 if ring.len() >= 3 {
                     project_polyline_hemisphere_clipped(
                         ring,
@@ -1480,11 +1877,90 @@ fn paint_vector_sphere_static_bgra(
                     );
                 }
             }
+            for (bline_idx, &bbox) in atlas
+                .border_line_indices()
+                .zip(atlas.border_line_bboxes().iter())
+            {
+                if eff_zoom > 1.15 && !bbox_near_camera(bbox, cam_lat, cam_lon, lat_pad, lon_pad) {
+                    continue;
+                }
+                project_polyline_hemisphere_clipped(
+                    atlas.ring_slice(bline_idx),
+                    sin_p0,
+                    cos_p0,
+                    cam_lon,
+                    cx,
+                    cy,
+                    zoomed_r,
+                    radius,
+                    &mut border_segs,
+                );
+            }
+        } else {
+            for country in &atlas.countries {
+                if eff_zoom > 1.15
+                    && !bbox_near_camera(country.bbox, cam_lat, cam_lon, lat_pad, lon_pad)
+                {
+                    continue;
+                }
+                for ring_idx in atlas.country_ring_indices(country) {
+                    let ring = atlas.ring_slice(ring_idx);
+                    if ring.len() >= 3 {
+                        project_polyline_hemisphere_clipped(
+                            ring,
+                            sin_p0,
+                            cos_p0,
+                            cam_lon,
+                            cx,
+                            cy,
+                            zoomed_r,
+                            radius,
+                            &mut border_segs,
+                        );
+                        let closing = [ring[ring.len() - 1], ring[0]];
+                        project_polyline_hemisphere_clipped(
+                            &closing,
+                            sin_p0,
+                            cos_p0,
+                            cam_lon,
+                            cx,
+                            cy,
+                            zoomed_r,
+                            radius,
+                            &mut border_segs,
+                        );
+                    }
+                }
+            }
+        }
 
-            if is_active && cfg.show_state_borders {
-                for sline in &country.state_lines {
+        if !water_cutouts_px.is_empty() {
+            fill_projected_rings_clipped(
+                dst_bgra,
+                phys_w,
+                phys_h,
+                &water_cutouts_px,
+                colors.ocean_rgb,
+                clip,
+                x0,
+                x1,
+                y0,
+                y1,
+            );
+            // Stroke shoreline borders only on lakes thick enough on screen (2*area/perim >= 3.8pt)
+            // so slender diagonal/rift lakes (Baikal, Tanganyika, Malawi, Turkana) stay crisp dark water.
+            let min_shore_px = 3.8 * ppp;
+            for (ppts, &ring_idx) in water_cutouts_px
+                .iter()
+                .zip(visible_cutout_ring_indices.iter())
+            {
+                if projected_ring_thickness_px(ppts) < min_shore_px {
+                    continue;
+                }
+                let ring = atlas.ring_slice(ring_idx);
+                if ring.len() >= 3 {
                     project_polyline_hemisphere_clipped(
-                        sline,
+                        ring,
                         sin_p0,
                         cos_p0,
                         cam_lon,
@@ -1492,7 +1968,19 @@ fn paint_vector_sphere_static_bgra(
                         cy,
                         zoomed_r,
                         radius,
-                        &mut state_segs,
+                        &mut border_segs,
+                    );
+                    let closing = [ring[ring.len() - 1], ring[0]];
+                    project_polyline_hemisphere_clipped(
+                        &closing,
+                        sin_p0,
+                        cos_p0,
+                        cam_lon,
+                        cx,
+                        cy,
+                        zoomed_r,
+                        radius,
+                        &mut border_segs,
                     );
                 }
             }
@@ -1655,15 +2143,28 @@ fn paint_country_only_static_bgra(
         }
     }
 
-    // 2. Project ONLY this country's cluster rings symmetrically centered onto the curved 3D globe
+    // 2. Project ONLY this country's cluster rings symmetrically centered onto the curved 3D globe,
+    //    clipping cleanly against the visible hemisphere (z >= 0) to prevent limb chord artifacts.
+    let atlas = world_atlas();
+    let ring_base = country.rings_start as usize;
+    let ring_bboxes = atlas.country_ring_bboxes(country);
+    let proj_cx = cx - frame.center_nx * zoomed_r;
+    let proj_cy = cy + frame.center_ny * zoomed_r;
     let mut rings_px: Vec<Vec<(f32, f32)>> = Vec::with_capacity(cluster_indices.len());
     for &idx in &cluster_indices {
-        let ring = &country.rings[idx];
-        let ppts: Vec<(f32, f32)> = ring
-            .iter()
-            .filter_map(|&(lon, lat)| frame.project(lon, lat))
-            .collect();
-        if ppts.len() >= 3 {
+        let ring = atlas.ring_slice(ring_base + idx);
+        if let Some(ppts) = project_ring_hemisphere_clipped_shifted(
+            ring,
+            sin_p0,
+            cos_p0,
+            frame.cam_lon,
+            proj_cx,
+            proj_cy,
+            zoomed_r,
+            cx,
+            cy,
+            radius,
+        ) {
             rings_px.push(ppts);
         }
     }
@@ -1681,30 +2182,110 @@ fn paint_country_only_static_bgra(
         y1,
     );
 
+    // 2b. Carve ALL worldwide lakes touching this country cluster out of the land as ocean_rgb.
+    let (bx0, by0, bx1, by1) = frame.cluster_bbox;
+    let point_in_cluster = |lon: f32, lat: f32| -> bool {
+        cluster_indices.iter().any(|&c_idx| {
+            let (rx0, ry0, rx1, ry1) = ring_bboxes[c_idx];
+            lon >= rx0
+                && lon <= rx1
+                && lat >= ry0
+                && lat <= ry1
+                && point_in_ring(lon, lat, atlas.ring_slice(ring_base + c_idx))
+        })
+    };
+    let mut water_cutouts_px: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut water_cutout_ring_indices: Vec<usize> = Vec::new();
+    for (wc_ring_idx, &(wx0, wy0, wx1, wy1)) in atlas
+        .water_cutout_indices()
+        .zip(atlas.water_cutout_bboxes().iter())
+    {
+        let ring = atlas.ring_slice(wc_ring_idx);
+        if !lon_span_overlaps_wrapped(wx0, wx1, bx0, bx1)
+            || wy1 < by0
+            || wy0 > by1
+            || ring.len() < 3
+        {
+            continue;
+        }
+        // Test all lake perimeter vertices plus bbox midpoint so border-straddling lakes
+        // (e.g. Lake Superior/Huron/Erie/Ontario on US/CA, Lake Victoria on KE/UG/TZ) are
+        // always carved out of this country's land while unrelated lakes in open ocean are skipped.
+        let cx_ll = 0.5 * (wx0 + wx1);
+        let cy_ll = 0.5 * (wy0 + wy1);
+        let inside_cluster = point_in_cluster(cx_ll, cy_ll)
+            || ring.iter().any(|&(sx, sy)| point_in_cluster(sx, sy));
+        if !inside_cluster {
+            continue;
+        }
+        if let Some(ppts) = project_ring_hemisphere_clipped_shifted(
+            ring,
+            sin_p0,
+            cos_p0,
+            frame.cam_lon,
+            proj_cx,
+            proj_cy,
+            zoomed_r,
+            cx,
+            cy,
+            radius,
+        ) {
+            water_cutouts_px.push(ppts);
+            water_cutout_ring_indices.push(wc_ring_idx);
+        }
+    }
+    if !water_cutouts_px.is_empty() {
+        fill_projected_rings_clipped(
+            dst_bgra,
+            phys_w,
+            phys_h,
+            &water_cutouts_px,
+            colors.ocean_rgb,
+            clip,
+            x0,
+            x1,
+            y0,
+            y1,
+        );
+    }
+
     // 3. Draw curved internal state/province/prefecture border lines on the 3D globe surface
     if cfg.show_state_borders {
-        let (bx0, by0, bx1, by1) = frame.cluster_bbox;
         let state_hw = (0.44 * ppp).max(0.4);
-        for sline in &country.state_lines {
+        let mut state_segs: Vec<((f32, f32), (f32, f32))> = Vec::new();
+        for sline_idx in atlas.country_state_line_indices(country) {
+            let sline = atlas.ring_slice(sline_idx);
             let in_cluster = sline.iter().any(|&(lon, lat)| {
-                lon >= bx0 - 0.5 && lon <= bx1 + 0.5 && lat >= by0 - 0.5 && lat <= by1 + 0.5
+                lon_span_overlaps_wrapped(lon, lon, bx0 - 0.5, bx1 + 0.5)
+                    && lat >= by0 - 0.5
+                    && lat <= by1 + 0.5
             });
             if !in_cluster {
                 continue;
             }
-            let ppts: Vec<(f32, f32)> = sline
-                .iter()
-                .filter_map(|&(lon, lat)| frame.project(lon, lat))
-                .collect();
-            for seg in ppts.windows(2) {
+            state_segs.clear();
+            project_polyline_hemisphere_clipped_shifted(
+                sline,
+                sin_p0,
+                cos_p0,
+                frame.cam_lon,
+                proj_cx,
+                proj_cy,
+                zoomed_r,
+                cx,
+                cy,
+                radius,
+                &mut state_segs,
+            );
+            for &(a, b) in &state_segs {
                 draw_aa_segment_clipped(
                     dst_bgra,
                     phys_w,
                     phys_h,
-                    seg[0].0,
-                    seg[0].1,
-                    seg[1].0,
-                    seg[1].1,
+                    a.0,
+                    a.1,
+                    b.0,
+                    b.1,
                     state_hw,
                     colors.state_border_rgb,
                     0.85,
@@ -1714,28 +2295,93 @@ fn paint_country_only_static_bgra(
         }
     }
 
-    // 4. Crisp curved outer national border outline around the country silhouette
+    // 4. Crisp curved outer national border outline + interior carved lake shorelines.
+    //    - Skip country border edges fully submerged inside a carved border-straddling lake
+    //      (e.g. US-CA maritime boundary crossing Lake Superior/Huron/Erie/Ontario).
+    //    - Only stroke lake shoreline edges whose midpoint lies inside this country's landmass
+    //      (zero floating neighbor-country shorelines in open ocean!).
     let out_hw = (0.58 * ppp).max(0.5);
     let outline_rgb = mix_rgb(colors.highlight_land_rgb, colors.rim_rgb, 0.45);
-    for ring in &rings_px {
+    let mut border_segs: Vec<((f32, f32), (f32, f32))> = Vec::new();
+    for &c_idx in &cluster_indices {
+        let ring = atlas.ring_slice(ring_base + c_idx);
         let n = ring.len();
+        if n < 3 {
+            continue;
+        }
         for i in 0..n {
-            let a = ring[i];
-            let b = ring[(i + 1) % n];
-            draw_aa_segment_clipped(
-                dst_bgra,
-                phys_w,
-                phys_h,
-                a.0,
-                a.1,
-                b.0,
-                b.1,
-                out_hw,
-                outline_rgb,
-                0.90,
-                clip,
+            let a_ll = ring[i];
+            let b_ll = ring[(i + 1) % n];
+            let mid_lon = wrap_lon_deg(a_ll.0 + 0.5 * wrap_delta_deg(b_ll.0 - a_ll.0));
+            let mid_lat = 0.5 * (a_ll.1 + b_ll.1);
+            if point_in_any_water_cutout(atlas, mid_lon, mid_lat)
+                && point_in_any_water_cutout(atlas, a_ll.0, a_ll.1)
+                && point_in_any_water_cutout(atlas, b_ll.0, b_ll.1)
+            {
+                continue;
+            }
+            project_polyline_hemisphere_clipped_shifted(
+                &[a_ll, b_ll],
+                sin_p0,
+                cos_p0,
+                frame.cam_lon,
+                proj_cx,
+                proj_cy,
+                zoomed_r,
+                cx,
+                cy,
+                radius,
+                &mut border_segs,
             );
         }
+    }
+    let min_shore_px = 3.8 * ppp;
+    for (ppts, &wc_ring_idx) in water_cutouts_px
+        .iter()
+        .zip(water_cutout_ring_indices.iter())
+    {
+        if projected_ring_thickness_px(ppts) < min_shore_px {
+            continue;
+        }
+        let ring = atlas.ring_slice(wc_ring_idx);
+        let n = ring.len();
+        for i in 0..n {
+            let a_ll = ring[i];
+            let b_ll = ring[(i + 1) % n];
+            let mid_lon = wrap_lon_deg(a_ll.0 + 0.5 * wrap_delta_deg(b_ll.0 - a_ll.0));
+            let mid_lat = 0.5 * (a_ll.1 + b_ll.1);
+            if !point_in_cluster(mid_lon, mid_lat) {
+                continue;
+            }
+            project_polyline_hemisphere_clipped_shifted(
+                &[a_ll, b_ll],
+                sin_p0,
+                cos_p0,
+                frame.cam_lon,
+                proj_cx,
+                proj_cy,
+                zoomed_r,
+                cx,
+                cy,
+                radius,
+                &mut border_segs,
+            );
+        }
+    }
+    for &(a, b) in &border_segs {
+        draw_aa_segment_clipped(
+            dst_bgra,
+            phys_w,
+            phys_h,
+            a.0,
+            a.1,
+            b.0,
+            b.1,
+            out_hw,
+            outline_rgb,
+            0.90,
+            clip,
+        );
     }
 
     // 5. Crisp circular 3D globe border rim
@@ -2036,15 +2682,21 @@ mod tests {
             "Expected >= 200 countries, got {}",
             atlas.countries.len()
         );
+        assert!(
+            atlas.points.len() >= 50_000 && atlas.rings.len() >= 14_000,
+            "Expected flat atlas storage with >= 50k points and >= 14k rings, got {} pts / {} rings",
+            atlas.points.len(),
+            atlas.rings.len()
+        );
         for code in [b"US", b"PH", b"DE", b"JP", b"GB", b"BR", b"CA", b"AU", b"FR"] {
             let c = atlas
                 .countries
                 .iter()
                 .find(|c| &c.iso2 == code)
                 .unwrap_or_else(|| panic!("Missing country {:?}", std::str::from_utf8(code)));
-            assert!(!c.rings.is_empty());
+            assert!(c.rings_len > 0);
             assert!(
-                !c.state_lines.is_empty(),
+                c.state_lines_len > 0,
                 "Expected internal state/province borders for {:?}",
                 std::str::from_utf8(code)
             );
@@ -2186,52 +2838,161 @@ mod tests {
 
     fn is_in_land_rings(atlas: &WorldBordersAtlas, lat: f32, lon: f32) -> bool {
         atlas
-            .land_rings
-            .iter()
-            .zip(atlas.land_ring_bboxes.iter())
-            .any(|(ring, &(x0, y0, x1, y1))| {
-                lon >= x0 && lon <= x1 && lat >= y0 && lat <= y1 && point_in_ring(lon, lat, ring)
+            .land_ring_indices()
+            .zip(atlas.land_ring_bboxes().iter())
+            .any(|(ring_idx, &(x0, y0, x1, y1))| {
+                lon >= x0
+                    && lon <= x1
+                    && lat >= y0
+                    && lat <= y1
+                    && point_in_ring(lon, lat, atlas.ring_slice(ring_idx))
             })
+    }
+
+    fn is_in_water_cutouts(atlas: &WorldBordersAtlas, lat: f32, lon: f32) -> bool {
+        atlas
+            .water_cutout_indices()
+            .zip(atlas.water_cutout_bboxes().iter())
+            .any(|(ring_idx, &(x0, y0, x1, y1))| {
+                lon >= x0
+                    && lon <= x1
+                    && lat >= y0
+                    && lat <= y1
+                    && point_in_ring(lon, lat, atlas.ring_slice(ring_idx))
+            })
+    }
+
+    fn is_effective_land(atlas: &WorldBordersAtlas, lat: f32, lon: f32) -> bool {
+        is_in_land_rings(atlas, lat, lon) && !is_in_water_cutouts(atlas, lat, lon)
     }
 
     #[test]
     fn test_land_rings_exclude_all_major_inland_lakes_and_preserve_oceans_and_islands() {
         let atlas = world_atlas();
         assert!(
-            atlas.land_rings.len() >= 400,
+            atlas.land_rings.1 >= 400,
             "Expected >= 400 unified 50m land rings, got {}",
-            atlas.land_rings.len()
+            atlas.land_rings.1
         );
-        assert_eq!(atlas.land_rings.len(), atlas.land_ring_bboxes.len());
+        assert_eq!(atlas.land_rings.1, atlas.land_ring_bboxes.1);
+        assert!(
+            atlas.water_cutouts.1 >= 380,
+            "Expected >= 380 worldwide lake water cutouts (plus Caspian Sea), got {}",
+            atlas.water_cutouts.1
+        );
+        assert_eq!(atlas.water_cutouts.1, atlas.water_cutout_bboxes.1);
+        assert!(
+            atlas.border_lines.1 >= 350,
+            "Expected >= 350 single-stroke international land boundary lines, got {}",
+            atlas.border_lines.1
+        );
+        assert_eq!(atlas.border_lines.1, atlas.border_line_bboxes.1);
 
-        // Major inland lakes & endorheic seas must all be solid land (zero lake voids).
+        // Major lakes & coastal lagoons worldwide MUST be EXCLUDED from land (carved as water!).
         for (name, lat, lon) in [
             ("Lake Superior", 47.7, -87.5),
-            ("Lake Michigan", 44.0, -87.0),
+            ("Lake Michigan center", 44.0, -87.0),
+            ("Lake Michigan south", 42.3, -86.8),
+            ("Lake Michigan north", 45.3, -86.2),
+            ("Green Bay", 45.0, -87.5),
             ("Lake Huron", 44.8, -82.4),
             ("Lake Erie", 42.2, -81.2),
             ("Lake Ontario", 43.6, -77.9),
-            ("Caspian Sea center", 42.0, 50.0),
-            ("Caspian Sea north", 44.5, 50.0),
-            ("Caspian Sea south", 39.5, 51.0),
-            ("Lake Victoria center", -1.0, 33.0),
-            ("Lake Victoria north", -0.5, 33.0),
-            ("Lake Victoria south", -1.8, 33.0),
-            ("Lake Tanganyika", -6.0, 29.6),
-            ("Lake Malawi", -12.0, 34.5),
-            ("Lake Baikal", 53.5, 108.0),
-            ("Aral Sea", 45.2, 59.8),
             ("Great Bear Lake", 66.0, -121.0),
             ("Great Slave Lake", 61.5, -114.0),
             ("Lake Winnipeg", 52.0, -97.5),
+            ("Lake Athabasca", 59.2, -109.5),
+            ("Great Salt Lake", 41.1, -112.5),
+            ("Lake Okeechobee", 26.95, -80.8),
+            ("Lago de Nicaragua", 11.5, -85.4),
+            ("Caspian Sea center", 41.5, 50.5),
+            ("Caspian Sea north", 44.5, 50.0),
+            ("Caspian Sea south", 39.5, 51.0),
+            ("Lake Baikal", 53.5, 108.0),
+            ("Lake Balkhash", 46.6, 76.0),
+            ("South Aral Sea", 45.1, 58.5),
+            ("North Aral Sea", 46.4, 60.6),
+            ("Lake Ladoga", 60.8, 31.5),
+            ("Lake Onega", 61.7, 35.4),
+            ("Lake Vanern", 58.9, 13.3),
+            ("Lake Peipus", 58.55, 27.5),
+            ("Lake Geneva", 46.42, 6.55),
+            ("IJsselmeer", 52.75, 5.30),
+            ("Lake Victoria center", -1.0, 33.0),
+            ("Lake Tanganyika", -6.0, 29.6),
+            ("Lake Malawi", -12.0, 34.5),
+            ("Lake Turkana", 3.5, 36.1),
+            ("Lake Titicaca", -15.8, -69.3),
+            ("Lake Maracaibo", 9.75, -71.55),
+            ("Laguna dos Patos", -31.1, -51.3),
+            ("Lagoa Mirim", -32.8, -52.8),
+            ("Lake Melville", 53.7, -59.5),
+            ("Lake Pontchartrain", 30.2, -90.1),
+            ("Lake Eyre North", -28.45, 137.25),
+            ("Issyk-Kul", 42.45, 77.3),
+            ("Qinghai Lake", 36.9, 100.2),
         ] {
             assert!(
-                is_in_land_rings(atlas, lat, lon),
-                "{} ({}, {}) must be covered as solid land in land_rings",
+                !is_effective_land(atlas, lat, lon),
+                "{} ({}, {}) must be excluded from land (carved as water), NOT solid land",
                 name,
                 lat,
                 lon
             );
+        }
+
+        // Major lakeside cities must stay solid land.
+        for (name, lat, lon) in [
+            ("Chicago", 41.88, -87.65),
+            ("Milwaukee", 43.04, -87.95),
+            ("Grand Rapids", 42.96, -85.67),
+            ("Toronto", 43.72, -79.40),
+            ("Detroit", 42.38, -83.10),
+            ("Nairobi", -1.29, 36.82),
+        ] {
+            assert!(
+                is_effective_land(atlas, lat, lon),
+                "Shoreline city {} ({}, {}) must remain solid land",
+                name,
+                lat,
+                lon
+            );
+        }
+
+        // International border_lines and US/CA state lines must never cross carved lake interiors
+        // (border endpoints may terminate right on a lake shoreline, so check interior midpoints).
+        for bline_idx in atlas.border_line_indices() {
+            for seg in atlas.ring_slice(bline_idx).windows(2) {
+                let mx = 0.5 * (seg[0].0 + seg[1].0);
+                let my = 0.5 * (seg[0].1 + seg[1].1);
+                assert!(
+                    !is_in_water_cutouts(atlas, my, mx),
+                    "International border segment midpoint ({}, {}) fell inside a carved lake",
+                    mx,
+                    my
+                );
+            }
+        }
+
+        for iso in [b"US", b"CA"] {
+            let country = atlas
+                .countries
+                .iter()
+                .find(|c| &c.iso2 == iso)
+                .expect("country in atlas");
+            for sline_idx in atlas.country_state_line_indices(country) {
+                for seg in atlas.ring_slice(sline_idx).windows(2) {
+                    let mx = 0.5 * (seg[0].0 + seg[1].0);
+                    let my = 0.5 * (seg[0].1 + seg[1].1);
+                    assert!(
+                        !is_in_water_cutouts(atlas, my, mx),
+                        "{:?} state border segment midpoint ({}, {}) fell inside a carved lake",
+                        iso,
+                        mx,
+                        my
+                    );
+                }
+            }
         }
 
         // Major continents & crisp islands must remain solid land.
@@ -2250,7 +3011,7 @@ mod tests {
             ("Singapore", 1.35, 103.82),
         ] {
             assert!(
-                is_in_land_rings(atlas, lat, lon),
+                is_effective_land(atlas, lat, lon),
                 "Island {} ({}, {}) must be present in land_rings",
                 name,
                 lat,
@@ -2267,7 +3028,7 @@ mod tests {
             ("Black Sea", 43.2, 34.0),
         ] {
             assert!(
-                !is_in_land_rings(atlas, lat, lon),
+                !is_effective_land(atlas, lat, lon),
                 "Ocean/sea {} ({}, {}) must remain water",
                 name,
                 lat,
@@ -2383,14 +3144,29 @@ mod tests {
         }
         assert!(wg_land_px > 1000 && wg_ocean_px > 1000);
 
-        // Lake Michigan on WorldGlobe must be exact solid land_rgb.
+        // All Great Lakes & major visible lakes on WorldGlobe must be carved ocean_rgb (NOT land_rgb).
         let (wg_lat, wg_lon, wg_zoom) = world_globe_camera(chicago, None);
-        let (lm_nx, lm_ny) = project_lat_lon_to_globe(44.0, -87.0, wg_lat, wg_lon).unwrap();
-        let lm_px = (cx + lm_nx * radius * wg_zoom).floor() as usize;
-        let lm_py = (cy - lm_ny * radius * wg_zoom).floor() as usize;
-        assert!(rgb_close(sample_rgb(&wg_a, lm_px, lm_py), sentinel.land_rgb, 3));
+        for (name, lat, lon) in [
+            ("Lake Michigan", 44.0_f32, -87.0_f32),
+            ("Lake Superior", 47.7_f32, -87.5_f32),
+            ("Lake Huron", 44.8_f32, -82.4_f32),
+            ("Great Bear Lake", 66.0_f32, -121.0_f32),
+            ("Great Slave Lake", 61.5_f32, -114.0_f32),
+            ("Lake Maracaibo", 9.75_f32, -71.55_f32),
+        ] {
+            let (nx, ny) = project_lat_lon_to_globe(lat, lon, wg_lat, wg_lon).unwrap();
+            let px = (cx + nx * radius * wg_zoom).floor() as usize;
+            let py = (cy - ny * radius * wg_zoom).floor() as usize;
+            let got = sample_rgb(&wg_a, px, py);
+            assert!(
+                !rgb_close(got, sentinel.land_rgb, 6),
+                "{} must be carved water (NOT solid land) on WorldGlobe, got {:?}",
+                name,
+                got
+            );
+        }
 
-        // 2. GlobeCloseUp: renders active highlight, national borders, state lines, and zero lakes.
+        // 2. GlobeCloseUp: renders active highlight, national borders, state lines, and carved lakes.
         let mut cu_on = make_canvas();
         let mut cu_off = make_canvas();
         paint_static_globe_bgra(
@@ -2451,11 +3227,35 @@ mod tests {
         assert!(cu_border_px > 20, "GlobeCloseUp must draw national borders");
         assert!(cu_state_px > 20, "GlobeCloseUp must draw state borders");
 
-        // Caspian Sea and Lake Victoria must be solid land_rgb on GlobeCloseUp (zero ocean void).
+        // All Great Lakes on GlobeCloseUp must be carved ocean_rgb even with state borders enabled.
+        for (name, lat, lon) in [
+            ("Lake Michigan", 44.0_f32, -87.0_f32),
+            ("Lake Superior", 47.7_f32, -87.5_f32),
+            ("Lake Huron", 44.8_f32, -82.4_f32),
+            ("Lake Erie", 42.2_f32, -81.2_f32),
+        ] {
+            let (nx, ny) =
+                project_lat_lon_to_globe(lat, lon, chicago.unwrap().0, chicago.unwrap().1).unwrap();
+            let px = (cx + nx * radius * CLOSEUP_ZOOM).floor() as usize;
+            let py = (cy - ny * radius * CLOSEUP_ZOOM).floor() as usize;
+            let got = sample_rgb(&cu_on, px, py);
+            assert!(
+                rgb_close(got, sentinel.ocean_rgb, 4),
+                "{} must be carved ocean water on GlobeCloseUp (even with state borders on), got {:?}",
+                name,
+                got
+            );
+        }
+
+        // Caspian Sea, Lake Victoria, Lake Baikal, Great Slave Lake, Great Bear Lake, and Lake
+        // Maracaibo must ALL render as carved ocean water (excluded from land!) on GlobeCloseUp.
         for (label, target_lat, target_lon, probe_lat, probe_lon) in [
-            ("Caspian Sea", 42.0_f32, 50.0_f32, 42.0_f32, 50.0_f32),
-            ("Lake Victoria north", -1.0_f32, 33.0_f32, -0.5_f32, 33.0_f32),
-            ("Lake Victoria south", -1.0_f32, 33.0_f32, -1.8_f32, 33.0_f32),
+            ("Caspian Sea center", 41.5_f32, 50.5_f32, 41.5_f32, 50.5_f32),
+            ("Lake Baikal", 53.5_f32, 108.0_f32, 53.5_f32, 108.0_f32),
+            ("Lake Victoria", -1.0_f32, 33.0_f32, -1.0_f32, 33.0_f32),
+            ("Great Slave Lake", 61.7_f32, -114.5_f32, 61.7_f32, -114.5_f32),
+            ("Great Bear Lake", 66.0_f32, -121.0_f32, 66.0_f32, -121.0_f32),
+            ("Lake Maracaibo", 9.75_f32, -71.55_f32, 9.75_f32, -71.55_f32),
         ] {
             let mut buf = make_canvas();
             paint_static_globe_bgra(
@@ -2465,7 +3265,7 @@ mod tests {
                 1.0,
                 globe_rect,
                 Some((target_lat, target_lon)),
-                None,
+                Some(*b"DE"),
                 GlobeRenderConfig {
                     style: OverlayGlobeStyle::GlobeCloseUp,
                     show_state_borders: false,
@@ -2479,15 +3279,21 @@ mod tests {
             let px = (cx + nx * radius * CLOSEUP_ZOOM).floor() as usize;
             let py = (cy - ny * radius * CLOSEUP_ZOOM).floor() as usize;
             let got = sample_rgb(&buf, px, py);
+            // Allow minor 1px anti-aliased shoreline bleed on compact coastal bays (e.g. Lake Maracaibo)
+            // while confirming the pixel is unmistakably ocean water (far from land_rgb [72, 108, 148]).
             assert!(
-                !rgb_close(got, sentinel.ocean_rgb, 10),
-                "{} rendered as ocean {:?} on GlobeCloseUp",
+                !rgb_close(got, sentinel.land_rgb, 20)
+                    && (got[1] as i16 - sentinel.ocean_rgb[1] as i16).abs() <= 12
+                    && (got[2] as i16 - sentinel.ocean_rgb[2] as i16).abs() <= 12,
+                "{} must render as carved ocean water {:?} on GlobeCloseUp, got {:?}",
                 label,
+                sentinel.ocean_rgb,
                 got
             );
         }
 
-        // 3. CountryOnly: renders active country highlight + state lines with zero inland lake holes.
+        // 3. CountryOnly: renders active country highlight + state lines with ALL lakes carved as water
+        //    and ZERO floating neighbor shorelines in open ocean.
         let mut co_on = make_canvas();
         let mut co_off = make_canvas();
         paint_static_globe_bgra(
@@ -2527,14 +3333,79 @@ mod tests {
         let us_country = find_country_for_style(Some(*b"US"), chicago).expect("US in atlas");
         let (_, us_frame) =
             select_country_globe_cluster(us_country, chicago.unwrap(), globe_rect, 1.0, None);
-        let (mi_x, mi_y) = us_frame.project(-86.8, 44.0).expect("Lake Michigan projects");
-        let mi_rgb = sample_rgb(&co_off, mi_x.floor() as usize, mi_y.floor() as usize);
+        for (name, lon, lat) in [
+            ("Lake Michigan", -87.0_f32, 43.5_f32),
+            ("Lake Superior US half", -87.5_f32, 47.0_f32),
+            ("Lake Huron US half", -83.1_f32, 44.5_f32),
+            ("Great Salt Lake", -112.5_f32, 41.1_f32),
+        ] {
+            let (lx, ly) = us_frame.project(lon, lat).expect("US lake projects");
+            let rgb_off = sample_rgb(&co_off, lx.floor() as usize, ly.floor() as usize);
+            let rgb_on = sample_rgb(&co_on, lx.floor() as usize, ly.floor() as usize);
+            assert!(
+                !rgb_close(rgb_off, sentinel.highlight_land_rgb, 15),
+                "{} must be carved water in CountryOnly US (borders off), got {:?}",
+                name,
+                rgb_off
+            );
+            assert!(
+                !rgb_close(rgb_on, sentinel.highlight_land_rgb, 15),
+                "{} must be carved water in CountryOnly US (borders on), got {:?}",
+                name,
+                rgb_on
+            );
+        }
+        // Canadian north shore of Lake Superior must NOT appear as a floating ghost outline in CountryOnly US!
+        let (ghost_x, ghost_y) = us_frame.project(-87.0, 48.8).expect("north Superior projects");
+        let ghost_rgb = sample_rgb(&co_off, ghost_x.floor() as usize, ghost_y.floor() as usize);
         assert!(
-            rgb_close(mi_rgb, sentinel.highlight_land_rgb, 6),
-            "Lake Michigan must be solid land in CountryOnly US, got {:?}",
-            mi_rgb
+            rgb_close(ghost_rgb, sentinel.ocean_rgb, 3),
+            "CountryOnly US must not stroke Canadian north shore of Lake Superior in open ocean, got {:?}",
+            ghost_rgb
         );
 
+        // CountryOnly Canada must carve Great Bear & Great Slave Lakes as water and NOT stroke Lake Michigan.
+        let toronto = (43.65_f32, -79.38_f32);
+        let mut ca_off = make_canvas();
+        paint_static_globe_bgra(
+            &mut ca_off,
+            w,
+            h,
+            1.0,
+            globe_rect,
+            Some(toronto),
+            Some(*b"CA"),
+            GlobeRenderConfig {
+                style: OverlayGlobeStyle::CountryOnly,
+                show_state_borders: false,
+                show_grid_lines: false,
+                ..Default::default()
+            },
+            sentinel,
+        );
+        let ca_country = find_country_for_style(Some(*b"CA"), Some(toronto)).expect("CA in atlas");
+        let (_, ca_frame) =
+            select_country_globe_cluster(ca_country, toronto, globe_rect, 1.0, None);
+        if let Some((lx, ly)) = ca_frame.project(-87.8, 43.5) {
+            let px = lx.floor() as usize;
+            let py = ly.floor() as usize;
+            if px < w && py < h && (lx - cx).hypot(ly - cy) < radius - 3.5 {
+                let got = sample_rgb(&ca_off, px, py);
+                assert!(
+                    rgb_close(got, sentinel.ocean_rgb, 3),
+                    "CountryOnly CA must not stroke Lake Michigan shoreline in open ocean, got {:?}",
+                    got
+                );
+            }
+        }
+        let (gb_x, gb_y) = ca_frame.project(-121.0, 66.0).expect("Great Bear projects");
+        assert!(
+            rgb_close(sample_rgb(&ca_off, gb_x.floor() as usize, gb_y.floor() as usize), sentinel.ocean_rgb, 6),
+            "Great Bear Lake must be carved water in CountryOnly CA"
+        );
+
+        // CountryOnly Kenya: Lake Turkana MUST be carved water AND Ugandan west shore of Lake Victoria
+        // must NOT draw a floating ghost oval in empty ocean.
         let nairobi = (-1.29_f32, 36.82_f32);
         let mut ke_off = make_canvas();
         paint_static_globe_bgra(
@@ -2559,10 +3430,22 @@ mod tests {
         let (tk_x, tk_y) = ke_frame.project(36.1, 3.5).expect("Lake Turkana projects");
         let tk_rgb = sample_rgb(&ke_off, tk_x.floor() as usize, tk_y.floor() as usize);
         assert!(
-            rgb_close(tk_rgb, sentinel.highlight_land_rgb, 6),
-            "Lake Turkana must be solid land in CountryOnly KE, got {:?}",
+            !rgb_close(tk_rgb, sentinel.highlight_land_rgb, 15),
+            "Lake Turkana must be carved water in CountryOnly KE, got {:?}",
             tk_rgb
         );
+        if let Some((ug_x, ug_y)) = ke_frame.project(31.8, -1.0) {
+            let ux = ug_x.floor() as usize;
+            let uy = ug_y.floor() as usize;
+            if ux < w && uy < h && (ug_x - cx).hypot(ug_y - cy) < radius - 3.5 {
+                let got = sample_rgb(&ke_off, ux, uy);
+                assert!(
+                    rgb_close(got, sentinel.ocean_rgb, 3),
+                    "CountryOnly KE must not draw floating Lake Victoria shoreline over Uganda/Tanzania, got {:?}",
+                    got
+                );
+            }
+        }
     }
 
     #[test]
@@ -2587,13 +3470,14 @@ mod tests {
             }
         }
 
-        // 3x3 comparison PNG:
-        // Rows = North America/Great Lakes (Chicago), Europe/Caspian (Frankfurt), East Africa/Lake Victoria (Nairobi)
+        // 4x3 comparison PNG:
+        // Rows = US Great Lakes (Chicago), Eurasia/Caspian/Ladoga (Volgograd), East Africa/Victoria (Nairobi), Canada Lakes (Winnipeg)
         // Cols = World Globe, Globe Close-Up, Country & States
-        let rows: [((f32, f32), [u8; 2]); 3] = [
+        let rows: [((f32, f32), [u8; 2]); 4] = [
             ((41.88, -87.63), *b"US"),
-            ((50.11, 8.68), *b"DE"),
+            ((48.70, 44.51), *b"RU"),
             ((-1.29, 36.82), *b"KE"),
+            ((49.90, -97.14), *b"CA"),
         ];
         let cols: [OverlayGlobeStyle; 3] = [
             OverlayGlobeStyle::WorldGlobe,
@@ -2607,7 +3491,7 @@ mod tests {
         let cell_px = (cell_logical * ppp) as usize;
         let pad_px = (pad_logical * ppp) as usize;
         let total_w = pad_px * 4 + cell_px * 3;
-        let total_h = pad_px * 4 + cell_px * 3;
+        let total_h = pad_px * 5 + cell_px * 4;
 
         let colors =
             GlobeThemeColors::from_palette(&ThemePalette::for_theme(UiTheme::OxideMidnight), false);
@@ -2669,5 +3553,107 @@ mod tests {
             .expect("valid proof RGBA buffer");
         img.save(&out_path)
             .unwrap_or_else(|e| panic!("failed to write {}: {}", out_path.display(), e));
+    }
+
+    #[test]
+    fn test_antimeridian_country_only_clusters_for_fiji_and_russia_stay_on_front_hemisphere() {
+        let atlas = world_atlas();
+        let globe_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(120.0, 120.0));
+
+        // 1. Fiji straddles ±180° (177°E..180° and -180°..-178°W): camera MUST stay near ±180°, never 0°!
+        let fiji = atlas
+            .countries
+            .iter()
+            .find(|c| c.iso2 == *b"FJ")
+            .expect("FJ country geometry missing from atlas");
+        for &(target, custom_zoom) in &[
+            ((-18.14_f32, 178.44_f32), None),
+            ((-16.75_f32, -179.95_f32), None),
+            ((-16.75_f32, -179.95_f32), Some(3.5_f32)),
+        ] {
+            let (indices, frame) =
+                select_country_globe_cluster(fiji, target, globe_rect, 1.0, custom_zoom);
+            assert!(!indices.is_empty());
+            assert!(
+                frame.cam_lon.abs() > 165.0,
+                "Fiji camera collapsed away from antimeridian: cam_lon={:.2}",
+                frame.cam_lon
+            );
+            let (sin_p0, cos_p0) = frame.cam_lat.to_radians().sin_cos();
+            let (_, _, z_target) =
+                lat_lon_to_cam_xyz(target.0, target.1, sin_p0, cos_p0, frame.cam_lon);
+            assert!(
+                z_target > 0.5,
+                "Fiji target {:?} must be on front hemisphere (z={:.3}, cam_lon={:.2})",
+                target,
+                z_target,
+                frame.cam_lon
+            );
+            // Both sides of ±180° project cleanly onto front hemisphere
+            assert!(
+                frame.project(178.0, -18.0).is_some() && frame.project(-179.0, -16.8).is_some(),
+                "Both sides of Fiji's ±180° archipelago must project cleanly (cam_lon={:.2})",
+                frame.cam_lon
+            );
+        }
+
+        // 2. Russia spans Eurasia across to Chukotka (-180°..-169°): CountryOnly renders on front hemisphere cleanly
+        let russia = atlas
+            .countries
+            .iter()
+            .find(|c| c.iso2 == *b"RU")
+            .expect("RU country geometry missing from atlas");
+        let chukotka = (66.0_f32, -175.0_f32);
+        let (ru_indices, ru_frame) =
+            select_country_globe_cluster(russia, chukotka, globe_rect, 1.0, None);
+        assert!(!ru_indices.is_empty());
+        let (sin_p0, cos_p0) = ru_frame.cam_lat.to_radians().sin_cos();
+        let (_, _, z_chukotka) =
+            lat_lon_to_cam_xyz(chukotka.0, chukotka.1, sin_p0, cos_p0, ru_frame.cam_lon);
+        assert!(
+            z_chukotka > 0.0,
+            "Russia Chukotka cluster target must stay on front hemisphere (z={:.3}, cam_lon={:.2})",
+            z_chukotka,
+            ru_frame.cam_lon
+        );
+
+        // Render CountryOnly for both Fiji and Russia into BGRA to confirm hemisphere clipping paints land pixels
+        let colors =
+            GlobeThemeColors::from_palette(&ThemePalette::for_theme(UiTheme::OxideMidnight), false);
+        let cfg = GlobeRenderConfig {
+            style: OverlayGlobeStyle::CountryOnly,
+            show_state_borders: true,
+            show_grid_lines: true,
+            ..Default::default()
+        };
+        for &(coords, iso) in &[((-18.14_f32, 178.44_f32), *b"FJ"), ((55.75_f32, 37.62_f32), *b"RU")] {
+            let mut buf = vec![0u8; 120 * 120 * 4];
+            paint_static_globe_bgra(
+                &mut buf,
+                120,
+                120,
+                1.0,
+                globe_rect,
+                Some(coords),
+                Some(iso),
+                cfg,
+                colors,
+            );
+            let land_px = buf
+                .chunks_exact(4)
+                .filter(|px| {
+                    px[3] > 200
+                        && (px[2] as i32 - colors.highlight_land_rgb[0] as i32).abs() <= 12
+                        && (px[1] as i32 - colors.highlight_land_rgb[1] as i32).abs() <= 12
+                        && (px[0] as i32 - colors.highlight_land_rgb[2] as i32).abs() <= 12
+                })
+                .count();
+            assert!(
+                land_px > 20,
+                "Expected visible land pixels for {:?} CountryOnly (got {})",
+                std::str::from_utf8(&iso),
+                land_px
+            );
+        }
     }
 }

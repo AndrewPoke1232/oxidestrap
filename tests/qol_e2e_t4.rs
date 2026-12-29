@@ -165,6 +165,44 @@ fn extract_egui_texts(output: &egui::FullOutput) -> String {
     parts.join("\n")
 }
 
+fn count_dashboard_hud_card_images(output: &egui::FullOutput) -> usize {
+    fn is_hud_globe_or_card_rect(rect: egui::Rect) -> bool {
+        let w = rect.width();
+        let h = rect.height();
+        (w >= 64.0 && h >= 64.0 && w <= 96.0 && (w - h).abs() <= 4.0)
+            || (w >= 180.0 && h >= 80.0 && h <= 220.0)
+    }
+    fn walk(shape: &egui::epaint::Shape, count: &mut usize) {
+        match shape {
+            egui::epaint::Shape::Rect(r) => {
+                if r.fill_texture_id != egui::TextureId::Managed(0)
+                    && is_hud_globe_or_card_rect(r.rect)
+                {
+                    *count += 1;
+                }
+            }
+            egui::epaint::Shape::Mesh(m) => {
+                if m.texture_id != egui::TextureId::Managed(0)
+                    && is_hud_globe_or_card_rect(m.calc_bounds())
+                {
+                    *count += 1;
+                }
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    walk(child, count);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut count = 0;
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut count);
+    }
+    count
+}
+
 fn create_headless_ctx() -> egui::Context {
     let ctx = egui::Context::default();
     StyleManager::setup_fonts(&ctx);
@@ -732,13 +770,13 @@ fn t4_s02_new_pc_migration_portable_backup_and_player_rollback() {
         let mut win = MainWindow::new();
         let sz = egui::vec2(1024.0, 2600.0);
         let tab7 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers(), sz);
-        let ver_tab = click_text_sized(&ctx, &mut win, &tab7, "[Versions & Rollback]", sz);
+        let ver_tab = click_text_sized(&ctx, &mut win, &tab7, "Versions & Rollback", sz);
         let ver_txt = extract_egui_texts(&ver_tab);
         assert!(
             ver_txt.contains("Rollback to Previous Build") || ver_txt.contains("Re-download & Rollback"),
             "Setup & Maintenance -> Versions & Rollback must expose rollback button when previous_player_version is recorded"
         );
-        let cache_tab = click_text_sized(&ctx, &mut win, &ver_tab, "[Cache & Storage]", sz);
+        let cache_tab = click_text_sized(&ctx, &mut win, &ver_tab, "Cache & Storage", sz);
         let tab7_txt = extract_egui_texts(&cache_tab);
         assert!(tab7_txt.contains("Logs"));
         assert!(tab7_txt.contains("HTTP / Texture Cache"));
@@ -821,7 +859,7 @@ fn t4_s03_power_user_fastflags_tuning_undo_redo_and_studio_sync() {
     let mut win = MainWindow::new();
     let tab2 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num2, ctrl_modifiers(), tall);
     assert!(extract_egui_texts(&tab2).contains("Performance & FastFlags"));
-    let tab2_ed = click_text_sized(&ctx, &mut win, &tab2, "[FastFlags Editor & Sync]", tall);
+    let tab2_ed = click_text_sized(&ctx, &mut win, &tab2, "FastFlags Editor & Sync", tall);
     let tab2_txt = extract_egui_texts(&tab2_ed);
     assert!(tab2_txt.contains("Undo (Ctrl+Z)"));
     assert!(tab2_txt.contains("Redo (Ctrl+Y)"));
@@ -1078,7 +1116,8 @@ fn t4_s04_multi_account_tray_companion_workstation() {
 
     // 3. Multi-instance sessions in active_server.json + headless MainWindow UI checks
     let live_pid = std::process::id();
-    let alt_pid = 991_002u32;
+    let alt_child = BenignChildGuard::spawn_idle();
+    let alt_pid = alt_child.pid();
     set_mock_roblox_pids(Some(vec![live_pid, alt_pid]));
 
     let now = now_unix_secs();
@@ -1137,9 +1176,17 @@ fn t4_s04_multi_account_tray_companion_workstation() {
         egui::vec2(1024.0, 1400.0),
     );
     let tab1_txt = extract_egui_texts(&tab1);
-    assert!(tab1_txt.contains("Focus Window"));
-    assert!(tab1_txt.contains("Copy Server Link"));
-    assert!(tab1_txt.contains("Close This Session"));
+    // Dashboard renders pure info-only active server cards with @username labels and ZERO action buttons
+    assert!(tab1_txt.contains("@MainAcct"));
+    assert!(tab1_txt.contains("@AltAcct"));
+    assert!(!tab1_txt.contains("Focus Window"));
+    assert!(!tab1_txt.contains("Copy Server Link"));
+    assert!(!tab1_txt.contains("Close This Session"));
+    assert!(!tab1_txt.contains("Rejoin Last Server"));
+    assert!(
+        count_dashboard_hud_card_images(&tab1) >= 2,
+        "Dashboard must render 2 stacked info-only active server HUD card images"
+    );
 
     let alt_uri = TrayCompanion::format_join_uri(286090429, Some("job-alt-acct"));
     assert_eq!(
@@ -1323,9 +1370,9 @@ fn t4_s05_modder_zip_import_priority_conflict_and_audio_test() {
         let mut win = MainWindow::new();
         let sz = egui::vec2(1024.0, 2600.0);
         let tab4 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers(), sz);
-        let tab4_fs = click_text_sized(&ctx, &mut win, &tab4, "[Fonts & Sounds]", sz);
+        let tab4_fs = click_text_sized(&ctx, &mut win, &tab4, "Fonts & Sounds", sz);
         assert!(extract_egui_texts(&tab4_fs).contains("Play Test Audio"));
-        let tab4_packs = click_text_sized(&ctx, &mut win, &tab4_fs, "[Mod Packs]", sz);
+        let tab4_packs = click_text_sized(&ctx, &mut win, &tab4_fs, "Mod Packs", sz);
         let tab4_txt = extract_egui_texts(&tab4_packs);
         assert!(tab4_txt.contains("Import .zip Pack..."));
         assert!(tab4_txt.contains("Move Up"));
@@ -1504,7 +1551,7 @@ fn t4_s06_ultrawide_high_dpi_workspace_and_keyboard_navigation() {
     // Currently on tab 2 (Performance & FastFlags); switch to FastFlags Editor & Sync, Ctrl+F focuses unified search
     let tall = egui::vec2(1024.0, 2600.0);
     let tab2_frame = run_window_frame_sized(&ctx, &mut win, Vec::new(), egui::Modifiers::NONE, tall);
-    let _tab2_ed = click_text_sized(&ctx, &mut win, &tab2_frame, "[FastFlags Editor & Sync]", tall);
+    let _tab2_ed = click_text_sized(&ctx, &mut win, &tab2_frame, "FastFlags Editor & Sync", tall);
     let _ = send_key_frame_sized(&ctx, &mut win, egui::Key::F, ctrl_modifiers(), tall);
     assert!(ctx.memory(|m| m.focused()).is_some());
     let search_out = run_window_frame_sized(
@@ -1706,9 +1753,9 @@ fn t4_s07_custom_death_sound_and_cursor_asset_pack_backup_round_trip() {
         let mut win = MainWindow::new();
         let sz = egui::vec2(1024.0, 2600.0);
         let tab4 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num4, ctrl_modifiers(), sz);
-        let tab4_fs = click_text_sized(&ctx, &mut win, &tab4, "[Fonts & Sounds]", sz);
+        let tab4_fs = click_text_sized(&ctx, &mut win, &tab4, "Fonts & Sounds", sz);
         assert!(extract_egui_texts(&tab4_fs).contains("Play Test Audio"));
-        let tab4_packs = click_text_sized(&ctx, &mut win, &tab4_fs, "[Mod Packs]", sz);
+        let tab4_packs = click_text_sized(&ctx, &mut win, &tab4_fs, "Mod Packs", sz);
         assert!(extract_egui_texts(&tab4_packs).contains("Import .zip Pack..."));
     }
 }
@@ -1911,9 +1958,16 @@ fn t4_s08_server_hopper_multi_session_analytics_export_and_high_ping_hud() {
             egui::vec2(1024.0, 1400.0),
         );
         let tab1_txt = extract_egui_texts(&tab1);
-        assert!(tab1_txt.contains("Focus Window"));
-        assert!(tab1_txt.contains("Copy Server Link"));
-        assert!(tab1_txt.contains("Close This Session"));
+        // Dashboard renders pure info-only active server cards with ZERO session buttons
+        assert!(!tab1_txt.contains("Focus Window"));
+        assert!(!tab1_txt.contains("Copy Server Link"));
+        assert!(!tab1_txt.contains("Close This Session"));
+        assert!(!tab1_txt.contains("Rejoin Last Server"));
+        assert!(!tab1_txt.contains("Not connected (Roblox not running)"));
+        assert!(
+            count_dashboard_hud_card_images(&tab1) >= 2,
+            "Dashboard must render 2 stacked info-only active server HUD card images"
+        );
     }
     let active_sessions = ActiveServerState::get_active_sessions();
     assert_eq!(active_sessions.len(), 2);
@@ -2004,7 +2058,7 @@ fn t4_s08_server_hopper_multi_session_analytics_export_and_high_ping_hud() {
             egui::vec2(1024.0, 2600.0),
         );
         let tab1_txt = extract_egui_texts(&tab1);
-        assert!(tab1_txt.contains("Recent Game Servers (Server History: 32)"));
+        assert!(tab1_txt.contains("Recent Game Servers (32)"));
         assert!(tab1_txt.contains("Show All (32)"));
         assert!(tab1_txt.contains("Page 1 / 2"));
         assert!(tab1_txt.contains("Favorites Only"));
@@ -2014,7 +2068,7 @@ fn t4_s08_server_hopper_multi_session_analytics_export_and_high_ping_hud() {
         assert!(tab1_txt.contains("Copy Link"));
         assert!(tab1_txt.contains("Copy Web URL"));
         assert!(tab1_txt.contains("Copy placeId:jobId"));
-        assert!(tab1_txt.contains("[HIGH PING]"));
+        assert!(tab1_txt.contains("HIGH PING"));
 
         let _ = send_key_frame_sized(
             &ctx,
@@ -2036,7 +2090,7 @@ fn t4_s08_server_hopper_multi_session_analytics_export_and_high_ping_hud() {
 
         let sz = egui::vec2(1024.0, 2200.0);
         let tab6 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num6, ctrl_modifiers(), sz);
-        let hud_tab = click_text_sized(&ctx, &mut win, &tab6, "[Server HUD & Alerts]", sz);
+        let hud_tab = click_text_sized(&ctx, &mut win, &tab6, "Server HUD & Alerts", sz);
         let tab6_txt = extract_egui_texts(&hud_tab);
         assert!(tab6_txt.contains("Turn Red for High Ping Above:"));
         assert!(tab6_txt.contains("Show Active Server Now (Ctrl+Shift+H)"));
@@ -2830,7 +2884,7 @@ fn t4_s12_post_update_regression_recovery_pipeline() {
         let mut win = MainWindow::new();
         let sz = egui::vec2(1024.0, 1600.0);
         let tab7 = send_key_frame_sized(&ctx, &mut win, egui::Key::Num7, ctrl_modifiers(), sz);
-        let ver_tab = click_text_sized(&ctx, &mut win, &tab7, "[Versions & Rollback]", sz);
+        let ver_tab = click_text_sized(&ctx, &mut win, &tab7, "Versions & Rollback", sz);
         let ver_txt = extract_egui_texts(&ver_tab);
         assert!(
             ver_txt.contains("Rollback to Previous Build") || ver_txt.contains("Re-download & Rollback"),

@@ -125,7 +125,7 @@ impl Default for RButtonMode {
 /// Tracks Roblox First-Person / Shift-Lock center-warp behavior and Right-Click
 /// `LockCurrentPosition` vs free-drag behavior across frames using only read-only
 /// OS cursor coordinates and optional `ClipCursor` bounds.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CursorLockDetector {
     consecutive_free_frames: u8,
     /// True when the previous frame was at exact screen center `(cx, cy)`.
@@ -145,11 +145,41 @@ pub struct CursorLockDetector {
     rmb_release_grace_until_ms: Option<u64>,
     rmb_release_anchor: Option<(i32, i32)>,
     rbutton_mode: RButtonMode,
+    /// Player suppresses the OS cursor via `ShowCursor(FALSE)` only during Shift-Lock/First-Person,
+    /// whereas Studio Play-Solo suppresses it during normal free-cursor gameplay too; gate
+    /// immediate center-suppression lock to Player so Studio cursors crossing center stay visible.
+    allow_immediate_suppressed_center_lock: bool,
+}
+
+impl Default for CursorLockDetector {
+    fn default() -> Self {
+        Self::for_target(CursorOverlayTarget::Player)
+    }
 }
 
 impl CursorLockDetector {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn for_target(target: CursorOverlayTarget) -> Self {
+        Self {
+            consecutive_free_frames: 0,
+            prev_at_center: false,
+            left_center_recently: 0,
+            center_locked: false,
+            locked_by_tight_clip: false,
+            prev_os_cursor_suppressed: false,
+            prev_clip_rect: None,
+            last_frame_visible: false,
+            last_visible_pos: None,
+            os_cursor_visible_since_ms: None,
+            rmb_release_grace_until_ms: None,
+            rmb_release_anchor: None,
+            rbutton_mode: RButtonMode::Released,
+            allow_immediate_suppressed_center_lock: target == CursorOverlayTarget::Player,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -473,11 +503,12 @@ impl CursorLockDetector {
         let at_exact_center = dx <= 2 && dy <= 2;
         let outside_unlock_radius = dx > 12 || dy > 12;
 
-        // Level-triggered suppression lock: whenever Roblox actively suppresses the OS cursor
-        // (`ShowCursor(FALSE)` / `SetCursor(NULL)`) at center, stay hidden immediately (even if
-        // `ShowCursor(FALSE)` fired a frame before `SetCursorPos(cx, cy)` or `ClipCursor(NULL)`
-        // released a frame before `ShowCursor(TRUE)`).
-        if sample.os_cursor_suppressed && at_exact_center {
+        // Level-triggered suppression lock (Player only): whenever Roblox Player actively suppresses
+        // the OS cursor (`ShowCursor(FALSE)` / `SetCursor(NULL)`) at center, stay hidden immediately.
+        // Studio Play-Solo uses `ShowCursor(FALSE)` even during free-mouse play, so Studio relies on
+        // `tight_clip` or leave-and-snap-back warp confirmation instead.
+        if self.allow_immediate_suppressed_center_lock && sample.os_cursor_suppressed && at_exact_center
+        {
             self.center_locked = true;
             self.prev_at_center = true;
             self.left_center_recently = 0;
@@ -706,29 +737,40 @@ const PID_CACHE_SLOTS: usize = 16;
 const PID_CACHE_TTL_MS: u64 = 1500;
 const PID_CACHE_FOREIGN_TTL_MS: u64 = 30_000;
 
-/// Fixed 16-entry TTL cache for `(pid, matches_target, checked_at_ms)` lookups so alternating
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PidOwnershipOutcome {
+    /// Target PID or sibling owned by this watcher (short 1.5s TTL).
+    Owned,
+    /// Roblox-family sibling PID currently owned by another watcher (short 1.5s TTL for fast failover).
+    SiblingOwnedElsewhere,
+    /// Unrelated non-Roblox executable (long 30s TTL).
+    ForeignExe,
+}
+
+/// Fixed 16-entry TTL cache for `(pid, outcome, checked_at_ms)` lookups so alternating
 /// foreground and hovered foreign PIDs never evict each other or trigger ToolHelp snapshot storms.
-/// Non-matching foreign PIDs are cached for 30s; matching Roblox/sibling PIDs refresh after 1.5s.
+/// True foreign non-Roblox PIDs are cached for 30s; Roblox-family PIDs (both owned and
+/// arbitration-deferred siblings) refresh after 1.5s.
 #[derive(Debug, Clone)]
 pub(crate) struct PidOwnershipCache {
-    pid_cache: [(u32, bool, u64); PID_CACHE_SLOTS],
+    pid_cache: [(u32, PidOwnershipOutcome, u64); PID_CACHE_SLOTS],
     pid_cache_next: usize,
 }
 
 impl PidOwnershipCache {
     pub(crate) fn new() -> Self {
         Self {
-            pid_cache: [(0, false, 0); PID_CACHE_SLOTS],
+            pid_cache: [(0, PidOwnershipOutcome::ForeignExe, 0); PID_CACHE_SLOTS],
             pid_cache_next: 0,
         }
     }
 
-    pub(crate) fn lookup_or_compute(
+    pub(crate) fn lookup_or_compute_classified(
         &mut self,
         target_pid: u32,
         query_pid: u32,
         now_ms: u64,
-        compute: impl FnOnce() -> bool,
+        compute: impl FnOnce() -> PidOwnershipOutcome,
     ) -> bool {
         if query_pid == 0 {
             return false;
@@ -736,27 +778,45 @@ impl PidOwnershipCache {
         if query_pid == target_pid {
             return true;
         }
-        for &(cached_pid, cached_match, checked_ms) in &self.pid_cache {
+        for &(cached_pid, cached_outcome, checked_ms) in &self.pid_cache {
             if cached_pid == query_pid {
-                let ttl = if cached_match {
-                    PID_CACHE_TTL_MS
-                } else {
-                    PID_CACHE_FOREIGN_TTL_MS
+                let ttl = match cached_outcome {
+                    PidOwnershipOutcome::Owned | PidOwnershipOutcome::SiblingOwnedElsewhere => {
+                        PID_CACHE_TTL_MS
+                    }
+                    PidOwnershipOutcome::ForeignExe => PID_CACHE_FOREIGN_TTL_MS,
                 };
                 if now_ms.saturating_sub(checked_ms) < ttl {
-                    return cached_match;
+                    return cached_outcome == PidOwnershipOutcome::Owned;
                 }
                 break;
             }
         }
-        let matched = compute();
+        let outcome = compute();
         if let Some(slot) = self.pid_cache.iter_mut().find(|e| e.0 == query_pid) {
-            *slot = (query_pid, matched, now_ms);
+            *slot = (query_pid, outcome, now_ms);
         } else {
-            self.pid_cache[self.pid_cache_next] = (query_pid, matched, now_ms);
+            self.pid_cache[self.pid_cache_next] = (query_pid, outcome, now_ms);
             self.pid_cache_next = (self.pid_cache_next + 1) % PID_CACHE_SLOTS;
         }
-        matched
+        outcome == PidOwnershipOutcome::Owned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_or_compute(
+        &mut self,
+        target_pid: u32,
+        query_pid: u32,
+        now_ms: u64,
+        compute: impl FnOnce() -> bool,
+    ) -> bool {
+        self.lookup_or_compute_classified(target_pid, query_pid, now_ms, || {
+            if compute() {
+                PidOwnershipOutcome::Owned
+            } else {
+                PidOwnershipOutcome::ForeignExe
+            }
+        })
     }
 }
 
@@ -886,9 +946,35 @@ pub(crate) fn should_watcher_own_foreground_pid(
     min_watched_family_pid == Some(target_pid)
 }
 
+/// Computes DPI-scaled cursor pixel size for default auto-sized cursors (`size_px == 0`),
+/// clamped to `16..=128` px so cursors remain crisp on 125%–250% PerMonitorV2 displays.
+pub(crate) fn compute_dpi_scaled_cursor_px(base_px: u32, monitor_dpi: u32) -> u32 {
+    let dpi = monitor_dpi.clamp(96, 480) as f64;
+    ((base_px.max(1) as f64) * (dpi / 96.0))
+        .round()
+        .clamp(16.0, 128.0) as u32
+}
+
+fn config_has_auto_sized_cursor(config: &AppConfig, target: CursorOverlayTarget) -> bool {
+    if config.cursor_theme != CursorTheme::Custom {
+        return true;
+    }
+    let mut any_slot = false;
+    for role in CursorRole::ALL {
+        if let Some(slot) = config.effective_cursor_slot(role) {
+            any_slot = true;
+            if slot.size_px == 0 {
+                return true;
+            }
+        }
+    }
+    !any_slot && target == CursorOverlayTarget::Studio && config.monitor_hz_cursor_overlay
+}
+
 fn build_prepared_sprite_from_asset(
     asset: &crate::mods::cursor_decoder::DecodedCursorAsset,
     slot: Option<&CursorSlotConfig>,
+    monitor_dpi: u32,
 ) -> Option<PreparedCursorSprite> {
     if asset.frames.is_empty() {
         return None;
@@ -897,6 +983,7 @@ fn build_prepared_sprite_from_asset(
     let mut scaled_frames: Vec<(u32, u32, Vec<u8>, i32, i32, u32)> =
         Vec::with_capacity(asset.frames.len());
 
+    let explicit_px = slot.map(|s| s.size_px).unwrap_or(0);
     for frame in &asset.frames {
         let (raw_hx, raw_hy) = if let Some(s) = slot {
             crate::mods::cursor_decoder::resolve_hotspot_px(
@@ -908,10 +995,38 @@ fn build_prepared_sprite_from_asset(
         } else {
             (frame.width / 2, frame.height / 2)
         };
-        let target_px = slot.map(|s| s.size_px).unwrap_or(0);
-        let (sw, sh, rgba, hx, hy) =
-            crate::mods::cursor_decoder::scale_cursor_frame(frame, raw_hx, raw_hy, target_px)
+        let (mut sw, mut sh, mut rgba, mut hx, mut hy) =
+            crate::mods::cursor_decoder::scale_cursor_frame(frame, raw_hx, raw_hy, explicit_px)
                 .ok()?;
+
+        // Auto-sized (`size_px == 0`) cursors scale cleanly with the active monitor's DPI up to 128px.
+        if explicit_px == 0 && monitor_dpi > 96 {
+            let base_max = sw.max(sh).max(1);
+            let desired_max = compute_dpi_scaled_cursor_px(base_max, monitor_dpi);
+            if desired_max != base_max {
+                let scale = (desired_max as f64) / (base_max as f64);
+                let nw = ((sw as f64) * scale).round().clamp(1.0, 128.0) as u32;
+                let nh = ((sh as f64) * scale).round().clamp(1.0, 128.0) as u32;
+                if let Some(img) = image::RgbaImage::from_raw(sw, sh, rgba.clone()) {
+                    let filter = if nw > sw || nh > sh {
+                        image::imageops::FilterType::Nearest
+                    } else {
+                        image::imageops::FilterType::Lanczos3
+                    };
+                    let resized = image::imageops::resize(&img, nw, nh, filter);
+                    hx = ((hx as f64) * (nw as f64 / sw.max(1) as f64))
+                        .round()
+                        .clamp(0.0, (nw.saturating_sub(1)) as f64) as u32;
+                    hy = ((hy as f64) * (nh as f64 / sh.max(1) as f64))
+                        .round()
+                        .clamp(0.0, (nh.saturating_sub(1)) as f64) as u32;
+                    sw = nw;
+                    sh = nh;
+                    rgba = resized.into_raw();
+                }
+            }
+        }
+
         let delay = if asset.frames.len() > 1 {
             frame.delay_ms.clamp(20, 5000)
         } else {
@@ -958,7 +1073,11 @@ fn build_prepared_sprite_from_asset(
     })
 }
 
-fn prepare_cursor_set(config: &AppConfig, target: CursorOverlayTarget) -> Option<PreparedCursorSet> {
+fn prepare_cursor_set_for_dpi(
+    config: &AppConfig,
+    target: CursorOverlayTarget,
+    monitor_dpi: u32,
+) -> Option<PreparedCursorSet> {
     use crate::mods::asset_manager::AssetModManager;
 
     let mut slots: [Option<PreparedCursorSprite>; 5] = [None, None, None, None, None];
@@ -968,7 +1087,7 @@ fn prepare_cursor_set(config: &AppConfig, target: CursorOverlayTarget) -> Option
             if let Some(slot_cfg) = config.effective_cursor_slot(role) {
                 if let Ok((asset, _)) = AssetModManager::load_cursor_asset_for_slot(&slot_cfg) {
                     slots[role.as_index()] =
-                        build_prepared_sprite_from_asset(&asset, Some(&slot_cfg));
+                        build_prepared_sprite_from_asset(&asset, Some(&slot_cfg), monitor_dpi);
                 }
             }
         }
@@ -984,13 +1103,14 @@ fn prepare_cursor_set(config: &AppConfig, target: CursorOverlayTarget) -> Option
                 AssetModManager::load_cursor_asset_for_preview_role(&fallback, CursorRole::Normal)
             {
                 slots[CursorRole::Normal.as_index()] =
-                    build_prepared_sprite_from_asset(&asset, None);
+                    build_prepared_sprite_from_asset(&asset, None, monitor_dpi);
             }
         }
     } else if let Ok((asset, _)) =
         AssetModManager::load_cursor_asset_for_preview_role(config, CursorRole::Normal)
     {
-        slots[CursorRole::Normal.as_index()] = build_prepared_sprite_from_asset(&asset, None);
+        slots[CursorRole::Normal.as_index()] =
+            build_prepared_sprite_from_asset(&asset, None, monitor_dpi);
     }
 
     if slots.iter().all(Option::is_none) {
@@ -1033,6 +1153,7 @@ pub struct CursorOverlayConfigSig {
     pub frame_index: usize,
     pub slots: [Option<CursorSlotSig>; 5],
     pub monitor_hz_cursor_overlay: bool,
+    pub apply_mods_to_studio: bool,
 }
 
 fn file_meta_sig(path: &std::path::Path) -> Option<(u64, u64)> {
@@ -1081,6 +1202,7 @@ pub fn cursor_overlay_config_signature(config: &AppConfig) -> CursorOverlayConfi
         frame_index: config.custom_cursor_frame_index,
         slots,
         monitor_hz_cursor_overlay: config.monitor_hz_cursor_overlay,
+        apply_mods_to_studio: config.apply_mods_to_studio,
     }
 }
 
@@ -1287,13 +1409,22 @@ impl CursorOverlayHandle {
         }
         #[cfg(windows)]
         {
-            let cursor_set = prepare_cursor_set(config, target)?;
+            let initial_dpi = win32_overlay::detect_system_dpi();
+            let cursor_set = prepare_cursor_set_for_dpi(config, target, initial_dpi)?;
+            let config_clone = config.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_clone = Arc::clone(&stop);
             let worker = std::thread::Builder::new()
                 .name("oxidestrap-cursor-overlay".to_string())
                 .spawn(move || {
-                    win32_overlay::run_overlay_loop(target_pid, target, cursor_set, stop_clone);
+                    win32_overlay::run_overlay_loop(
+                        target_pid,
+                        target,
+                        config_clone,
+                        cursor_set,
+                        initial_dpi,
+                        stop_clone,
+                    );
                 })
                 .ok()?;
             Some(Self {
@@ -1382,7 +1513,7 @@ mod win32_overlay {
     use windows_sys::Win32::Graphics::Gdi::{
         ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
         GetBitmapBits, GetObjectW, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAP, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryW,
@@ -1565,9 +1696,38 @@ mod win32_overlay {
         }
     }
 
+    type GetDpiForWindowFn = unsafe extern "system" fn(hwnd: HWND) -> u32;
+    type GetDpiForSystemFn = unsafe extern "system" fn() -> u32;
+
+    pub(super) fn detect_system_dpi() -> u32 {
+        unsafe {
+            let user32_w: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+            let hmod = GetModuleHandleW(user32_w.as_ptr());
+            if !hmod.is_null() {
+                if let Some(p) = GetProcAddress(hmod, b"GetDpiForSystem\0".as_ptr()) {
+                    let f: GetDpiForSystemFn = std::mem::transmute(p);
+                    let dpi = f();
+                    if (96..=480).contains(&dpi) {
+                        return dpi;
+                    }
+                }
+            }
+            96
+        }
+    }
+
+    unsafe fn resolve_get_dpi_for_window() -> Option<GetDpiForWindowFn> {
+        let user32_w: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(user32_w.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr()).map(|p| std::mem::transmute(p))
+    }
+
     /// Caches `HCURSOR` role/transparency checks, multi-PID ownership lookups, client rects,
-    /// and unfocused hover Z-order probes so steady-state frames avoid GDI allocations,
-    /// ToolHelp snapshots, and redundant DWM ALPC IPCs.
+    /// per-window DPI, and unfocused hover Z-order probes so steady-state frames avoid GDI
+    /// allocations, ToolHelp snapshots, and redundant DWM ALPC IPCs.
     struct StudioCursorProbeCache {
         target: CursorOverlayTarget,
         pid_cache: super::PidOwnershipCache,
@@ -1577,11 +1737,13 @@ mod win32_overlay {
         cached_client_rect_hwnd: isize,
         cached_client_rect: ScreenRect,
         cached_client_rect_ms: u64,
+        cached_window_dpi: u32,
+        get_dpi_for_window: Option<GetDpiForWindowFn>,
         hover_cache: super::HoverProbeCache,
     }
 
     impl StudioCursorProbeCache {
-        fn new(target: CursorOverlayTarget) -> Self {
+        fn new(target: CursorOverlayTarget, initial_dpi: u32) -> Self {
             Self {
                 target,
                 pid_cache: super::PidOwnershipCache::new(),
@@ -1596,6 +1758,8 @@ mod win32_overlay {
                     bottom: 0,
                 },
                 cached_client_rect_ms: 0,
+                cached_window_dpi: initial_dpi,
+                get_dpi_for_window: unsafe { resolve_get_dpi_for_window() },
                 hover_cache: super::HoverProbeCache::default(),
             }
         }
@@ -1608,9 +1772,9 @@ mod win32_overlay {
         ) -> bool {
             let target = self.target;
             self.pid_cache
-                .lookup_or_compute(target_pid, query_pid, now_ms, || {
+                .lookup_or_compute_classified(target_pid, query_pid, now_ms, || {
                     if query_pid_matches_target_exe(query_pid, target) == Some(false) {
-                        return false;
+                        return super::PidOwnershipOutcome::ForeignExe;
                     }
                     let family_pids = match target {
                         CursorOverlayTarget::Studio => {
@@ -1627,13 +1791,19 @@ mod win32_overlay {
                             pid == target_pid || crate::launcher::process::is_watcher_running(pid)
                         })
                         .min();
-                    super::should_watcher_own_foreground_pid(
+                    if super::should_watcher_own_foreground_pid(
                         target_pid,
                         query_pid,
                         &family_pids,
                         query_has_own_watcher,
                         min_watched,
-                    )
+                    ) {
+                        super::PidOwnershipOutcome::Owned
+                    } else if family_pids.contains(&query_pid) {
+                        super::PidOwnershipOutcome::SiblingOwnedElsewhere
+                    } else {
+                        super::PidOwnershipOutcome::ForeignExe
+                    }
                 })
         }
 
@@ -1859,7 +2029,7 @@ mod win32_overlay {
         target_pid: u32,
         overlay_hwnd: HWND,
         probe_cache: &mut StudioCursorProbeCache,
-    ) -> CursorFrameSample {
+    ) -> (CursorFrameSample, Option<u32>) {
         let now_ms = GetTickCount64();
         let mut pt = POINT { x: 0, y: 0 };
         let _ = GetCursorPos(&mut pt);
@@ -1919,11 +2089,13 @@ mod win32_overlay {
             (false, false, CursorRole::Normal)
         };
 
+        let mut active_dpi: Option<u32> = None;
         let client_rect = if target_active && !active_hwnd.is_null() {
             let hwnd_val = active_hwnd as isize;
             if probe_cache.cached_client_rect_hwnd == hwnd_val
                 && now_ms.saturating_sub(probe_cache.cached_client_rect_ms) < 100
             {
+                active_dpi = Some(probe_cache.cached_window_dpi);
                 probe_cache.cached_client_rect
             } else {
                 let mut rect = ScreenRect {
@@ -1953,6 +2125,13 @@ mod win32_overlay {
                         };
                     }
                 }
+                if let Some(get_dpi) = probe_cache.get_dpi_for_window {
+                    let d = get_dpi(active_hwnd);
+                    if (96..=480).contains(&d) {
+                        probe_cache.cached_window_dpi = d;
+                    }
+                }
+                active_dpi = Some(probe_cache.cached_window_dpi);
                 probe_cache.cached_client_rect_hwnd = hwnd_val;
                 probe_cache.cached_client_rect = rect;
                 probe_cache.cached_client_rect_ms = now_ms;
@@ -1969,7 +2148,9 @@ mod win32_overlay {
         };
 
         let (rbutton_down, clip_rect) = if target_active {
-            let rbtn = (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000) != 0;
+            // Gate right-button orbit tracking on foreground ownership so hovering an unfocused
+            // Roblox window while right-clicking in another app never triggers RMB anchoring.
+            let rbtn = target_is_foreground && (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000) != 0;
             let mut clip_rc: RECT = std::mem::zeroed();
             let clip = if GetClipCursor(&mut clip_rc) != 0 {
                 Some(ScreenRect {
@@ -1986,20 +2167,23 @@ mod win32_overlay {
             (false, None)
         };
 
-        CursorFrameSample {
-            target_is_foreground,
-            target_is_hovered,
-            target_is_minimized,
-            os_cursor_hidden,
-            os_cursor_suppressed,
-            active_role,
-            client_rect,
-            cursor_x: pt.x,
-            cursor_y: pt.y,
-            rbutton_down,
-            clip_rect,
-            now_ms,
-        }
+        (
+            CursorFrameSample {
+                target_is_foreground,
+                target_is_hovered,
+                target_is_minimized,
+                os_cursor_hidden,
+                os_cursor_suppressed,
+                active_role,
+                client_rect,
+                cursor_x: pt.x,
+                cursor_y: pt.y,
+                rbutton_down,
+                clip_rect,
+                now_ms,
+            },
+            active_dpi,
+        )
     }
 
     struct RoleFrameMeta {
@@ -2009,10 +2193,72 @@ mod win32_overlay {
         total_cycle_ms: u64,
     }
 
+    fn build_role_meta(cursor_set: &PreparedCursorSet) -> [Option<RoleFrameMeta>; 5] {
+        let mut role_meta: [Option<RoleFrameMeta>; 5] = [None, None, None, None, None];
+        for (role_idx, maybe_sprite) in cursor_set.slots.iter().enumerate() {
+            let Some(sprite) = maybe_sprite else {
+                continue;
+            };
+            if sprite.frames.is_empty() {
+                continue;
+            }
+            let delays: Vec<u32> = sprite.frames.iter().map(|f| f.delay_ms).collect();
+            let (frame_ends_ms, total_cycle_ms) = super::precompute_animation_deadlines(&delays);
+            role_meta[role_idx] = Some(RoleFrameMeta {
+                width: sprite.width as i32,
+                height: sprite.height as i32,
+                frame_ends_ms,
+                total_cycle_ms,
+            });
+        }
+        role_meta
+    }
+
+    unsafe fn create_reusable_dib(
+        mem_dc: HDC,
+        dib_w: i32,
+        dib_h: i32,
+    ) -> Option<(HBITMAP, *mut core::ffi::c_void)> {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dib_w,
+                biHeight: -dib_h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: (dib_w * dib_h * 4) as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+        let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut dib_bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if hbmp.is_null() || dib_bits.is_null() {
+            if !hbmp.is_null() {
+                DeleteObject(hbmp as _);
+            }
+            return None;
+        }
+        Some((hbmp, dib_bits))
+    }
+
     pub(super) fn run_overlay_loop(
         target_pid: u32,
         target: CursorOverlayTarget,
-        cursor_set: PreparedCursorSet,
+        config: AppConfig,
+        mut cursor_set: PreparedCursorSet,
+        initial_dpi: u32,
         stop: Arc<AtomicBool>,
     ) {
         unsafe {
@@ -2041,7 +2287,7 @@ mod win32_overlay {
                 | WS_EX_NOACTIVATE
                 | WS_EX_TOOLWINDOW;
 
-            let (dib_w, dib_h) = cursor_set.max_dimensions();
+            let (mut dib_w, mut dib_h) = cursor_set.max_dimensions();
             let hwnd = CreateWindowExW(
                 ex_style,
                 class_w.as_ptr(),
@@ -2066,25 +2312,7 @@ mod win32_overlay {
                 return;
             }
 
-            let mut role_meta: [Option<RoleFrameMeta>; 5] = [None, None, None, None, None];
-            for (role_idx, maybe_sprite) in cursor_set.slots.iter().enumerate() {
-                let Some(sprite) = maybe_sprite else {
-                    continue;
-                };
-                if sprite.frames.is_empty() {
-                    continue;
-                }
-                let delays: Vec<u32> = sprite.frames.iter().map(|f| f.delay_ms).collect();
-                let (frame_ends_ms, total_cycle_ms) =
-                    super::precompute_animation_deadlines(&delays);
-                role_meta[role_idx] = Some(RoleFrameMeta {
-                    width: sprite.width as i32,
-                    height: sprite.height as i32,
-                    frame_ends_ms,
-                    total_cycle_ms,
-                });
-            }
-
+            let mut role_meta = build_role_meta(&cursor_set);
             if role_meta.iter().all(Option::is_none) {
                 DeleteDC(mem_dc);
                 DestroyWindow(hwnd);
@@ -2092,42 +2320,16 @@ mod win32_overlay {
             }
 
             // Single reusable top-down 32-bpp DIB (eliminates up to 300 GDI HBITMAPs and 2x BGRA RAM).
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: dib_w,
-                    biHeight: -dib_h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: (dib_w * dib_h * 4) as u32,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed()],
-            };
-            let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let hbmp = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut dib_bits,
-                std::ptr::null_mut(),
-                0,
-            );
-            if hbmp.is_null() || dib_bits.is_null() {
-                if !hbmp.is_null() {
-                    DeleteObject(hbmp as _);
-                }
+            let Some((mut hbmp, mut dib_bits)) = create_reusable_dib(mem_dc, dib_w, dib_h) else {
                 DeleteDC(mem_dc);
                 DestroyWindow(hwnd);
                 return;
-            }
+            };
             let old_bmp = SelectObject(mem_dc, hbmp as _);
-            let dib_byte_len = (dib_w as usize) * (dib_h as usize) * 4;
+            let mut dib_byte_len = (dib_w as usize) * (dib_h as usize) * 4;
             let mut uploaded_slot_frame: Option<(usize, usize)> = None;
+            let mut current_dpi = initial_dpi;
+            let has_auto_sized = super::config_has_auto_sized_cursor(&config, target);
 
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
@@ -2138,8 +2340,8 @@ mod win32_overlay {
             let pt_src = POINT { x: 0, y: 0 };
 
             let pacer = DwmPacer::load();
-            let mut probe_cache = StudioCursorProbeCache::new(target);
-            let mut detector = CursorLockDetector::new();
+            let mut probe_cache = StudioCursorProbeCache::new(target, initial_dpi);
+            let mut detector = CursorLockDetector::for_target(target);
             let mut currently_visible = false;
             let mut hidden_since_ms: Option<u64> = None;
             let mut visible_os_since_ms: Option<u64> = None;
@@ -2195,7 +2397,50 @@ mod win32_overlay {
                     DispatchMessageW(&msg);
                 }
 
-                let sample = sample_frame(target_pid, hwnd, &mut probe_cache);
+                let (sample, active_dpi_opt) = sample_frame(target_pid, hwnd, &mut probe_cache);
+
+                // Rebuild auto-sized cursor sprites cleanly when moving Roblox/Studio across monitors with different DPI.
+                if let Some(new_dpi) = active_dpi_opt {
+                    if new_dpi != current_dpi {
+                        current_dpi = new_dpi;
+                        if has_auto_sized {
+                            if let Some(new_set) =
+                                super::prepare_cursor_set_for_dpi(&config, target, new_dpi)
+                            {
+                                let new_meta = build_role_meta(&new_set);
+                                if new_meta.iter().any(Option::is_some) {
+                                    let (new_w, new_h) = new_set.max_dimensions();
+                                    let dib_ready = if (new_w, new_h) != (dib_w, dib_h) {
+                                        if let Some((new_hbmp, new_bits)) =
+                                            create_reusable_dib(mem_dc, new_w, new_h)
+                                        {
+                                            SelectObject(mem_dc, new_hbmp as _);
+                                            DeleteObject(hbmp as _);
+                                            hbmp = new_hbmp;
+                                            dib_bits = new_bits;
+                                            dib_w = new_w;
+                                            dib_h = new_h;
+                                            dib_byte_len =
+                                                (new_w as usize) * (new_h as usize) * 4;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    if dib_ready {
+                                        cursor_set = new_set;
+                                        role_meta = new_meta;
+                                        uploaded_slot_frame = None;
+                                        last_pos = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let resolved = cursor_set
                     .resolve_role_idx(sample.active_role)
                     .and_then(|idx| {
@@ -2252,7 +2497,7 @@ mod win32_overlay {
                                 cx: meta.width,
                                 cy: meta.height,
                             };
-                            let _ = UpdateLayeredWindow(
+                            let ok = UpdateLayeredWindow(
                                 hwnd,
                                 std::ptr::null_mut(),
                                 &pt_dst,
@@ -2262,12 +2507,14 @@ mod win32_overlay {
                                 0,
                                 &blend,
                                 ULW_ALPHA,
-                            );
-                            uploaded_slot_frame = Some((role_idx, active_frame_idx));
-                            last_pos = Some((win_x, win_y));
+                            ) != 0;
+                            if ok {
+                                uploaded_slot_frame = Some((role_idx, active_frame_idx));
+                                last_pos = Some((win_x, win_y));
+                            }
                         } else if last_pos != Some((win_x, win_y)) {
                             // Zero-copy DWM move BEFORE showing (prevents 1-frame flash at stale hidden coords)
-                            let _ = UpdateLayeredWindow(
+                            let ok = UpdateLayeredWindow(
                                 hwnd,
                                 std::ptr::null_mut(),
                                 &pt_dst,
@@ -2277,32 +2524,40 @@ mod win32_overlay {
                                 0,
                                 std::ptr::null(),
                                 0,
-                            );
-                            last_pos = Some((win_x, win_y));
+                            ) != 0;
+                            if ok {
+                                last_pos = Some((win_x, win_y));
+                            } else {
+                                // Reset upload latch so static cursors recover on the next frame
+                                uploaded_slot_frame = None;
+                                last_pos = None;
+                            }
                         }
-                        if !currently_visible {
-                            SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
-                            );
-                            currently_visible = true;
-                            last_topmost_ms = sample.now_ms;
-                        } else if sample.now_ms.saturating_sub(last_topmost_ms) >= 2000 {
-                            SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                            );
-                            last_topmost_ms = sample.now_ms;
+                        if uploaded_slot_frame.is_some() {
+                            if !currently_visible {
+                                SetWindowPos(
+                                    hwnd,
+                                    HWND_TOPMOST,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                                );
+                                currently_visible = true;
+                                last_topmost_ms = sample.now_ms;
+                            } else if sample.now_ms.saturating_sub(last_topmost_ms) >= 2000 {
+                                SetWindowPos(
+                                    hwnd,
+                                    HWND_TOPMOST,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                                );
+                                last_topmost_ms = sample.now_ms;
+                            }
                         }
                     }
                     CursorOverlayVisibility::Hide => {
@@ -2669,6 +2924,18 @@ mod tests {
         );
         a.custom_cursor_size_px = 50;
         b.custom_cursor_hotspot_x = 0.25;
+        assert_ne!(
+            cursor_overlay_config_signature(&a),
+            cursor_overlay_config_signature(&b)
+        );
+        a.custom_cursor_hotspot_x = 0.25;
+        b.monitor_hz_cursor_overlay = !a.monitor_hz_cursor_overlay;
+        assert_ne!(
+            cursor_overlay_config_signature(&a),
+            cursor_overlay_config_signature(&b)
+        );
+        a.monitor_hz_cursor_overlay = b.monitor_hz_cursor_overlay;
+        b.apply_mods_to_studio = !a.apply_mods_to_studio;
         assert_ne!(
             cursor_overlay_config_signature(&a),
             cursor_overlay_config_signature(&b)
@@ -3380,5 +3647,89 @@ mod tests {
             select_overlay_pacing_mode(unfocused, false, &mut hidden_since, &mut visible_os_since),
             OverlayPacingMode::Idle50Ms
         );
+    }
+
+    #[test]
+    fn test_studio_play_solo_center_pass_stays_visible_without_tight_clip_or_warp() {
+        let mut studio_det = CursorLockDetector::for_target(CursorOverlayTarget::Studio);
+        let rc = sample_window();
+        let (cx, cy) = rc.center();
+
+        // Studio Play-Solo hides OS cursor via ShowCursor(FALSE) (os_cursor_suppressed=true)
+        // even during free-mouse play: gliding smoothly across exact center MUST stay visible!
+        let mut s_approach = mk_sample(rc, true, cx - 20, cy, false, None, 12_000);
+        s_approach.os_cursor_suppressed = true;
+        assert_eq!(
+            studio_det.evaluate(s_approach, 16, 16),
+            CursorOverlayVisibility::ShowAt {
+                win_x: cx - 36,
+                win_y: cy - 16
+            }
+        );
+
+        let mut s_center = mk_sample(rc, true, cx, cy, false, None, 12_006);
+        s_center.os_cursor_suppressed = true;
+        assert_eq!(
+            studio_det.evaluate(s_center, 16, 16),
+            CursorOverlayVisibility::ShowAt {
+                win_x: cx - 16,
+                win_y: cy - 16
+            },
+            "Studio Play-Solo cursor passing through center without tight_clip/warp must stay visible"
+        );
+
+        // Continuing across center remains visible
+        let mut s_past = mk_sample(rc, true, cx + 25, cy, false, None, 12_012);
+        s_past.os_cursor_suppressed = true;
+        assert_eq!(
+            studio_det.evaluate(s_past, 16, 16),
+            CursorOverlayVisibility::ShowAt {
+                win_x: cx + 9,
+                win_y: cy - 16
+            }
+        );
+
+        // Genuine leave-and-snap-back warp in Studio DOES hide cleanly
+        let mut w0 = mk_sample(rc, true, cx, cy, false, None, 12_100);
+        w0.os_cursor_suppressed = true;
+        let _ = studio_det.evaluate(w0, 16, 16);
+        let mut w1 = mk_sample(rc, true, cx + 12, cy + 5, false, None, 12_106);
+        w1.os_cursor_suppressed = true;
+        let _ = studio_det.evaluate(w1, 16, 16);
+        let mut w2 = mk_sample(rc, true, cx, cy, false, None, 12_112);
+        w2.os_cursor_suppressed = true;
+        assert_eq!(
+            studio_det.evaluate(w2, 16, 16),
+            CursorOverlayVisibility::Hide,
+            "Studio Play-Solo genuine center warp must still lock and hide"
+        );
+
+        // Verify sibling arbitration TTL (1.5s) vs foreign exe TTL (30s) and DPI scaling helper
+        let mut cache = PidOwnershipCache::new();
+        let mut calls = 0usize;
+        assert!(!cache.lookup_or_compute_classified(100, 200, 1_000, || {
+            calls += 1;
+            PidOwnershipOutcome::SiblingOwnedElsewhere
+        }));
+        assert!(!cache.lookup_or_compute_classified(100, 300, 1_000, || {
+            calls += 1;
+            PidOwnershipOutcome::ForeignExe
+        }));
+        assert_eq!(calls, 2);
+        // At +1500ms: sibling refreshes (calls=3), foreign stays cached (still 3)
+        assert!(cache.lookup_or_compute_classified(100, 200, 2_500, || {
+            calls += 1;
+            PidOwnershipOutcome::Owned
+        }));
+        assert!(!cache.lookup_or_compute_classified(100, 300, 2_500, || {
+            calls += 1;
+            PidOwnershipOutcome::Owned
+        }));
+        assert_eq!(calls, 3);
+
+        assert_eq!(compute_dpi_scaled_cursor_px(32, 96), 32);
+        assert_eq!(compute_dpi_scaled_cursor_px(32, 144), 48);
+        assert_eq!(compute_dpi_scaled_cursor_px(64, 192), 128);
+        assert_eq!(compute_dpi_scaled_cursor_px(64, 288), 128);
     }
 }

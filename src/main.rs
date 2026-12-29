@@ -22,6 +22,81 @@ use ui::splash::SplashApp;
 
 
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+#[cfg(windows)]
+struct NamedProcessMutex {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    acquired: bool,
+}
+
+#[cfg(windows)]
+enum NamedMutexAttempt {
+    Acquired(NamedProcessMutex),
+    TimedOut,
+    Unavailable,
+}
+
+#[cfg(windows)]
+impl NamedProcessMutex {
+    fn try_acquire(name: &str, timeout_ms: u32) -> NamedMutexAttempt {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return NamedMutexAttempt::Unavailable;
+            }
+            let res = WaitForSingleObject(handle, timeout_ms);
+            // 0 = WAIT_OBJECT_0, 0x80 = WAIT_ABANDONED
+            if res == 0 || res == 0x80 {
+                NamedMutexAttempt::Acquired(Self {
+                    handle,
+                    acquired: true,
+                })
+            } else {
+                CloseHandle(handle);
+                if res == WAIT_TIMEOUT {
+                    NamedMutexAttempt::TimedOut
+                } else {
+                    NamedMutexAttempt::Unavailable
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NamedProcessMutex {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+        unsafe {
+            if !self.handle.is_null() {
+                if self.acquired {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum CliLaunchIntent {
     PreviewSplash { is_studio: bool },
@@ -61,7 +136,12 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         .collect();
 
     if let Some(splash_idx) = positional.iter().position(|&a| a == "--splash-studio") {
-        let place_path = positional.get(splash_idx + 1).map(std::path::Path::new);
+        let place_path = positional
+            .get(splash_idx + 1)
+            .copied()
+            .map(|a| a.trim_matches('"').trim_matches('\'').trim())
+            .filter(|clean| !clean.is_empty() && !clean.starts_with('-'))
+            .map(std::path::Path::new);
         let mut params = LaunchParams::from_studio_place(place_path);
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
@@ -108,9 +188,15 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         .position(|&a| a == "-studio" || a == "--studio")
     {
         let mut params = if let Some(&arg_val) = positional.get(studio_idx + 1) {
-            if LaunchParams::is_supported_studio_file_arg(arg_val) {
-                let clean = arg_val.trim_matches('"').trim_matches('\'').trim();
+            let clean = arg_val.trim_matches('"').trim_matches('\'').trim();
+            if LaunchParams::is_supported_studio_file_arg(clean) {
                 LaunchParams::from_studio_place(Some(std::path::Path::new(clean)))
+            } else if LaunchParams::is_supported_uri_arg(arg_val) {
+                let mut p = LaunchParams::parse(arg_val);
+                p.is_studio = true;
+                p
+            } else if clean.is_empty() || clean.starts_with('-') {
+                LaunchParams::from_studio_place(None)
             } else {
                 let mut p = LaunchParams::parse(arg_val);
                 p.is_studio = true;
@@ -150,16 +236,17 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
     None
 }
 
-fn prepare_player_launch_env(multi_instance_enabled: bool) {
+fn prepare_player_launch_env(multi_instance_enabled: bool, safe_mode: bool) {
     // Synchronously reap any leftover `--launch-to-tray` or >=20s zombie holdovers before
     // configuring multi-instance handles and launching `RobloxPlayerBeta.exe`.
-    crate::launcher::process::clean_tray_holdover_processes_before_launch();
-    if crate::config::Paths::server_state_file().exists()
-        && !crate::launcher::process::is_roblox_running()
-    {
+    let (_cleaned, remaining_players) =
+        crate::launcher::process::clean_tray_holdover_processes_before_launch_with_remaining();
+    if remaining_players == 0 && crate::config::Paths::server_state_file().exists() {
         crate::launcher::server_tracker::ActiveServerState::clear();
     }
-    crate::launcher::process::set_multi_instance_enabled(multi_instance_enabled);
+    if !safe_mode {
+        crate::launcher::process::set_multi_instance_enabled(multi_instance_enabled);
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -179,8 +266,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cfg = AppConfig::load();
                 let mut options = crate::ui::overlay_hud::OverlayOptions::from_config(&cfg);
                 if args.len() > 4 {
-                    if let Some(duration_secs) = args.get(4).and_then(|s| s.parse::<f32>().ok()) {
-                        options.duration_secs = duration_secs;
+                    if let Some(duration_secs) = args
+                        .get(4)
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .filter(|v| v.is_finite())
+                    {
+                        options.duration_secs = duration_secs.clamp(1.5, 15.0);
                     }
                     if let Some(pos) = args.get(5) {
                         options.position = crate::config::OverlayPosition::from_cli_arg(pos);
@@ -242,6 +333,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--help" | "-h" => {
+                attach_parent_console();
                 println!("OxideStrap - High-Performance Roblox Bootstrapper & Launcher");
                 println!();
                 println!("Usage: oxidestrap.exe [OPTIONS] [URI | FILE]");
@@ -265,18 +357,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--install" => {
+                attach_parent_console();
                 match Installer::install() {
-                    Ok(path) => println!("OxideStrap installed to {:?}", path),
-                    Err(e) => eprintln!("Installation failed: {}", e),
+                    Ok(path) => {
+                        println!("OxideStrap installed to {:?}", path);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("Installation failed: {}", e);
+                        std::process::exit(1);
+                    }
                 }
-                return Ok(());
             }
             "--uninstall" => {
+                attach_parent_console();
                 match Installer::uninstall() {
-                    Ok(_) => println!("OxideStrap uninstalled successfully."),
-                    Err(e) => eprintln!("Uninstall failed: {}", e),
+                    Ok(_) => {
+                        println!("OxideStrap uninstalled successfully.");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("Uninstall failed: {}", e);
+                        std::process::exit(1);
+                    }
                 }
-                return Ok(());
             }
             "--installer" => {
                 crate::launcher::process::restore_current_process_normal_qos();
@@ -303,6 +407,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Headless settings & GPU VSync/DirectX synchronization without touching running sessions
     if args.get(1).map(|s| s.as_str()) == Some("--sync-settings") {
+        #[cfg(windows)]
+        let _sync_lock = match NamedProcessMutex::try_acquire("Local\\OxideStrap_SettingsSync_Lock", 5000) {
+            NamedMutexAttempt::Acquired(guard) => Some(guard),
+            NamedMutexAttempt::TimedOut => return Ok(()),
+            NamedMutexAttempt::Unavailable => None,
+        };
         let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force(config.target_fps);
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -311,12 +421,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_deref()
                     .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
                 {
-                    let _ = crate::fastflags::manager::FastFlagManager::apply_engine_xml_boost_profile(
+                    let _ = crate::fastflags::manager::FastFlagManager::apply_engine_xml_boost_profile_xml_only(
                         config.target_fps,
                         Some(profile),
                     );
                 } else {
-                    let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings(config.target_fps);
+                    let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings_xml_only(config.target_fps);
                 }
             });
             s.spawn(|| {
@@ -333,6 +443,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             s.spawn(|| {
                 crate::fastflags::manager::FastFlagManager::sync_to_installed_studio(&config);
+                let _ = crate::mods::asset_manager::AssetModManager::sync_studio_cursor_overlay_to_installed(&config);
             });
         });
         return Ok(());
@@ -345,12 +456,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(CliLaunchIntent::LaunchSplash(params)) => {
             if !params.is_studio {
-                prepare_player_launch_env(config.multi_instance_enabled);
+                prepare_player_launch_env(config.multi_instance_enabled, params.safe_mode);
             }
-            SplashApp::run(params, config)?;
+            let raw_cli_args: Vec<String> = args.iter().skip(1).cloned().collect();
+            SplashApp::run_with_cli_args(params, config, raw_cli_args)?;
             return Ok(());
         }
         None => {}
+    }
+
+    // Single-instance Main Window reuse: bring any existing OxideStrap GUI to front cleanly
+    // BEFORE taking multi-instance handles so a second GUI launch never briefly grabs/abandons ROBLOX_singletonMutex.
+    if crate::ui::focus_existing_main_window() {
+        return Ok(());
     }
 
     crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
@@ -359,11 +477,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         let aumid: Vec<u16> = "OxideStrap\0".encode_utf16().collect();
         let _ = windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(aumid.as_ptr());
-    }
-
-    // Single-instance Main Window reuse: bring any existing OxideStrap GUI to front cleanly
-    if crate::ui::focus_existing_main_window() {
-        return Ok(());
     }
 
     // Default action / --menu: Open Configuration Dashboard with pre-loaded config
@@ -526,5 +639,22 @@ mod tests {
             parse_cli_launch_intent(&s(&["oxidestrap.exe", "--menu"])),
             None
         );
+
+        // Flag-like arguments after --splash-studio or --studio must NOT be treated as file paths
+        match parse_cli_launch_intent(&s(&["oxidestrap.exe", "--splash-studio", "--unexpected-flag"])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.is_studio);
+                assert_eq!(p.local_place_file, None);
+            }
+            other => panic!("Unexpected intent for --splash-studio --unexpected-flag: {:?}", other),
+        }
+        match parse_cli_launch_intent(&s(&["oxidestrap.exe", "--studio", "--unexpected-flag"])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.is_studio);
+                assert_eq!(p.local_place_file, None);
+                assert!(p.to_studio_exec_args().is_empty());
+            }
+            other => panic!("Unexpected intent for --studio --unexpected-flag: {:?}", other),
+        }
     }
 }

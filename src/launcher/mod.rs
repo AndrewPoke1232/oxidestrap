@@ -7,6 +7,7 @@ pub mod fast_launch;
 pub mod fps_optimizer;
 pub mod gpu_driver;
 pub mod installer;
+pub mod load_accelerator;
 pub mod log_watcher;
 pub mod net_geo;
 pub mod notification;

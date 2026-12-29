@@ -5,10 +5,22 @@ use eframe::egui;
 use crate::config::Paths;
 use crate::launcher::crash_reports::{CrashReport, CrashReportManager, CrashTarget};
 use crate::ui::app::{ActiveTab, MainWindow};
+use crate::ui::i18n::{effective_language, tr_owned, tr_str};
+use crate::ui::icons::{
+    icon_button, icon_button_colored, icon_heading, paint_ui_icon, UiIcon,
+};
+use crate::ui::style::StyleManager;
+use crate::ui::themes::ThemePalette;
 
 impl MainWindow {
     pub(in crate::ui) fn refresh_crash_reports_cache(&mut self, force: bool) {
-        if !force && self.qol.cached_crash_reports.1.elapsed() < Duration::from_secs(3) {
+        if !force
+            && self
+                .qol
+                .cached_crash_reports
+                .1
+                .map_or(false, |t| t.elapsed() < Duration::from_secs(3))
+        {
             return;
         }
         let reports = CrashReportManager::list_reports();
@@ -19,16 +31,18 @@ impl MainWindow {
         } else {
             self.qol.selected_crash_report_id = reports.first().map(|r| r.id.clone());
         }
-        self.qol.cached_crash_reports = (reports, Instant::now());
+        self.qol.cached_crash_reports = (reports, Some(Instant::now()));
     }
 
     pub(in crate::ui) fn mark_unread_crash_report_cleared(&mut self) {
         if self.state.last_unread_crash_report_id.is_some() {
             self.state.last_unread_crash_report_id = None;
+            self.user_mutated_state = true;
             if !crate::launcher::gpu_driver::is_test_harness_active() {
-                let mut disk_state = crate::config::AppState::load_raw();
-                disk_state.last_unread_crash_report_id = None;
-                let _ = disk_state.save();
+                let _ = crate::config::AppState::update_atomic(|disk_state| {
+                    disk_state.last_unread_crash_report_id = None;
+                });
+                self.state_disk_cache = None;
             }
         }
     }
@@ -43,6 +57,7 @@ impl MainWindow {
         let Some((local_id, result)) = finished else {
             return;
         };
+        let ui_lang = effective_language(&self.config);
         self.qol.crash_submit_target_id = None;
         match result {
             Ok(receipt) => {
@@ -56,9 +71,12 @@ impl MainWindow {
                     ""
                 };
                 self.status_msg = Some((
-                    format!(
-                        "Sent crash report to OxideStrap developers (ID: {}){} -- thank you!",
-                        receipt.report_id, dup_note
+                    tr_owned(
+                        ui_lang,
+                        &format!(
+                            "Sent crash report to OxideStrap developers (ID: {}){} -- thank you!",
+                            receipt.report_id, dup_note
+                        ),
                     ),
                     false,
                     Instant::now(),
@@ -90,11 +108,11 @@ impl MainWindow {
         let active_flag = std::sync::Arc::clone(&self.qol.crash_submit_active);
         let result_slot = std::sync::Arc::clone(&self.qol.crash_submit_result);
         std::thread::spawn(move || {
+            let _guard = crate::ui::app::ResetBoolOnDrop(active_flag);
             let res = CrashReportManager::submit_report_to_developers(&mut cloned);
             if let Ok(mut g) = result_slot.lock() {
                 *g = Some((local_id, res));
             }
-            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -103,6 +121,7 @@ impl MainWindow {
         ui: &mut egui::Ui,
         report: &CrashReport,
     ) {
+        let ui_lang = effective_language(&self.config);
         let full_md = report.format_markdown();
         ui.output_mut(|o| o.copied_text = full_md);
         let (url, compacted) = report.build_github_issue_url(&self.config.github_repo);
@@ -110,9 +129,15 @@ impl MainWindow {
             let _ = open::that(&url);
         }
         let msg = if compacted {
-            "Opened pre-filled GitHub Issue & copied the full untruncated crash report to clipboard (paste if needed)."
+            tr_str(
+                ui_lang,
+                "Opened pre-filled GitHub Issue & copied the full untruncated crash report to clipboard (paste if needed).",
+            )
         } else {
-            "Opened pre-filled GitHub Issue & copied crash report to clipboard!"
+            tr_str(
+                ui_lang,
+                "Opened pre-filled GitHub Issue & copied crash report to clipboard!",
+            )
         };
         self.status_msg = Some((msg.to_string(), false, Instant::now()));
     }
@@ -139,6 +164,8 @@ impl MainWindow {
             return;
         };
 
+        let ui_lang = effective_language(&self.config);
+        let palette = ThemePalette::for_config(&self.config);
         let is_sending = self
             .qol
             .crash_submit_active
@@ -151,74 +178,129 @@ impl MainWindow {
 
         {
             let report = &self.qol.cached_crash_reports.0[report_idx];
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(48, 20, 24))
-                .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(235, 95, 95)))
-                .rounding(7.0)
-                .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            StyleManager::card_frame(&palette)
+                .stroke(egui::Stroke::new(
+                    1.3_f32,
+                    egui::Color32::from_rgb(235, 95, 95),
+                ))
                 .show(ui, |ui| {
+                    let warn_red = egui::Color32::from_rgb(255, 130, 125);
                     ui.horizontal_wrapped(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                        if ui.is_rect_visible(icon_rect) {
+                            paint_ui_icon(ui.painter(), icon_rect, UiIcon::Warning, warn_red);
+                        }
                         ui.label(
-                            egui::RichText::new(format!(
-                                "[!] Crash Report Captured ({}): {} ({})",
-                                report.target.display_name(),
-                                report.crash_reason,
-                                report.exit_code_hex
+                            egui::RichText::new(tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Crash Report Captured ({}): {} ({})",
+                                    report.target.display_name(),
+                                    report.crash_reason,
+                                    report.exit_code_hex
+                                ),
                             ))
                             .strong()
                             .size(12.5)
-                            .color(egui::Color32::from_rgb(255, 130, 125)),
+                            .color(warn_red),
                         );
                     });
                     ui.add_space(3.0);
                     ui.label(
-                        egui::RichText::new(format!("Probable Cause: {}", report.probable_cause))
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(245, 205, 185)),
+                        egui::RichText::new(tr_owned(
+                            ui_lang,
+                            &format!("Probable Cause: {}", report.probable_cause),
+                        ))
+                        .size(11.0)
+                        .color(palette.text_primary),
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
+                        let sent_green = egui::Color32::from_rgb(100, 245, 165);
                         if let Some(ref sent_id) = report.uploaded_report_id {
+                            let (chk_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            if ui.is_rect_visible(chk_rect) {
+                                paint_ui_icon(ui.painter(), chk_rect, UiIcon::Check, sent_green);
+                            }
                             ui.colored_label(
-                                egui::Color32::from_rgb(100, 245, 165),
-                                egui::RichText::new(format!("[Sent to Developers: {}]", sent_id)).strong(),
+                                sent_green,
+                                egui::RichText::new(tr_owned(
+                                    ui_lang,
+                                    &format!("Sent to Developers: {}", sent_id),
+                                ))
+                                .strong(),
                             );
                         } else {
                             let send_label = if is_sending {
-                                "Sending Report..."
+                                tr_str(ui_lang, "Sending Report...")
                             } else {
-                                "[Send Report to Developers]"
+                                tr_str(ui_lang, "Send Report to Developers")
                             };
-                            let send_btn = egui::Button::new(
-                                egui::RichText::new(send_label)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(16, 16, 22)),
-                            )
-                            .fill(egui::Color32::from_rgb(80, 238, 165));
                             if ui
-                                .add_enabled(!is_sending, send_btn)
-                                .on_hover_text(
+                                .add_enabled_ui(!is_sending, |ui| {
+                                    icon_button_colored(
+                                        ui,
+                                        UiIcon::Sync,
+                                        sent_green,
+                                        send_label,
+                                        sent_green,
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(tr_str(
+                                    ui_lang,
                                     "Sends this privacy-redacted crash report straight to OxideStrap's developer inbox in 1 click -- no GitHub account required!",
-                                )
+                                ))
                                 .clicked()
                             {
                                 do_send_devs = true;
                             }
                         }
-                        if ui.button("View Crash Report").clicked() {
+                        if icon_button(
+                            ui,
+                            &palette,
+                            UiIcon::BugReport,
+                            tr_str(ui_lang, "View Crash Report"),
+                        )
+                        .clicked()
+                        {
                             do_view = true;
                         }
-                        if ui
-                            .button("Report on GitHub")
-                            .on_hover_text("Opens a pre-filled GitHub Issue on AndrewPoke1232/oxidestrap")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            &palette,
+                            UiIcon::ExternalLink,
+                            tr_str(ui_lang, "Report on GitHub"),
+                        )
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Opens a pre-filled GitHub Issue on AndrewPoke1232/oxidestrap",
+                        ))
+                        .clicked()
                         {
                             do_github = true;
                         }
-                        if ui.button("Copy Report").clicked() {
+                        if icon_button(
+                            ui,
+                            &palette,
+                            UiIcon::Code,
+                            tr_str(ui_lang, "Copy Report"),
+                        )
+                        .clicked()
+                        {
                             do_copy = true;
                         }
-                        if ui.button("Dismiss").clicked() {
+                        if icon_button_colored(
+                            ui,
+                            UiIcon::Close,
+                            palette.text_muted,
+                            tr_str(ui_lang, "Dismiss"),
+                            palette.text_primary,
+                        )
+                        .clicked()
+                        {
                             do_dismiss = true;
                         }
                     });
@@ -243,7 +325,11 @@ impl MainWindow {
             let md = self.qol.cached_crash_reports.0[report_idx].format_markdown();
             ui.output_mut(|o| o.copied_text = md);
             self.status_msg = Some((
-                "Copied sanitized crash report (Markdown) to clipboard!".to_string(),
+                tr_str(
+                    ui_lang,
+                    "Copied sanitized crash report (Markdown) to clipboard!",
+                )
+                .to_string(),
                 false,
                 Instant::now(),
             ));
@@ -256,178 +342,218 @@ impl MainWindow {
         self.poll_crash_submit_result();
         self.refresh_crash_reports_cache(false);
 
+        let ui_lang = effective_language(&self.config);
+        let palette = ThemePalette::for_config(&self.config);
+
         // Crash Reporting Preferences (consolidated from Integrations alongside Crash Reports)
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(17, 22, 32))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 56, 82)))
-            .rounding(6.0)
-            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Crash Reporting Preferences")
-                        .strong()
-                        .size(12.5)
-                        .color(egui::Color32::from_rgb(255, 165, 130)),
-                );
-                ui.add_space(3.0);
-                if ui
-                    .checkbox(
-                        &mut self.config.enable_crash_reports,
+        StyleManager::card_frame(&palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &palette,
+                UiIcon::Settings,
+                tr_str(ui_lang, "Crash Reporting Preferences"),
+            );
+            ui.add_space(3.0);
+            if ui
+                .checkbox(
+                    &mut self.config.enable_crash_reports,
+                    tr_str(
+                        ui_lang,
                         "Automatic Crash Reports (Roblox Player, Studio & OxideStrap Panics)",
-                    )
-                    .on_hover_text(
-                        "Saves privacy-redacted local crash reports (exit code, FastFlags, hardware, Crashpad dump metadata, and log tail) with 1-click Send Report to Developers -- works even when RobloxCrashHandler.exe is disabled.",
-                    )
-                    .changed()
-                {
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
-                }
-                if ui
-                    .checkbox(
-                        &mut self.config.auto_send_crash_reports,
+                    ),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Saves privacy-redacted local crash reports (exit code, FastFlags, hardware, Crashpad dump metadata, and log tail) with 1-click Send Report to Developers -- works even when RobloxCrashHandler.exe is disabled.",
+                ))
+                .changed()
+            {
+                self.save_config_if_autosave();
+            }
+            if ui
+                .checkbox(
+                    &mut self.config.auto_send_crash_reports,
+                    tr_str(
+                        ui_lang,
                         "Auto-Send Crash Reports to OxideStrap Developers (No Account Needed)",
-                    )
-                    .on_hover_text(
-                        "Optional opt-in: automatically submits redacted crash reports straight to OxideStrap's hardened developer crash inbox whenever Roblox Player or Studio crashes (usernames, cookies, and tokens are stripped both locally and on the server).",
-                    )
-                    .changed()
-                {
-                    let _ = self.config.save();
-                    self.last_saved_config = self.config.clone();
-                }
-            });
+                    ),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Optional opt-in: automatically submits redacted crash reports straight to OxideStrap's hardened developer crash inbox whenever Roblox Player or Studio crashes (usernames, cookies, and tokens are stripped both locally and on the server).",
+                ))
+                .changed()
+            {
+                self.save_config_if_autosave();
+            }
+        });
         ui.add_space(6.0);
 
         // Top toolbar
-        egui::Frame::none()
-            .fill(egui::Color32::from_rgb(19, 23, 33))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 55, 78)))
-            .rounding(6.0)
-            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Refresh").clicked() {
-                        self.refresh_crash_reports_cache(true);
-                    }
-                    if ui
-                        .button("Capture Player Snapshot")
-                        .on_hover_text(
-                            "Immediately snapshot the latest Roblox Player log, FastFlags, Crash Doctor status, and hardware info",
-                        )
-                        .clicked()
-                    {
-                        match CrashReportManager::capture_manual_snapshot(
-                            CrashTarget::RobloxPlayer,
-                            &self.config,
-                        ) {
-                            Ok(rep) => {
-                                self.qol.selected_crash_report_id = Some(rep.id.clone());
-                                self.refresh_crash_reports_cache(true);
-                                self.status_msg = Some((
-                                    format!("Saved Roblox Player diagnostic snapshot ({})", rep.id),
-                                    false,
-                                    Instant::now(),
-                                ));
-                            }
-                            Err(e) => self.status_msg = Some((e, true, Instant::now())),
+        StyleManager::card_frame(&palette).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if icon_button(ui, &palette, UiIcon::Refresh, tr_str(ui_lang, "Refresh")).clicked()
+                {
+                    self.refresh_crash_reports_cache(true);
+                }
+                if icon_button(
+                    ui,
+                    &palette,
+                    UiIcon::BugReport,
+                    tr_str(ui_lang, "Capture Player Snapshot"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Immediately snapshot the latest Roblox Player log, FastFlags, Crash Doctor status, and hardware info",
+                ))
+                .clicked()
+                {
+                    match CrashReportManager::capture_manual_snapshot(
+                        CrashTarget::RobloxPlayer,
+                        &self.config,
+                    ) {
+                        Ok(rep) => {
+                            self.qol.selected_crash_report_id = Some(rep.id.clone());
+                            self.refresh_crash_reports_cache(true);
+                            self.status_msg = Some((
+                                tr_owned(
+                                    ui_lang,
+                                    &format!("Saved Roblox Player diagnostic snapshot ({})", rep.id),
+                                ),
+                                false,
+                                Instant::now(),
+                            ));
                         }
+                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
                     }
-                    if ui
-                        .button("Capture Studio Snapshot")
-                        .on_hover_text(
-                            "Immediately snapshot the latest Roblox Studio log, Studio FastFlags, and hardware info",
-                        )
-                        .clicked()
-                    {
-                        match CrashReportManager::capture_manual_snapshot(
-                            CrashTarget::RobloxStudio,
-                            &self.config,
-                        ) {
-                            Ok(rep) => {
-                                self.qol.selected_crash_report_id = Some(rep.id.clone());
-                                self.refresh_crash_reports_cache(true);
-                                self.status_msg = Some((
-                                    format!("Saved Roblox Studio diagnostic snapshot ({})", rep.id),
-                                    false,
-                                    Instant::now(),
-                                ));
-                            }
-                            Err(e) => self.status_msg = Some((e, true, Instant::now())),
+                }
+                if icon_button(
+                    ui,
+                    &palette,
+                    UiIcon::BugReport,
+                    tr_str(ui_lang, "Capture Studio Snapshot"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Immediately snapshot the latest Roblox Studio log, Studio FastFlags, and hardware info",
+                ))
+                .clicked()
+                {
+                    match CrashReportManager::capture_manual_snapshot(
+                        CrashTarget::RobloxStudio,
+                        &self.config,
+                    ) {
+                        Ok(rep) => {
+                            self.qol.selected_crash_report_id = Some(rep.id.clone());
+                            self.refresh_crash_reports_cache(true);
+                            self.status_msg = Some((
+                                tr_owned(
+                                    ui_lang,
+                                    &format!("Saved Roblox Studio diagnostic snapshot ({})", rep.id),
+                                ),
+                                false,
+                                Instant::now(),
+                            ));
                         }
+                        Err(e) => self.status_msg = Some((e, true, Instant::now())),
                     }
-                    if ui
-                        .button("Open Reports Folder")
-                        .on_hover_text("Open %LocalAppData%\\OxideStrap\\crash_reports in File Explorer")
-                        .clicked()
-                    {
-                        let dir = Paths::crash_reports_dir();
-                        let _ = std::fs::create_dir_all(&dir);
-                        if !crate::launcher::gpu_driver::is_test_harness_active() {
-                            let _ = open::that(&dir);
-                        }
+                }
+                if icon_button(
+                    ui,
+                    &palette,
+                    UiIcon::FolderClean,
+                    tr_str(ui_lang, "Open Reports Folder"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Open %LocalAppData%\\OxideStrap\\crash_reports in File Explorer",
+                ))
+                .clicked()
+                {
+                    let dir = Paths::crash_reports_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    if !crate::launcher::gpu_driver::is_test_harness_active() {
+                        let _ = open::that(&dir);
                     }
-                    let toolbar_report_count = self.qol.cached_crash_reports.0.len();
-                    if toolbar_report_count > 0
-                        && ui
-                            .button(format!("Clear All ({})", toolbar_report_count))
-                            .on_hover_text("Delete all locally saved crash report JSON files")
-                            .clicked()
-                    {
-                        let n = CrashReportManager::clear_all_reports();
-                        self.mark_unread_crash_report_cleared();
-                        self.qol.selected_crash_report_id = None;
-                        self.refresh_crash_reports_cache(true);
-                        self.status_msg = Some((
-                            format!("Cleared {} saved crash report(s).", n),
-                            false,
-                            Instant::now(),
-                        ));
-                    }
-                });
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Automatic crash capture covers Roblox Player, Roblox Studio, and OxideStrap panics (even if RobloxCrashHandler.exe is disabled). All usernames, cookies, and auth tickets are redacted before saving or submitting.",
+                }
+                let toolbar_report_count = self.qol.cached_crash_reports.0.len();
+                if toolbar_report_count > 0
+                    && icon_button_colored(
+                        ui,
+                        UiIcon::Trash,
+                        egui::Color32::from_rgb(255, 115, 115),
+                        &tr_owned(ui_lang, &format!("Clear All ({})", toolbar_report_count)),
+                        palette.text_primary,
                     )
-                    .size(10.5)
-                    .weak(),
-                );
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Delete all locally saved crash report JSON files",
+                    ))
+                    .clicked()
+                {
+                    let n = CrashReportManager::clear_all_reports();
+                    self.mark_unread_crash_report_cleared();
+                    self.qol.selected_crash_report_id = None;
+                    self.refresh_crash_reports_cache(true);
+                    self.status_msg = Some((
+                        tr_owned(ui_lang, &format!("Cleared {} saved crash report(s).", n)),
+                        false,
+                        Instant::now(),
+                    ));
+                }
             });
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(tr_str(
+                    ui_lang,
+                    "Automatic crash capture covers Roblox Player, Roblox Studio, and OxideStrap panics (even if RobloxCrashHandler.exe is disabled). All usernames, cookies, and auth tickets are redacted before saving or submitting.",
+                ))
+                .size(10.5)
+                .color(palette.text_muted),
+            );
+        });
 
         ui.add_space(8.0);
 
         if self.qol.cached_crash_reports.0.is_empty() {
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(18, 22, 32))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 52, 74)))
-                .rounding(6.0)
-                .inner_margin(egui::Margin::symmetric(14.0, 14.0))
-                .show(ui, |ui| {
+            StyleManager::card_frame(&palette).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (chk_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    let ok_green = egui::Color32::from_rgb(130, 230, 165);
+                    if ui.is_rect_visible(chk_rect) {
+                        paint_ui_icon(ui.painter(), chk_rect, UiIcon::Check, ok_green);
+                    }
                     ui.label(
-                        egui::RichText::new("No crash reports captured yet.")
+                        egui::RichText::new(tr_str(ui_lang, "No crash reports captured yet."))
                             .strong()
                             .size(13.0)
-                            .color(egui::Color32::from_rgb(130, 230, 165)),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Whenever Roblox Player, Roblox Studio, or OxideStrap crashes unexpectedly, OxideStrap will automatically save a redacted report here so you can inspect it or submit it to GitHub in one click. You can also click Capture Player/Studio Snapshot above anytime after a freeze.",
-                        )
-                        .size(11.0)
-                        .weak(),
+                            .color(ok_green),
                     );
                 });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(tr_str(
+                        ui_lang,
+                        "Whenever Roblox Player, Roblox Studio, or OxideStrap crashes unexpectedly, OxideStrap will automatically save a redacted report here so you can inspect it or submit it to GitHub in one click. You can also click Capture Player/Studio Snapshot above anytime after a freeze.",
+                    ))
+                    .size(11.0)
+                    .color(palette.text_muted),
+                );
+            });
             return;
         }
 
         // Report selector list (borrows cached_crash_reports directly with zero Vec<CrashReport> clone)
         let total_reports = self.qol.cached_crash_reports.0.len();
         ui.label(
-            egui::RichText::new(format!("Saved Crash Reports ({} / 25 max):", total_reports))
-                .strong()
-                .size(12.0),
+            egui::RichText::new(tr_owned(
+                ui_lang,
+                &format!("Saved Crash Reports ({} / 25 max):", total_reports),
+            ))
+            .strong()
+            .size(12.0)
+            .color(palette.title_color),
         );
         ui.add_space(4.0);
 
@@ -442,16 +568,16 @@ impl MainWindow {
                         let selected = selected_id_ref == Some(rep.id.as_str());
                         let badge_color = match rep.target {
                             CrashTarget::RobloxPlayer => egui::Color32::from_rgb(85, 235, 145),
-                            CrashTarget::RobloxStudio => egui::Color32::from_rgb(75, 220, 255),
-                            CrashTarget::OxideStrap => egui::Color32::from_rgb(255, 135, 200),
+                            CrashTarget::RobloxStudio => palette.accent_primary,
+                            CrashTarget::OxideStrap => palette.accent_secondary,
                         };
                         let tag = if rep.is_manual_snapshot {
-                            "SNAPSHOT"
+                            tr_str(ui_lang, "SNAPSHOT")
                         } else {
-                            "CRASH"
+                            tr_str(ui_lang, "CRASH")
                         };
                         let row_label = format!(
-                            "[{}] [{}] {} | {} | {}",
+                            "{} | {} | {} | {} | {}",
                             rep.target.display_name(),
                             tag,
                             rep.exit_code_hex,
@@ -463,16 +589,24 @@ impl MainWindow {
                                 .size(11.0)
                                 .monospace()
                                 .color(if selected {
-                                    egui::Color32::WHITE
+                                    palette.title_color
                                 } else {
                                     badge_color
                                 }),
                         )
                         .fill(if selected {
-                            egui::Color32::from_rgb(44, 68, 112)
+                            palette.selection_fill
                         } else {
-                            egui::Color32::from_rgb(20, 24, 35)
+                            palette.input_bg
                         })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if selected {
+                                palette.selection_stroke
+                            } else {
+                                palette.card_border
+                            },
+                        ))
                         .min_size(egui::vec2(ui.available_width(), 24.0));
                         if ui.add(btn).clicked() {
                             clicked_report_id = Some(rep.id.clone());
@@ -516,263 +650,347 @@ impl MainWindow {
 
             // Selected report actions header
             ui.horizontal_wrapped(|ui| {
-            if let Some(ref sent_id) = report.uploaded_report_id {
-                ui.colored_label(
-                    egui::Color32::from_rgb(100, 245, 165),
-                    egui::RichText::new(format!("[Sent to Developers: {}]", sent_id))
+                let sent_green = egui::Color32::from_rgb(100, 245, 165);
+                if let Some(ref sent_id) = report.uploaded_report_id {
+                    let (chk_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    if ui.is_rect_visible(chk_rect) {
+                        paint_ui_icon(ui.painter(), chk_rect, UiIcon::Check, sent_green);
+                    }
+                    ui.colored_label(
+                        sent_green,
+                        egui::RichText::new(tr_owned(
+                            ui_lang,
+                            &format!("Sent to Developers: {}", sent_id),
+                        ))
                         .strong()
                         .size(12.0),
-                );
-            } else {
-                let send_label = if is_sending {
-                    "Sending Report to Developers..."
+                    );
                 } else {
-                    "[Send Report to Developers] 1-Click (No Account Needed)"
-                };
-                let send_btn = egui::Button::new(
-                    egui::RichText::new(send_label)
-                        .strong()
-                        .size(12.0)
-                        .color(egui::Color32::from_rgb(16, 16, 22)),
-                )
-                .fill(egui::Color32::from_rgb(80, 238, 165));
-                if ui
-                    .add_enabled(!is_sending, send_btn)
-                    .on_hover_text(
-                        "Sends this redacted crash report directly to OxideStrap's developer inbox (no GitHub login or copy-pasting needed; protected by anti-spam Proof-of-Work and double redaction)",
-                    )
-                    .clicked()
-                {
-                    do_send_devs = true;
+                    let send_label = if is_sending {
+                        tr_str(ui_lang, "Sending Report to Developers...")
+                    } else {
+                        tr_str(
+                            ui_lang,
+                            "Send Report to Developers (1-Click, No Account Needed)",
+                        )
+                    };
+                    if ui
+                        .add_enabled_ui(!is_sending, |ui| {
+                            icon_button_colored(ui, UiIcon::Sync, sent_green, send_label, sent_green)
+                        })
+                        .inner
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Sends this redacted crash report directly to OxideStrap's developer inbox (no GitHub login or copy-pasting needed; protected by anti-spam Proof-of-Work and double redaction)",
+                        ))
+                        .clicked()
+                    {
+                        do_send_devs = true;
+                    }
                 }
-            }
-            if ui
-                .button("Open Pre-Filled GitHub Issue")
-                .on_hover_text(
+                if icon_button(
+                    ui,
+                    &palette,
+                    UiIcon::ExternalLink,
+                    tr_str(ui_lang, "Open Pre-Filled GitHub Issue"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
                     "Opens github.com/AndrewPoke1232/oxidestrap/issues/new pre-filled with this redacted crash report and copies the complete Markdown report to your clipboard",
+                ))
+                .clicked()
+                {
+                    do_github = true;
+                }
+                if icon_button(
+                    ui,
+                    &palette,
+                    UiIcon::Code,
+                    tr_str(ui_lang, "Copy Full Report (Markdown)"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Copy complete redacted crash report to clipboard for pasting into chat or GitHub",
+                ))
+                .clicked()
+                {
+                    do_copy = true;
+                }
+                if icon_button(
+                    ui,
+                    &palette,
+                    UiIcon::ExternalLink,
+                    tr_str(ui_lang, "Open JSON File"),
                 )
                 .clicked()
-            {
-                do_github = true;
-            }
-            if ui
-                .button("Copy Full Report (Markdown)")
-                .on_hover_text("Copy complete redacted crash report to clipboard for pasting into chat or GitHub")
+                {
+                    do_open_file = true;
+                }
+                if icon_button_colored(
+                    ui,
+                    UiIcon::Trash,
+                    egui::Color32::from_rgb(255, 115, 115),
+                    tr_str(ui_lang, "Delete Report"),
+                    palette.text_primary,
+                )
                 .clicked()
-            {
-                do_copy = true;
-            }
-            if ui.button("Open JSON File").clicked() {
-                do_open_file = true;
-            }
-            if ui.button("Delete Report").clicked() {
-                do_delete = true;
-            }
-        });
+                {
+                    do_delete = true;
+                }
+            });
 
-        ui.add_space(6.0);
+            ui.add_space(6.0);
 
-        // Detailed structured view
-        egui::ScrollArea::vertical()
-            .id_salt("crash_report_detail_scroll")
-            .show(ui, |ui| {
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(28, 22, 30))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 95, 95)))
-                    .rounding(6.0)
-                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} - {} ({})",
-                                report.target.display_name(),
-                                report.crash_reason,
-                                report.exit_code_hex
-                            ))
-                            .strong()
-                            .size(12.5)
-                            .color(egui::Color32::from_rgb(255, 145, 130)),
-                        );
-                        ui.add_space(3.0);
-                        ui.label(
-                            egui::RichText::new(format!("Probable Cause: {}", report.probable_cause))
+            // Detailed structured view
+            egui::ScrollArea::vertical()
+                .id_salt("crash_report_detail_scroll")
+                .show(ui, |ui| {
+                    StyleManager::inset_frame(&palette)
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(210, 95, 95),
+                        ))
+                        .show(ui, |ui| {
+                            let warn_red = egui::Color32::from_rgb(255, 145, 130);
+                            ui.horizontal_wrapped(|ui| {
+                                let (icon_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                if ui.is_rect_visible(icon_rect) {
+                                    paint_ui_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        UiIcon::Warning,
+                                        warn_red,
+                                    );
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} - {} ({})",
+                                        report.target.display_name(),
+                                        report.crash_reason,
+                                        report.exit_code_hex
+                                    ))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(warn_red),
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(tr_owned(
+                                    ui_lang,
+                                    &format!("Probable Cause: {}", report.probable_cause),
+                                ))
                                 .size(11.5)
                                 .color(egui::Color32::from_rgb(255, 215, 160)),
-                        );
-                    });
+                            );
+                        });
 
-                ui.add_space(6.0);
-                egui::Grid::new("crash_report_meta_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.strong("Report ID:");
-                        ui.monospace(&report.id);
-                        ui.end_row();
-
-                        ui.strong("Captured (UTC):");
-                        ui.monospace(&report.captured_at_utc);
-                        ui.end_row();
-
-                        ui.strong("Exit Code:");
-                        ui.monospace(format!("{} ({})", report.exit_code_hex, report.exit_code_name));
-                        ui.end_row();
-
-                        if let Some(secs) = report.session_duration_secs {
-                            ui.strong("Session Uptime:");
-                            ui.monospace(format!("{}s", secs));
+                    ui.add_space(6.0);
+                    egui::Grid::new("crash_report_meta_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong(tr_str(ui_lang, "Report ID:"));
+                            ui.monospace(&report.id);
                             ui.end_row();
-                        }
 
-                        ui.strong("OxideStrap / Roblox:");
-                        ui.monospace(format!(
-                            "OxideStrap v{} | Roblox: {} | Safe Mode: {}",
-                            report.oxidestrap_version,
-                            report.roblox_version.as_deref().unwrap_or("N/A"),
-                            report.safe_mode
-                        ));
-                        ui.end_row();
+                            ui.strong(tr_str(ui_lang, "Captured (UTC):"));
+                            ui.monospace(&report.captured_at_utc);
+                            ui.end_row();
 
-                        if report.place_id.is_some() || report.job_id.is_some() {
-                            ui.strong("Experience:");
+                            ui.strong(tr_str(ui_lang, "Exit Code:"));
                             ui.monospace(format!(
-                                "PlaceId={} | JobId={}",
-                                report
-                                    .place_id
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_else(|| "N/A".to_string()),
-                                report.job_id.as_deref().unwrap_or("N/A")
+                                "{} ({})",
+                                report.exit_code_hex, report.exit_code_name
                             ));
                             ui.end_row();
-                        }
 
-                        ui.strong("OS / Hardware:");
-                        ui.monospace(format!("{} | {}", report.os_version, report.hardware_summary));
-                        ui.end_row();
-
-                        ui.strong("CPU / GPU SDKs:");
-                        ui.monospace(format!(
-                            "{} | {}",
-                            report.cpu_pinning_strategy, report.vendor_gpu_sdks
-                        ));
-                        ui.end_row();
-
-                        ui.strong("Renderer / FPS:");
-                        ui.monospace(format!(
-                            "{} | {} FPS | Boost: {}",
-                            report.rendering_api,
-                            report.target_fps,
-                            report.active_network_boost.as_deref().unwrap_or("None")
-                        ));
-                        ui.end_row();
-
-                        if let Some(ref lf) = report.log_file_name {
-                            ui.strong("Matched Log:");
-                            ui.monospace(lf);
-                            ui.end_row();
-                        }
-
-                        if !report.crash_dumps_detected.is_empty() {
-                            ui.strong("Crashpad Dumps:");
-                            ui.monospace(report.crash_dumps_detected.join(", "));
-                            ui.end_row();
-                        }
-                    });
-
-                if let Some(ref msg) = report.panic_message {
-                    ui.add_space(8.0);
-                    ui.collapsing("OxideStrap Panic Details & Backtrace", |ui| {
-                        if let Some(ref loc) = report.panic_location {
-                            ui.monospace(format!("Location: {}", loc));
-                        }
-                        ui.monospace(format!("Message: {}", msg));
-                        if let Some(ref bt) = report.panic_backtrace {
-                            ui.add_space(4.0);
-                            let mut bt_view = bt.clone();
-                            ui.add(
-                                egui::TextEdit::multiline(&mut bt_view)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(10)
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(false),
-                            );
-                        }
-                    });
-                }
-
-                if !report.crash_doctor_issues.is_empty() {
-                    ui.add_space(6.0);
-                    ui.collapsing(
-                        format!("Crash Doctor Warnings ({})", report.crash_doctor_issues.len()),
-                        |ui| {
-                            for issue in &report.crash_doctor_issues {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 195, 110),
-                                    format!("* {}", issue),
-                                );
+                            if let Some(secs) = report.session_duration_secs {
+                                ui.strong(tr_str(ui_lang, "Session Uptime:"));
+                                ui.monospace(format!("{}s", secs));
+                                ui.end_row();
                             }
-                        },
-                    );
-                }
 
-                if !report.error_highlights.is_empty() {
-                    ui.add_space(6.0);
-                    egui::CollapsingHeader::new(format!(
-                        "Key Error & Crash Lines ({})",
-                        report.error_highlights.len()
-                    ))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        let mut text = report.error_highlights.join("\n");
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(8)
-                                .desired_width(f32::INFINITY)
-                                .interactive(false),
+                            ui.strong(tr_str(ui_lang, "OxideStrap / Roblox:"));
+                            ui.monospace(format!(
+                                "OxideStrap v{} | Roblox: {} | Safe Mode: {}",
+                                report.oxidestrap_version,
+                                report.roblox_version.as_deref().unwrap_or("N/A"),
+                                report.safe_mode
+                            ));
+                            ui.end_row();
+
+                            if report.place_id.is_some() || report.job_id.is_some() {
+                                ui.strong(tr_str(ui_lang, "Experience:"));
+                                ui.monospace(format!(
+                                    "PlaceId={} | JobId={}",
+                                    report
+                                        .place_id
+                                        .map(|p| p.to_string())
+                                        .unwrap_or_else(|| "N/A".to_string()),
+                                    report.job_id.as_deref().unwrap_or("N/A")
+                                ));
+                                ui.end_row();
+                            }
+
+                            ui.strong(tr_str(ui_lang, "OS / Hardware:"));
+                            ui.monospace(format!(
+                                "{} | {}",
+                                report.os_version, report.hardware_summary
+                            ));
+                            ui.end_row();
+
+                            ui.strong(tr_str(ui_lang, "CPU / GPU SDKs:"));
+                            ui.monospace(format!(
+                                "{} | {}",
+                                report.cpu_pinning_strategy, report.vendor_gpu_sdks
+                            ));
+                            ui.end_row();
+
+                            ui.strong(tr_str(ui_lang, "Renderer / FPS:"));
+                            ui.monospace(format!(
+                                "{} | {} FPS | Boost: {}",
+                                report.rendering_api,
+                                report.target_fps,
+                                report.active_network_boost.as_deref().unwrap_or("None")
+                            ));
+                            ui.end_row();
+
+                            if let Some(ref lf) = report.log_file_name {
+                                ui.strong(tr_str(ui_lang, "Matched Log:"));
+                                ui.monospace(lf);
+                                ui.end_row();
+                            }
+
+                            if !report.crash_dumps_detected.is_empty() {
+                                ui.strong(tr_str(ui_lang, "Crashpad Dumps:"));
+                                ui.monospace(report.crash_dumps_detected.join(", "));
+                                ui.end_row();
+                            }
+                        });
+
+                    if let Some(ref msg) = report.panic_message {
+                        ui.add_space(8.0);
+                        ui.collapsing(
+                            tr_str(ui_lang, "OxideStrap Panic Details & Backtrace"),
+                            |ui| {
+                                if let Some(ref loc) = report.panic_location {
+                                    ui.monospace(tr_owned(
+                                        ui_lang,
+                                        &format!("Location: {}", loc),
+                                    ));
+                                }
+                                ui.monospace(tr_owned(ui_lang, &format!("Message: {}", msg)));
+                                if let Some(ref bt) = report.panic_backtrace {
+                                    ui.add_space(4.0);
+                                    let mut bt_view = bt.clone();
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut bt_view)
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_rows(10)
+                                            .desired_width(f32::INFINITY)
+                                            .interactive(false),
+                                    );
+                                }
+                            },
                         );
-                    });
-                }
+                    }
 
-                if !report.active_fastflags.is_empty() {
-                    ui.add_space(6.0);
-                    ui.collapsing(
-                        format!("Active FastFlags Snapshot ({})", report.active_fastflags_count),
-                        |ui| {
-                            let mut json_text =
-                                serde_json::to_string_pretty(&report.active_fastflags)
-                                    .unwrap_or_default();
+                    if !report.crash_doctor_issues.is_empty() {
+                        ui.add_space(6.0);
+                        ui.collapsing(
+                            tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Crash Doctor Warnings ({})",
+                                    report.crash_doctor_issues.len()
+                                ),
+                            ),
+                            |ui| {
+                                for issue in &report.crash_doctor_issues {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 195, 110),
+                                        format!("* {}", issue),
+                                    );
+                                }
+                            },
+                        );
+                    }
+
+                    if !report.error_highlights.is_empty() {
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new(tr_owned(
+                            ui_lang,
+                            &format!(
+                                "Key Error & Crash Lines ({})",
+                                report.error_highlights.len()
+                            ),
+                        ))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let mut text = report.error_highlights.join("\n");
                             ui.add(
-                                egui::TextEdit::multiline(&mut json_text)
+                                egui::TextEdit::multiline(&mut text)
                                     .font(egui::TextStyle::Monospace)
                                     .desired_rows(8)
                                     .desired_width(f32::INFINITY)
                                     .interactive(false),
                             );
-                        },
-                    );
-                }
+                        });
+                    }
 
-                if !report.sanitized_log_tail.is_empty() {
-                    ui.add_space(6.0);
-                    ui.collapsing(
-                        format!(
-                            "Sanitized Session Log Tail ({} lines)",
-                            report.sanitized_log_tail.len()
-                        ),
-                        |ui| {
-                            let mut tail_text = report.sanitized_log_tail.join("\n");
-                            ui.add(
-                                egui::TextEdit::multiline(&mut tail_text)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(12)
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(false),
-                            );
-                        },
-                    );
-                }
-            });
+                    if !report.active_fastflags.is_empty() {
+                        ui.add_space(6.0);
+                        ui.collapsing(
+                            tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Active FastFlags Snapshot ({})",
+                                    report.active_fastflags_count
+                                ),
+                            ),
+                            |ui| {
+                                let mut json_text =
+                                    serde_json::to_string_pretty(&report.active_fastflags)
+                                        .unwrap_or_default();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut json_text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_rows(8)
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(false),
+                                );
+                            },
+                        );
+                    }
+
+                    if !report.sanitized_log_tail.is_empty() {
+                        ui.add_space(6.0);
+                        ui.collapsing(
+                            tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Sanitized Session Log Tail ({} lines)",
+                                    report.sanitized_log_tail.len()
+                                ),
+                            ),
+                            |ui| {
+                                let mut tail_text = report.sanitized_log_tail.join("\n");
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut tail_text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_rows(12)
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(false),
+                                );
+                            },
+                        );
+                    }
+                });
         }
 
         if do_send_devs {
@@ -785,14 +1003,18 @@ impl MainWindow {
             let md = self.qol.cached_crash_reports.0[selected_idx].format_markdown();
             ui.output_mut(|o| o.copied_text = md);
             self.status_msg = Some((
-                "Copied full sanitized crash report (Markdown) to clipboard!".to_string(),
+                tr_str(
+                    ui_lang,
+                    "Copied full sanitized crash report (Markdown) to clipboard!",
+                )
+                .to_string(),
                 false,
                 Instant::now(),
             ));
         } else if do_open_file {
-            if let Some(p) =
-                CrashReportManager::report_file_path(&self.qol.cached_crash_reports.0[selected_idx].id)
-            {
+            if let Some(p) = CrashReportManager::report_file_path(
+                &self.qol.cached_crash_reports.0[selected_idx].id,
+            ) {
                 if !crate::launcher::gpu_driver::is_test_harness_active() {
                     let _ = open::that(&p);
                 }
@@ -806,7 +1028,10 @@ impl MainWindow {
             self.qol.selected_crash_report_id = None;
             self.refresh_crash_reports_cache(true);
             self.status_msg = Some((
-                format!("Deleted crash report '{}'.", del_id),
+                tr_owned(
+                    ui_lang,
+                    &format!("Deleted crash report '{}'.", del_id),
+                ),
                 false,
                 Instant::now(),
             ));

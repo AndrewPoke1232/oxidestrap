@@ -873,11 +873,7 @@ pub fn parse_location_hierarchy(
         let is_matched_region_token = matched_sub_part_norm.as_deref() == Some(pk.as_str())
             && non_country.len() >= 2;
         let redundant_with_sub = !sub_short_norm.is_empty()
-            && (pk == sub_short_norm
-                || pk == sub_formal_norm
-                || sub_short_norm.contains(&pk)
-                || pk.contains(&sub_short_norm)
-                || is_matched_region_token);
+            && (pk == sub_short_norm || pk == sub_formal_norm || is_matched_region_token);
         if !redundant_with_sub && info.city_name.is_none() {
             info.city_name = Some(part.to_string());
         }
@@ -1004,5 +1000,32 @@ mod tests {
             Some("Republic of Singapore")
         );
         assert_eq!(sg.subdivision_flag_code, None);
+    }
+
+    #[test]
+    fn test_parse_location_hierarchy_preserves_city_names_sharing_state_prefix_and_dedups_exact() {
+        let indy = parse_location_hierarchy("Indianapolis, Indiana, United States", Some(*b"US"));
+        assert_eq!(indy.city_name.as_deref(), Some("Indianapolis"));
+        assert_eq!(indy.subdivision_name.as_deref(), Some("Indiana"));
+        assert_eq!(indy.subdivision_flag_code.as_deref(), Some("US-IN"));
+
+        let okc = parse_location_hierarchy("Oklahoma City, Oklahoma, United States", Some(*b"US"));
+        assert_eq!(okc.city_name.as_deref(), Some("Oklahoma City"));
+        assert_eq!(okc.subdivision_name.as_deref(), Some("Oklahoma"));
+        assert_eq!(okc.subdivision_flag_code.as_deref(), Some("US-OK"));
+
+        let nyc = parse_location_hierarchy("New York City, New York, United States", Some(*b"US"));
+        assert_eq!(nyc.city_name.as_deref(), Some("New York City"));
+        assert_eq!(nyc.subdivision_name.as_deref(), Some("New York"));
+        assert_eq!(nyc.subdivision_flag_code.as_deref(), Some("US-NY"));
+
+        let kc = parse_location_hierarchy("Kansas City, Kansas, United States", Some(*b"US"));
+        assert_eq!(kc.city_name.as_deref(), Some("Kansas City"));
+        assert_eq!(kc.subdivision_name.as_deref(), Some("Kansas"));
+
+        let tokyo = parse_location_hierarchy("Tokyo, Tokyo, Japan", Some(*b"JP"));
+        assert_eq!(tokyo.city_name, None);
+        assert_eq!(tokyo.subdivision_name.as_deref(), Some("Tokyo"));
+        assert_eq!(tokyo.subdivision_flag_code.as_deref(), Some("JP-13"));
     }
 }

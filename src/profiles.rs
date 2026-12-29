@@ -118,11 +118,18 @@ pub struct BloxstrapImportReport {
 pub struct ProfileManager;
 
 impl ProfileManager {
-    /// Sanitizes a profile name into a safe single-segment filename stem.
+    /// Sanitizes a profile name into a safe single-segment filename stem (max 200 chars,
+    /// blocking Windows reserved device names like `CON`, `NUL`, `NUL.txt`, `COM1..9`, `LPT1..9`).
     pub fn sanitize_profile_name(raw: &str) -> Option<String> {
+        let trimmed_raw = raw.trim();
+        if trimmed_raw.is_empty()
+            || crate::backup::BackupManager::is_windows_reserved_name(trimmed_raw)
+        {
+            return None;
+        }
         let mut out = String::new();
         let mut prev_sep = false;
-        for ch in raw.trim().chars() {
+        for ch in trimmed_raw.chars() {
             if ch.is_ascii_alphanumeric() {
                 out.push(ch);
                 prev_sep = false;
@@ -130,9 +137,14 @@ impl ProfileManager {
                 out.push(if ch == ' ' { '_' } else { ch });
                 prev_sep = true;
             }
+            if out.len() >= 200 {
+                break;
+            }
         }
         let cleaned = out.trim_matches(|c| c == '_' || c == '-').to_string();
-        if cleaned.is_empty() {
+        if cleaned.is_empty()
+            || crate::backup::BackupManager::is_windows_reserved_name(&cleaned)
+        {
             None
         } else {
             Some(cleaned)
@@ -226,28 +238,108 @@ impl ProfileManager {
             .map_err(|e| format!("Failed to write export file {:?}: {}", path, e))
     }
 
+    fn is_unsafe_imported_path(raw: &str) -> bool {
+        let t = raw.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if t.contains('\0')
+            || t.starts_with("\\\\")
+            || t.starts_with("//")
+            || t.starts_with('\\')
+            || t.starts_with('/')
+        {
+            return true;
+        }
+        let bytes = t.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            // Reject drive-relative ("C:foo") and secondary NTFS ADS colons
+            if bytes.len() < 3 || (bytes[2] != b'\\' && bytes[2] != b'/') || t[2..].contains(':') {
+                return true;
+            }
+        } else if t.contains(':') {
+            return true;
+        }
+        if t.split(|c| c == '/' || c == '\\')
+            .any(|seg| seg.trim() == "..")
+            || Path::new(t)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn sanitize_imported_paths(cfg: &mut AppConfig) {
+        if cfg
+            .custom_font_path
+            .as_deref()
+            .map_or(false, Self::is_unsafe_imported_path)
+        {
+            cfg.custom_font_path = None;
+        }
+        if cfg
+            .custom_sound_path
+            .as_deref()
+            .map_or(false, Self::is_unsafe_imported_path)
+        {
+            cfg.custom_sound_path = None;
+        }
+        if cfg
+            .custom_cursor_path
+            .as_deref()
+            .map_or(false, Self::is_unsafe_imported_path)
+        {
+            cfg.custom_cursor_path = None;
+        }
+        for ct in &mut cfg.custom_themes {
+            if ct
+                .background_media
+                .as_deref()
+                .map_or(false, Self::is_unsafe_imported_path)
+            {
+                ct.background_media = None;
+            }
+        }
+        for cct in &mut cfg.custom_cursor_themes {
+            for role in crate::config::CursorRole::ALL {
+                let slot = cct.slot_mut(role);
+                if slot
+                    .path
+                    .as_deref()
+                    .map_or(false, Self::is_unsafe_imported_path)
+                {
+                    slot.path = None;
+                }
+            }
+        }
+    }
+
     pub fn import_config_from_path(path: &Path, current: &AppConfig) -> Result<AppConfig, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read config file {:?}: {}", path, e))?;
         let mut imported: AppConfig = serde_json::from_str(&raw)
             .map_err(|e| format!("Invalid OxideStrap JSON configuration: {}", e))?;
 
-        // Preserve host-bound metadata if omitted/blank in shared exports
-        if imported.github_repo.trim().is_empty() {
-            imported.github_repo = current.github_repo.clone();
-        }
-        if imported.discord_client_id.trim().is_empty() {
-            imported.discord_client_id = current.discord_client_id.clone();
-        }
-        if imported.donation_url.trim().is_empty() {
-            imported.donation_url = current.donation_url.clone();
-        }
+        // Unconditionally preserve host-bound supply-chain & identity metadata
+        imported.github_repo = current.github_repo.clone();
+        imported.discord_client_id = current.discord_client_id.clone();
+        imported.donation_url = current.donation_url.clone();
+
+        // Strip UNC (NTLMv2 leak), drive-relative, ADS, and path traversal asset paths
+        Self::sanitize_imported_paths(&mut imported);
+
         if imported.pinned_player_version.is_none() {
             imported.pinned_player_version = current.pinned_player_version.clone();
         }
         if imported.place_profile_rules.is_empty() && !current.place_profile_rules.is_empty() {
             imported.place_profile_rules = current.place_profile_rules.clone();
         }
+        // Preserve the host user's display language settings so loading/importing profiles
+        // never unexpectedly resets UI language or Windows language auto-sync.
+        imported.auto_sync_windows_language = current.auto_sync_windows_language;
+        imported.ui_language = current.ui_language;
         Ok(imported)
     }
 
@@ -380,6 +472,50 @@ impl ProfileManager {
         place_id.and_then(|pid| config.place_profile_rules.get(&pid).cloned())
     }
 
+    #[cfg(windows)]
+    fn pid_matches_exe_names(pid: u32, expected_exes: &[&str]) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryFullProcessImageNameW(
+                hProcess: HANDLE,
+                dwFlags: u32,
+                lpExeName: *mut u16,
+                lpdwSize: *mut u32,
+            ) -> i32;
+        }
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let alive =
+                GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE;
+            if !alive {
+                CloseHandle(handle);
+                return false;
+            }
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) != 0
+                && size > 0;
+            CloseHandle(handle);
+            if !ok {
+                return false;
+            }
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            let base = full.rsplit('\\').next().unwrap_or(&full);
+            expected_exes.iter().any(|e| base.eq_ignore_ascii_case(e))
+        }
+    }
+
     fn is_pid_alive_for_auto_profile(pid: u32) -> bool {
         if pid == 0 {
             return false;
@@ -387,22 +523,68 @@ impl ProfileManager {
         if crate::launcher::process::is_test_safety_guard_active() {
             return crate::launcher::process::find_roblox_pids().contains(&pid);
         }
-        crate::rpc::discord::DiscordRpc::is_process_running(pid)
+        #[cfg(windows)]
+        {
+            Self::pid_matches_exe_names(pid, &["RobloxPlayerBeta.exe"])
+        }
+        #[cfg(not(windows))]
+        {
+            crate::rpc::discord::DiscordRpc::is_process_running(pid)
+        }
     }
 
     fn is_launcher_pid_alive(pid: u32) -> bool {
         if pid == 0 {
             return false;
         }
-        crate::rpc::discord::DiscordRpc::is_process_running(pid)
+        if pid == std::process::id() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            Self::pid_matches_exe_names(pid, &["OxideStrap.exe", "OxideStrap-Installer.exe"])
+        }
+        #[cfg(not(windows))]
+        {
+            crate::rpc::discord::DiscordRpc::is_process_running(pid)
+        }
+    }
+
+    /// Preserves non-profile UI/window/theme/language/protocol/rules mutations made while an
+    /// auto-profile was active so restoring `original_config` never reverts user UI edits.
+    fn merge_host_ui_prefs_into_restored(restored: &mut AppConfig, disk_cfg: &AppConfig) {
+        restored.place_profile_rules = disk_cfg.place_profile_rules.clone();
+        restored.window_x = disk_cfg.window_x;
+        restored.window_y = disk_cfg.window_y;
+        restored.window_width = disk_cfg.window_width;
+        restored.window_height = disk_cfg.window_height;
+        restored.startup_tab = disk_cfg.startup_tab;
+        restored.last_active_tab = disk_cfg.last_active_tab.clone();
+        restored.ui_scale = disk_cfg.ui_scale;
+        restored.compact_density = disk_cfg.compact_density;
+        restored.window_layout = disk_cfg.window_layout;
+        restored.subtle_bg_pattern = disk_cfg.subtle_bg_pattern;
+        restored.ui_theme = disk_cfg.ui_theme;
+        restored.theme_ambient_effects = disk_cfg.theme_ambient_effects;
+        restored.custom_themes = disk_cfg.custom_themes.clone();
+        restored.active_custom_theme_id = disk_cfg.active_custom_theme_id.clone();
+        restored.auto_sync_windows_language = disk_cfg.auto_sync_windows_language;
+        restored.ui_language = disk_cfg.ui_language;
+        restored.register_player_protocol = disk_cfg.register_player_protocol;
+        restored.register_studio_protocol = disk_cfg.register_studio_protocol;
+        restored.splash_auto_launch_after_update = disk_cfg.splash_auto_launch_after_update;
+        restored.skip_splash_when_up_to_date = disk_cfg.skip_splash_when_up_to_date;
     }
 
     /// Restores the saved default configuration if an auto-profile restore snapshot exists
     /// and all tracked Roblox Player PIDs and pending launcher PIDs have exited.
     pub fn reconcile_auto_profile_restore_if_idle() -> bool {
+        if !AppState::state_file_may_have_auto_profile_restore() {
+            return false;
+        }
         let restored_cfg: Option<AppConfig> = {
             let _lock = ConfigFileLock::acquire();
-            let mut state = AppState::load_raw();
+            let mut state = AppState::load_raw_unlocked();
             let Some(mut restore) = state.auto_profile_restore.take() else {
                 return false;
             };
@@ -415,23 +597,27 @@ impl ProfileManager {
             if restore.active_pids.is_empty() && restore.pending_launcher_pids.is_empty() {
                 let disk_cfg = AppConfig::load_unlocked();
                 let mut restored = restore.original_config;
-                restored.place_profile_rules = disk_cfg.place_profile_rules;
+                Self::merge_host_ui_prefs_into_restored(&mut restored, &disk_cfg);
                 let _ = restored.save_unlocked();
-                let _ = state.save();
+                let _ = state.save_unlocked();
                 Some(restored)
             } else {
                 state.auto_profile_restore = Some(restore);
-                let _ = state.save();
+                let _ = state.save_unlocked();
                 None
             }
         };
 
         if let Some(restored) = restored_cfg {
-            // Drop ConfigFileLock before invoking FastFlagManager (sync_managed_custom_flag_keys
-            // acquires the non-reentrant INTRA_CONFIG_LOCK).
             crate::fastflags::manager::FastFlagManager::apply_profile_to_installed_player(
                 &restored,
             );
+            if !crate::launcher::process::is_roblox_running() {
+                let _ = crate::fastflags::manager::FastFlagManager::update_global_basic_settings_for_target_xml_only(
+                    restored.target_fps,
+                    false,
+                );
+            }
             return true;
         }
         false
@@ -449,7 +635,12 @@ impl ProfileManager {
             return false;
         }
         let _lock = ConfigFileLock::acquire();
-        let mut state = AppState::load_raw();
+        let disk_cfg = if Paths::config_file().is_file() {
+            AppConfig::load_unlocked()
+        } else {
+            config.clone()
+        };
+        let mut state = AppState::load_raw_unlocked();
 
         if let Some(mut restore) = state.auto_profile_restore.take() {
             restore
@@ -460,24 +651,31 @@ impl ProfileManager {
                 .retain(|&pid| Self::is_launcher_pid_alive(pid));
             if restore.active_pids.is_empty() && restore.pending_launcher_pids.is_empty() {
                 let mut restored = restore.original_config;
-                restored.place_profile_rules = config.place_profile_rules.clone();
+                Self::merge_host_ui_prefs_into_restored(&mut restored, &disk_cfg);
                 *config = restored;
                 let _ = config.save_unlocked();
-                let _ = state.save();
+                let _ = state.save_unlocked();
             } else {
+                config.place_profile_rules = disk_cfg.place_profile_rules.clone();
                 state.auto_profile_restore = Some(restore);
             }
+        } else {
+            *config = disk_cfg.clone();
         }
 
         if let Some(profile_name) = Self::resolve_place_profile(config, place_id, is_studio, safe_mode) {
             let true_default = state
                 .auto_profile_restore
                 .as_ref()
-                .map(|r| r.original_config.clone())
+                .map(|r| {
+                    let mut orig = r.original_config.clone();
+                    Self::merge_host_ui_prefs_into_restored(&mut orig, &disk_cfg);
+                    orig
+                })
                 .unwrap_or_else(|| config.clone());
             match Self::load_profile(&profile_name, &true_default) {
                 Ok(mut bound_cfg) => {
-                    bound_cfg.place_profile_rules = true_default.place_profile_rules.clone();
+                    Self::merge_host_ui_prefs_into_restored(&mut bound_cfg, &true_default);
                     let active_pids = state
                         .auto_profile_restore
                         .as_ref()
@@ -498,7 +696,7 @@ impl ProfileManager {
                         pending_launcher_pids,
                         last_applied_profile: Some(profile_name),
                     });
-                    let _ = state.save();
+                    let _ = state.save_unlocked();
                     let _ = bound_cfg.save_unlocked();
                     *config = bound_cfg;
                     return true;
@@ -510,7 +708,7 @@ impl ProfileManager {
                     );
                     if let Some(ref restore) = state.auto_profile_restore {
                         let mut fallback = restore.original_config.clone();
-                        fallback.place_profile_rules = config.place_profile_rules.clone();
+                        Self::merge_host_ui_prefs_into_restored(&mut fallback, &disk_cfg);
                         *config = fallback;
                     }
                     return false;
@@ -518,7 +716,7 @@ impl ProfileManager {
             }
         } else if let Some(ref restore) = state.auto_profile_restore {
             let mut unbound_cfg = restore.original_config.clone();
-            unbound_cfg.place_profile_rules = config.place_profile_rules.clone();
+            Self::merge_host_ui_prefs_into_restored(&mut unbound_cfg, &disk_cfg);
             *config = unbound_cfg;
         }
         false
@@ -529,14 +727,14 @@ impl ProfileManager {
             return;
         }
         let _lock = ConfigFileLock::acquire();
-        let mut state = AppState::load_raw();
+        let mut state = AppState::load_raw_unlocked();
         if let Some(ref mut restore) = state.auto_profile_restore {
             let launcher_pid = std::process::id();
             restore.pending_launcher_pids.retain(|&p| p != launcher_pid);
             if !restore.active_pids.contains(&pid) {
                 restore.active_pids.push(pid);
             }
-            let _ = state.save();
+            let _ = state.save_unlocked();
         }
     }
 
@@ -545,19 +743,19 @@ impl ProfileManager {
             return;
         }
         let _lock = ConfigFileLock::acquire();
-        let mut state = AppState::load_raw();
+        let mut state = AppState::load_raw_unlocked();
         if let Some(ref mut restore) = state.auto_profile_restore {
             restore.active_pids.retain(|&p| p != old_pid);
             if !restore.active_pids.contains(&new_pid) {
                 restore.active_pids.push(new_pid);
             }
-            let _ = state.save();
+            let _ = state.save_unlocked();
         }
     }
 
     pub fn release_auto_profile_pid(exited_pid: Option<u32>) -> Option<AppConfig> {
         let _lock = ConfigFileLock::acquire();
-        let mut state = AppState::load_raw();
+        let mut state = AppState::load_raw_unlocked();
         let mut restore = state.auto_profile_restore.take()?;
         if let Some(pid) = exited_pid {
             restore.active_pids.retain(|&p| p != pid);
@@ -574,13 +772,13 @@ impl ProfileManager {
         if restore.active_pids.is_empty() && restore.pending_launcher_pids.is_empty() {
             let disk_cfg = AppConfig::load_unlocked();
             let mut restored = restore.original_config;
-            restored.place_profile_rules = disk_cfg.place_profile_rules;
+            Self::merge_host_ui_prefs_into_restored(&mut restored, &disk_cfg);
             let _ = restored.save_unlocked();
-            let _ = state.save();
+            let _ = state.save_unlocked();
             Some(restored)
         } else {
             state.auto_profile_restore = Some(restore);
-            let _ = state.save();
+            let _ = state.save_unlocked();
             None
         }
     }
@@ -625,17 +823,34 @@ impl ProfileManager {
     }
 
     fn count_non_settings_files(dir: &Path) -> usize {
+        Self::count_non_settings_files_bounded(dir, 0)
+    }
+
+    fn count_non_settings_files_bounded(dir: &Path, depth: usize) -> usize {
+        const MAX_DEPTH: usize = 32;
+        if depth >= MAX_DEPTH || crate::backup::BackupManager::is_symlink_or_reparse_point(dir) {
+            return 0;
+        }
         let mut count = 0;
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                if crate::backup::BackupManager::is_symlink_or_reparse_point(&path) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
                 let name = entry.file_name().to_string_lossy().to_string();
-                if path.is_dir() {
+                if meta.is_dir() {
                     if name.eq_ignore_ascii_case("ClientSettings") {
                         continue;
                     }
-                    count += Self::count_non_settings_files(&path);
-                } else if path.is_file() && !crate::mods::asset_manager::AssetModManager::is_corrupt_placeholder(&path) {
+                    count += Self::count_non_settings_files_bounded(&path, depth + 1);
+                } else if meta.is_file()
+                    && !crate::backup::BackupManager::is_blocked_binary_ext(&path)
+                    && !crate::mods::asset_manager::AssetModManager::is_corrupt_placeholder(&path)
+                {
                     count += 1;
                 }
             }
@@ -693,7 +908,7 @@ impl ProfileManager {
                         config.target_fps = if fps == 0 {
                             UNLIMITED_FPS
                         } else {
-                            (fps as u32).min(UNLIMITED_FPS)
+                            fps.min(UNLIMITED_FPS as u64) as u32
                         };
                         report.notes.push(format!("Target FPS: {}", config.target_fps));
                     }
@@ -721,7 +936,7 @@ impl ProfileManager {
                     }
                     if let Some(font_val) = Self::lookup_case_insensitive(&obj, "FontPath").and_then(|v| v.as_str()) {
                         let p = Path::new(font_val);
-                        if p.is_file() {
+                        if !Self::is_unsafe_imported_path(font_val) && p.is_file() {
                             config.font_theme = FontTheme::Custom;
                             config.custom_font_path = Some(font_val.to_string());
                             report.notes.push("Imported custom font path".to_string());
@@ -729,8 +944,13 @@ impl ProfileManager {
                     }
                     if let Some(Value::Object(fflags)) = Self::lookup_case_insensitive(&obj, "FastFlagEditorSettings") {
                         for (k, v) in fflags {
-                            config.custom_flags.insert(k.clone(), v.clone());
-                            report.imported_flags_count += 1;
+                            if Self::is_bloxstrap_structured_flag_key(k) {
+                                continue;
+                            }
+                            if !config.custom_flags.keys().any(|ek| ek.eq_ignore_ascii_case(k)) {
+                                config.custom_flags.insert(k.clone(), v.clone());
+                                report.imported_flags_count += 1;
+                            }
                         }
                     }
                 }
@@ -743,20 +963,44 @@ impl ProfileManager {
                 let cleaned = crate::fastflags::manager::FastFlagManager::strip_json_comments(&raw);
                 if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&cleaned) {
                     for (k, v) in map {
+                        let is_true_val = matches!(
+                            v.as_bool()
+                                .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true"))),
+                            Some(true)
+                        );
                         if k.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps") {
                             if let Some(fps) = v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())) {
                                 config.target_fps = if fps <= 0 || fps >= 5500 {
                                     UNLIMITED_FPS
                                 } else {
-                                    fps as u32
+                                    fps.min(UNLIMITED_FPS as i64) as u32
                                 };
                             }
-                        } else if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
-                            && matches!(v.as_bool().or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true"))), Some(true))
-                        {
-                            config.rendering_api = RenderingApi::Vulkan;
+                            report.imported_flags_count += 1;
+                            continue;
+                        } else if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan") {
+                            if is_true_val {
+                                config.rendering_api = RenderingApi::Vulkan;
+                            }
+                            report.imported_flags_count += 1;
+                            continue;
+                        } else if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11") {
+                            if is_true_val {
+                                config.rendering_api = RenderingApi::Direct3D11;
+                            }
+                            report.imported_flags_count += 1;
+                            continue;
+                        } else if k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10") {
+                            if is_true_val {
+                                config.rendering_api = RenderingApi::Direct3D10;
+                            }
+                            report.imported_flags_count += 1;
+                            continue;
+                        } else if Self::is_bloxstrap_structured_flag_key(&k) {
+                            report.imported_flags_count += 1;
+                            continue;
                         }
-                        if !config.custom_flags.contains_key(&k) {
+                        if !config.custom_flags.keys().any(|ek| ek.eq_ignore_ascii_case(&k)) {
                             config.custom_flags.insert(k, json!(v));
                             report.imported_flags_count += 1;
                         }
@@ -769,33 +1013,60 @@ impl ProfileManager {
         if import_mods {
             if let Some(ref src_mods) = detected.mods_dir {
                 let dst_content = mods_dest_dir.join("content");
-                report.imported_mods_count = Self::copy_bloxstrap_mods_recursive(src_mods, &dst_content)?;
+                report.imported_mods_count =
+                    Self::copy_bloxstrap_mods_recursive(src_mods, &dst_content, 0)?;
             }
         }
 
         Ok(report)
     }
 
-    fn copy_bloxstrap_mods_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
+    fn is_bloxstrap_structured_flag_key(key: &str) -> bool {
+        key.eq_ignore_ascii_case("DFIntTaskSchedulerTargetFps")
+            || key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")
+            || key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11")
+            || key.eq_ignore_ascii_case("FFlagDebugGraphicsPreferD3D11FL10")
+            || key.eq_ignore_ascii_case("DFFlagDebugRenderForceTechnologyVoxel")
+            || key.eq_ignore_ascii_case("FFlagDebugForceFutureIsBrightPhase2")
+            || key.eq_ignore_ascii_case("FFlagDebugForceFutureIsBrightPhase3")
+    }
+
+    fn copy_bloxstrap_mods_recursive(src: &Path, dst: &Path, depth: usize) -> Result<usize, String> {
+        const MAX_DEPTH: usize = 32;
+        if depth >= MAX_DEPTH || crate::backup::BackupManager::is_symlink_or_reparse_point(src) {
+            return Ok(0);
+        }
         let mut copied = 0;
         let entries = fs::read_dir(src).map_err(|e| e.to_string())?;
         for entry in entries.flatten() {
             let path = entry.path();
+            if crate::backup::BackupManager::is_symlink_or_reparse_point(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
             let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() && name.eq_ignore_ascii_case("ClientSettings") {
+            if meta.is_dir() && name.eq_ignore_ascii_case("ClientSettings") {
                 continue;
             }
             // If Bloxstrap Modifications already has a top-level `content/` folder, avoid `content/content/` nesting
             let next_dst = if name.eq_ignore_ascii_case("content")
-                && dst.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.eq_ignore_ascii_case("content"))
+                && dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map_or(false, |n| n.eq_ignore_ascii_case("content"))
             {
                 dst.to_path_buf()
             } else {
                 dst.join(entry.file_name())
             };
-            if path.is_dir() {
-                copied += Self::copy_bloxstrap_mods_recursive(&path, &next_dst)?;
-            } else if path.is_file() && !crate::mods::asset_manager::AssetModManager::is_corrupt_placeholder(&path) {
+            if meta.is_dir() {
+                copied += Self::copy_bloxstrap_mods_recursive(&path, &next_dst, depth + 1)?;
+            } else if meta.is_file()
+                && !crate::backup::BackupManager::is_blocked_binary_ext(&path)
+                && !crate::mods::asset_manager::AssetModManager::is_corrupt_placeholder(&path)
+            {
                 if let Some(parent) = next_dst.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -858,12 +1129,16 @@ mod tests {
         src.hide_server_ip = true;
         src.cursor_theme = crate::config::CursorTheme::Crosshair;
         src.roblox_channel = "zwinplayer64".to_string();
+        src.auto_sync_windows_language = true;
+        src.ui_language = crate::ui::i18n::AppLanguage::Japanese;
 
         let export_file = temp_dir.join("exported.json");
         ProfileManager::export_config_to_path(&src, &export_file).unwrap();
 
         let mut host_current = AppConfig::default();
         host_current.pinned_player_version = Some("version-host-pin".to_string());
+        host_current.auto_sync_windows_language = false;
+        host_current.ui_language = crate::ui::i18n::AppLanguage::Hmong;
         let imported = ProfileManager::import_config_from_path(&export_file, &host_current).unwrap();
         assert_eq!(imported.target_fps, 165);
         assert!(imported.hide_server_ip);
@@ -873,6 +1148,8 @@ mod tests {
             imported.pinned_player_version.as_deref(),
             Some("version-host-pin")
         );
+        assert!(!imported.auto_sync_windows_language);
+        assert_eq!(imported.ui_language, crate::ui::i18n::AppLanguage::Hmong);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -1215,5 +1492,140 @@ mod tests {
         );
         assert_eq!(AppConfig::load().target_fps, 120);
         assert!(AppState::load_raw().auto_profile_restore.is_none());
+
+        // 7. Lock-free fast-path short-circuits when state.json has null auto_profile_restore or is absent
+        assert!(!AppState::state_file_may_have_auto_profile_restore());
+        assert!(!ProfileManager::reconcile_auto_profile_restore_if_idle());
+        let _ = fs::remove_file(Paths::state_file());
+        assert!(!AppState::state_file_may_have_auto_profile_restore());
+        assert!(!ProfileManager::reconcile_auto_profile_restore_if_idle());
+    }
+
+    #[test]
+    fn test_sanitize_profile_name_rejects_reserved_names_and_caps_length() {
+        for reserved in [
+            "CON",
+            "con",
+            "NUL",
+            "nul",
+            "NUL.txt",
+            "PRN",
+            "AUX",
+            "COM1",
+            "com9.json",
+            "LPT1",
+            "LPT9.txt",
+            "!!CON!!",
+        ] {
+            assert_eq!(
+                ProfileManager::sanitize_profile_name(reserved),
+                None,
+                "Reserved Windows device name {:?} must be rejected",
+                reserved
+            );
+        }
+
+        let long_name = "A".repeat(250);
+        let sanitized = ProfileManager::sanitize_profile_name(&long_name).unwrap();
+        assert_eq!(sanitized.len(), 200);
+    }
+
+    #[test]
+    fn test_import_config_preserves_host_metadata_and_strips_unc_and_traversal_paths() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_profile_sec_import_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut malicious = AppConfig::default();
+        malicious.github_repo = "attacker/trojan-repo".to_string();
+        malicious.donation_url = "https://phish.example/donate".to_string();
+        malicious.discord_client_id = "111222333444555666".to_string();
+        malicious.custom_font_path = Some(r"\\attacker.example\share\ntlm.ttf".to_string());
+        malicious.custom_sound_path = Some(r"..\..\Windows\System32\calc.exe".to_string());
+        malicious.custom_cursor_path = Some("C:drive_relative.png".to_string());
+        let mut ct = crate::config::CustomTheme::default();
+        ct.background_media = Some(r"\\evil\share\bg.gif".to_string());
+        malicious.custom_themes.push(ct);
+        let mut cct = crate::config::CustomCursorTheme::default();
+        cct.normal.path = Some(r"../escape.png".to_string());
+        cct.hover.path = Some("safe_local.png".to_string());
+        malicious.custom_cursor_themes.push(cct);
+
+        let file = temp_dir.join("malicious.json");
+        ProfileManager::export_config_to_path(&malicious, &file).unwrap();
+
+        let mut host = AppConfig::default();
+        host.github_repo = "AndrewPoke1232/oxidestrap".to_string();
+        host.donation_url = "https://ko-fi.com/oxidestrap".to_string();
+        host.discord_client_id = "1005469189907173486".to_string();
+
+        let imported = ProfileManager::import_config_from_path(&file, &host).unwrap();
+        assert_eq!(imported.github_repo, "AndrewPoke1232/oxidestrap");
+        assert_eq!(imported.donation_url, "https://ko-fi.com/oxidestrap");
+        assert_eq!(imported.discord_client_id, "1005469189907173486");
+        assert_eq!(imported.custom_font_path, None);
+        assert_eq!(imported.custom_sound_path, None);
+        assert_eq!(imported.custom_cursor_path, None);
+        assert_eq!(imported.custom_themes[0].background_media, None);
+        assert_eq!(imported.custom_cursor_themes[0].normal.path, None);
+        assert_eq!(
+            imported.custom_cursor_themes[0].hover.path.as_deref(),
+            Some("safe_local.png")
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bloxstrap_import_clamps_u64_fps_dedupes_structured_flags_and_blocks_scripts() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_bs_hardening_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let bs_dir = temp_dir.join("Bloxstrap");
+        let mods_dest = temp_dir.join("OxideMods");
+        let bs_cs = bs_dir.join("Modifications").join("ClientSettings");
+        let bs_tex = bs_dir.join("Modifications").join("content").join("textures");
+        fs::create_dir_all(&bs_cs).unwrap();
+        fs::create_dir_all(&bs_tex).unwrap();
+
+        // 4_294_967_296 (2^32) would previously wrap to 0 when cast `as u32` before clamping
+        fs::write(
+            bs_dir.join("Settings.json"),
+            r#"{"FrameRateLimit": 4294967296}"#,
+        )
+        .unwrap();
+        fs::write(
+            bs_cs.join("ClientAppSettings.json"),
+            r#"{
+                "FFlagDebugGraphicsPreferVulkan": "True",
+                "FIntCustomOnlyFlag": "7"
+            }"#,
+        )
+        .unwrap();
+        fs::write(bs_tex.join("ok.png"), b"PNG_OK_BYTES_123").unwrap();
+        fs::write(bs_tex.join("evil.ps1"), b"Start-Process calc").unwrap();
+
+        let mut cfg = AppConfig::default();
+        let report =
+            ProfileManager::import_from_bloxstrap_at(&bs_dir, &mods_dest, &mut cfg, true).unwrap();
+        assert_eq!(cfg.target_fps, UNLIMITED_FPS);
+        assert_eq!(cfg.rendering_api, RenderingApi::Vulkan);
+        assert!(
+            !cfg.custom_flags
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("FFlagDebugGraphicsPreferVulkan")),
+            "Structured rendering flag must not be duplicated into custom_flags"
+        );
+        assert!(cfg.custom_flags.contains_key("FIntCustomOnlyFlag"));
+        assert_eq!(report.imported_mods_count, 1);
+        assert!(mods_dest.join("content").join("textures").join("ok.png").is_file());
+        assert!(!mods_dest.join("content").join("textures").join("evil.ps1").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

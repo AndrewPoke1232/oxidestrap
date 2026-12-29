@@ -244,18 +244,18 @@ fn test_m3_item12_unified_search_ctrl_f_focus_and_cross_section_filtering() {
     let wire_txt = joined_text(&wire_out);
     assert!(wire_txt.contains("Matches:"));
     // Non-matching sections are hidden on Visual Tuning
-    assert!(!wire_txt.contains("[Section 1] Framerate Limiter"));
-    assert!(!wire_txt.contains("[Section 5] Interface & Avatar Tuning"));
+    assert!(!wire_txt.contains("Framerate Limiter & Display Refresh Rate (FPS)"));
+    assert!(!wire_txt.contains("Interface & Avatar Tuning"));
     // Switch to FastFlags Editor & Sync to verify preset + catalog filtering with the shared search query
-    let wire_editor_out = click_text_matching(&ctx, &mut win, size, &wire_out, "[FastFlags Editor & Sync]");
+    let wire_editor_out = click_text_matching(&ctx, &mut win, size, &wire_out, "FastFlags Editor & Sync");
     let wire_editor_txt = joined_text(&wire_editor_out);
     assert!(wire_editor_txt.contains("Wireframe Rendering"));
     assert!(!wire_editor_txt.contains("Gray Studio Skybox"));
 
     // Switch back to Visual Tuning, clear, and search for a visual toggle underlying flag ("FFlagDisablePostFx")
-    let out_vis = click_text_matching(&ctx, &mut win, size, &wire_editor_out, "[FPS & Visual Tuning]");
+    let out_vis = click_text_matching(&ctx, &mut win, size, &wire_editor_out, "Visual & FPS Tuning");
     let out_cleared = click_text_matching(&ctx, &mut win, size, &out_vis, "Clear");
-    assert!(joined_text(&out_cleared).contains("[Section 1] Framerate Limiter"));
+    assert!(joined_text(&out_cleared).contains("Framerate Limiter & Display Refresh Rate (FPS)"));
 
     let _ = send_key(&ctx, &mut win, size, egui::Key::F, ctrl);
     let postfx_out = run_frame(
@@ -266,15 +266,15 @@ fn test_m3_item12_unified_search_ctrl_f_focus_and_cross_section_filtering() {
         egui::Modifiers::NONE,
     );
     let postfx_txt = joined_text(&postfx_out);
-    assert!(postfx_txt.contains("[Section 3] Performance, Textures & Anti-Aliasing"));
+    assert!(postfx_txt.contains("Performance, Textures & Anti-Aliasing"));
     assert!(postfx_txt.contains("Disable Post-Processing"));
-    let postfx_ed_out = click_text_matching(&ctx, &mut win, size, &postfx_out, "[FastFlags Editor & Sync]");
+    let postfx_ed_out = click_text_matching(&ctx, &mut win, size, &postfx_out, "FastFlags Editor & Sync");
     let postfx_ed_txt = joined_text(&postfx_ed_out);
     assert!(postfx_ed_txt.contains("+ Disable PostFX"));
     assert!(postfx_ed_txt.contains("FFlagDisablePostFx"));
 
     // Search for an unmatched query -> explicit empty-match feedback in all 3 areas
-    let out_vis2 = click_text_matching(&ctx, &mut win, size, &postfx_ed_out, "[FPS & Visual Tuning]");
+    let out_vis2 = click_text_matching(&ctx, &mut win, size, &postfx_ed_out, "Visual & FPS Tuning");
     let out_cleared2 = click_text_matching(&ctx, &mut win, size, &out_vis2, "Clear");
     let _ = send_key(&ctx, &mut win, size, egui::Key::F, ctrl);
     let empty_out = run_frame(
@@ -286,7 +286,7 @@ fn test_m3_item12_unified_search_ctrl_f_focus_and_cross_section_filtering() {
     );
     let empty_txt = joined_text(&empty_out);
     assert!(empty_txt.contains("No visual toggles or sections match 'zzzz_no_match_999'"));
-    let empty_ed_out = click_text_matching(&ctx, &mut win, size, &empty_out, "[FastFlags Editor & Sync]");
+    let empty_ed_out = click_text_matching(&ctx, &mut win, size, &empty_out, "FastFlags Editor & Sync");
     let empty_ed_txt = joined_text(&empty_ed_out);
     assert!(empty_ed_txt.contains("No Quick or Engineering presets match 'zzzz_no_match_999'"));
     assert!(empty_ed_txt.contains("No catalog FastFlags match 'zzzz_no_match_999'"));
@@ -334,7 +334,7 @@ fn test_m3_item12_unified_search_combines_with_category_and_scope_pills() {
     };
 
     let init_out = run_frame(&ctx, &mut win, size, vec![], egui::Modifiers::NONE);
-    let ed_out = click_text_matching(&ctx, &mut win, size, &init_out, "[FastFlags Editor & Sync]");
+    let ed_out = click_text_matching(&ctx, &mut win, size, &init_out, "FastFlags Editor & Sync");
     let out_cat = click_text_matching(&ctx, &mut win, size, &ed_out, "Graphics");
     let out_scope = click_text_matching(&ctx, &mut win, size, &out_cat, "Shared");
     let _ = send_key(&ctx, &mut win, size, egui::Key::F, ctrl);
@@ -394,7 +394,7 @@ fn test_m3_item13_undo_redo_across_presets_format_and_ctrl_shortcuts() {
     assert_eq!(read_player_disk()["DFIntTaskSchedulerTargetFps"], json!(144));
 
     // 2. Switch to FastFlags Editor & Sync and click "+ Wireframe Rendering" Engineering Preset
-    let out1_ed = click_text_matching(&ctx, &mut win, size, &out1, "[FastFlags Editor & Sync]");
+    let out1_ed = click_text_matching(&ctx, &mut win, size, &out1, "FastFlags Editor & Sync");
     let out2 = click_text_matching(&ctx, &mut win, size, &out1_ed, "+ Wireframe Rendering");
     assert_eq!(
         read_player_disk()["FFlagDebugRenderingSetWireframe"],

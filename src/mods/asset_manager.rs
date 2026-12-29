@@ -10,6 +10,9 @@ const MAX_PACK_ENTRIES: usize = 10_000;
 const MAX_PACK_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PACK_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const STREAM_IO_BUF_SIZE: usize = 64 * 1024;
+const MAX_MOD_WALK_DEPTH: usize = 32;
+const FINGERPRINT_FULL_HASH_LIMIT: u64 = 4 * 1024 * 1024;
+const FINGERPRINT_SAMPLE_BYTES: usize = 4096;
 static PACK_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn read_chunk_full_or_eof(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -183,6 +186,14 @@ impl Drop for PackStagingGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct DeployedFileMeta {
+    src: String,
+    size: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct ModDeployManifest {
@@ -192,6 +203,10 @@ struct ModDeployManifest {
     pub mod_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deployed_sizes: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deployed_sources: BTreeMap<String, DeployedFileMeta>,
 }
 
 struct CollectedDeployFile {
@@ -206,6 +221,379 @@ struct CollectedDeployFile {
 pub struct AssetModManager;
 
 impl AssetModManager {
+    fn extract_size_and_mtime(meta: &fs::Metadata) -> (u64, u64, u32) {
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        (meta.len(), secs, nanos)
+    }
+
+    fn is_death_sound_filename(name: &str) -> bool {
+        name.eq_ignore_ascii_case("ouch.ogg")
+            || name.eq_ignore_ascii_case("oof.ogg")
+            || name.eq_ignore_ascii_case("ouch.mp3")
+            || name.eq_ignore_ascii_case("death.ogg")
+    }
+
+    fn font_theme_discriminant(theme: &FontTheme) -> u8 {
+        match theme {
+            FontTheme::Default => 0,
+            FontTheme::ComicSans => 1,
+            FontTheme::SegoeUI => 2,
+            FontTheme::Consolas => 3,
+            FontTheme::Arial => 4,
+            FontTheme::Impact => 5,
+            FontTheme::TrebuchetMS => 6,
+            FontTheme::Tahoma => 7,
+            FontTheme::Verdana => 8,
+            FontTheme::Minecraft => 9,
+            FontTheme::Custom => 10,
+        }
+    }
+
+    fn sound_theme_discriminant(theme: &crate::config::SoundTheme) -> u8 {
+        match theme {
+            crate::config::SoundTheme::Default => 0,
+            crate::config::SoundTheme::ClassicOof => 1,
+            crate::config::SoundTheme::Minecraft => 2,
+            crate::config::SoundTheme::Custom => 3,
+        }
+    }
+
+    fn cursor_theme_discriminant(theme: &CursorTheme) -> u8 {
+        match theme {
+            CursorTheme::Default => 0,
+            CursorTheme::Classic2006 => 1,
+            CursorTheme::Classic2013 => 2,
+            CursorTheme::Classic2013HighContrast => 3,
+            CursorTheme::Crosshair => 4,
+            CursorTheme::Custom => 5,
+        }
+    }
+
+    fn cursor_hotspot_mode_discriminant(mode: crate::config::CursorHotspotMode) -> u8 {
+        match mode {
+            crate::config::CursorHotspotMode::Auto => 0,
+            crate::config::CursorHotspotMode::TopLeft => 1,
+            crate::config::CursorHotspotMode::Center => 2,
+            crate::config::CursorHotspotMode::Custom => 3,
+        }
+    }
+
+    /// Pure read-only font source path resolution (zero writes) for O(stat) theme fingerprinting.
+    fn resolve_font_source_path_readonly(config: &AppConfig) -> Option<PathBuf> {
+        match config.font_theme {
+            FontTheme::Default => None,
+            FontTheme::ComicSans => Some(PathBuf::from(r"C:\Windows\Fonts\comic.ttf")),
+            FontTheme::SegoeUI => Some(PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf")),
+            FontTheme::Consolas => Some(PathBuf::from(r"C:\Windows\Fonts\consola.ttf")),
+            FontTheme::Arial => Some(PathBuf::from(r"C:\Windows\Fonts\arial.ttf")),
+            FontTheme::Impact => Some(PathBuf::from(r"C:\Windows\Fonts\impact.ttf")),
+            FontTheme::TrebuchetMS => Some(PathBuf::from(r"C:\Windows\Fonts\trebuc.ttf")),
+            FontTheme::Tahoma => Some(PathBuf::from(r"C:\Windows\Fonts\tahoma.ttf")),
+            FontTheme::Verdana => Some(PathBuf::from(r"C:\Windows\Fonts\verdana.ttf")),
+            FontTheme::Minecraft => Some(Paths::oxidestrap_dir().join("fonts").join("Minecraft.otf")),
+            FontTheme::Custom => config.custom_font_path.as_deref().map(PathBuf::from),
+        }
+    }
+
+    /// Feeds a fast content hash of `path` into `hasher`: full SHA-256 bytes for files `<= 4 MiB`,
+    /// or head 4 KB + tail 4 KB sample for larger files so same-size/same-mtime edits are always detected.
+    fn hash_file_content_fast(hasher: &mut sha2::Sha256, path: &Path, len: u64) {
+        use sha2::Digest;
+        let Ok(mut file) = fs::File::open(path) else {
+            hasher.update([0u8]);
+            return;
+        };
+        hasher.update([1u8]);
+        if len == 0 {
+            return;
+        }
+        if len <= FINGERPRINT_FULL_HASH_LIMIT {
+            let mut buf = [0u8; 8192];
+            let mut remaining = len;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                match file.read(&mut buf[..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        remaining = remaining.saturating_sub(n as u64);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        } else {
+            let mut head = [0u8; FINGERPRINT_SAMPLE_BYTES];
+            if let Ok(n) = read_chunk_full_or_eof(&mut file, &mut head) {
+                hasher.update(&head[..n]);
+            }
+            if file
+                .seek(SeekFrom::Start(len.saturating_sub(FINGERPRINT_SAMPLE_BYTES as u64)))
+                .is_ok()
+            {
+                let mut tail = [0u8; FINGERPRINT_SAMPLE_BYTES];
+                if let Ok(n) = read_chunk_full_or_eof(&mut file, &mut tail) {
+                    hasher.update(&tail[..n]);
+                }
+            }
+        }
+    }
+
+    /// Reads a cursor file up to `MAX_CURSOR_FILE_BYTES` via `File::open` + `.take(MAX + 1)`
+    /// so oversized or growing files never cause unbounded allocations.
+    fn read_bounded_cursor_file(path: &Path) -> Result<Vec<u8>, String> {
+        let max_bytes = crate::mods::cursor_decoder::MAX_CURSOR_FILE_BYTES as u64;
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("Could not inspect cursor file: {}", e))?;
+        if !meta.is_file() {
+            return Err("Selected cursor path is not a file.".to_string());
+        }
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "Cursor file exceeds {} MB safety limit.",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        let file = fs::File::open(path)
+            .map_err(|e| format!("Could not open cursor file: {}", e))?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+        file.take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Could not read cursor file: {}", e))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(format!(
+                "Cursor file exceeds {} MB safety limit.",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Two-layer vanilla backup lookup (Modpack -> Theme): if a theme already backed up true vanilla
+    /// bytes for `content_rel`, returns that theme backup path so `.oxidestrap_vanilla_backup` never
+    /// snapshots already-themed bytes.
+    fn find_existing_theme_backup_for_content_rel(
+        version_dir: &Path,
+        rel: &Path,
+    ) -> Option<PathBuf> {
+        let mut comps = rel.components();
+        let first = match comps.next()? {
+            Component::Normal(s) => s.to_string_lossy().to_ascii_lowercase(),
+            _ => return None,
+        };
+        let rest = comps.as_path();
+        if first == "fonts" {
+            let candidate = version_dir
+                .join("content")
+                .join("fonts")
+                .join(".vanilla_backup")
+                .join(rest);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        } else if first == "sounds" {
+            let candidate = version_dir
+                .join("content")
+                .join("sounds")
+                .join(".vanilla_backup")
+                .join(rest);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        } else if first == "textures" {
+            let tex_sub = rest.to_string_lossy().replace('\\', "/");
+            let cursors_bak_dir = version_dir
+                .join("content")
+                .join("textures")
+                .join("Cursors")
+                .join("KeyboardMouse")
+                .join(".backup_cursors");
+            for (_, role_rel, bak_name, _) in Self::ROLE_CURSOR_TARGETS {
+                if role_rel.eq_ignore_ascii_case(&tex_sub) {
+                    let candidate = cursors_bak_dir.join(bak_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Two-layer vanilla backup lookup (Theme -> Modpack): if `.oxidestrap_vanilla_backup/` already
+    /// holds the true vanilla file for `content_rel`, returns it so theme backups never snapshot
+    /// modpack-overwritten bytes.
+    fn find_existing_manifest_backup_for_content_rel(
+        version_dir: &Path,
+        content_rel: &str,
+    ) -> Option<PathBuf> {
+        let candidate = version_dir
+            .join(".oxidestrap_vanilla_backup")
+            .join(content_rel);
+        if candidate.is_file() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    fn hash_opt_file_stat(hasher: &mut sha2::Sha256, path: &Path) {
+        use sha2::Digest;
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.is_file() {
+                let (len, secs, nanos) = Self::extract_size_and_mtime(&meta);
+                hasher.update([1u8]);
+                hasher.update(len.to_le_bytes());
+                hasher.update(secs.to_le_bytes());
+                hasher.update(nanos.to_le_bytes());
+                Self::hash_file_content_fast(hasher, path, len);
+                return;
+            }
+        }
+        hasher.update([0u8]);
+    }
+
+    fn has_active_theme_for_dir(config: &AppConfig, is_studio_dir: bool) -> bool {
+        if is_studio_dir && !config.apply_mods_to_studio {
+            return config.monitor_hz_cursor_overlay;
+        }
+        config.font_theme != FontTheme::Default
+            || config.sound_theme != crate::config::SoundTheme::Default
+            || config.cursor_theme != CursorTheme::Default
+            || (is_studio_dir && config.monitor_hz_cursor_overlay)
+    }
+
+    /// Computes a deterministic SHA-256 fingerprint across font, sound, and cursor
+    /// configuration, source file metadata + fast content hash, and target Roblox file state.
+    pub fn compute_theme_fingerprint(
+        version_dir: &Path,
+        config: &AppConfig,
+        is_studio_dir: bool,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"oxidestrap-theme-fp-v2\0");
+        hasher.update([is_studio_dir as u8, config.apply_mods_to_studio as u8]);
+
+        // 1. Font theme config + source stat + target stats (9 fonts & 2 family JSONs)
+        hasher.update(b"F\0");
+        hasher.update([Self::font_theme_discriminant(&config.font_theme)]);
+        hasher.update(config.custom_font_path.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"\0");
+        if let Some(src_path) = Self::resolve_font_source_path_readonly(config) {
+            Self::hash_opt_file_stat(&mut hasher, &src_path);
+        } else {
+            hasher.update([0u8]);
+        }
+        let fonts_dir = version_dir.join("content").join("fonts");
+        if fonts_dir.is_dir() {
+            hasher.update([1u8]);
+            hasher.update([fonts_dir.join(".vanilla_backup").exists() as u8]);
+            for file_name in Self::TARGET_FONT_FILES {
+                Self::hash_opt_file_stat(&mut hasher, &fonts_dir.join(file_name));
+            }
+            let families_dir = fonts_dir.join("families");
+            Self::hash_opt_file_stat(&mut hasher, &families_dir.join("BuilderSans.json"));
+            Self::hash_opt_file_stat(&mut hasher, &families_dir.join("SourceSansPro.json"));
+        } else {
+            hasher.update([0u8]);
+        }
+
+        // 2. Sound theme config + source stat + target stats & backup presence
+        hasher.update(b"S\0");
+        hasher.update([Self::sound_theme_discriminant(&config.sound_theme)]);
+        hasher.update(config.custom_sound_path.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"\0");
+        if config.sound_theme == crate::config::SoundTheme::Custom {
+            if let Some(ref p) = config.custom_sound_path {
+                Self::hash_opt_file_stat(&mut hasher, Path::new(p));
+            } else {
+                hasher.update([0u8]);
+            }
+        }
+        let sounds_dir = version_dir.join("content").join("sounds");
+        if sounds_dir.is_dir() {
+            hasher.update([1u8]);
+            hasher.update([sounds_dir.join(".vanilla_backup").exists() as u8]);
+            Self::hash_opt_file_stat(&mut hasher, &sounds_dir.join("ouch.ogg"));
+            Self::hash_opt_file_stat(&mut hasher, &sounds_dir.join("oof.ogg"));
+            Self::hash_opt_file_stat(&mut hasher, &sounds_dir.join("death.ogg"));
+            Self::hash_opt_file_stat(&mut hasher, &sounds_dir.join("ouch.mp3"));
+        } else {
+            hasher.update([0u8]);
+        }
+
+        // 3. Cursor theme config + per-role source stats + cursor_maker_spec + target stats & backup presence
+        hasher.update(b"C\0");
+        hasher.update([Self::cursor_theme_discriminant(&config.cursor_theme)]);
+        hasher.update([config.monitor_hz_cursor_overlay as u8]);
+        hasher.update([is_studio_dir as u8]);
+        hasher.update(config.custom_cursor_path.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"\0");
+        hasher.update(
+            config
+                .active_custom_cursor_theme_id
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        hasher.update(b"\0");
+        if config.cursor_theme == CursorTheme::Custom {
+            for role in CursorRole::ALL {
+                hasher.update([role.as_index() as u8]);
+                if let Some(slot) = config.effective_cursor_slot(role) {
+                    hasher.update([1u8]);
+                    hasher.update(slot.path.as_deref().unwrap_or("").as_bytes());
+                    hasher.update(b"\0");
+                    if let Some(resolved) = slot.resolve_path() {
+                        hasher.update([1u8]);
+                        hasher.update(resolved.to_string_lossy().as_bytes());
+                        hasher.update(b"\0");
+                        Self::hash_opt_file_stat(&mut hasher, &resolved);
+                    } else {
+                        hasher.update([0u8]);
+                    }
+                    hasher.update((slot.frame_index as u64).to_le_bytes());
+                    hasher.update([Self::cursor_hotspot_mode_discriminant(slot.hotspot_mode)]);
+                    hasher.update(slot.hotspot_x.to_bits().to_le_bytes());
+                    hasher.update(slot.hotspot_y.to_bits().to_le_bytes());
+                    hasher.update(slot.size_px.to_le_bytes());
+                } else {
+                    hasher.update([0u8]);
+                }
+            }
+            if let Ok(spec_bytes) = serde_json::to_vec(&config.cursor_maker_spec) {
+                hasher.update((spec_bytes.len() as u64).to_le_bytes());
+                hasher.update(&spec_bytes);
+            }
+        }
+        let textures_dir = version_dir.join("content").join("textures");
+        let cursors_dir = textures_dir.join("Cursors").join("KeyboardMouse");
+        if cursors_dir.is_dir() {
+            hasher.update([1u8]);
+            hasher.update([cursors_dir.join(".backup_cursors").exists() as u8]);
+            for (_, rel_path, _, _) in Self::ROLE_CURSOR_TARGETS {
+                Self::hash_opt_file_stat(&mut hasher, &textures_dir.join(rel_path));
+            }
+        } else {
+            hasher.update([0u8]);
+        }
+
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        hex
+    }
+
     fn clear_readonly_if_set(path: &Path) -> std::io::Result<()> {
         if let Ok(meta) = fs::metadata(path) {
             if meta.permissions().readonly() {
@@ -301,13 +689,23 @@ impl AssetModManager {
         let families_dir = fonts_dir.join("families");
 
         if config.font_theme == FontTheme::Default {
-            // Restore vanilla fonts if backup exists
+            // Restore vanilla fonts if backup exists; delete .vanilla_backup ONLY when every restore succeeds
             if backup_dir.exists() {
-                let copy_if_changed = |src: &Path, dst: &Path| {
+                let mut all_restored = true;
+                let mut first_err: Option<std::io::Error> = None;
+                let mut copy_if_changed = |src: &Path, dst: &Path| {
                     if !files_equal_streaming(src, dst).unwrap_or(false) {
                         let _ = Self::clear_readonly_if_set(dst);
-                        if fs::copy(src, dst).is_ok() {
-                            let _ = Self::clear_readonly_if_set(dst);
+                        match fs::copy(src, dst) {
+                            Ok(_) => {
+                                let _ = Self::clear_readonly_if_set(dst);
+                            }
+                            Err(e) => {
+                                all_restored = false;
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
                         }
                     }
                 };
@@ -328,21 +726,30 @@ impl AssetModManager {
                         copy_if_changed(&ssp_backup, &families_dir.join("SourceSansPro.json"));
                     }
                 }
-                let _ = fs::remove_dir_all(&backup_dir);
+                if all_restored {
+                    let _ = fs::remove_dir_all(&backup_dir);
+                } else if let Some(err) = first_err {
+                    return Err(err);
+                }
             }
             return Ok(());
         }
 
         if let Some(font_source) = Self::resolve_font_source(config) {
             // 1. Create vanilla backup before first modification if not already backed up
+            // (checking .oxidestrap_vanilla_backup first so two-layer deploys never snapshot modded fonts)
             if !backup_dir.exists() {
-                let _ = fs::create_dir_all(&backup_dir);
+                fs::create_dir_all(&backup_dir)?;
                 let backup_families = backup_dir.join("families");
                 let _ = fs::create_dir_all(&backup_families);
 
                 for file_name in Self::TARGET_FONT_FILES {
-                    let src_file = fonts_dir.join(file_name);
-                    if src_file.exists() {
+                    let manifest_bak = Self::find_existing_manifest_backup_for_content_rel(
+                        version_dir,
+                        &format!("fonts/{}", file_name),
+                    );
+                    let src_file = manifest_bak.unwrap_or_else(|| fonts_dir.join(file_name));
+                    if src_file.is_file() {
                         let backup_dst = backup_dir.join(file_name);
                         if fs::copy(&src_file, &backup_dst).is_ok() {
                             let _ = Self::clear_readonly_if_set(&backup_dst);
@@ -350,31 +757,38 @@ impl AssetModManager {
                     }
                 }
                 if families_dir.exists() {
-                    let bs_json = families_dir.join("BuilderSans.json");
-                    if bs_json.exists() {
+                    let bs_src = Self::find_existing_manifest_backup_for_content_rel(
+                        version_dir,
+                        "fonts/families/BuilderSans.json",
+                    )
+                    .unwrap_or_else(|| families_dir.join("BuilderSans.json"));
+                    if bs_src.is_file() {
                         let backup_dst = backup_families.join("BuilderSans.json");
-                        if fs::copy(&bs_json, &backup_dst).is_ok() {
+                        if fs::copy(&bs_src, &backup_dst).is_ok() {
                             let _ = Self::clear_readonly_if_set(&backup_dst);
                         }
                     }
-                    let ssp_json = families_dir.join("SourceSansPro.json");
-                    if ssp_json.exists() {
+                    let ssp_src = Self::find_existing_manifest_backup_for_content_rel(
+                        version_dir,
+                        "fonts/families/SourceSansPro.json",
+                    )
+                    .unwrap_or_else(|| families_dir.join("SourceSansPro.json"));
+                    if ssp_src.is_file() {
                         let backup_dst = backup_families.join("SourceSansPro.json");
-                        if fs::copy(&ssp_json, &backup_dst).is_ok() {
+                        if fs::copy(&ssp_src, &backup_dst).is_ok() {
                             let _ = Self::clear_readonly_if_set(&backup_dst);
                         }
                     }
                 }
             }
 
-            // 2. Overwrite target font files only when length/bytes differ (eliminates 9x Defender-scanned writes on hot launches)
+            // 2. Overwrite target font files only when length/bytes differ (propagating write failures)
             for file_name in Self::TARGET_FONT_FILES {
                 let dst_path = fonts_dir.join(file_name);
                 if !files_equal_streaming(&font_source, &dst_path).unwrap_or(false) {
                     let _ = Self::clear_readonly_if_set(&dst_path);
-                    if fs::copy(&font_source, &dst_path).is_ok() {
-                        let _ = Self::clear_readonly_if_set(&dst_path);
-                    }
+                    fs::copy(&font_source, &dst_path)?;
+                    let _ = Self::clear_readonly_if_set(&dst_path);
                 }
             }
 
@@ -402,13 +816,15 @@ impl AssetModManager {
                 if let Ok(serialized) = serde_json::to_string_pretty(&builder_sans_manifest) {
                     let bs_target = families_dir.join("BuilderSans.json");
                     if fs::read_to_string(&bs_target).ok().as_deref() != Some(serialized.as_str()) {
-                        let _ = fs::write(bs_target, serialized);
+                        let _ = Self::clear_readonly_if_set(&bs_target);
+                        fs::write(&bs_target, serialized)?;
                     }
                 }
                 if let Ok(serialized) = serde_json::to_string_pretty(&source_sans_manifest) {
                     let ssp_target = families_dir.join("SourceSansPro.json");
                     if fs::read_to_string(&ssp_target).ok().as_deref() != Some(serialized.as_str()) {
-                        let _ = fs::write(ssp_target, serialized);
+                        let _ = Self::clear_readonly_if_set(&ssp_target);
+                        fs::write(&ssp_target, serialized)?;
                     }
                 }
             }
@@ -449,30 +865,41 @@ impl AssetModManager {
     pub const SOUND_MINECRAFT_DAMAGE: &'static [u8] = crate::assets::SOUND_MINECRAFT_DAMAGE;
     pub const SOUND_DEFAULT_PUFF: &'static [u8] = crate::assets::SOUND_DEFAULT_PUFF;
 
-    /// Checks if a file is a corrupt dummy placeholder (e.g. sound files < 1000 bytes or matching placeholder signature)
-    pub fn is_corrupt_placeholder(path: &Path) -> bool {
+    /// Zero-open fast-guarded placeholder check reusing already-fetched `fs::Metadata`.
+    /// Sound files (`ouch.ogg`/`oof.ogg`/`ouch.mp3`) `< 1000` B immediately return `true` without opening.
+    /// Any normal file `> 256` B (or sound `>= 4096` B) returns `false` with ZERO `CreateFileW`/`ReadFile` calls.
+    pub fn is_corrupt_placeholder_with_meta(path: &Path, meta: &fs::Metadata) -> bool {
+        if !meta.is_file() {
+            return false;
+        }
         let name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
         let is_sound = name.eq_ignore_ascii_case("ouch.ogg")
             || name.eq_ignore_ascii_case("oof.ogg")
             || name.eq_ignore_ascii_case("ouch.mp3");
-
-        if let Ok(meta) = fs::metadata(path) {
-            if meta.is_file() {
-                if is_sound && meta.len() < 1000 {
+        let len = meta.len();
+        if is_sound && len < 1000 {
+            return true;
+        }
+        if len < 15 || (len > 256 && (!is_sound || len >= 4096)) {
+            return false;
+        }
+        if let Ok(mut f) = fs::File::open(path) {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = f.read(&mut buf) {
+                if n >= 15 && buf[..n].windows(11).any(|w| w == b"Placeholder") {
                     return true;
-                }
-                if let Ok(mut f) = fs::File::open(path) {
-                    use std::io::Read;
-                    let mut buf = [0u8; 64];
-                    if let Ok(n) = f.read(&mut buf) {
-                        if n >= 15 && buf[..n].windows(11).any(|w| w == b"Placeholder") {
-                            return true;
-                        }
-                    }
                 }
             }
         }
         false
+    }
+
+    /// Checks if a file is a corrupt dummy placeholder (e.g. sound files < 1000 bytes or matching placeholder signature)
+    pub fn is_corrupt_placeholder(path: &Path) -> bool {
+        match fs::metadata(path) {
+            Ok(meta) => Self::is_corrupt_placeholder_with_meta(path, &meta),
+            Err(_) => false,
+        }
     }
 
     /// Purges known dummy / corrupted sound placeholders from the user's mods directory
@@ -492,9 +919,32 @@ impl AssetModManager {
 
     /// Applies or restores the custom sound theme in the Roblox version directory
     pub fn apply_sound_theme(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
+        // Validate custom_sound_path BEFORE mutating any sound files or backups
+        let validated_custom_sound: Option<PathBuf> =
+            if config.sound_theme == crate::config::SoundTheme::Custom {
+                let Some(path_str) = config
+                    .custom_sound_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(());
+                };
+                let custom_p = PathBuf::from(path_str);
+                if !custom_p.is_file() || Self::is_corrupt_placeholder(&custom_p) {
+                    return Ok(());
+                }
+                Some(custom_p)
+            } else {
+                None
+            };
+
         let sounds_dir = version_dir.join("content").join("sounds");
         if !sounds_dir.exists() {
-            let _ = fs::create_dir_all(&sounds_dir);
+            if config.sound_theme == crate::config::SoundTheme::Default {
+                return Ok(());
+            }
+            fs::create_dir_all(&sounds_dir)?;
         }
 
         let ouch_target = sounds_dir.join("ouch.ogg");
@@ -503,8 +953,23 @@ impl AssetModManager {
         let death_ogg = sounds_dir.join("death.ogg");
 
         let backup_dir = sounds_dir.join(".vanilla_backup");
+
+        // Fast-exit on Default sound theme when no backup exists and vanilla ouch.ogg is already intact:
+        // zero 64 KB streaming buffers and never overwrites Roblox's own vanilla audio.
+        if config.sound_theme == crate::config::SoundTheme::Default && !backup_dir.exists() {
+            if let Ok(meta) = fs::metadata(&ouch_target) {
+                if meta.is_file()
+                    && meta.len() >= 1000
+                    && !Self::is_corrupt_placeholder_with_meta(&ouch_target, &meta)
+                {
+                    return Ok(());
+                }
+            }
+        }
+
         let backup_ouch = backup_dir.join("ouch.ogg");
         let backup_oof = backup_dir.join("oof.ogg");
+        let backup_death = backup_dir.join("death.ogg");
         let backup_ouch_mp3 = backup_dir.join("ouch.mp3");
 
         // Helper to safely write bytes only when target length or content differs (eliminates redundant disk writes/AV scans)
@@ -566,60 +1031,108 @@ impl AssetModManager {
         };
 
         if config.sound_theme == crate::config::SoundTheme::Default {
-            // Restore vanilla death sounds
+            // Restore vanilla death sounds; delete .vanilla_backup ONLY when every restore succeeds
+            let mut all_restored = true;
+            let mut first_err: Option<std::io::Error> = None;
+            let mut record_res = |res: std::io::Result<()>| {
+                if let Err(e) = res {
+                    all_restored = false;
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            };
+
             // 1. ouch.ogg (Modern Puff)
             if backup_ouch.is_file() && !Self::is_corrupt_placeholder(&backup_ouch) {
-                let _ = safe_copy(&backup_ouch, &ouch_target);
+                record_res(safe_copy(&backup_ouch, &ouch_target));
             } else {
-                let _ = safe_write(&ouch_target, Self::SOUND_DEFAULT_PUFF);
+                record_res(safe_write(&ouch_target, Self::SOUND_DEFAULT_PUFF));
             }
 
             // 2. oof.ogg (Vanilla classic oof included in content-sounds.zip)
             if backup_oof.is_file() && !Self::is_corrupt_placeholder(&backup_oof) {
-                let _ = safe_copy(&backup_oof, &oof_target);
+                record_res(safe_copy(&backup_oof, &oof_target));
             } else if oof_target.exists() {
-                let _ = safe_write(&oof_target, Self::SOUND_CLASSIC_OOF);
+                record_res(safe_write(&oof_target, Self::SOUND_CLASSIC_OOF));
             }
 
-            // 3. Restore ouch.mp3 if it was backed up
+            // 3. Restore death.ogg if it was backed up
+            if backup_death.is_file() && !Self::is_corrupt_placeholder(&backup_death) {
+                record_res(safe_copy(&backup_death, &death_ogg));
+            }
+
+            // 4. Restore ouch.mp3 if it was backed up
             if backup_ouch_mp3.is_file() {
-                let _ = safe_copy(&backup_ouch_mp3, &ouch_mp3);
+                record_res(safe_copy(&backup_ouch_mp3, &ouch_mp3));
             }
 
-            let _ = fs::remove_dir_all(&backup_dir);
+            if all_restored {
+                let _ = fs::remove_dir_all(&backup_dir);
+            } else if let Some(err) = first_err {
+                return Err(err);
+            }
             return Ok(());
         }
 
-        // Create backup of vanilla sounds before first modification if valid (and repair any corrupt backup)
-        let _ = fs::create_dir_all(&backup_dir);
+        // Create backup of vanilla sounds before first modification if valid (checking
+        // .oxidestrap_vanilla_backup first so two-layer deploys never snapshot modded sounds)
+        fs::create_dir_all(&backup_dir)?;
         if !backup_ouch.exists() || Self::is_corrupt_placeholder(&backup_ouch) {
-            if ouch_target.is_file()
-                && !Self::is_corrupt_placeholder(&ouch_target)
-                && !file_equals_slice_streaming(&ouch_target, Self::SOUND_MINECRAFT_HURT)
+            let ouch_src = Self::find_existing_manifest_backup_for_content_rel(
+                version_dir,
+                "sounds/ouch.ogg",
+            )
+            .unwrap_or_else(|| ouch_target.clone());
+            if ouch_src.is_file()
+                && !Self::is_corrupt_placeholder(&ouch_src)
+                && !file_equals_slice_streaming(&ouch_src, Self::SOUND_MINECRAFT_HURT)
                     .unwrap_or(false)
-                && !file_equals_slice_streaming(&ouch_target, Self::SOUND_CLASSIC_OOF)
+                && !file_equals_slice_streaming(&ouch_src, Self::SOUND_CLASSIC_OOF)
                     .unwrap_or(false)
             {
-                let _ = safe_copy(&ouch_target, &backup_ouch);
+                let _ = safe_copy(&ouch_src, &backup_ouch);
             } else {
                 // If existing ouch was missing, placeholder, or already modded, back up authentic modern puff
                 let _ = safe_write(&backup_ouch, Self::SOUND_DEFAULT_PUFF);
             }
         }
         if !backup_oof.exists() || Self::is_corrupt_placeholder(&backup_oof) {
-            if oof_target.is_file()
-                && !Self::is_corrupt_placeholder(&oof_target)
-                && !file_equals_slice_streaming(&oof_target, Self::SOUND_MINECRAFT_HURT)
+            let oof_src = Self::find_existing_manifest_backup_for_content_rel(
+                version_dir,
+                "sounds/oof.ogg",
+            )
+            .unwrap_or_else(|| oof_target.clone());
+            if oof_src.is_file()
+                && !Self::is_corrupt_placeholder(&oof_src)
+                && !file_equals_slice_streaming(&oof_src, Self::SOUND_MINECRAFT_HURT)
                     .unwrap_or(false)
             {
-                let _ = safe_copy(&oof_target, &backup_oof);
+                let _ = safe_copy(&oof_src, &backup_oof);
             } else {
                 let _ = safe_write(&backup_oof, Self::SOUND_CLASSIC_OOF);
             }
         }
+        if !backup_death.exists() || Self::is_corrupt_placeholder(&backup_death) {
+            let death_src = Self::find_existing_manifest_backup_for_content_rel(
+                version_dir,
+                "sounds/death.ogg",
+            )
+            .unwrap_or_else(|| death_ogg.clone());
+            if death_src.is_file() && !Self::is_corrupt_placeholder(&death_src) {
+                let _ = safe_copy(&death_src, &backup_death);
+            }
+        }
         if ouch_mp3.is_file() && !backup_ouch_mp3.exists() {
-            let _ = safe_copy(&ouch_mp3, &backup_ouch_mp3);
-            let _ = fs::remove_file(&ouch_mp3);
+            let mp3_src = Self::find_existing_manifest_backup_for_content_rel(
+                version_dir,
+                "sounds/ouch.mp3",
+            )
+            .unwrap_or_else(|| ouch_mp3.clone());
+            // Delete ouch.mp3 ONLY after its backup copy succeeds!
+            if safe_copy(&mp3_src, &backup_ouch_mp3).is_ok() {
+                let _ = fs::remove_file(&ouch_mp3);
+            }
         }
 
         // Overwrite both ouch.ogg and oof.ogg (and death.ogg if present) with the chosen sound theme
@@ -629,25 +1142,22 @@ impl AssetModManager {
                 safe_write(&ouch_target, Self::SOUND_CLASSIC_OOF)?;
                 safe_write(&oof_target, Self::SOUND_CLASSIC_OOF)?;
                 if death_ogg.exists() {
-                    let _ = safe_write(&death_ogg, Self::SOUND_CLASSIC_OOF);
+                    safe_write(&death_ogg, Self::SOUND_CLASSIC_OOF)?;
                 }
             }
             crate::config::SoundTheme::Minecraft => {
                 safe_write(&ouch_target, Self::SOUND_MINECRAFT_HURT)?;
                 safe_write(&oof_target, Self::SOUND_MINECRAFT_HURT)?;
                 if death_ogg.exists() {
-                    let _ = safe_write(&death_ogg, Self::SOUND_MINECRAFT_HURT);
+                    safe_write(&death_ogg, Self::SOUND_MINECRAFT_HURT)?;
                 }
             }
             crate::config::SoundTheme::Custom => {
-                if let Some(ref path_str) = config.custom_sound_path {
-                    let custom_p = PathBuf::from(path_str);
-                    if custom_p.exists() && custom_p.is_file() {
-                        safe_copy(&custom_p, &ouch_target)?;
-                        safe_copy(&custom_p, &oof_target)?;
-                        if death_ogg.exists() {
-                            let _ = safe_copy(&custom_p, &death_ogg);
-                        }
+                if let Some(custom_p) = validated_custom_sound {
+                    safe_copy(&custom_p, &ouch_target)?;
+                    safe_copy(&custom_p, &oof_target)?;
+                    if death_ogg.exists() {
+                        safe_copy(&custom_p, &death_ogg)?;
                     }
                 }
             }
@@ -819,28 +1329,51 @@ impl AssetModManager {
         }
     }
 
-    /// Generates RGBA PNG bytes for built-in cursor presets.
-    pub fn generate_builtin_cursor_png(theme: &CursorTheme) -> Option<Vec<u8>> {
-        match theme {
-            CursorTheme::Classic2006 => return Some(crate::assets::CURSOR_2006_ARROW_PNG.to_vec()),
-            CursorTheme::Classic2013 => return Some(crate::assets::CURSOR_2013_ARROW_PNG.to_vec()),
-            CursorTheme::Classic2013HighContrast => {
-                return Some(crate::assets::CURSOR_2013_HC_ARROW_PNG.to_vec());
-            }
-            _ => {}
-        }
-        let (w, h, rgba) = Self::generate_builtin_cursor_rgba(theme)?;
-        Some(Self::encode_rgba_png(w, h, &rgba))
+    fn crosshair_png_bytes() -> &'static [u8] {
+        static CROSSHAIR_PNG_CACHE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        CROSSHAIR_PNG_CACHE
+            .get_or_init(|| {
+                let (w, h, rgba) = Self::generate_builtin_cursor_rgba(&CursorTheme::Crosshair)
+                    .unwrap_or((64, 64, vec![0; 64 * 64 * 4]));
+                Self::encode_rgba_png(w, h, &rgba)
+            })
+            .as_slice()
     }
 
-    /// Decodes a PNG image file into `(width, height, rgba_bytes)`.
+    /// Generates RGBA PNG bytes for built-in cursor presets.
+    #[allow(dead_code)]
+    pub fn generate_builtin_cursor_png(theme: &CursorTheme) -> Option<Vec<u8>> {
+        match theme {
+            CursorTheme::Classic2006 => Some(crate::assets::CURSOR_2006_ARROW_PNG.to_vec()),
+            CursorTheme::Classic2013 => Some(crate::assets::CURSOR_2013_ARROW_PNG.to_vec()),
+            CursorTheme::Classic2013HighContrast => {
+                Some(crate::assets::CURSOR_2013_HC_ARROW_PNG.to_vec())
+            }
+            CursorTheme::Crosshair => Some(Self::crosshair_png_bytes().to_vec()),
+            CursorTheme::Default | CursorTheme::Custom => None,
+        }
+    }
+
+    /// Decodes a PNG image file into `(width, height, rgba_bytes)` with strict bounded `image::Limits`.
     pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        let max_dim = crate::mods::cursor_decoder::MAX_CURSOR_SINGLE_DIM;
+        let mut reader = image::ImageReader::with_format(
+            std::io::Cursor::new(bytes),
+            image::ImageFormat::Png,
+        );
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(max_dim);
+        limits.max_image_height = Some(max_dim);
+        limits.max_alloc = Some(crate::mods::cursor_decoder::MAX_CURSOR_ANIM_RGBA_BYTES as u64);
+        reader.limits(limits);
+
+        let img = reader
+            .decode()
             .map_err(|e| format!("Invalid PNG cursor image: {}", e))?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
-        if w == 0 || h == 0 {
-            return Err("PNG image has zero dimensions.".to_string());
+        if w == 0 || h == 0 || w > max_dim || h > max_dim {
+            return Err("PNG image dimensions out of safe bounds.".to_string());
         }
         Ok((w, h, rgba.into_raw()))
     }
@@ -890,8 +1423,7 @@ impl AssetModManager {
             "No custom cursor file (.cur, .ani, .gif, .png, .ico) selected for this slot yet."
                 .to_string()
         })?;
-        let bytes =
-            fs::read(&path).map_err(|e| format!("Could not read cursor file: {}", e))?;
+        let bytes = Self::read_bounded_cursor_file(&path)?;
         let asset = crate::mods::cursor_decoder::decode_cursor_asset_bytes(&bytes)?;
         let name = path
             .file_name()
@@ -1195,11 +1727,14 @@ impl AssetModManager {
 
     /// Returns true when OxideStrap's external Win32 cursor overlay should render the cursor
     /// (and blank/tag Roblox's on-disk cursor PNGs so they never ghost behind the live overlay).
+    /// For Roblox Studio (`is_studio == true`), the overlay is strictly controlled by
+    /// `config.monitor_hz_cursor_overlay` and NEVER falls through to Player's animated cursor setting.
     pub fn should_use_cursor_overlay(config: &AppConfig, is_studio: bool) -> bool {
-        if is_studio && config.monitor_hz_cursor_overlay {
-            return true;
+        if is_studio {
+            config.monitor_hz_cursor_overlay
+        } else {
+            Self::is_animated_custom_cursor(config)
         }
-        Self::is_animated_custom_cursor(config)
     }
 
     /// All Roblox texture targets grouped by `CursorRole`: `(role, rel_path_from_textures, backup_name, create_if_missing)`.
@@ -1266,7 +1801,8 @@ impl AssetModManager {
         ),
     ];
 
-    /// Backs up a single Roblox cursor file once (or records a `.created_` marker) and writes `payload`.
+    /// Backs up a single Roblox cursor file once (checking `.oxidestrap_vanilla_backup` first to
+    /// prevent two-layer cross-corruption) and writes `payload`, propagating I/O write failures.
     fn write_role_cursor_target(
         textures_dir: &Path,
         backup_dir: &Path,
@@ -1274,60 +1810,86 @@ impl AssetModManager {
         bak_name: &str,
         create_if_missing: bool,
         payload: &[u8],
-    ) {
+    ) -> std::io::Result<()> {
         let target = textures_dir.join(rel_path);
         let bak = backup_dir.join(bak_name);
         let created_marker = backup_dir.join(format!(".created_{}", bak_name));
         if target.is_file() {
-            let _ = fs::create_dir_all(backup_dir);
+            fs::create_dir_all(backup_dir)?;
             if !bak.exists() && !created_marker.exists() {
-                if fs::copy(&target, &bak).is_ok() {
-                    let _ = Self::clear_readonly_if_set(&bak);
-                }
+                let vanilla_src = textures_dir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|vdir| {
+                        Self::find_existing_manifest_backup_for_content_rel(
+                            vdir,
+                            &format!("textures/{}", rel_path),
+                        )
+                    })
+                    .unwrap_or_else(|| target.clone());
+                fs::copy(&vanilla_src, &bak)?;
+                let _ = Self::clear_readonly_if_set(&bak);
             }
             if !file_equals_slice_streaming(&target, payload).unwrap_or(false) {
                 let _ = Self::clear_readonly_if_set(&target);
-                let _ = fs::write(&target, payload);
+                fs::write(&target, payload)?;
             }
         } else if create_if_missing {
-            let _ = fs::create_dir_all(backup_dir);
+            fs::create_dir_all(backup_dir)?;
             if !bak.exists() && !created_marker.exists() {
-                let _ = fs::write(&created_marker, b"1");
+                fs::write(&created_marker, b"1")?;
             }
             if let Some(parent) = target.parent() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent)?;
             }
             if !file_equals_slice_streaming(&target, payload).unwrap_or(false) {
                 let _ = Self::clear_readonly_if_set(&target);
-                let _ = fs::write(&target, payload);
+                fs::write(&target, payload)?;
             }
         }
+        Ok(())
     }
 
     /// Restores a single Roblox cursor file from `.backup_cursors/` or removes it if we created it.
+    /// Checks streaming equality BEFORE copying so already-vanilla cursors perform ZERO disk writes.
+    /// Returns `true` when the target is cleanly restored (or no backup existed for it).
     fn restore_role_cursor_target(
         textures_dir: &Path,
         backup_dir: &Path,
         rel_path: &str,
         bak_name: &str,
-    ) {
+    ) -> bool {
         if !backup_dir.exists() {
-            return;
+            return true;
         }
         let target = textures_dir.join(rel_path);
         let bak = backup_dir.join(bak_name);
         let created_marker = backup_dir.join(format!(".created_{}", bak_name));
         if bak.is_file() {
+            if files_equal_streaming(&bak, &target).unwrap_or(false) {
+                return true;
+            }
             let _ = Self::clear_readonly_if_set(&target);
             if fs::copy(&bak, &target).is_ok() {
                 let _ = Self::clear_readonly_if_set(&target);
+                true
+            } else {
+                false
             }
         } else if created_marker.is_file() {
+            let mut removed_ok = true;
             if target.is_file() {
                 let _ = Self::clear_readonly_if_set(&target);
-                let _ = fs::remove_file(&target);
+                if fs::remove_file(&target).is_err() {
+                    removed_ok = false;
+                }
             }
-            let _ = fs::remove_file(&created_marker);
+            if removed_ok {
+                let _ = fs::remove_file(&created_marker);
+            }
+            removed_ok
+        } else {
+            true
         }
     }
 
@@ -1336,7 +1898,8 @@ impl AssetModManager {
         backup_dir: &Path,
         role: CursorRole,
         payload: Option<&[u8]>,
-    ) {
+    ) -> std::io::Result<bool> {
+        let mut all_restored = true;
         for (target_role, rel_path, bak_name, create_if_missing) in Self::ROLE_CURSOR_TARGETS {
             if target_role != role {
                 continue;
@@ -1349,16 +1912,62 @@ impl AssetModManager {
                     bak_name,
                     create_if_missing,
                     bytes,
-                );
-            } else {
-                Self::restore_role_cursor_target(textures_dir, backup_dir, rel_path, bak_name);
+                )?;
+            } else if !Self::restore_role_cursor_target(textures_dir, backup_dir, rel_path, bak_name)
+            {
+                all_restored = false;
             }
         }
+        Ok(all_restored)
+    }
+
+    fn baked_cursor_cache_key(
+        source_path: &Path,
+        meta: &fs::Metadata,
+        slot: &CursorSlotConfig,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+
+        let (len, mtime_secs, mtime_nanos) = Self::extract_size_and_mtime(meta);
+        let mut hasher = Sha256::new();
+        hasher.update(b"oxidestrap-baked-cursor-v2\0");
+        hasher.update(source_path.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(len.to_le_bytes());
+        hasher.update(mtime_secs.to_le_bytes());
+        hasher.update(mtime_nanos.to_le_bytes());
+        Self::hash_file_content_fast(&mut hasher, source_path, len);
+        hasher.update((slot.frame_index as u64).to_le_bytes());
+        hasher.update([Self::cursor_hotspot_mode_discriminant(slot.hotspot_mode)]);
+        hasher.update(slot.hotspot_x.to_bits().to_le_bytes());
+        hasher.update(slot.hotspot_y.to_bits().to_le_bytes());
+        hasher.update(slot.size_px.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        hex
     }
 
     fn bake_static_slot_png(slot: &CursorSlotConfig) -> Option<Vec<u8>> {
         let path = slot.resolve_path()?;
-        let bytes = fs::read(&path).ok()?;
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > crate::mods::cursor_decoder::MAX_CURSOR_FILE_BYTES as u64 {
+            return None;
+        }
+        let cache_dir = Paths::oxidestrap_dir().join("cache").join("cursors");
+        let cache_key = Self::baked_cursor_cache_key(&path, &meta, slot);
+        let cache_file = cache_dir.join(format!("{}.png", cache_key));
+
+        if let Ok(cached) = fs::read(&cache_file) {
+            if cached.len() >= 8 && &cached[..8] == b"\x89PNG\r\n\x1a\n" {
+                return Some(cached);
+            }
+        }
+
+        let bytes = Self::read_bounded_cursor_file(&path).ok()?;
         let asset = crate::mods::cursor_decoder::decode_cursor_asset_bytes(&bytes).ok()?;
         let frame = asset.frame_at(slot.frame_index)?;
         let (_, baked_png) = crate::mods::cursor_decoder::bake_roblox_centered_cursor_png(
@@ -1369,6 +1978,17 @@ impl AssetModManager {
             slot.size_px,
         )
         .ok()?;
+
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let seq = PACK_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = cache_dir.join(format!("{}.tmp.{}.{}", cache_key, std::process::id(), seq));
+            if fs::write(&tmp, &baked_png).is_ok() {
+                if fs::rename(&tmp, &cache_file).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+
         Some(baked_png)
     }
 
@@ -1380,13 +2000,22 @@ impl AssetModManager {
         }
         let backup_dir = cursors_dir.join(".backup_cursors");
         let is_studio_dir = version_dir.join("RobloxStudioBeta.exe").exists();
+        let should_use_transparent_overlay = Self::should_use_cursor_overlay(config, is_studio_dir);
+
+        // 1-stat fast-exit when Default cursor is selected without overlay and no backups linger.
+        if config.cursor_theme == CursorTheme::Default
+            && !should_use_transparent_overlay
+            && !backup_dir.exists()
+        {
+            return Ok(());
+        }
 
         // External Win32 Cursor Overlay (Studio Monitor-Hz mode OR animated .ani/.gif in any role):
         // Write 1x1 transparent PNG for Normal (and unconfigured Hover/Grab so Roblox's default
         // hand never conflicts), 4x4 A=2 role-tag PNGs for configured Hover/Grab/IBeam/ShiftLock
         // slots so the Win32 overlay switches sprites live, and restore vanilla for unconfigured
         // IBeam/ShiftLock slots so native text & vanilla ShiftLock stay crisp.
-        if Self::should_use_cursor_overlay(config, is_studio_dir) {
+        if should_use_transparent_overlay {
             let blank = Self::transparent_1x1_cursor_png();
             if !blank.is_empty() {
                 let normal_uses_overlay = config.cursor_theme != CursorTheme::Custom
@@ -1401,14 +2030,14 @@ impl AssetModManager {
                         &backup_dir,
                         CursorRole::Normal,
                         Some(&blank),
-                    );
+                    )?;
                 } else {
                     Self::apply_payload_to_role(
                         &textures_dir,
                         &backup_dir,
                         CursorRole::Normal,
                         None,
-                    );
+                    )?;
                 }
 
                 for role in [
@@ -1428,7 +2057,7 @@ impl AssetModManager {
                             &backup_dir,
                             role,
                             Some(&tag_png),
-                        );
+                        )?;
                     } else if normal_uses_overlay
                         && matches!(role, CursorRole::Hover | CursorRole::Grab)
                     {
@@ -1439,9 +2068,9 @@ impl AssetModManager {
                             &backup_dir,
                             role,
                             Some(&blank),
-                        );
+                        )?;
                     } else {
-                        Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
+                        Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None)?;
                     }
                 }
                 return Ok(());
@@ -1450,8 +2079,19 @@ impl AssetModManager {
 
         // Static / Vanilla mode:
         if config.cursor_theme == CursorTheme::Default {
+            let mut all_restored = true;
             for role in CursorRole::ALL {
-                Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
+                if !Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None)? {
+                    all_restored = false;
+                }
+            }
+            if all_restored && backup_dir.exists() {
+                let _ = fs::remove_dir_all(&backup_dir);
+            } else if !all_restored {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "Failed to restore one or more vanilla cursor files",
+                ));
             }
             return Ok(());
         }
@@ -1465,7 +2105,7 @@ impl AssetModManager {
                     "ArrowCursor.png",
                     false,
                     crate::assets::CURSOR_2006_ARROW_PNG,
-                );
+                )?;
                 Self::write_role_cursor_target(
                     &textures_dir,
                     &backup_dir,
@@ -1473,14 +2113,14 @@ impl AssetModManager {
                     "ArrowFarCursor.png",
                     false,
                     crate::assets::CURSOR_2006_ARROW_FAR_PNG,
-                );
+                )?;
                 for role in [
                     CursorRole::Hover,
                     CursorRole::Grab,
                     CursorRole::IBeam,
                     CursorRole::ShiftLock,
                 ] {
-                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
+                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None)?;
                 }
             }
             CursorTheme::Classic2013 => {
@@ -1491,7 +2131,7 @@ impl AssetModManager {
                     "ArrowCursor.png",
                     false,
                     crate::assets::CURSOR_2013_ARROW_PNG,
-                );
+                )?;
                 Self::write_role_cursor_target(
                     &textures_dir,
                     &backup_dir,
@@ -1499,14 +2139,14 @@ impl AssetModManager {
                     "ArrowFarCursor.png",
                     false,
                     crate::assets::CURSOR_2013_ARROW_FAR_PNG,
-                );
+                )?;
                 for role in [
                     CursorRole::Hover,
                     CursorRole::Grab,
                     CursorRole::IBeam,
                     CursorRole::ShiftLock,
                 ] {
-                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
+                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None)?;
                 }
             }
             CursorTheme::Classic2013HighContrast => {
@@ -1517,7 +2157,7 @@ impl AssetModManager {
                     "ArrowCursor.png",
                     false,
                     crate::assets::CURSOR_2013_HC_ARROW_PNG,
-                );
+                )?;
                 Self::write_role_cursor_target(
                     &textures_dir,
                     &backup_dir,
@@ -1525,45 +2165,55 @@ impl AssetModManager {
                     "ArrowFarCursor.png",
                     false,
                     crate::assets::CURSOR_2013_HC_ARROW_FAR_PNG,
-                );
+                )?;
                 for role in [
                     CursorRole::Hover,
                     CursorRole::Grab,
                     CursorRole::IBeam,
                     CursorRole::ShiftLock,
                 ] {
-                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
+                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None)?;
                 }
             }
             CursorTheme::Crosshair => {
-                let payload = Self::generate_builtin_cursor_png(&CursorTheme::Crosshair);
+                let payload = Self::crosshair_png_bytes();
                 Self::apply_payload_to_role(
                     &textures_dir,
                     &backup_dir,
                     CursorRole::Normal,
-                    payload.as_deref(),
-                );
+                    Some(payload),
+                )?;
                 for role in [
                     CursorRole::Hover,
                     CursorRole::Grab,
                     CursorRole::IBeam,
                     CursorRole::ShiftLock,
                 ] {
-                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None);
+                    Self::apply_payload_to_role(&textures_dir, &backup_dir, role, None)?;
                 }
             }
             CursorTheme::Custom => {
+                let mut any_modded = false;
+                let mut all_restored = true;
                 for role in CursorRole::ALL {
                     let baked = config
                         .effective_cursor_slot(role)
                         .as_ref()
                         .and_then(Self::bake_static_slot_png);
-                    Self::apply_payload_to_role(
+                    if baked.is_some() {
+                        any_modded = true;
+                    }
+                    if !Self::apply_payload_to_role(
                         &textures_dir,
                         &backup_dir,
                         role,
                         baked.as_deref(),
-                    );
+                    )? {
+                        all_restored = false;
+                    }
+                }
+                if !any_modded && all_restored && backup_dir.exists() {
+                    let _ = fs::remove_dir_all(&backup_dir);
                 }
             }
             CursorTheme::Default => {}
@@ -1572,12 +2222,12 @@ impl AssetModManager {
     }
 
     /// Synchronizes cursor theme & overlay transparent PNGs for a single Studio directory.
-    /// Applies custom/animated cursors or Monitor-Hz overlay to Studio even when `apply_mods_to_studio`
-    /// is false, and restores Studio's vanilla cursor backups cleanly when reset to Default + overlay off.
+    /// Applies the Monitor-Hz overlay when `monitor_hz_cursor_overlay` is enabled, or static cursor
+    /// mods when `apply_mods_to_studio` is enabled with a non-default cursor theme; otherwise
+    /// unconditionally restores Studio's vanilla cursor textures on disk.
     pub fn sync_studio_cursor_overlay(studio_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
         if config.monitor_hz_cursor_overlay
-            || config.apply_mods_to_studio
-            || config.cursor_theme != CursorTheme::Default
+            || (config.apply_mods_to_studio && config.cursor_theme != CursorTheme::Default)
         {
             Self::apply_cursor_theme(studio_dir, config)
         } else {
@@ -1793,20 +2443,51 @@ impl AssetModManager {
         (packs, conflicts)
     }
 
+    fn has_dot_prefixed_segment(rel: &Path) -> bool {
+        rel.components().any(|c| match c {
+            Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+            _ => false,
+        })
+    }
+
     fn collect_pack_rel_paths(
         root: &Path,
         cur: &Path,
         out: &mut Vec<String>,
         total_bytes: &mut u64,
     ) {
+        Self::collect_pack_rel_paths_bounded(root, cur, 0, out, total_bytes);
+    }
+
+    fn collect_pack_rel_paths_bounded(
+        root: &Path,
+        cur: &Path,
+        depth: usize,
+        out: &mut Vec<String>,
+        total_bytes: &mut u64,
+    ) {
+        if depth >= MAX_MOD_WALK_DEPTH
+            || crate::backup::BackupManager::is_symlink_or_reparse_point(cur)
+        {
+            return;
+        }
         if let Ok(entries) = fs::read_dir(cur) {
             for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with('.') {
+                    continue;
+                }
                 let p = entry.path();
-                if p.is_dir() {
-                    Self::collect_pack_rel_paths(root, &p, out, total_bytes);
-                } else if p.is_file() && !Self::is_corrupt_placeholder(&p) {
-                    *total_bytes = total_bytes
-                        .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                if crate::backup::BackupManager::is_symlink_or_reparse_point(&p) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    Self::collect_pack_rel_paths_bounded(root, &p, depth + 1, out, total_bytes);
+                } else if meta.is_file() && !Self::is_corrupt_placeholder_with_meta(&p, &meta) {
+                    *total_bytes = total_bytes.saturating_add(meta.len());
                     if let Ok(rel) = p.strip_prefix(root) {
                         out.push(rel.to_string_lossy().replace('\\', "/"));
                     }
@@ -1971,8 +2652,13 @@ impl AssetModManager {
     }
 
     fn collect_pack_dir_assets(pack_dir: &Path, rel_paths: &mut Vec<String>, total_bytes: &mut u64) {
+        if crate::backup::BackupManager::is_symlink_or_reparse_point(pack_dir) {
+            return;
+        }
         let content_dir = pack_dir.join("content");
-        if content_dir.is_dir() {
+        if content_dir.is_dir()
+            && !crate::backup::BackupManager::is_symlink_or_reparse_point(&content_dir)
+        {
             Self::collect_pack_rel_paths(&content_dir, &content_dir, rel_paths, total_bytes);
             if let Ok(entries) = fs::read_dir(pack_dir) {
                 for entry in entries.flatten() {
@@ -1984,11 +2670,16 @@ impl AssetModManager {
                         continue;
                     }
                     let p = entry.path();
-                    if p.is_dir() {
+                    if crate::backup::BackupManager::is_symlink_or_reparse_point(&p) {
+                        continue;
+                    }
+                    let Ok(meta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if meta.is_dir() {
                         Self::collect_pack_rel_paths(pack_dir, &p, rel_paths, total_bytes);
-                    } else if p.is_file() && !Self::is_corrupt_placeholder(&p) {
-                        *total_bytes = total_bytes
-                            .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                    } else if meta.is_file() && !Self::is_corrupt_placeholder_with_meta(&p, &meta) {
+                        *total_bytes = total_bytes.saturating_add(meta.len());
                         if let Ok(rel) = p.strip_prefix(pack_dir) {
                             rel_paths.push(rel.to_string_lossy().replace('\\', "/"));
                         }
@@ -2075,7 +2766,16 @@ impl AssetModManager {
                 enclosed.as_deref(),
             )?;
 
-            if !is_dir && !Self::is_ignored_pack_junk(&validated_rel) {
+            if Self::is_ignored_pack_junk(&validated_rel) {
+                continue;
+            }
+            if Self::has_dot_prefixed_segment(&validated_rel) {
+                return Err(format!(
+                    "Hidden or dot-prefixed path segment blocked in mod archive: '{}'",
+                    raw_name
+                ));
+            }
+            if !is_dir {
                 file_entries.push((i, validated_rel));
             }
         }
@@ -2235,10 +2935,28 @@ impl AssetModManager {
         out: &mut Vec<(PathBuf, PathBuf)>,
         total_bytes: &mut u64,
     ) -> Result<(), String> {
+        Self::collect_import_dir_files_bounded(root, cur, 0, out, total_bytes)
+    }
+
+    fn collect_import_dir_files_bounded(
+        root: &Path,
+        cur: &Path,
+        depth: usize,
+        out: &mut Vec<(PathBuf, PathBuf)>,
+        total_bytes: &mut u64,
+    ) -> Result<(), String> {
+        if depth >= MAX_MOD_WALK_DEPTH
+            || crate::backup::BackupManager::is_symlink_or_reparse_point(cur)
+        {
+            return Ok(());
+        }
         let entries = fs::read_dir(cur)
             .map_err(|e| format!("Failed to read directory '{}': {}", cur.display(), e))?;
         for entry in entries.flatten() {
             let path = entry.path();
+            if crate::backup::BackupManager::is_symlink_or_reparse_point(&path) {
+                continue;
+            }
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("Failed to inspect '{}': {}", path.display(), e))?;
             if meta.file_type().is_symlink() {
@@ -2252,12 +2970,15 @@ impl AssetModManager {
                 if fname.eq_ignore_ascii_case("__MACOSX") {
                     continue;
                 }
-                Self::collect_import_dir_files(root, &path, out, total_bytes)?;
+                Self::collect_import_dir_files_bounded(root, &path, depth + 1, out, total_bytes)?;
             } else if meta.is_file() {
                 let rel = path
                     .strip_prefix(root)
                     .map_err(|_| format!("Invalid relative path for '{}'", path.display()))?;
                 if Self::is_ignored_pack_junk(rel) {
+                    continue;
+                }
+                if Self::has_dot_prefixed_segment(rel) {
                     continue;
                 }
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -2413,16 +3134,34 @@ impl AssetModManager {
     }
 
     fn dir_has_files(dir: &Path) -> bool {
+        Self::dir_has_files_bounded(dir, 0)
+    }
+
+    fn dir_has_files_bounded(dir: &Path, depth: usize) -> bool {
+        if depth >= MAX_MOD_WALK_DEPTH
+            || crate::backup::BackupManager::is_symlink_or_reparse_point(dir)
+        {
+            return false;
+        }
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with('.') {
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_file() {
-                    if Self::is_corrupt_placeholder(&path) {
-                        let _ = fs::remove_file(&path);
+                if crate::backup::BackupManager::is_symlink_or_reparse_point(&path) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_file() {
+                    if Self::is_corrupt_placeholder_with_meta(&path, &meta) {
                         continue;
                     }
                     return true;
-                } else if path.is_dir() && Self::dir_has_files(&path) {
+                } else if meta.is_dir() && Self::dir_has_files_bounded(&path, depth + 1) {
                     return true;
                 }
             }
@@ -2469,6 +3208,88 @@ impl AssetModManager {
         discovered
     }
 
+    fn collect_deploy_entries_dir(
+        src: &Path,
+        dst: &Path,
+        target_content: &Path,
+        config: &AppConfig,
+        out: &mut Vec<CollectedDeployFile>,
+    ) -> std::io::Result<()> {
+        Self::collect_deploy_entries_dir_bounded(src, dst, target_content, config, 0, out)
+    }
+
+    fn collect_deploy_entries_dir_bounded(
+        src: &Path,
+        dst: &Path,
+        target_content: &Path,
+        config: &AppConfig,
+        depth: usize,
+        out: &mut Vec<CollectedDeployFile>,
+    ) -> std::io::Result<()> {
+        if depth >= MAX_MOD_WALK_DEPTH
+            || crate::backup::BackupManager::is_symlink_or_reparse_point(src)
+        {
+            return Ok(());
+        }
+        let mut dir_entries: Vec<(std::ffi::OsString, PathBuf, fs::Metadata)> = Vec::new();
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let name_os = entry.file_name();
+            if name_os.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if crate::backup::BackupManager::is_symlink_or_reparse_point(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            dir_entries.push((name_os, path, meta));
+        }
+        dir_entries.sort_by(|a, b| a.0.to_string_lossy().cmp(&b.0.to_string_lossy()));
+
+        for (name_os, path, meta) in dir_entries {
+            let dest_path = dst.join(&name_os);
+            if meta.is_dir() {
+                Self::collect_deploy_entries_dir_bounded(
+                    &path,
+                    &dest_path,
+                    target_content,
+                    config,
+                    depth + 1,
+                    out,
+                )?;
+            } else if meta.is_file()
+                && !Self::is_corrupt_placeholder_with_meta(&path, &meta)
+                && !Self::is_protected_binary_path(&dest_path)
+            {
+                if config.sound_theme != crate::config::SoundTheme::Default {
+                    let file_name = name_os.to_str().unwrap_or("");
+                    if Self::is_death_sound_filename(file_name) {
+                        continue;
+                    }
+                }
+                if let Ok(rel) = dest_path.strip_prefix(target_content) {
+                    if Self::has_dot_prefixed_segment(rel) {
+                        continue;
+                    }
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let (size, mtime_secs, mtime_nanos) = Self::extract_size_and_mtime(&meta);
+                    out.push(CollectedDeployFile {
+                        src: path,
+                        dst: dest_path,
+                        rel_str,
+                        size,
+                        mtime_secs,
+                        mtime_nanos,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn collect_deploy_entries_recursive(
         src: &Path,
         dst: &Path,
@@ -2476,35 +3297,30 @@ impl AssetModManager {
         config: &AppConfig,
         out: &mut Vec<CollectedDeployFile>,
     ) -> std::io::Result<()> {
-        if !src.is_dir() {
-            if src.is_file()
-                && !Self::is_corrupt_placeholder(src)
+        if crate::backup::BackupManager::is_symlink_or_reparse_point(src) {
+            return Ok(());
+        }
+        let meta = match fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        if !meta.is_dir() {
+            if meta.is_file()
+                && !Self::is_corrupt_placeholder_with_meta(src, &meta)
                 && !Self::is_protected_binary_path(dst)
             {
                 if config.sound_theme != crate::config::SoundTheme::Default {
                     let file_name = src.file_name().and_then(|f| f.to_str()).unwrap_or("");
-                    if file_name.eq_ignore_ascii_case("ouch.ogg")
-                        || file_name.eq_ignore_ascii_case("oof.ogg")
-                        || file_name.eq_ignore_ascii_case("ouch.mp3")
-                        || file_name.eq_ignore_ascii_case("death.ogg")
-                    {
+                    if Self::is_death_sound_filename(file_name) {
                         return Ok(());
                     }
                 }
                 if let Ok(rel) = dst.strip_prefix(target_content) {
+                    if Self::has_dot_prefixed_segment(rel) {
+                        return Ok(());
+                    }
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    let (size, mtime_secs, mtime_nanos) = match fs::metadata(src) {
-                        Ok(meta) => {
-                            let (secs, nanos) = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| (d.as_secs(), d.subsec_nanos()))
-                                .unwrap_or((0, 0));
-                            (meta.len(), secs, nanos)
-                        }
-                        Err(_) => (0, 0, 0),
-                    };
+                    let (size, mtime_secs, mtime_nanos) = Self::extract_size_and_mtime(&meta);
                     out.push(CollectedDeployFile {
                         src: src.to_path_buf(),
                         dst: dst.to_path_buf(),
@@ -2518,62 +3334,7 @@ impl AssetModManager {
             return Ok(());
         }
 
-        let mut dir_entries: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            dir_entries.push((entry.file_name(), entry.path()));
-        }
-        dir_entries.sort_by(|a, b| a.0.to_string_lossy().cmp(&b.0.to_string_lossy()));
-
-        for (name_os, path) in dir_entries {
-            let dest_path = dst.join(&name_os);
-            if path.is_dir() {
-                Self::collect_deploy_entries_recursive(
-                    &path,
-                    &dest_path,
-                    target_content,
-                    config,
-                    out,
-                )?;
-            } else if !Self::is_corrupt_placeholder(&path)
-                && !Self::is_protected_binary_path(&dest_path)
-            {
-                if config.sound_theme != crate::config::SoundTheme::Default {
-                    let file_name = name_os.to_str().unwrap_or("");
-                    if file_name.eq_ignore_ascii_case("ouch.ogg")
-                        || file_name.eq_ignore_ascii_case("oof.ogg")
-                        || file_name.eq_ignore_ascii_case("ouch.mp3")
-                        || file_name.eq_ignore_ascii_case("death.ogg")
-                    {
-                        continue;
-                    }
-                }
-                if let Ok(rel) = dest_path.strip_prefix(target_content) {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    let (size, mtime_secs, mtime_nanos) = match fs::metadata(&path) {
-                        Ok(meta) => {
-                            let (secs, nanos) = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| (d.as_secs(), d.subsec_nanos()))
-                                .unwrap_or((0, 0));
-                            (meta.len(), secs, nanos)
-                        }
-                        Err(_) => (0, 0, 0),
-                    };
-                    out.push(CollectedDeployFile {
-                        src: path,
-                        dst: dest_path,
-                        rel_str,
-                        size,
-                        mtime_secs,
-                        mtime_nanos,
-                    });
-                }
-            }
-        }
-        Ok(())
+        Self::collect_deploy_entries_dir(src, dst, target_content, config, out)
     }
 
     fn collect_pack_deploy_entries(
@@ -2707,6 +3468,8 @@ impl AssetModManager {
                 if Self::TARGET_FONT_FILES
                     .iter()
                     .any(|f| f.eq_ignore_ascii_case(fname))
+                    || fname == "families/buildersans.json"
+                    || fname == "families/sourcesanspro.json"
                 {
                     return true;
                 }
@@ -2715,12 +3478,29 @@ impl AssetModManager {
         if config.cursor_theme != CursorTheme::Default || config.monitor_hz_cursor_overlay {
             if rel_lower.starts_with("textures/cursors/")
                 || rel_lower == "textures/dragcursor.png"
+                || rel_lower == "textures/advcursor-openedhand.png"
+                || rel_lower == "textures/advclosed-hand.png"
+                || rel_lower == "textures/ibeamcursor.png"
                 || rel_lower == "textures/mouselockedcursor.png"
             {
                 return true;
             }
         }
         false
+    }
+
+    fn is_any_theme_target_rel(rel_lower: &str) -> bool {
+        rel_lower.starts_with("fonts/")
+            || rel_lower == "sounds/ouch.ogg"
+            || rel_lower == "sounds/oof.ogg"
+            || rel_lower == "sounds/ouch.mp3"
+            || rel_lower == "sounds/death.ogg"
+            || rel_lower.starts_with("textures/cursors/")
+            || rel_lower == "textures/dragcursor.png"
+            || rel_lower == "textures/advcursor-openedhand.png"
+            || rel_lower == "textures/advclosed-hand.png"
+            || rel_lower == "textures/ibeamcursor.png"
+            || rel_lower == "textures/mouselockedcursor.png"
     }
 
     fn verify_deployed_manifest_intact(
@@ -2778,7 +3558,93 @@ impl AssetModManager {
         tracked_lower.len() == expected_sizes_lower.len()
     }
 
+    fn collect_enabled_packs_entries(
+        enabled_pack_dirs: Vec<(String, PathBuf)>,
+        target_content: &Path,
+        config: &AppConfig,
+    ) -> std::io::Result<Vec<(String, Vec<CollectedDeployFile>)>> {
+        if enabled_pack_dirs.len() < 2 {
+            let mut active_packs = Vec::with_capacity(enabled_pack_dirs.len());
+            for (pack_name, pack_path) in enabled_pack_dirs {
+                let files = Self::collect_pack_deploy_entries(&pack_path, target_content, config)?;
+                if !files.is_empty() {
+                    active_packs.push((pack_name, files));
+                }
+            }
+            return Ok(active_packs);
+        }
+
+        // Parallel scan across 2+ packs (capped at 4 workers), then rebuild in exact priority order.
+        let workers = enabled_pack_dirs.len().min(4);
+        let next = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let results: Vec<Mutex<Option<std::io::Result<Vec<CollectedDeployFile>>>>> = (0
+            ..enabled_pack_dirs.len())
+            .map(|_| Mutex::new(None))
+            .collect();
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_ref = &next;
+                let aborted_ref = &aborted;
+                let dirs_ref = &enabled_pack_dirs;
+                let results_ref = &results;
+                s.spawn(move || loop {
+                    if aborted_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= dirs_ref.len() {
+                        break;
+                    }
+                    let res =
+                        Self::collect_pack_deploy_entries(&dirs_ref[idx].1, target_content, config);
+                    if res.is_err() {
+                        aborted_ref.store(true, Ordering::Release);
+                    }
+                    if let Ok(mut slot) = results_ref[idx].lock() {
+                        *slot = Some(res);
+                    }
+                });
+            }
+        });
+
+        let mut active_packs = Vec::with_capacity(enabled_pack_dirs.len());
+        for ((pack_name, _), slot) in enabled_pack_dirs.into_iter().zip(results.into_iter()) {
+            let Some(res) = slot.into_inner().ok().flatten() else {
+                continue;
+            };
+            let files = res?;
+            if !files.is_empty() {
+                active_packs.push((pack_name, files));
+            }
+        }
+        Ok(active_packs)
+    }
+
     pub fn apply_mods(version_dir: &Path, config: &AppConfig) -> std::io::Result<()> {
+        let is_studio_dir = version_dir.join("RobloxStudioBeta.exe").exists();
+        if is_studio_dir && !config.apply_mods_to_studio {
+            // Isolate Studio from Player mods: strip any previously deployed Studio mods/themes,
+            // then honor monitor_hz_cursor_overlay via sync_studio_cursor_overlay.
+            let has_studio_mod_artifacts = version_dir.join(".oxidestrap_mod_manifest.json").is_file()
+                || version_dir.join(".oxidestrap_vanilla_backup").exists()
+                || version_dir.join("content").join("fonts").join(".vanilla_backup").exists()
+                || version_dir.join("content").join("sounds").join(".vanilla_backup").exists()
+                || version_dir
+                    .join("content")
+                    .join("textures")
+                    .join("Cursors")
+                    .join("KeyboardMouse")
+                    .join(".backup_cursors")
+                    .exists();
+            if has_studio_mod_artifacts {
+                Self::strip_mods_for_safe_mode(version_dir)?;
+            }
+            Self::sync_studio_cursor_overlay(version_dir, config)?;
+            return Ok(());
+        }
+
         // 1. Purge any corrupt placeholders from mods directory
         Self::clean_corrupt_placeholders();
 
@@ -2786,15 +3652,12 @@ impl AssetModManager {
         let manifest_path = version_dir.join(".oxidestrap_mod_manifest.json");
         let vanilla_backup_dir = version_dir.join(".oxidestrap_vanilla_backup");
 
-        // Single-pass scan of enabled mod packs (in priority order) and loose mods/content files
-        let enabled_pack_dirs = Self::collect_enabled_mod_pack_dirs(&Paths::mod_packs_dir(), config);
-        let mut active_packs: Vec<(String, Vec<CollectedDeployFile>)> = Vec::new();
-        for (pack_name, pack_path) in enabled_pack_dirs {
-            let files = Self::collect_pack_deploy_entries(&pack_path, &target_content, config)?;
-            if !files.is_empty() {
-                active_packs.push((pack_name, files));
-            }
-        }
+        // Single-pass scan of enabled mod packs (parallel for 2+ packs, preserving priority order)
+        // and loose mods/content files
+        let enabled_pack_dirs =
+            Self::collect_enabled_mod_pack_dirs(&Paths::mod_packs_dir(), config);
+        let active_packs =
+            Self::collect_enabled_packs_entries(enabled_pack_dirs, &target_content, config)?;
 
         let mut loose_files: Vec<CollectedDeployFile> = Vec::new();
         let source_content = Paths::mods_dir().join("content");
@@ -2811,109 +3674,415 @@ impl AssetModManager {
         let has_any_mod_files = !active_packs.is_empty() || !loose_files.is_empty();
         let manifest_exists = manifest_path.is_file();
 
-        // Fast-path: no active pack/loose mods and nothing previously deployed -> jump straight to theme sync
-        let mut skipped_incremental = !has_any_mod_files && !manifest_exists;
+        let existing_manifest_res: Option<std::io::Result<ModDeployManifest>> = if manifest_exists {
+            Some(fs::read_to_string(&manifest_path).and_then(|raw| {
+                serde_json::from_str::<ModDeployManifest>(&raw).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Failed to parse mod deploy manifest {:?}: {}",
+                            manifest_path, e
+                        ),
+                    )
+                })
+            }))
+        } else {
+            None
+        };
 
-        let mut current_fingerprint: Option<String> = None;
-        let mut expected_sizes_lower: BTreeMap<String, u64> = BTreeMap::new();
+        let mut final_manifest = ModDeployManifest::default();
+        let mut mods_changed = false;
+        let mut any_theme_file_touched_by_mods = false;
 
-        if !skipped_incremental {
-            // Compute winning expected sizes in deployment order (lowest priority -> highest priority -> loose mods)
-            for (_, files) in active_packs.iter().rev() {
-                for f in files {
-                    expected_sizes_lower.insert(f.rel_str.to_ascii_lowercase(), f.size);
+        if !has_any_mod_files {
+            if manifest_exists {
+                match existing_manifest_res {
+                    Some(Ok(existing))
+                        if existing.overwritten.is_empty() && existing.added.is_empty() =>
+                    {
+                        final_manifest = existing;
+                        if final_manifest.mod_fingerprint.take().is_some()
+                            || !final_manifest.deployed_sizes.is_empty()
+                            || !final_manifest.deployed_sources.is_empty()
+                        {
+                            final_manifest.deployed_sizes.clear();
+                            final_manifest.deployed_sources.clear();
+                            mods_changed = true;
+                        }
+                    }
+                    Some(Ok(existing)) => {
+                        let prev_theme_fp = existing.theme_fingerprint.clone();
+                        for rel in existing.overwritten.iter().chain(existing.added.iter()) {
+                            if Self::is_any_theme_target_rel(&rel.to_ascii_lowercase()) {
+                                any_theme_file_touched_by_mods = true;
+                                break;
+                            }
+                        }
+                        Self::restore_tracked_manifest_files(version_dir)?;
+                        if !any_theme_file_touched_by_mods {
+                            final_manifest.theme_fingerprint = prev_theme_fp;
+                        }
+                        mods_changed = true;
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => {}
                 }
             }
-            for f in &loose_files {
-                expected_sizes_lower.insert(f.rel_str.to_ascii_lowercase(), f.size);
+        } else {
+            // Compute fingerprint BEFORE moving entries into winner-first desired_map
+            let current_fp =
+                Self::compute_active_mods_fingerprint(&active_packs, &loose_files, config);
+
+            // Resolve single winning CollectedDeployFile per lowercased relative path in memory
+            // (lowest priority pack -> highest priority pack -> loose mods/content/).
+            let mut desired_map: BTreeMap<String, CollectedDeployFile> = BTreeMap::new();
+            for (_, files) in active_packs.into_iter().rev() {
+                for f in files {
+                    desired_map.insert(f.rel_str.to_ascii_lowercase(), f);
+                }
+            }
+            for f in loose_files {
+                desired_map.insert(f.rel_str.to_ascii_lowercase(), f);
             }
 
-            let fp = Self::compute_active_mods_fingerprint(&active_packs, &loose_files, config);
-            if manifest_exists && has_any_mod_files {
-                if let Ok(raw) = fs::read_to_string(&manifest_path) {
-                    if let Ok(existing) = serde_json::from_str::<ModDeployManifest>(&raw) {
-                        if Self::verify_deployed_manifest_intact(
-                            &existing,
-                            &fp,
-                            &expected_sizes_lower,
-                            &target_content,
-                            &vanilla_backup_dir,
-                            config,
-                        ) {
-                            skipped_incremental = true;
+            let expected_sizes_lower: BTreeMap<String, u64> = desired_map
+                .iter()
+                .map(|(k, f)| (k.clone(), f.size))
+                .collect();
+
+            let mut skipped_incremental = false;
+            if let Some(Ok(ref existing)) = existing_manifest_res {
+                if Self::verify_deployed_manifest_intact(
+                    existing,
+                    &current_fp,
+                    &expected_sizes_lower,
+                    &target_content,
+                    &vanilla_backup_dir,
+                    config,
+                ) {
+                    skipped_incremental = true;
+                    final_manifest = existing.clone();
+                }
+            }
+
+            if !skipped_incremental {
+                let prev_manifest = match existing_manifest_res {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => return Err(e),
+                    None => ModDeployManifest::default(),
+                };
+                mods_changed = true;
+
+                // Phase 1: Partition previous manifest entries into kept vs removed
+                let mut kept_overwritten: Vec<String> = Vec::new();
+                let mut kept_overwritten_lower: HashSet<String> = HashSet::new();
+                let mut removed_overwritten: Vec<String> = Vec::new();
+                for rel in &prev_manifest.overwritten {
+                    let rel_lower = rel.to_ascii_lowercase();
+                    if desired_map.contains_key(&rel_lower) {
+                        if kept_overwritten_lower.insert(rel_lower) {
+                            kept_overwritten.push(rel.clone());
+                        }
+                    } else {
+                        removed_overwritten.push(rel.clone());
+                    }
+                }
+
+                let mut kept_added: Vec<String> = Vec::new();
+                let mut kept_added_lower: HashSet<String> = HashSet::new();
+                let mut removed_added: Vec<String> = Vec::new();
+                for rel in &prev_manifest.added {
+                    let rel_lower = rel.to_ascii_lowercase();
+                    if desired_map.contains_key(&rel_lower) {
+                        if !kept_overwritten_lower.contains(&rel_lower)
+                            && kept_added_lower.insert(rel_lower)
+                        {
+                            kept_added.push(rel.clone());
+                        }
+                    } else {
+                        removed_added.push(rel.clone());
+                    }
+                }
+
+                // Phase 2: Restore/remove ONLY files no longer in desired_map
+                let mut restore_err: Option<std::io::Error> = None;
+                for rel in &removed_overwritten {
+                    let rel_lower = rel.to_ascii_lowercase();
+                    let Some(rel_path) = Self::sanitize_rel_content_path(rel) else {
+                        continue;
+                    };
+                    let backup_file = vanilla_backup_dir.join(&rel_path);
+                    let dest_file = target_content.join(&rel_path);
+                    if Self::is_protected_binary_path(&dest_file) {
+                        continue;
+                    }
+                    if !backup_file.is_file() {
+                        if kept_overwritten_lower.insert(rel_lower) {
+                            kept_overwritten.push(rel.clone());
+                        }
+                        if restore_err.is_none() {
+                            restore_err = Some(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!(
+                                    "Missing vanilla backup file {:?} for overwritten mod target {:?}",
+                                    backup_file, dest_file
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    let restore_one = || -> std::io::Result<()> {
+                        if let Some(parent) = dest_file.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        if !files_equal_streaming(&backup_file, &dest_file).unwrap_or(false) {
+                            Self::clear_readonly_if_set(&dest_file)?;
+                            fs::copy(&backup_file, &dest_file)?;
+                            let _ = Self::clear_readonly_if_set(&dest_file);
+                        }
+                        let _ = Self::clear_readonly_if_set(&backup_file);
+                        let _ = fs::remove_file(&backup_file);
+                        Self::prune_empty_parent_dirs(backup_file.parent(), &vanilla_backup_dir);
+                        Ok(())
+                    };
+                    match restore_one() {
+                        Ok(()) => {
+                            if Self::is_any_theme_target_rel(&rel_lower) {
+                                any_theme_file_touched_by_mods = true;
+                            }
+                        }
+                        Err(e) => {
+                            if kept_overwritten_lower.insert(rel_lower) {
+                                kept_overwritten.push(rel.clone());
+                            }
+                            if restore_err.is_none() {
+                                restore_err = Some(e);
+                            }
                         }
                     }
                 }
+
+                for rel in &removed_added {
+                    let rel_lower = rel.to_ascii_lowercase();
+                    if let Some(rel_path) = Self::sanitize_rel_content_path(rel) {
+                        let dest_file = target_content.join(&rel_path);
+                        if dest_file.is_file() && !Self::is_protected_binary_path(&dest_file) {
+                            let _ = Self::clear_readonly_if_set(&dest_file);
+                            match fs::remove_file(&dest_file) {
+                                Ok(()) => {
+                                    Self::prune_empty_parent_dirs(
+                                        dest_file.parent(),
+                                        &target_content,
+                                    );
+                                    if Self::is_any_theme_target_rel(&rel_lower) {
+                                        any_theme_file_touched_by_mods = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    // Retain failed removal in final_manifest.added so it stays tracked
+                                    if kept_added_lower.insert(rel_lower) {
+                                        kept_added.push(rel.clone());
+                                    }
+                                    if restore_err.is_none() {
+                                        restore_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                final_manifest.overwritten = kept_overwritten;
+                final_manifest.added = kept_added;
+                final_manifest.theme_fingerprint = prev_manifest.theme_fingerprint.clone();
+
+                if let Some(err) = restore_err {
+                    if !final_manifest.overwritten.is_empty() || !final_manifest.added.is_empty() {
+                        if let Ok(json) = serde_json::to_string_pretty(&final_manifest) {
+                            let _ = crate::config::atomic_write_file(&manifest_path, &json);
+                        }
+                    }
+                    return Err(err);
+                }
+
+                // Phase 3: Back up ONLY newly overwritten vanilla files (preserving existing backups)
+                // and collect ONLY new/changed/missing/size-mismatched winners to copy.
+                let mut pending_overwritten: Vec<String> = Vec::new();
+                let mut pending_added: Vec<String> = Vec::new();
+                let mut new_deployed_sources: BTreeMap<String, DeployedFileMeta> = BTreeMap::new();
+                let mut to_copy: Vec<&CollectedDeployFile> = Vec::new();
+
+                let mut backup_err: Option<std::io::Error> = None;
+                for (rel_lower, winner) in &desired_map {
+                    let new_meta = DeployedFileMeta {
+                        src: winner.src.to_string_lossy().into_owned(),
+                        size: winner.size,
+                        mtime_secs: winner.mtime_secs,
+                        mtime_nanos: winner.mtime_nanos,
+                    };
+                    let already_tracked = kept_overwritten_lower.contains(rel_lower)
+                        || kept_added_lower.contains(rel_lower);
+
+                    if !already_tracked {
+                        if let Ok(rel) = winner.dst.strip_prefix(&target_content) {
+                            if winner.dst.is_file() {
+                                let backup_target = vanilla_backup_dir.join(rel);
+                                if !backup_target.is_file() {
+                                    let backup_one = || -> std::io::Result<()> {
+                                        if let Some(parent) = backup_target.parent() {
+                                            fs::create_dir_all(parent)?;
+                                        }
+                                        // Check if a theme backup already holds true vanilla bytes for this path
+                                        // before copying from content/ so two-layer deploys never cross-corrupt backups.
+                                        let vanilla_src =
+                                            Self::find_existing_theme_backup_for_content_rel(
+                                                version_dir,
+                                                rel,
+                                            )
+                                            .unwrap_or_else(|| winner.dst.clone());
+                                        fs::copy(&vanilla_src, &backup_target)?;
+                                        Self::clear_readonly_if_set(&backup_target)?;
+                                        Ok(())
+                                    };
+                                    if let Err(e) = backup_one() {
+                                        backup_err = Some(e);
+                                        break;
+                                    }
+                                }
+                                pending_overwritten.push(winner.rel_str.clone());
+                                kept_overwritten_lower.insert(rel_lower.clone());
+                            } else {
+                                pending_added.push(winner.rel_str.clone());
+                                kept_added_lower.insert(rel_lower.clone());
+                            }
+                        }
+                    }
+
+                    let source_changed =
+                        prev_manifest.deployed_sources.get(rel_lower) != Some(&new_meta);
+                    let needs_copy = if !already_tracked || source_changed {
+                        true
+                    } else {
+                        match fs::metadata(&winner.dst) {
+                            Ok(dst_meta) if dst_meta.is_file() => {
+                                !Self::is_theme_managed_content_rel(rel_lower, config)
+                                    && dst_meta.len() != winner.size
+                            }
+                            _ => true,
+                        }
+                    };
+
+                    if needs_copy {
+                        if Self::is_any_theme_target_rel(rel_lower) {
+                            any_theme_file_touched_by_mods = true;
+                        }
+                        to_copy.push(winner);
+                    }
+                    new_deployed_sources.insert(rel_lower.clone(), new_meta);
+                }
+
+                if let Some(err) = backup_err {
+                    // Only persist existing tracked files if any were retained; do not record uncopied files
+                    if !final_manifest.overwritten.is_empty() || !final_manifest.added.is_empty() {
+                        if let Ok(json) = serde_json::to_string_pretty(&final_manifest) {
+                            let _ = crate::config::atomic_write_file(&manifest_path, &json);
+                        }
+                    } else if manifest_path.is_file() {
+                        let _ = fs::remove_file(&manifest_path);
+                    }
+                    return Err(err);
+                }
+
+                final_manifest.overwritten.extend(pending_overwritten);
+                final_manifest.added.extend(pending_added);
+
+                // Phase 4: Copy ONLY delta winners in one bounded 4-worker parallel pass
+                let deploy_res = if to_copy.is_empty() {
+                    Ok(())
+                } else {
+                    let mut dirs: Vec<&Path> =
+                        to_copy.iter().filter_map(|f| f.dst.parent()).collect();
+                    dirs.sort();
+                    dirs.dedup();
+                    for dir in dirs {
+                        let _ = fs::create_dir_all(dir);
+                    }
+                    Self::run_file_copies_bounded(&to_copy, |f| {
+                        Self::copy_file_overwrite_if_changed(&f.src, &f.dst)
+                    })
+                };
+
+                if deploy_res.is_ok() {
+                    final_manifest.mod_fingerprint = Some(current_fp);
+                    final_manifest.deployed_sizes = expected_sizes_lower;
+                    final_manifest.deployed_sources = new_deployed_sources;
+                    if final_manifest.overwritten.is_empty() && vanilla_backup_dir.exists() {
+                        let _ = fs::remove_dir_all(&vanilla_backup_dir);
+                    }
+                } else {
+                    if !final_manifest.overwritten.is_empty() || !final_manifest.added.is_empty() {
+                        if let Ok(json) = serde_json::to_string_pretty(&final_manifest) {
+                            let _ = crate::config::atomic_write_file(&manifest_path, &json);
+                        }
+                    }
+                    return deploy_res;
+                }
             }
-            current_fingerprint = Some(fp);
         }
 
-        if !skipped_incremental {
-            // Restore/clean any previously deployed mod files before applying active packs
-            // so disabling or deleting a pack cleanly reverts vanilla assets and removes added files.
-            Self::restore_tracked_manifest_files(version_dir)?;
+        // Unified theme_fingerprint fast-skip for font, sound, and cursor themes
+        let current_theme_fp = Self::compute_theme_fingerprint(version_dir, config, is_studio_dir);
+        let skip_themes = !any_theme_file_touched_by_mods
+            && final_manifest.theme_fingerprint.as_deref() == Some(current_theme_fp.as_str());
 
-            let mut manifest = ModDeployManifest::default();
-            let mut deploy_res: std::io::Result<()> = Ok(());
+        let mut manifest_dirty = mods_changed;
 
-            // 2. Apply enabled Mod Packs in reverse priority order so index 0 (highest priority) writes last and wins
-            for (_, files) in active_packs.iter().rev() {
-                if let Err(e) = Self::copy_collected_files_parallel_tracked(
-                    files,
-                    &target_content,
-                    &vanilla_backup_dir,
-                    &mut manifest,
-                ) {
-                    deploy_res = Err(e);
-                    break;
+        if !skip_themes {
+            // 4-6. Apply or restore font, sound, and cursor themes; propagate write failures
+            // and stamp post_theme_fp ONLY when all three succeed.
+            let theme_res = Self::apply_font_theme(version_dir, config)
+                .and_then(|_| Self::apply_sound_theme(version_dir, config))
+                .and_then(|_| Self::apply_cursor_theme(version_dir, config));
+            match theme_res {
+                Ok(()) => {
+                    let post_theme_fp =
+                        Self::compute_theme_fingerprint(version_dir, config, is_studio_dir);
+                    if final_manifest.theme_fingerprint.as_deref() != Some(post_theme_fp.as_str()) {
+                        final_manifest.theme_fingerprint = Some(post_theme_fp);
+                        manifest_dirty = true;
+                    }
+                }
+                Err(err) => {
+                    final_manifest.theme_fingerprint = None;
+                    if !final_manifest.overwritten.is_empty() || !final_manifest.added.is_empty() {
+                        if let Ok(json) = serde_json::to_string_pretty(&final_manifest) {
+                            let _ = crate::config::atomic_write_file(&manifest_path, &json);
+                        }
+                    }
+                    return Err(err);
                 }
             }
+        }
 
-            // 3. Mirror loose user asset files from OxideStrap mods/content directory
-            if deploy_res.is_ok() && !loose_files.is_empty() {
-                if let Err(e) = Self::copy_collected_files_parallel_tracked(
-                    &loose_files,
-                    &target_content,
-                    &vanilla_backup_dir,
-                    &mut manifest,
-                ) {
-                    deploy_res = Err(e);
-                }
-            }
+        let has_tracked_mod_files =
+            !final_manifest.overwritten.is_empty() || !final_manifest.added.is_empty();
+        let has_active_theme = Self::has_active_theme_for_dir(config, is_studio_dir);
 
-            if deploy_res.is_ok() {
-                manifest.mod_fingerprint = current_fingerprint;
-                manifest.deployed_sizes = expected_sizes_lower;
-            }
-
-            if !manifest.overwritten.is_empty() || !manifest.added.is_empty() {
-                if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+        if has_tracked_mod_files || has_active_theme {
+            if manifest_dirty || !manifest_path.is_file() {
+                if let Ok(json) = serde_json::to_string_pretty(&final_manifest) {
                     let _ = crate::config::atomic_write_file(&manifest_path, &json);
                 }
             }
-
-            deploy_res?;
+        } else if manifest_path.is_file() {
+            let _ = fs::remove_file(&manifest_path);
         }
-
-        // 4. Apply or restore font theme
-        let _ = Self::apply_font_theme(version_dir, config);
-
-        // 5. Apply or restore sound theme (applied AFTER loose mod copying so explicit sound themes
-        // like Minecraft or ClassicOof unconditionally overwrite any loose files)
-        let _ = Self::apply_sound_theme(version_dir, config);
-
-        // 6. Apply or restore mouse cursor theme
-        let _ = Self::apply_cursor_theme(version_dir, config);
 
         Ok(())
     }
 
     fn is_protected_binary_path(path: &Path) -> bool {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map_or(false, |ext| {
-                ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll")
-            })
+        crate::backup::BackupManager::is_blocked_binary_ext(path)
     }
 
     fn sanitize_rel_content_path(rel: &str) -> Option<PathBuf> {
@@ -2924,7 +4093,12 @@ impl AssetModManager {
         let mut out = PathBuf::new();
         for comp in Path::new(trimmed).components() {
             match comp {
-                std::path::Component::Normal(seg) => out.push(seg),
+                std::path::Component::Normal(seg) => {
+                    if seg.to_string_lossy().starts_with('.') {
+                        return None;
+                    }
+                    out.push(seg);
+                }
                 _ => return None,
             }
         }
@@ -3023,15 +4197,35 @@ impl AssetModManager {
                             }
                         }
                     }
+                    let mut remaining_added: Vec<String> = Vec::new();
                     for rel in &manifest.added {
                         if let Some(rel_path) = Self::sanitize_rel_content_path(rel) {
                             let dest_file = target_content.join(&rel_path);
                             if dest_file.is_file() && !Self::is_protected_binary_path(&dest_file) {
                                 let _ = Self::clear_readonly_if_set(&dest_file);
-                                if fs::remove_file(&dest_file).is_ok() {
-                                    Self::prune_empty_parent_dirs(dest_file.parent(), &target_content);
+                                match fs::remove_file(&dest_file) {
+                                    Ok(()) => {
+                                        Self::prune_empty_parent_dirs(
+                                            dest_file.parent(),
+                                            &target_content,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        remaining_added.push(rel.clone());
+                                        if restore_err.is_none() {
+                                            restore_err = Some(e);
+                                        }
+                                    }
                                 }
                             }
+                        }
+                    }
+                    if !remaining_added.is_empty() && restore_err.is_some() {
+                        // Persist any unremoved added entries if other files were already restored
+                        let mut updated = manifest.clone();
+                        updated.added = remaining_added;
+                        if let Ok(json) = serde_json::to_string_pretty(&updated) {
+                            let _ = crate::config::atomic_write_file(&manifest_path, &json);
                         }
                     }
                 }
@@ -3059,32 +4253,51 @@ impl AssetModManager {
     /// Restores vanilla fonts, death sounds, cursors, and removes/restores deployed mod files
     /// inside `version_dir` for Safe Mode without modifying `mods/`, `config.json`, or any `.exe`.
     pub fn strip_mods_for_safe_mode(version_dir: &Path) -> std::io::Result<()> {
+        let target_content = version_dir.join("content");
+        let manifest_path = version_dir.join(".oxidestrap_mod_manifest.json");
+        let vanilla_backup_dir = version_dir.join(".oxidestrap_vanilla_backup");
+
+        // 1. Restore tracked manifest files BEFORE restoring font/sound/cursor themes so
+        // two-layer backups always unwind cleanly to true vanilla.
+        let manifest_existed = manifest_path.is_file();
+        Self::restore_tracked_manifest_files(version_dir)?;
+        let manifest_cleanly_restored = manifest_existed;
+        if vanilla_backup_dir.exists() {
+            let _ = fs::remove_dir_all(&vanilla_backup_dir);
+        }
+
+        // 2. Restore vanilla fonts, death sounds, and cursors
         let vanilla_cfg = AppConfig::default();
         let _ = Self::apply_font_theme(version_dir, &vanilla_cfg);
         let _ = Self::apply_sound_theme(version_dir, &vanilla_cfg);
         let _ = Self::apply_cursor_theme(version_dir, &vanilla_cfg);
 
-        let target_content = version_dir.join("content");
-        let vanilla_backup_dir = version_dir.join(".oxidestrap_vanilla_backup");
-
-        Self::restore_tracked_manifest_files(version_dir)?;
-        if vanilla_backup_dir.exists() {
-            let _ = fs::remove_dir_all(&vanilla_backup_dir);
-        }
-
-        // Pre-manifest fallback sweep: remove loose or pack mod files that match bytes in `mods/`
-        if target_content.is_dir() {
+        // 3. Pre-manifest fallback sweep: SKIP whenever .oxidestrap_mod_manifest.json existed and
+        // restored cleanly (prevents destroying vanilla files that happen to match disabled/enabled packs).
+        if !manifest_cleanly_restored && target_content.is_dir() {
+            let disabled_packs: HashSet<String> = AppConfig::load()
+                .disabled_mod_packs
+                .into_iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
             let mut mod_sources: Vec<(PathBuf, PathBuf)> = Vec::new();
             let packs_dir = Paths::mod_packs_dir();
-            if packs_dir.is_dir() {
+            if packs_dir.is_dir() && !crate::backup::BackupManager::is_symlink_or_reparse_point(&packs_dir) {
                 if let Ok(entries) = fs::read_dir(&packs_dir) {
                     for entry in entries.flatten() {
                         let pack_path = entry.path();
-                        if !pack_path.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
+                        let pack_name = entry.file_name().to_string_lossy().to_string();
+                        if pack_name.starts_with('.')
+                            || disabled_packs.contains(&pack_name.to_ascii_lowercase())
+                            || crate::backup::BackupManager::is_symlink_or_reparse_point(&pack_path)
+                            || !pack_path.is_dir()
+                        {
                             continue;
                         }
                         let content_sub = pack_path.join("content");
-                        if content_sub.is_dir() {
+                        if content_sub.is_dir()
+                            && !crate::backup::BackupManager::is_symlink_or_reparse_point(&content_sub)
+                        {
                             Self::collect_sweep_sources(&content_sub, &content_sub, &mut mod_sources);
                             if let Ok(sib_entries) = fs::read_dir(&pack_path) {
                                 for sib in sib_entries.flatten() {
@@ -3096,9 +4309,17 @@ impl AssetModManager {
                                         continue;
                                     }
                                     let p = sib.path();
-                                    if p.is_dir() {
+                                    if crate::backup::BackupManager::is_symlink_or_reparse_point(&p) {
+                                        continue;
+                                    }
+                                    let Ok(meta) = fs::symlink_metadata(&p) else {
+                                        continue;
+                                    };
+                                    if meta.is_dir() {
                                         Self::collect_sweep_sources(&pack_path, &p, &mut mod_sources);
-                                    } else if p.is_file() && !Self::is_corrupt_placeholder(&p) {
+                                    } else if meta.is_file()
+                                        && !Self::is_corrupt_placeholder_with_meta(&p, &meta)
+                                    {
                                         if let Ok(rel) = p.strip_prefix(&pack_path) {
                                             mod_sources.push((rel.to_path_buf(), p));
                                         }
@@ -3112,12 +4333,16 @@ impl AssetModManager {
                 }
             }
             let loose_content = Paths::mods_dir().join("content");
-            if loose_content.is_dir() {
+            if loose_content.is_dir()
+                && !crate::backup::BackupManager::is_symlink_or_reparse_point(&loose_content)
+            {
                 Self::collect_sweep_sources(&loose_content, &loose_content, &mut mod_sources);
             }
 
             for (rel_path, src_path) in mod_sources {
-                if Self::is_protected_binary_path(&rel_path) {
+                if Self::is_protected_binary_path(&rel_path)
+                    || Self::has_dot_prefixed_segment(&rel_path)
+                {
                     continue;
                 }
                 let rel_norm = rel_path
@@ -3146,12 +4371,35 @@ impl AssetModManager {
     }
 
     fn collect_sweep_sources(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
+        Self::collect_sweep_sources_bounded(base, dir, 0, out);
+    }
+
+    fn collect_sweep_sources_bounded(
+        base: &Path,
+        dir: &Path,
+        depth: usize,
+        out: &mut Vec<(PathBuf, PathBuf)>,
+    ) {
+        if depth >= MAX_MOD_WALK_DEPTH
+            || crate::backup::BackupManager::is_symlink_or_reparse_point(dir)
+        {
+            return;
+        }
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
                 let p = entry.path();
-                if p.is_dir() {
-                    Self::collect_sweep_sources(base, &p, out);
-                } else if p.is_file() && !Self::is_corrupt_placeholder(&p) {
+                if crate::backup::BackupManager::is_symlink_or_reparse_point(&p) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    Self::collect_sweep_sources_bounded(base, &p, depth + 1, out);
+                } else if meta.is_file() && !Self::is_corrupt_placeholder_with_meta(&p, &meta) {
                     if let Ok(rel) = p.strip_prefix(base) {
                         out.push((rel.to_path_buf(), p));
                     }
@@ -3166,8 +4414,29 @@ impl AssetModManager {
         files: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
         config: &AppConfig,
     ) -> std::io::Result<()> {
-        if !src.is_dir() {
-            if !Self::is_corrupt_placeholder(src) {
+        Self::collect_files_bounded(src, dst, 0, files, config)
+    }
+
+    fn collect_files_bounded(
+        src: &Path,
+        dst: &Path,
+        depth: usize,
+        files: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+        config: &AppConfig,
+    ) -> std::io::Result<()> {
+        if depth >= MAX_MOD_WALK_DEPTH
+            || crate::backup::BackupManager::is_symlink_or_reparse_point(src)
+        {
+            return Ok(());
+        }
+        let Ok(meta) = fs::symlink_metadata(src) else {
+            return Ok(());
+        };
+        if !meta.is_dir() {
+            if meta.is_file()
+                && !Self::is_corrupt_placeholder_with_meta(src, &meta)
+                && !Self::is_protected_binary_path(dst)
+            {
                 // If a sound theme is explicitly active, do not allow loose sound mod files to override it
                 if config.sound_theme != crate::config::SoundTheme::Default {
                     let file_name = src.file_name().and_then(|f| f.to_str()).unwrap_or("");
@@ -3186,12 +4455,25 @@ impl AssetModManager {
 
         for entry in fs::read_dir(src)? {
             let entry = entry?;
+            let fname_os = entry.file_name();
+            if fname_os.to_string_lossy().starts_with('.') {
+                continue;
+            }
             let path = entry.path();
-            let dest_path = dst.join(entry.file_name());
+            if crate::backup::BackupManager::is_symlink_or_reparse_point(&path) {
+                continue;
+            }
+            let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let dest_path = dst.join(&fname_os);
 
-            if path.is_dir() {
-                Self::collect_files(&path, &dest_path, files, config)?;
-            } else if !Self::is_corrupt_placeholder(&path) {
+            if entry_meta.is_dir() {
+                Self::collect_files_bounded(&path, &dest_path, depth + 1, files, config)?;
+            } else if entry_meta.is_file()
+                && !Self::is_corrupt_placeholder_with_meta(&path, &entry_meta)
+                && !Self::is_protected_binary_path(&dest_path)
+            {
                 if config.sound_theme != crate::config::SoundTheme::Default {
                     let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
                     if file_name.eq_ignore_ascii_case("ouch.ogg")
@@ -3257,69 +4539,6 @@ impl AssetModManager {
             }
         }
         Ok(())
-    }
-
-    fn copy_collected_files_parallel_tracked(
-        files: &[CollectedDeployFile],
-        manifest_root: &Path,
-        vanilla_backup_dir: &Path,
-        manifest: &mut ModDeployManifest,
-    ) -> std::io::Result<()> {
-        if files.is_empty() {
-            return Ok(());
-        }
-
-        // Pre-create all unique destination directories sequentially to eliminate directory lock contention
-        let mut dirs: Vec<&Path> = files.iter().filter_map(|f| f.dst.parent()).collect();
-        dirs.sort();
-        dirs.dedup();
-        for dir in dirs {
-            let _ = fs::create_dir_all(dir);
-        }
-
-        let mut known_overwritten: HashSet<String> = manifest
-            .overwritten
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-        let mut known_added: HashSet<String> = manifest
-            .added
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-        let mut pending_overwritten: Vec<String> = Vec::new();
-        let mut pending_added: Vec<String> = Vec::new();
-
-        for f in files {
-            if let Ok(rel) = f.dst.strip_prefix(manifest_root) {
-                let rel_lower = f.rel_str.to_ascii_lowercase();
-                if known_overwritten.contains(&rel_lower) || known_added.contains(&rel_lower) {
-                    continue;
-                }
-                if f.dst.is_file() {
-                    let backup_target = vanilla_backup_dir.join(rel);
-                    if !backup_target.is_file() {
-                        if let Some(parent) = backup_target.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::copy(&f.dst, &backup_target)?;
-                        Self::clear_readonly_if_set(&backup_target)?;
-                    }
-                    pending_overwritten.push(f.rel_str.clone());
-                    known_overwritten.insert(rel_lower);
-                } else {
-                    pending_added.push(f.rel_str.clone());
-                    known_added.insert(rel_lower);
-                }
-            }
-        }
-
-        manifest.overwritten.extend(pending_overwritten);
-        manifest.added.extend(pending_added);
-
-        Self::run_file_copies_bounded(files, |f| {
-            Self::copy_file_overwrite_if_changed(&f.src, &f.dst)
-        })
     }
 
     fn copy_file_overwrite_if_changed(src_path: &Path, dest_path: &Path) -> std::io::Result<()> {
@@ -4117,7 +5336,7 @@ mod tests {
             vanilla_bytes
         );
 
-        // Animated .ani custom cursor auto-blanks BOTH Player and Studio (even with monitor_hz_cursor_overlay=false)
+        // Animated .ani custom cursor auto-blanks Player ONLY (never Studio when monitor_hz_cursor_overlay=false),
         // including ClickDetector/DragDetector hover sprites so nothing conflicts on top of the live overlay.
         let p_drag_dir = player_ver.join("content").join("textures").join("Cursors").join("DragDetector");
         fs::create_dir_all(&p_drag_dir).unwrap();
@@ -4128,20 +5347,26 @@ mod tests {
         if win_ani.is_file() {
             cfg.cursor_theme = CursorTheme::Custom;
             cfg.custom_cursor_path = Some(win_ani.to_string_lossy().to_string());
+            cfg.monitor_hz_cursor_overlay = false;
+            cfg.apply_mods_to_studio = false;
             assert!(AssetModManager::is_animated_custom_cursor(&cfg));
             assert!(AssetModManager::should_use_cursor_overlay(&cfg, false));
-            assert!(AssetModManager::should_use_cursor_overlay(&cfg, true));
+            assert!(
+                !AssetModManager::should_use_cursor_overlay(&cfg, true),
+                "Studio must never enable cursor overlay when monitor_hz_cursor_overlay is false"
+            );
 
             AssetModManager::apply_cursor_theme(&player_ver, &cfg).unwrap();
             AssetModManager::sync_studio_cursor_overlay(&studio_ver, &cfg).unwrap();
             let (pw, ph, prgba) =
                 AssetModManager::decode_png_rgba(&fs::read(p_cursors.join("ArrowCursor.png")).unwrap())
                     .unwrap();
-            let (sw, sh, srgba) =
-                AssetModManager::decode_png_rgba(&fs::read(s_cursors.join("ArrowCursor.png")).unwrap())
-                    .unwrap();
             assert_eq!((pw, ph, prgba), (1, 1, vec![0, 0, 0, 0]));
-            assert_eq!((sw, sh, srgba), (1, 1, vec![0, 0, 0, 0]));
+            assert_eq!(
+                fs::read(s_cursors.join("ArrowCursor.png")).unwrap(),
+                vanilla_bytes,
+                "Studio must remain on vanilla cursors when monitor_hz_cursor_overlay and apply_mods_to_studio are false"
+            );
 
             // ClickDetector DragCursor.png (created transparent) & DragDetector HoverCursor.png (blanked)
             let p_drag_cursor = player_ver.join("content").join("textures").join("DragCursor.png");
@@ -4153,7 +5378,7 @@ mod tests {
                     .unwrap();
             assert_eq!((hw, hh, hrgba), (1, 1, vec![0, 0, 0, 0]));
 
-            // Switching back to Default restores both Player and Studio vanilla backups & removes created DragCursor.png
+            // Switching back to Default restores Player vanilla backups & removes created DragCursor.png
             cfg.cursor_theme = CursorTheme::Default;
             cfg.custom_cursor_path = None;
             AssetModManager::apply_cursor_theme(&player_ver, &cfg).unwrap();
@@ -4163,6 +5388,78 @@ mod tests {
             assert_eq!(fs::read(p_drag_dir.join("HoverCursor.png")).unwrap(), hover_orig);
             assert!(!p_drag_cursor.exists(), "created DragCursor.png must be removed on restore");
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_studio_overlay_never_triggers_on_animated_player_cursor_when_disabled() {
+        let base = std::env::temp_dir().join(format!(
+            "test_studio_no_overlay_animated_player_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let studio_ver = base.join("studio_ver");
+        let s_cursors = studio_ver
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse");
+        fs::create_dir_all(&s_cursors).unwrap();
+        fs::write(studio_ver.join("RobloxStudioBeta.exe"), b"STUDIO_STUB").unwrap();
+
+        let vanilla_arrow = crate::assets::CURSOR_2006_ARROW_PNG.to_vec();
+        let vanilla_far = crate::assets::CURSOR_2006_ARROW_FAR_PNG.to_vec();
+        fs::write(s_cursors.join("ArrowCursor.png"), &vanilla_arrow).unwrap();
+        fs::write(s_cursors.join("ArrowFarCursor.png"), &vanilla_far).unwrap();
+
+        // Build a deterministic 2-frame animated GIF on disk so this regression runs everywhere
+        let gif_path = base.join("player_animated.gif");
+        {
+            use image::codecs::gif::GifEncoder;
+            use image::{Delay, Frame, RgbaImage};
+            let mut gif_bytes = Vec::new();
+            {
+                let mut enc = GifEncoder::new(&mut gif_bytes);
+                let f1 = RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+                let f2 = RgbaImage::from_pixel(8, 8, image::Rgba([0, 255, 0, 255]));
+                enc.encode_frame(Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(60, 1)))
+                    .unwrap();
+                enc.encode_frame(Frame::from_parts(f2, 0, 0, Delay::from_numer_denom_ms(60, 1)))
+                    .unwrap();
+            }
+            fs::write(&gif_path, gif_bytes).unwrap();
+        }
+
+        // First blank Studio via monitor_hz_cursor_overlay = true so we verify restore on disable
+        let mut cfg = AppConfig::default();
+        cfg.cursor_theme = CursorTheme::Custom;
+        cfg.custom_cursor_path = Some(gif_path.to_string_lossy().to_string());
+        cfg.monitor_hz_cursor_overlay = true;
+        cfg.apply_mods_to_studio = false;
+        assert!(AssetModManager::is_animated_custom_cursor(&cfg));
+        assert!(AssetModManager::should_use_cursor_overlay(&cfg, true));
+        AssetModManager::sync_studio_cursor_overlay(&studio_ver, &cfg).unwrap();
+        let (bw, bh, brgba) =
+            AssetModManager::decode_png_rgba(&fs::read(s_cursors.join("ArrowCursor.png")).unwrap())
+                .unwrap();
+        assert_eq!((bw, bh, brgba), (1, 1, vec![0, 0, 0, 0]));
+
+        // Turn off Studio Monitor-Hz overlay while keeping animated Player GIF active:
+        // Studio overlay MUST NOT start and sync_studio_cursor_overlay MUST restore vanilla Studio cursors!
+        cfg.monitor_hz_cursor_overlay = false;
+        cfg.apply_mods_to_studio = false;
+        assert!(AssetModManager::is_animated_custom_cursor(&cfg));
+        assert!(AssetModManager::should_use_cursor_overlay(&cfg, false));
+        assert!(!AssetModManager::should_use_cursor_overlay(&cfg, true));
+
+        AssetModManager::sync_studio_cursor_overlay(&studio_ver, &cfg).unwrap();
+        assert_eq!(fs::read(s_cursors.join("ArrowCursor.png")).unwrap(), vanilla_arrow);
+        assert_eq!(fs::read(s_cursors.join("ArrowFarCursor.png")).unwrap(), vanilla_far);
+
+        // Even if apply_mods_to_studio = true, Studio overlay still stays false when monitor_hz_cursor_overlay = false
+        cfg.apply_mods_to_studio = true;
+        assert!(!AssetModManager::should_use_cursor_overlay(&cfg, true));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4594,6 +5891,503 @@ mod tests {
         assert!(AssetModManager::is_slot_animated(&slot));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_placeholder_with_meta_zero_open_guard_and_sound_thresholds() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxidestrap_placeholder_fastguard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Non-sound file <= 256B containing "Placeholder" IS caught
+        let small_placeholder = dir.join("tex_small.png");
+        fs::write(&small_placeholder, b"Dummy Placeholder file bytes").unwrap();
+        let meta = fs::metadata(&small_placeholder).unwrap();
+        assert!(AssetModManager::is_corrupt_placeholder_with_meta(&small_placeholder, &meta));
+        assert!(AssetModManager::is_corrupt_placeholder(&small_placeholder));
+
+        // 2. Non-sound file <= 256B without "Placeholder" returns false
+        let small_valid = dir.join("tex_valid.png");
+        fs::write(&small_valid, b"\x89PNG\r\n\x1a\nvalid_small_texture_bytes").unwrap();
+        let meta_v = fs::metadata(&small_valid).unwrap();
+        assert!(!AssetModManager::is_corrupt_placeholder_with_meta(&small_valid, &meta_v));
+
+        // 3. Non-sound file > 256B skips opening completely (even if bytes start with "Placeholder")
+        let big_nonsound = dir.join("tex_big.png");
+        let mut big_payload = b"Placeholder ".to_vec();
+        big_payload.resize(300, b'X');
+        fs::write(&big_nonsound, &big_payload).unwrap();
+        let meta_big = fs::metadata(&big_nonsound).unwrap();
+        assert!(!AssetModManager::is_corrupt_placeholder_with_meta(&big_nonsound, &meta_big));
+
+        // 4. Sound files < 1000B immediately return true without opening
+        let tiny_ouch = dir.join("ouch.ogg");
+        fs::write(&tiny_ouch, vec![0x4Fu8; 999]).unwrap();
+        let meta_tiny = fs::metadata(&tiny_ouch).unwrap();
+        assert!(AssetModManager::is_corrupt_placeholder_with_meta(&tiny_ouch, &meta_tiny));
+
+        let tiny_mp3 = dir.join("ouch.mp3");
+        fs::write(&tiny_mp3, vec![0xFFu8; 500]).unwrap();
+        let meta_mp3 = fs::metadata(&tiny_mp3).unwrap();
+        assert!(AssetModManager::is_corrupt_placeholder_with_meta(&tiny_mp3, &meta_mp3));
+
+        // 5. Sound file 1000..4096B containing "Placeholder" IS caught; valid audio in range is allowed
+        let mid_placeholder_sound = dir.join("oof.ogg");
+        let mut mid_ph = b"OggS Placeholder dummy".to_vec();
+        mid_ph.resize(1500, b'0');
+        fs::write(&mid_placeholder_sound, &mid_ph).unwrap();
+        let meta_mid_ph = fs::metadata(&mid_placeholder_sound).unwrap();
+        assert!(AssetModManager::is_corrupt_placeholder_with_meta(
+            &mid_placeholder_sound,
+            &meta_mid_ph
+        ));
+
+        let mid_valid_sound = dir.join("ouch.ogg");
+        fs::write(&mid_valid_sound, vec![0x55u8; 2048]).unwrap();
+        let meta_mid_v = fs::metadata(&mid_valid_sound).unwrap();
+        assert!(!AssetModManager::is_corrupt_placeholder_with_meta(
+            &mid_valid_sound,
+            &meta_mid_v
+        ));
+
+        // 6. Sound file >= 4096B returns false with zero-open guard
+        let big_sound = dir.join("ouch.ogg");
+        let mut big_snd = b"Placeholder audio header".to_vec();
+        big_snd.resize(4096, b'Z');
+        fs::write(&big_sound, &big_snd).unwrap();
+        let meta_big_snd = fs::metadata(&big_sound).unwrap();
+        assert!(!AssetModManager::is_corrupt_placeholder_with_meta(
+            &big_sound,
+            &meta_big_snd
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_theme_fingerprint_fast_skips_unchanged_and_self_heals_on_external_tamper() {
+        let guard = TestOxideDirGuard::new("theme_fp_fastskip");
+        let version_dir = guard.root.join("version_theme");
+        let fonts_dir = version_dir.join("content").join("fonts");
+        let families_dir = fonts_dir.join("families");
+        let sounds_dir = version_dir.join("content").join("sounds");
+        let cursors_dir = version_dir
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse");
+        fs::create_dir_all(&families_dir).unwrap();
+        fs::create_dir_all(&sounds_dir).unwrap();
+        fs::create_dir_all(&cursors_dir).unwrap();
+
+        let font_target = fonts_dir.join("BuilderSans-Regular.otf");
+        let sound_target = sounds_dir.join("ouch.ogg");
+        let cursor_target = cursors_dir.join("ArrowCursor.png");
+        let cursor_far_target = cursors_dir.join("ArrowFarCursor.png");
+        let vanilla_font = b"VANILLA_FONT_BYTES_1234";
+        let vanilla_sound = vec![0x77u8; 4096];
+        let vanilla_cursor = crate::assets::CURSOR_2006_ARROW_PNG;
+
+        fs::write(&font_target, vanilla_font).unwrap();
+        fs::write(families_dir.join("BuilderSans.json"), r#"{"name":"Builder Sans"}"#).unwrap();
+        fs::write(&sound_target, &vanilla_sound).unwrap();
+        fs::write(&cursor_target, vanilla_cursor).unwrap();
+        fs::write(&cursor_far_target, vanilla_cursor).unwrap();
+
+        let custom_font_src = guard.root.join("my_font.ttf");
+        fs::write(&custom_font_src, b"CUSTOM_THEME_FONT_DATA_V1").unwrap();
+        let custom_cursor_src = guard.root.join("my_static_cursor.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 220, 255, 255]))
+            .save(&custom_cursor_src)
+            .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.font_theme = FontTheme::Custom;
+        cfg.custom_font_path = Some(custom_font_src.to_string_lossy().into_owned());
+        cfg.sound_theme = crate::config::SoundTheme::Minecraft;
+        cfg.cursor_theme = CursorTheme::Custom;
+        cfg.custom_cursor_path = Some(custom_cursor_src.to_string_lossy().into_owned());
+
+        // 1. Initial apply_mods writes all 3 themes, disk cursor cache, and theme_fingerprint in manifest
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&font_target).unwrap(), b"CUSTOM_THEME_FONT_DATA_V1");
+        assert_eq!(fs::read(&sound_target).unwrap(), AssetModManager::SOUND_MINECRAFT_HURT);
+        let baked_cursor_bytes = fs::read(&cursor_target).unwrap();
+        assert!(baked_cursor_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(baked_cursor_bytes, vanilla_cursor);
+
+        // Disk cache under Paths::oxidestrap_dir()/cache/cursors must have cached the baked PNG
+        let cache_dir = Paths::oxidestrap_dir().join("cache").join("cursors");
+        let cached_pngs: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+            .collect();
+        assert_eq!(cached_pngs.len(), 1, "expected 1 cached baked cursor PNG");
+
+        let manifest_path = version_dir.join(".oxidestrap_mod_manifest.json");
+        let manifest_1: ModDeployManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert!(manifest_1.theme_fingerprint.is_some());
+        assert_eq!(
+            manifest_1.theme_fingerprint.as_deref(),
+            Some(AssetModManager::compute_theme_fingerprint(&version_dir, &cfg, false).as_str())
+        );
+
+        let m_font_1 = fs::metadata(&font_target).unwrap().modified().unwrap();
+        let m_sound_1 = fs::metadata(&sound_target).unwrap().modified().unwrap();
+        let m_cursor_1 = fs::metadata(&cursor_target).unwrap().modified().unwrap();
+        let m_manifest_1 = fs::metadata(&manifest_path).unwrap().modified().unwrap();
+
+        // 2. Unchanged second apply_mods must fast-skip ALL 3 themes in O(stat) without touching files or manifest
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::metadata(&font_target).unwrap().modified().unwrap(), m_font_1);
+        assert_eq!(fs::metadata(&sound_target).unwrap().modified().unwrap(), m_sound_1);
+        assert_eq!(fs::metadata(&cursor_target).unwrap().modified().unwrap(), m_cursor_1);
+        assert_eq!(fs::metadata(&manifest_path).unwrap().modified().unwrap(), m_manifest_1);
+
+        // 3. Self-heal guarantee: deleting/truncating/tampering any target invalidates theme_fingerprint and re-applies
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::remove_file(&font_target).unwrap();
+        fs::write(&sound_target, b"truncated").unwrap();
+        fs::write(&cursor_target, b"tampered_cursor").unwrap();
+        assert_ne!(
+            manifest_1.theme_fingerprint.as_deref(),
+            Some(AssetModManager::compute_theme_fingerprint(&version_dir, &cfg, false).as_str())
+        );
+
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&font_target).unwrap(), b"CUSTOM_THEME_FONT_DATA_V1");
+        assert_eq!(fs::read(&sound_target).unwrap(), AssetModManager::SOUND_MINECRAFT_HURT);
+        assert_eq!(fs::read(&cursor_target).unwrap(), baked_cursor_bytes);
+
+        // 4. Safe Mode bypasses fast-skip, restores vanilla, and removes manifest & backups
+        AssetModManager::strip_mods_for_safe_mode(&version_dir).unwrap();
+        assert_eq!(fs::read(&font_target).unwrap(), vanilla_font);
+        assert_eq!(fs::read(&sound_target).unwrap(), vanilla_sound);
+        assert_eq!(fs::read(&cursor_target).unwrap(), vanilla_cursor);
+        assert!(!manifest_path.exists());
+        assert!(!cursors_dir.join(".backup_cursors").exists());
+
+        // 5. Next normal apply_mods re-applies cleanly after Safe Mode, then Default removes manifest
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&font_target).unwrap(), b"CUSTOM_THEME_FONT_DATA_V1");
+        assert!(manifest_path.is_file());
+
+        cfg.font_theme = FontTheme::Default;
+        cfg.sound_theme = crate::config::SoundTheme::Default;
+        cfg.cursor_theme = CursorTheme::Default;
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&font_target).unwrap(), vanilla_font);
+        assert_eq!(fs::read(&sound_target).unwrap(), vanilla_sound);
+        assert_eq!(fs::read(&cursor_target).unwrap(), vanilla_cursor);
+        assert!(!manifest_path.exists());
+    }
+
+    #[test]
+    fn test_cursor_restore_cleans_backup_dir_and_default_sound_preserves_vanilla_audio() {
+        let base = std::env::temp_dir().join(format!(
+            "oxidestrap_cursor_cleanup_default_sound_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ver = base.join("ver");
+        let sounds_dir = ver.join("content").join("sounds");
+        let cursors_dir = ver
+            .join("content")
+            .join("textures")
+            .join("Cursors")
+            .join("KeyboardMouse");
+        fs::create_dir_all(&sounds_dir).unwrap();
+        fs::create_dir_all(&cursors_dir).unwrap();
+
+        // 1. Valid vanilla ouch.ogg (distinct from embedded SOUND_DEFAULT_PUFF) must NOT be overwritten
+        // when SoundTheme::Default and no .vanilla_backup exists!
+        let ouch_path = sounds_dir.join("ouch.ogg");
+        let custom_vanilla_audio = vec![0x42u8; 4096];
+        fs::write(&ouch_path, &custom_vanilla_audio).unwrap();
+        let m_ouch_1 = fs::metadata(&ouch_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let mut cfg = AppConfig::default();
+        cfg.sound_theme = crate::config::SoundTheme::Default;
+        AssetModManager::apply_sound_theme(&ver, &cfg).unwrap();
+        assert_eq!(fs::read(&ouch_path).unwrap(), custom_vanilla_audio);
+        assert_eq!(fs::metadata(&ouch_path).unwrap().modified().unwrap(), m_ouch_1);
+        assert!(!sounds_dir.join(".vanilla_backup").exists());
+
+        // 2. Cursor apply creates .backup_cursors; restoring to Default restores vanilla & deletes .backup_cursors/
+        let arrow = cursors_dir.join("ArrowCursor.png");
+        let arrow_far = cursors_dir.join("ArrowFarCursor.png");
+        let vanilla_arrow = b"\x89PNG\r\n\x1a\nVANILLA_ARROW_PAYLOAD".to_vec();
+        let vanilla_far = b"\x89PNG\r\n\x1a\nVANILLA_FAR_PAYLOAD".to_vec();
+        fs::write(&arrow, &vanilla_arrow).unwrap();
+        fs::write(&arrow_far, &vanilla_far).unwrap();
+
+        // Crosshair PNG cache returns deterministic valid PNG across calls
+        let cross_1 = AssetModManager::generate_builtin_cursor_png(&CursorTheme::Crosshair).unwrap();
+        let cross_2 = AssetModManager::generate_builtin_cursor_png(&CursorTheme::Crosshair).unwrap();
+        assert_eq!(cross_1, cross_2);
+        assert!(cross_1.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        cfg.cursor_theme = CursorTheme::Crosshair;
+        AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+        let backup_dir = cursors_dir.join(".backup_cursors");
+        assert!(backup_dir.is_dir());
+        assert_eq!(fs::read(&arrow).unwrap(), cross_1);
+
+        cfg.cursor_theme = CursorTheme::Default;
+        AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+        assert_eq!(fs::read(&arrow).unwrap(), vanilla_arrow);
+        assert_eq!(fs::read(&arrow_far).unwrap(), vanilla_far);
+        assert!(
+            !backup_dir.exists(),
+            ".backup_cursors/ must be removed once all roles are restored to vanilla"
+        );
+
+        // Subsequent Default call takes 1-stat fast-exit with zero disk writes
+        let m_arrow_restored = fs::metadata(&arrow).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        AssetModManager::apply_cursor_theme(&ver, &cfg).unwrap();
+        assert_eq!(fs::metadata(&arrow).unwrap().modified().unwrap(), m_arrow_restored);
+        assert!(!backup_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_winner_first_incremental_delta_deploy_and_parallel_pack_scan() {
+        let guard = TestOxideDirGuard::new("winner_first_delta");
+        let packs_dir = Paths::mod_packs_dir();
+
+        // 3 enabled packs exercises parallel pack scan (std::thread::scope) + priority resolution
+        let p1_tex = packs_dir.join("Pack1").join("content").join("textures");
+        let p2_tex = packs_dir.join("Pack2").join("content").join("textures");
+        let p3_tex = packs_dir.join("Pack3").join("content").join("textures");
+        fs::create_dir_all(&p1_tex).unwrap();
+        fs::create_dir_all(&p2_tex).unwrap();
+        fs::create_dir_all(&p3_tex).unwrap();
+
+        // Same-length conflicting shared.png across all 3 packs (tests source identity tracking on reorder!)
+        fs::write(p1_tex.join("shared.png"), b"PACK1_SHARED").unwrap();
+        fs::write(p2_tex.join("shared.png"), b"PACK2_SHARED").unwrap();
+        fs::write(p3_tex.join("shared.png"), b"PACK3_SHARED").unwrap();
+        fs::write(p1_tex.join("p1_only.png"), b"P1_ONLY_DATA").unwrap();
+        fs::write(p2_tex.join("p2_only.png"), b"P2_ONLY_V1").unwrap();
+        fs::write(p3_tex.join("p3_only.png"), b"P3_ONLY_DATA").unwrap();
+        fs::write(p2_tex.join("untouched.png"), b"UNTOUCHED_DATA").unwrap();
+
+        let version_dir = guard.root.join("version_delta");
+        let ver_tex = version_dir.join("content").join("textures");
+        fs::create_dir_all(&ver_tex).unwrap();
+        fs::write(ver_tex.join("shared.png"), b"VANILLA_SHRD").unwrap();
+        fs::write(ver_tex.join("p1_only.png"), b"VANILLA_P1_ORIG").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.mod_pack_order = vec!["Pack1".into(), "Pack2".into(), "Pack3".into()];
+
+        // 1. Initial winner-first deploy
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(ver_tex.join("shared.png")).unwrap(), b"PACK1_SHARED");
+        assert_eq!(fs::read(ver_tex.join("p1_only.png")).unwrap(), b"P1_ONLY_DATA");
+        assert_eq!(fs::read(ver_tex.join("p2_only.png")).unwrap(), b"P2_ONLY_V1");
+        assert_eq!(fs::read(ver_tex.join("p3_only.png")).unwrap(), b"P3_ONLY_DATA");
+        assert_eq!(fs::read(ver_tex.join("untouched.png")).unwrap(), b"UNTOUCHED_DATA");
+
+        let backup_shared = version_dir
+            .join(".oxidestrap_vanilla_backup")
+            .join("textures")
+            .join("shared.png");
+        let backup_p1 = version_dir
+            .join(".oxidestrap_vanilla_backup")
+            .join("textures")
+            .join("p1_only.png");
+        assert_eq!(fs::read(&backup_shared).unwrap(), b"VANILLA_SHRD");
+        assert_eq!(fs::read(&backup_p1).unwrap(), b"VANILLA_P1_ORIG");
+
+        let m_shared_1 = fs::metadata(ver_tex.join("shared.png")).unwrap().modified().unwrap();
+        let m_p1_1 = fs::metadata(ver_tex.join("p1_only.png")).unwrap().modified().unwrap();
+        let m_untouched_1 = fs::metadata(ver_tex.join("untouched.png")).unwrap().modified().unwrap();
+        let m_backup_shared_1 = fs::metadata(&backup_shared).unwrap().modified().unwrap();
+
+        // 2. Edit 1 file (p2_only.png) -> delta deploy updates ONLY p2_only.png; untouched files & backups keep exact mtime!
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(p2_tex.join("p2_only.png"), b"P2_ONLY_V2_EDITED").unwrap();
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(ver_tex.join("p2_only.png")).unwrap(), b"P2_ONLY_V2_EDITED");
+        assert_eq!(fs::metadata(ver_tex.join("shared.png")).unwrap().modified().unwrap(), m_shared_1);
+        assert_eq!(fs::metadata(ver_tex.join("p1_only.png")).unwrap().modified().unwrap(), m_p1_1);
+        assert_eq!(fs::metadata(ver_tex.join("untouched.png")).unwrap().modified().unwrap(), m_untouched_1);
+        assert_eq!(fs::metadata(&backup_shared).unwrap().modified().unwrap(), m_backup_shared_1);
+
+        // 3. Reorder Pack2 above Pack1 (same-length shared.png!) -> flips winner to Pack2 while leaving untouched.png untouched
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        cfg.mod_pack_order = vec!["Pack2".into(), "Pack1".into(), "Pack3".into()];
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(ver_tex.join("shared.png")).unwrap(), b"PACK2_SHARED");
+        assert_eq!(fs::metadata(ver_tex.join("untouched.png")).unwrap().modified().unwrap(), m_untouched_1);
+        assert_eq!(fs::metadata(&backup_shared).unwrap().modified().unwrap(), m_backup_shared_1);
+
+        // 4. Remove p3_only.png (mod-only) and disable Pack1 (restores p1_only.png from vanilla backup!)
+        let m_p2_before_remove = fs::metadata(ver_tex.join("p2_only.png")).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::remove_file(p3_tex.join("p3_only.png")).unwrap();
+        cfg.disabled_mod_packs = vec!["Pack1".into()];
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+
+        assert!(!ver_tex.join("p3_only.png").exists(), "removed mod-only file must be deleted");
+        assert_eq!(
+            fs::read(ver_tex.join("p1_only.png")).unwrap(),
+            b"VANILLA_P1_ORIG",
+            "removed overwritten file must be restored from vanilla backup"
+        );
+        assert!(!backup_p1.exists(), "restored file's backup entry must be cleaned up");
+        assert!(backup_shared.is_file(), "still-active overwritten file backup must remain");
+        assert_eq!(fs::read(ver_tex.join("shared.png")).unwrap(), b"PACK2_SHARED");
+        assert_eq!(
+            fs::metadata(ver_tex.join("p2_only.png")).unwrap().modified().unwrap(),
+            m_p2_before_remove
+        );
+        assert_eq!(
+            fs::metadata(ver_tex.join("untouched.png")).unwrap().modified().unwrap(),
+            m_untouched_1
+        );
+    }
+
+    #[test]
+    fn test_two_layer_theme_and_modpack_backup_preserves_true_vanilla() {
+        let guard = TestOxideDirGuard::new("two_layer_backup");
+        let version_dir = guard.root.join("version_two_layer");
+        let fonts_dir = version_dir.join("content").join("fonts");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        let target_font = fonts_dir.join("BuilderSans-Regular.otf");
+        let true_vanilla = b"TRUE_VANILLA_BUILDERSANS_BYTES";
+        fs::write(&target_font, true_vanilla).unwrap();
+
+        // Step 1: Apply custom font theme FIRST (creates content/fonts/.vanilla_backup)
+        let custom_theme_font = guard.root.join("theme_font.otf");
+        fs::write(&custom_theme_font, b"THEME_FONT_BYTES_12345").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.font_theme = FontTheme::Custom;
+        cfg.custom_font_path = Some(custom_theme_font.to_string_lossy().into_owned());
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert_eq!(fs::read(&target_font).unwrap(), b"THEME_FONT_BYTES_12345");
+
+        // Step 2: Now add a modpack that ALSO overwrites BuilderSans-Regular.otf
+        let pack_fonts = Paths::mod_packs_dir()
+            .join("FontPack")
+            .join("content")
+            .join("fonts");
+        fs::create_dir_all(&pack_fonts).unwrap();
+        fs::write(pack_fonts.join("BuilderSans-Regular.otf"), b"MODPACK_FONT_BYTES").unwrap();
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+
+        // .oxidestrap_vanilla_backup MUST contain TRUE_VANILLA_BUILDERSANS_BYTES, NOT THEME_FONT_BYTES!
+        let manifest_bak = version_dir
+            .join(".oxidestrap_vanilla_backup")
+            .join("fonts")
+            .join("BuilderSans-Regular.otf");
+        assert_eq!(
+            fs::read(&manifest_bak).unwrap(),
+            true_vanilla,
+            "modpack vanilla backup must copy from theme backup instead of themed content/"
+        );
+
+        // Step 3: Safe Mode restores manifest first, then themes -> true vanilla preserved!
+        AssetModManager::strip_mods_for_safe_mode(&version_dir).unwrap();
+        assert_eq!(fs::read(&target_font).unwrap(), true_vanilla);
+    }
+
+    #[test]
+    fn test_safe_mode_skips_fallback_sweep_when_manifest_restores_cleanly() {
+        let guard = TestOxideDirGuard::new("safe_mode_skip_sweep");
+        let packs_dir = Paths::mod_packs_dir();
+
+        // PackA is enabled (deploys active.png); PackB is disabled (contains vanilla_match.png matching vanilla bytes!)
+        let pack_a_tex = packs_dir.join("PackA").join("content").join("textures");
+        let pack_b_tex = packs_dir.join("PackB").join("content").join("textures");
+        fs::create_dir_all(&pack_a_tex).unwrap();
+        fs::create_dir_all(&pack_b_tex).unwrap();
+        fs::write(pack_a_tex.join("active.png"), b"ACTIVE_MOD_DATA").unwrap();
+        fs::write(pack_b_tex.join("vanilla_match.png"), b"EXACT_VANILLA_BYTES").unwrap();
+
+        let version_dir = guard.root.join("version_sweep");
+        let ver_tex = version_dir.join("content").join("textures");
+        fs::create_dir_all(&ver_tex).unwrap();
+        let vanilla_file = ver_tex.join("vanilla_match.png");
+        fs::write(&vanilla_file, b"EXACT_VANILLA_BYTES").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.disabled_mod_packs = vec!["PackB".into()];
+        AssetModManager::apply_mods(&version_dir, &cfg).unwrap();
+        assert!(ver_tex.join("active.png").is_file());
+        assert!(version_dir.join(".oxidestrap_mod_manifest.json").is_file());
+
+        // Safe Mode restores cleanly via manifest and SKIPS fallback sweep -> vanilla_match.png survives!
+        AssetModManager::strip_mods_for_safe_mode(&version_dir).unwrap();
+        assert!(!ver_tex.join("active.png").exists());
+        assert_eq!(
+            fs::read(&vanilla_file).unwrap(),
+            b"EXACT_VANILLA_BYTES",
+            "Safe Mode must not destroy vanilla files matching a disabled pack"
+        );
+    }
+
+    #[test]
+    fn test_apply_mods_isolates_studio_when_disabled_and_rejects_dot_segment_zip() {
+        let guard = TestOxideDirGuard::new("studio_isolation_and_dot_zip");
+        let studio_dir = guard.root.join("studio_version");
+        let studio_tex = studio_dir.join("content").join("textures");
+        fs::create_dir_all(&studio_tex).unwrap();
+        fs::write(studio_dir.join("RobloxStudioBeta.exe"), b"MZ_STUB").unwrap();
+        fs::write(studio_tex.join("sky.png"), b"STUDIO_VANILLA_SKY").unwrap();
+
+        let pack_tex = Paths::mod_packs_dir()
+            .join("PlayerSky")
+            .join("content")
+            .join("textures");
+        fs::create_dir_all(&pack_tex).unwrap();
+        fs::write(pack_tex.join("sky.png"), b"PLAYER_MOD_SKY").unwrap();
+
+        // 1. With apply_mods_to_studio = false, apply_mods must NOT deploy Player mods to Studio
+        let mut cfg = AppConfig::default();
+        cfg.apply_mods_to_studio = false;
+        AssetModManager::apply_mods(&studio_dir, &cfg).unwrap();
+        assert_eq!(fs::read(studio_tex.join("sky.png")).unwrap(), b"STUDIO_VANILLA_SKY");
+
+        // 2. Enabling apply_mods_to_studio deploys to Studio, then disabling strips it back to vanilla
+        cfg.apply_mods_to_studio = true;
+        AssetModManager::apply_mods(&studio_dir, &cfg).unwrap();
+        assert_eq!(fs::read(studio_tex.join("sky.png")).unwrap(), b"PLAYER_MOD_SKY");
+
+        cfg.apply_mods_to_studio = false;
+        AssetModManager::apply_mods(&studio_dir, &cfg).unwrap();
+        assert_eq!(fs::read(studio_tex.join("sky.png")).unwrap(), b"STUDIO_VANILLA_SKY");
+
+        // 3. Zip containing dot-prefixed segment `.backup_cursors` must be rejected
+        let bad_zip = guard.root.join("dot_poison.zip");
+        {
+            let file = fs::File::create(&bad_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts: zip::write::SimpleFileOptions =
+                zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file("content/textures/Cursors/KeyboardMouse/.backup_cursors/ArrowCursor.png", opts)
+                .unwrap();
+            writer.write_all(b"POISON_BACKUP").unwrap();
+            writer.finish().unwrap();
+        }
+        let err = AssetModManager::import_mod_pack_from_zip_in(&Paths::mod_packs_dir(), &bad_zip)
+            .unwrap_err();
+        assert!(
+            err.contains("dot-prefixed") || err.contains("Hidden"),
+            "expected dot-segment rejection error, got: {}",
+            err
+        );
     }
 }
 

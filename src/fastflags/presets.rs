@@ -126,6 +126,7 @@ fn parse_flag_value(val_str: &str) -> Value {
 pub fn apply_preset_to_map(map: &mut serde_json::Map<String, Value>, preset_id: &str) -> bool {
     if let Some(preset) = get_preset(preset_id) {
         for (key, val_str) in preset.flags {
+            map.retain(|k, _| !k.eq_ignore_ascii_case(key));
             map.insert(key.to_string(), parse_flag_value(val_str));
         }
         true
@@ -139,7 +140,9 @@ pub fn remove_preset_from_map(map: &mut serde_json::Map<String, Value>, preset_i
     if let Some(preset) = get_preset(preset_id) {
         let mut removed = false;
         for (key, _) in preset.flags {
-            if map.remove(*key).is_some() {
+            let before = map.len();
+            map.retain(|k, _| !k.eq_ignore_ascii_case(key));
+            if map.len() < before {
                 removed = true;
             }
         }
@@ -153,15 +156,18 @@ pub fn remove_preset_from_map(map: &mut serde_json::Map<String, Value>, preset_i
 pub fn is_preset_active_in_map(map: &serde_json::Map<String, Value>, preset_id: &str) -> bool {
     if let Some(preset) = get_preset(preset_id) {
         preset.flags.iter().all(|(key, expected_val_str)| {
-            match map.get(*key) {
+            let val = map.get(*key).or_else(|| {
+                map.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            });
+            match val {
                 Some(Value::String(s)) => s.eq_ignore_ascii_case(expected_val_str),
                 Some(Value::Bool(b)) => {
                     let b_str = if *b { "true" } else { "false" };
                     b_str.eq_ignore_ascii_case(expected_val_str)
                 }
-                Some(Value::Number(n)) => {
-                    n.to_string() == *expected_val_str
-                }
+                Some(Value::Number(n)) => n.to_string() == *expected_val_str,
                 _ => false,
             }
         })
@@ -172,34 +178,37 @@ pub fn is_preset_active_in_map(map: &serde_json::Map<String, Value>, preset_id: 
 
 /// Applies an engineering preset to a raw JSON text string, preserving other keys
 pub fn apply_preset_to_json(raw_json: &str, preset_id: &str) -> Result<String, String> {
-    let mut map: serde_json::Map<String, Value> = if raw_json.trim().is_empty() {
+    let cleaned = crate::fastflags::manager::FastFlagManager::strip_json_comments(raw_json);
+    let mut map: serde_json::Map<String, Value> = if cleaned.trim().is_empty() {
         serde_json::Map::new()
     } else {
-        serde_json::from_str(raw_json).map_err(|e| format!("Invalid JSON: {}", e))?
+        serde_json::from_str(&cleaned).map_err(|e| format!("Invalid JSON: {}", e))?
     };
 
     if !apply_preset_to_map(&mut map, preset_id) {
         return Err(format!("Unknown engineering preset: {}", preset_id));
     }
 
-    serde_json::to_string_pretty(&map).map_err(|e| format!("Failed to serialize JSON: {}", e))
+    Ok(crate::fastflags::manager::FastFlagManager::format_flags_map_categorized(&map))
 }
 
 /// Removes an engineering preset from a raw JSON text string
 pub fn remove_preset_from_json(raw_json: &str, preset_id: &str) -> Result<String, String> {
-    let mut map: serde_json::Map<String, Value> = if raw_json.trim().is_empty() {
+    let cleaned = crate::fastflags::manager::FastFlagManager::strip_json_comments(raw_json);
+    let mut map: serde_json::Map<String, Value> = if cleaned.trim().is_empty() {
         return Ok("{}".to_string());
     } else {
-        serde_json::from_str(raw_json).map_err(|e| format!("Invalid JSON: {}", e))?
+        serde_json::from_str(&cleaned).map_err(|e| format!("Invalid JSON: {}", e))?
     };
 
     remove_preset_from_map(&mut map, preset_id);
-    serde_json::to_string_pretty(&map).map_err(|e| format!("Failed to serialize JSON: {}", e))
+    Ok(crate::fastflags::manager::FastFlagManager::format_flags_map_categorized(&map))
 }
 
 /// Checks if an engineering preset is active in a raw JSON text string
 pub fn is_preset_applied_to_json(raw_json: &str, preset_id: &str) -> bool {
-    if let Ok(map) = serde_json::from_str::<serde_json::Map<String, Value>>(raw_json) {
+    let cleaned = crate::fastflags::manager::FastFlagManager::strip_json_comments(raw_json);
+    if let Ok(map) = serde_json::from_str::<serde_json::Map<String, Value>>(&cleaned) {
         is_preset_active_in_map(&map, preset_id)
     } else {
         false
@@ -283,5 +292,23 @@ mod tests {
             .collect();
         assert_eq!(matching_1338.len(), 1);
         assert_eq!(matching_1338[0].id, PRESET_MICROPROFILER);
+    }
+
+    #[test]
+    fn test_preset_bom_comments_and_case_insensitive_keys() {
+        let bom_commented = "\u{FEFF}{\n  // User comment\n  \"fflagdebugrenderingsetwireframe\": \"True\",\n  \"DFIntTaskSchedulerTargetFps\": 240\n}";
+        assert!(is_preset_applied_to_json(bom_commented, PRESET_WIREFRAME));
+
+        // Applying canonicalizes mixed-case key without duplicating it
+        let applied = apply_preset_to_json(bom_commented, PRESET_WIREFRAME).expect("apply must parse BOM/comments");
+        let parsed: serde_json::Map<String, Value> = serde_json::from_str(&applied).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains_key("FFlagDebugRenderingSetWireframe"));
+        assert!(!parsed.contains_key("fflagdebugrenderingsetwireframe"));
+
+        // Removing clears mixed-case variants too
+        let removed = remove_preset_from_json(bom_commented, PRESET_WIREFRAME).expect("remove must parse BOM/comments");
+        assert!(!is_preset_applied_to_json(&removed, PRESET_WIREFRAME));
+        assert!(removed.contains("\"DFIntTaskSchedulerTargetFps\": 240"));
     }
 }

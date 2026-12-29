@@ -14,6 +14,7 @@ const MAX_BACKUP_ENTRIES: usize = 10_000;
 const MAX_BACKUP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BACKUP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 const BACKUP_STREAM_BUF_SIZE: usize = 64 * 1024;
+const MAX_BACKUP_RECURSION_DEPTH: usize = 32;
 
 static BACKUP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -95,27 +96,91 @@ pub struct BackupSummary {
 
 struct TempDirGuard {
     path: PathBuf,
+    armed: bool,
 }
 
 impl TempDirGuard {
     fn new(path: PathBuf) -> std::io::Result<Self> {
         fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        Ok(Self { path, armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
 pub struct BackupManager;
 
 impl BackupManager {
+    pub(crate) fn is_symlink_or_reparse_point(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return true;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn replace_zip_atomic(tmp_zip_path: &Path, zip_path: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+            let src_w: Vec<u16> = tmp_zip_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let dst_w: Vec<u16> = zip_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(tmp_zip_path, zip_path)
+        }
+    }
+
     pub fn export_full_backup(config: &AppConfig, zip_path: &Path) -> Result<BackupSummary, String> {
         let paths = BackupPaths::from_live_paths();
-        let state = AppState::load_raw();
+        let state = {
+            let _lock = ConfigFileLock::acquire();
+            AppState::load_raw_unlocked()
+        };
         Self::export_full_backup_in(&paths, config, &state, zip_path)
     }
 
@@ -133,22 +198,66 @@ impl BackupManager {
         }
 
         let seq = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_zip_path = zip_path.with_extension(format!("zip.tmp.{}.{}", std::process::id(), seq));
+        let orig_name = zip_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("backup.zip");
+        let tmp_zip_path = zip_path.with_file_name(format!(
+            "{}.tmp.{}.{}",
+            orig_name,
+            std::process::id(),
+            seq
+        ));
+        let prev_zip_path = zip_path.with_file_name(format!(
+            "{}.prev.{}.{}",
+            orig_name,
+            std::process::id(),
+            seq
+        ));
 
         let res = Self::write_backup_zip_inner(paths, config, state, &tmp_zip_path);
         match res {
             Ok(summary) => {
-                if zip_path.exists() {
-                    let _ = fs::remove_file(zip_path);
+                // Attempt single-step atomic replace first without deleting any existing archive
+                if Self::replace_zip_atomic(&tmp_zip_path, zip_path).is_ok() {
+                    return Ok(summary);
                 }
-                if let Err(e) = fs::rename(&tmp_zip_path, zip_path) {
-                    let copy_res = fs::copy(&tmp_zip_path, zip_path).map(|_| ());
-                    let _ = fs::remove_file(&tmp_zip_path);
-                    copy_res.map_err(|ce| {
-                        format!("Failed to finalize backup archive ({}; fallback error: {})", e, ce)
-                    })?;
+
+                // Fallback swap: move existing destination aside to `.prev`, never pre-deleting it
+                let had_prev = if zip_path.exists() {
+                    let _ = fs::remove_file(&prev_zip_path);
+                    fs::rename(zip_path, &prev_zip_path).is_ok()
+                } else {
+                    false
+                };
+
+                let finalize_res = fs::rename(&tmp_zip_path, zip_path).or_else(|e| {
+                    fs::copy(&tmp_zip_path, zip_path)
+                        .map(|_| ())
+                        .map_err(|ce| {
+                            std::io::Error::new(
+                                ce.kind(),
+                                format!("rename: {}; copy: {}", e, ce),
+                            )
+                        })
+                });
+                let _ = fs::remove_file(&tmp_zip_path);
+
+                match finalize_res {
+                    Ok(()) => {
+                        if had_prev {
+                            let _ = fs::remove_file(&prev_zip_path);
+                        }
+                        Ok(summary)
+                    }
+                    Err(err) => {
+                        if had_prev {
+                            let _ = fs::rename(&prev_zip_path, zip_path);
+                        }
+                        Err(format!("Failed to finalize backup archive: {}", err))
+                    }
                 }
-                Ok(summary)
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_zip_path);
@@ -197,7 +306,7 @@ impl BackupManager {
             .map_err(|e| format!("Failed to serialize AppConfig: {}", e))?;
         Self::zip_write_bytes(&mut writer, options, "config.json", config_json.as_bytes(), &mut written_entries)?;
 
-        // 2. Bundle custom assets referenced by active AppConfig
+        // 2. Bundle custom assets referenced by active AppConfig (including external theme/cursor files)
         let mut used_asset_names: HashSet<String> = HashSet::new();
         manifest.custom_assets.font = Self::bundle_custom_asset(
             &mut writer,
@@ -232,83 +341,123 @@ impl BackupManager {
             &mut summary.custom_assets_count,
             &mut copy_buf,
         )?;
+        Self::bundle_external_theme_and_cursor_assets(
+            &mut writer,
+            options,
+            paths,
+            config,
+            &mut manifest.remapped_paths,
+            &mut used_asset_names,
+            &mut written_entries,
+            &mut summary.custom_assets_count,
+            &mut copy_buf,
+        )?;
 
-        // 3. studio_flags.json (if present)
-        if paths.studio_flags_file.is_file() {
-            Self::zip_write_file_streaming(
+        // 3 & 4. Snapshot studio_flags.json and profiles/*.json atomically under ConfigFileLock
+        let (studio_flags_bytes, profile_snapshots): (Option<Vec<u8>>, Vec<(String, Vec<u8>)>) = {
+            let _snapshot_lock = ConfigFileLock::acquire();
+            let studio_bytes = if paths.studio_flags_file.is_file()
+                && !Self::is_symlink_or_reparse_point(&paths.studio_flags_file)
+            {
+                Some(
+                    fs::read(&paths.studio_flags_file)
+                        .map_err(|e| format!("Failed to read studio_flags.json: {}", e))?,
+                )
+            } else {
+                None
+            };
+            let mut profs = Vec::new();
+            if paths.profiles_dir.is_dir() && !Self::is_symlink_or_reparse_point(&paths.profiles_dir)
+            {
+                let mut profile_files: Vec<PathBuf> = fs::read_dir(&paths.profiles_dir)
+                    .map_err(|e| format!("Failed to read profiles directory: {}", e))?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        !Self::is_symlink_or_reparse_point(p)
+                            && p.is_file()
+                            && p.extension()
+                                .and_then(|ext| ext.to_str())
+                                .map_or(false, |ext| ext.eq_ignore_ascii_case("json"))
+                    })
+                    .collect();
+                profile_files.sort();
+                for prof_path in profile_files {
+                    if let Some(fname) = prof_path.file_name().and_then(|n| n.to_str()) {
+                        let bytes = fs::read(&prof_path)
+                            .map_err(|e| format!("Failed to read profile {:?}: {}", prof_path, e))?;
+                        profs.push((fname.to_string(), bytes));
+                    }
+                }
+            }
+            (studio_bytes, profs)
+        };
+
+        if let Some(studio_bytes) = studio_flags_bytes {
+            Self::zip_write_bytes(
                 &mut writer,
                 options,
                 "studio_flags.json",
-                &paths.studio_flags_file,
+                &studio_bytes,
                 &mut written_entries,
-                &mut copy_buf,
             )?;
             summary.included_studio_flags = true;
         }
 
-        // 4. profiles/*.json (and any external custom assets referenced inside saved profiles)
-        if paths.profiles_dir.is_dir() {
-            let mut profile_files: Vec<PathBuf> = fs::read_dir(&paths.profiles_dir)
-                .map_err(|e| format!("Failed to read profiles directory: {}", e))?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|ext| ext.to_str())
-                            .map_or(false, |ext| ext.eq_ignore_ascii_case("json"))
-                })
-                .collect();
-            profile_files.sort();
-
-            for prof_path in profile_files {
-                if let Some(fname) = prof_path.file_name().and_then(|n| n.to_str()) {
-                    let bytes = fs::read(&prof_path)
-                        .map_err(|e| format!("Failed to read profile {:?}: {}", prof_path, e))?;
-                    if let Ok(prof_cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
-                        Self::bundle_custom_asset(
-                            &mut writer,
-                            options,
-                            prof_cfg.custom_font_path.as_deref(),
-                            "font",
-                            &mut manifest.remapped_paths,
-                            &mut used_asset_names,
-                            &mut written_entries,
-                            &mut summary.custom_assets_count,
-                            &mut copy_buf,
-                        )?;
-                        Self::bundle_custom_asset(
-                            &mut writer,
-                            options,
-                            prof_cfg.custom_sound_path.as_deref(),
-                            "sound",
-                            &mut manifest.remapped_paths,
-                            &mut used_asset_names,
-                            &mut written_entries,
-                            &mut summary.custom_assets_count,
-                            &mut copy_buf,
-                        )?;
-                        Self::bundle_custom_asset(
-                            &mut writer,
-                            options,
-                            prof_cfg.custom_cursor_path.as_deref(),
-                            "cursor",
-                            &mut manifest.remapped_paths,
-                            &mut used_asset_names,
-                            &mut written_entries,
-                            &mut summary.custom_assets_count,
-                            &mut copy_buf,
-                        )?;
-                    }
-                    let entry_name = format!("profiles/{}", fname);
-                    Self::zip_write_bytes(&mut writer, options, &entry_name, &bytes, &mut written_entries)?;
-                    summary.profiles_count += 1;
-                }
+        for (fname, bytes) in profile_snapshots {
+            if let Ok(prof_cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
+                Self::bundle_custom_asset(
+                    &mut writer,
+                    options,
+                    prof_cfg.custom_font_path.as_deref(),
+                    "font",
+                    &mut manifest.remapped_paths,
+                    &mut used_asset_names,
+                    &mut written_entries,
+                    &mut summary.custom_assets_count,
+                    &mut copy_buf,
+                )?;
+                Self::bundle_custom_asset(
+                    &mut writer,
+                    options,
+                    prof_cfg.custom_sound_path.as_deref(),
+                    "sound",
+                    &mut manifest.remapped_paths,
+                    &mut used_asset_names,
+                    &mut written_entries,
+                    &mut summary.custom_assets_count,
+                    &mut copy_buf,
+                )?;
+                Self::bundle_custom_asset(
+                    &mut writer,
+                    options,
+                    prof_cfg.custom_cursor_path.as_deref(),
+                    "cursor",
+                    &mut manifest.remapped_paths,
+                    &mut used_asset_names,
+                    &mut written_entries,
+                    &mut summary.custom_assets_count,
+                    &mut copy_buf,
+                )?;
+                Self::bundle_external_theme_and_cursor_assets(
+                    &mut writer,
+                    options,
+                    paths,
+                    &prof_cfg,
+                    &mut manifest.remapped_paths,
+                    &mut used_asset_names,
+                    &mut written_entries,
+                    &mut summary.custom_assets_count,
+                    &mut copy_buf,
+                )?;
             }
+            let entry_name = format!("profiles/{}", fname);
+            Self::zip_write_bytes(&mut writer, options, &entry_name, &bytes, &mut written_entries)?;
+            summary.profiles_count += 1;
         }
 
         // 5. mods/ (packs/, content/, ClientSettings/)
-        if paths.mods_dir.is_dir() {
+        if paths.mods_dir.is_dir() && !Self::is_symlink_or_reparse_point(&paths.mods_dir) {
             Self::export_mods_tree(
                 &mut writer,
                 options,
@@ -317,11 +466,12 @@ impl BackupManager {
                 &mut written_entries,
                 &mut summary.mod_files_count,
                 &mut copy_buf,
+                0,
             )?;
         }
 
         // 5b. themes/ (custom theme background images & animated GIFs)
-        if paths.themes_dir.is_dir() {
+        if paths.themes_dir.is_dir() && !Self::is_symlink_or_reparse_point(&paths.themes_dir) {
             Self::export_dir_tree_under_prefix(
                 &mut writer,
                 options,
@@ -331,11 +481,12 @@ impl BackupManager {
                 &mut written_entries,
                 &mut summary.custom_assets_count,
                 &mut copy_buf,
+                0,
             )?;
         }
 
         // 5c. cursors/ (saved custom multi-state cursor theme files)
-        if paths.cursors_dir.is_dir() {
+        if paths.cursors_dir.is_dir() && !Self::is_symlink_or_reparse_point(&paths.cursors_dir) {
             Self::export_dir_tree_under_prefix(
                 &mut writer,
                 options,
@@ -345,6 +496,7 @@ impl BackupManager {
                 &mut written_entries,
                 &mut summary.custom_assets_count,
                 &mut copy_buf,
+                0,
             )?;
         }
 
@@ -437,6 +589,80 @@ impl BackupManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn bundle_external_theme_and_cursor_assets<W: Write + Seek>(
+        writer: &mut ZipWriter<W>,
+        options: SimpleFileOptions,
+        paths: &BackupPaths,
+        cfg: &AppConfig,
+        remapped_paths: &mut HashMap<String, String>,
+        used_names: &mut HashSet<String>,
+        written_entries: &mut HashSet<String>,
+        count: &mut usize,
+        copy_buf: &mut [u8],
+    ) -> Result<(), String> {
+        let canon_themes = paths.themes_dir.canonicalize().ok();
+        let canon_cursors = paths.cursors_dir.canonicalize().ok();
+
+        for ct in &cfg.custom_themes {
+            if let Some(raw) = ct.background_media.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let p = Path::new(raw);
+                if p.is_absolute() && p.is_file() && !Self::is_symlink_or_reparse_point(p) {
+                    let already_in_themes = canon_themes.as_ref().map_or(false, |td| {
+                        p.canonicalize().map_or(false, |cp| cp.starts_with(td))
+                    });
+                    if !already_in_themes {
+                        Self::bundle_custom_asset(
+                            writer,
+                            options,
+                            Some(raw),
+                            "theme",
+                            remapped_paths,
+                            used_names,
+                            written_entries,
+                            count,
+                            copy_buf,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        for cct in &cfg.custom_cursor_themes {
+            for role in crate::config::CursorRole::ALL {
+                if let Some(raw) = cct
+                    .slot(role)
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let p = Path::new(raw);
+                    if p.is_absolute() && p.is_file() && !Self::is_symlink_or_reparse_point(p) {
+                        let already_in_cursors = canon_cursors.as_ref().map_or(false, |cd| {
+                            p.canonicalize().map_or(false, |cp| cp.starts_with(cd))
+                        });
+                        if !already_in_cursors {
+                            Self::bundle_custom_asset(
+                                writer,
+                                options,
+                                Some(raw),
+                                "cursor",
+                                remapped_paths,
+                                used_names,
+                                written_entries,
+                                count,
+                                copy_buf,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn bundle_custom_asset<W: Write + Seek>(
         writer: &mut ZipWriter<W>,
         options: SimpleFileOptions,
@@ -455,7 +681,10 @@ impl BackupManager {
             return Ok(Some(existing_archive_rel.clone()));
         }
         let src = Path::new(path_str);
-        if !src.is_file() || Self::is_blocked_binary_ext(src) {
+        if Self::is_symlink_or_reparse_point(src)
+            || !src.is_file()
+            || Self::is_blocked_binary_ext(src)
+        {
             return Ok(None);
         }
         let raw_name = src
@@ -478,6 +707,7 @@ impl BackupManager {
         Ok(Some(candidate))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn export_mods_tree<W: Write + Seek>(
         writer: &mut ZipWriter<W>,
         options: SimpleFileOptions,
@@ -486,7 +716,11 @@ impl BackupManager {
         written_entries: &mut HashSet<String>,
         mod_files_count: &mut usize,
         copy_buf: &mut [u8],
+        depth: usize,
     ) -> Result<(), String> {
+        if depth >= MAX_BACKUP_RECURSION_DEPTH {
+            return Ok(());
+        }
         let mut entries: Vec<PathBuf> = fs::read_dir(current_dir)
             .map_err(|e| format!("Failed to scan mods dir {:?}: {}", current_dir, e))?
             .flatten()
@@ -495,7 +729,13 @@ impl BackupManager {
         entries.sort();
 
         for path in entries {
-            if path.is_dir() {
+            if Self::is_symlink_or_reparse_point(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
                 Self::export_mods_tree(
                     writer,
                     options,
@@ -504,8 +744,9 @@ impl BackupManager {
                     written_entries,
                     mod_files_count,
                     copy_buf,
+                    depth + 1,
                 )?;
-            } else if path.is_file() {
+            } else if meta.is_file() {
                 if Self::is_blocked_binary_ext(&path)
                     || crate::mods::asset_manager::AssetModManager::is_corrupt_placeholder(&path)
                 {
@@ -539,7 +780,11 @@ impl BackupManager {
         written_entries: &mut HashSet<String>,
         files_count: &mut usize,
         copy_buf: &mut [u8],
+        depth: usize,
     ) -> Result<(), String> {
+        if depth >= MAX_BACKUP_RECURSION_DEPTH {
+            return Ok(());
+        }
         let mut entries: Vec<PathBuf> = fs::read_dir(current_dir)
             .map_err(|e| format!("Failed to scan {} dir {:?}: {}", zip_prefix, current_dir, e))?
             .flatten()
@@ -548,7 +793,13 @@ impl BackupManager {
         entries.sort();
 
         for path in entries {
-            if path.is_dir() {
+            if Self::is_symlink_or_reparse_point(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
                 Self::export_dir_tree_under_prefix(
                     writer,
                     options,
@@ -558,8 +809,9 @@ impl BackupManager {
                     written_entries,
                     files_count,
                     copy_buf,
+                    depth + 1,
                 )?;
-            } else if path.is_file() {
+            } else if meta.is_file() {
                 if Self::is_blocked_binary_ext(&path) {
                     continue;
                 }
@@ -630,7 +882,6 @@ impl BackupManager {
         current_config: &AppConfig,
         zip_path: &Path,
     ) -> Result<(AppConfig, AppState, BackupSummary), String> {
-        let _lock = ConfigFileLock::acquire();
         let paths = BackupPaths::from_live_paths();
         Self::import_full_backup_in(&paths, current_config, zip_path)
     }
@@ -762,16 +1013,10 @@ impl BackupManager {
                 .map_err(|e| format!("Invalid studio_flags.json inside backup archive: {}", e))?;
         }
 
-        // Preserve host metadata if blank in imported config
-        if imported_config.github_repo.trim().is_empty() {
-            imported_config.github_repo = current_config.github_repo.clone();
-        }
-        if imported_config.discord_client_id.trim().is_empty() {
-            imported_config.discord_client_id = current_config.discord_client_id.clone();
-        }
-        if imported_config.donation_url.trim().is_empty() {
-            imported_config.donation_url = current_config.donation_url.clone();
-        }
+        // Unconditionally preserve host-bound supply-chain & identity metadata
+        imported_config.github_repo = current_config.github_repo.clone();
+        imported_config.discord_client_id = current_config.discord_client_id.clone();
+        imported_config.donation_url = current_config.donation_url.clone();
 
         // Remap custom asset paths for active AppConfig
         Self::remap_config_custom_assets(
@@ -805,6 +1050,9 @@ impl BackupManager {
                         .map_err(|e| format!("Failed to read staged profile {:?}: {}", p, e))?;
                     let mut prof_cfg: AppConfig = serde_json::from_str(&raw_prof)
                         .map_err(|e| format!("Invalid profile JSON {:?}: {}", p.file_name(), e))?;
+                    prof_cfg.github_repo = current_config.github_repo.clone();
+                    prof_cfg.discord_client_id = current_config.discord_client_id.clone();
+                    prof_cfg.donation_url = current_config.donation_url.clone();
                     Self::remap_config_custom_assets(
                         &mut prof_cfg,
                         paths,
@@ -822,12 +1070,19 @@ impl BackupManager {
         }
 
         let staged_mods_dir = staging_dir.join("mods");
-        let mod_files_count = Self::count_files_recursive(&staged_mods_dir);
-        let custom_assets_count = Self::count_files_recursive(&staging_dir.join("assets").join("custom"))
-            + Self::count_files_recursive(&staging_dir.join("themes"));
+        let mod_files_count = Self::count_files_recursive(&staged_mods_dir, 0);
+        let custom_assets_count =
+            Self::count_files_recursive(&staging_dir.join("assets").join("custom"), 0)
+                + Self::count_files_recursive(&staging_dir.join("themes"), 0)
+                + Self::count_files_recursive(&staging_dir.join("cursors"), 0);
+
+        // Phase 4: Hold ConfigFileLock ONLY for live snapshot, commit, and rollback
+        let _commit_lock = ConfigFileLock::acquire();
 
         // Merge portable user state onto existing host AppState (preserving machine-local caches)
         let mut restored_state = Self::load_state_from_path(&paths.state_file);
+        // Clear any stale auto-profile restore snapshot so a prior pre-restore config never overwrites the imported config
+        restored_state.auto_profile_restore = None;
         if has_manifest {
             restored_state.favorite_servers = manifest.favorite_servers.clone();
             restored_state.server_notes = manifest.server_notes.clone();
@@ -850,16 +1105,15 @@ impl BackupManager {
             }
         }
 
-        // Phase 4: Atomic Stage-and-Swap with full rollback protection
-        let rollback_guard = TempDirGuard::new(paths.oxidestrap_dir.join(format!(
+        let mut rollback_guard = TempDirGuard::new(paths.oxidestrap_dir.join(format!(
             ".backup_rollback_{}_{}",
             std::process::id(),
             seq
         )))
         .map_err(|e| format!("Failed to create rollback snapshot directory: {}", e))?;
-        let rollback_dir = &rollback_guard.path;
+        let rollback_dir = rollback_guard.path.clone();
 
-        Self::snapshot_live_targets(paths, rollback_dir)
+        Self::snapshot_live_targets(paths, &rollback_dir)
             .map_err(|e| format!("Failed to snapshot live files before restore: {}", e))?;
 
         if let Err(commit_err) = Self::commit_staged_backup(
@@ -869,8 +1123,21 @@ impl BackupManager {
             &restored_state,
             has_studio_flags,
         ) {
-            let _ = Self::restore_from_rollback(paths, rollback_dir);
-            return Err(format!("Backup restore failed and was rolled back cleanly: {}", commit_err));
+            return match Self::restore_from_rollback(paths, &rollback_dir) {
+                Ok(()) => Err(format!(
+                    "Backup restore failed and was rolled back cleanly: {}",
+                    commit_err
+                )),
+                Err(rb_err) => {
+                    rollback_guard.disarm();
+                    Err(format!(
+                        "Backup restore failed ({}) AND rollback encountered an error ({}). Your pre-restore snapshot has been preserved at: {}",
+                        commit_err,
+                        rb_err,
+                        rollback_dir.display()
+                    ))
+                }
+            };
         }
 
         let summary = BackupSummary {
@@ -918,17 +1185,29 @@ impl BackupManager {
         manifest: &BackupManifest,
         use_manifest_slot_fallback: bool,
     ) {
-        let resolve = |orig: &Option<String>, slot: &Option<String>| -> Option<String> {
+        let resolve_mapped_only = |orig: &Option<String>, slot: &Option<String>| -> Option<String> {
             let archive_rel = orig
                 .as_deref()
                 .and_then(|s| manifest.remapped_paths.get(s.trim()).cloned())
                 .or_else(|| if use_manifest_slot_fallback { slot.clone() } else { None });
             if let Some(rel_str) = archive_rel {
                 if let Ok(rel_path) = Self::validate_archive_subpath(&rel_str) {
-                    if staging_dir.join(&rel_path).is_file() {
+                    let norm_lower = rel_path
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    // Restrict remapped custom asset targets strictly under `assets/custom/`
+                    if norm_lower.starts_with("assets/custom/") && staging_dir.join(&rel_path).is_file() {
                         return Some(paths.oxidestrap_dir.join(&rel_path).to_string_lossy().into_owned());
                     }
                 }
+            }
+            None
+        };
+
+        let resolve = |orig: &Option<String>, slot: &Option<String>| -> Option<String> {
+            if let Some(mapped) = resolve_mapped_only(orig, slot) {
+                return Some(mapped);
             }
             match orig {
                 Some(raw) if Self::is_unc_or_absolute_foreign_path(raw) => None,
@@ -941,7 +1220,9 @@ impl BackupManager {
         cfg.custom_cursor_path = resolve(&cfg.custom_cursor_path, &manifest.custom_assets.cursor);
         for ct in &mut cfg.custom_themes {
             if let Some(ref raw) = ct.background_media {
-                if Self::is_unc_or_absolute_foreign_path(raw) {
+                if let Some(mapped) = resolve_mapped_only(&Some(raw.clone()), &None) {
+                    ct.background_media = Some(mapped);
+                } else if Self::is_unc_or_absolute_foreign_path(raw) {
                     ct.background_media = None;
                 }
             }
@@ -950,7 +1231,9 @@ impl BackupManager {
             for role in crate::config::CursorRole::ALL {
                 let slot = cct.slot_mut(role);
                 if let Some(ref raw) = slot.path {
-                    if Self::is_unc_or_absolute_foreign_path(raw) {
+                    if let Some(mapped) = resolve_mapped_only(&Some(raw.clone()), &None) {
+                        slot.path = Some(mapped);
+                    } else if Self::is_unc_or_absolute_foreign_path(raw) {
                         slot.path = None;
                     }
                 }
@@ -969,18 +1252,23 @@ impl BackupManager {
         AppState::default()
     }
 
-    fn count_files_recursive(dir: &Path) -> usize {
-        if !dir.is_dir() {
+    fn count_files_recursive(dir: &Path, depth: usize) -> usize {
+        if depth >= MAX_BACKUP_RECURSION_DEPTH || !dir.is_dir() || Self::is_symlink_or_reparse_point(dir) {
             return 0;
         }
         let mut count = 0usize;
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
-                    count += Self::count_files_recursive(&p);
-                } else if p.is_file() {
-                    count += 1;
+                if Self::is_symlink_or_reparse_point(&p) {
+                    continue;
+                }
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.is_dir() {
+                        count += Self::count_files_recursive(&p, depth + 1);
+                    } else if meta.is_file() {
+                        count += 1;
+                    }
                 }
             }
         }
@@ -1114,6 +1402,25 @@ impl BackupManager {
         Ok(())
     }
 
+    fn restore_file_from_rollback(src_rb: &Path, dst: &Path, delete_if_absent: bool) -> Result<(), String> {
+        if src_rb.is_file() {
+            let rb_bytes = fs::read(src_rb).map_err(|e| e.to_string())?;
+            if dst.is_file() {
+                if let Ok(cur_bytes) = fs::read(dst) {
+                    if cur_bytes == rb_bytes {
+                        return Ok(());
+                    }
+                }
+            }
+            let s = String::from_utf8(rb_bytes).map_err(|e| e.to_string())?;
+            atomic_write_file_strict(dst, &s)
+        } else if delete_if_absent && dst.is_file() {
+            fs::remove_file(dst).map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     fn restore_from_rollback(paths: &BackupPaths, rollback_dir: &Path) -> Result<(), String> {
         let mut first_err: Option<String> = None;
         let mut record_err = |res: Result<(), String>| {
@@ -1124,43 +1431,26 @@ impl BackupManager {
             }
         };
 
-        let rb_cfg = rollback_dir.join("config.json");
-        if rb_cfg.is_file() {
-            match fs::read_to_string(&rb_cfg) {
-                Ok(s) => record_err(atomic_write_file_strict(&paths.config_file, &s)),
-                Err(e) => record_err(Err(e.to_string())),
-            }
-        } else if paths.config_file.is_file() {
-            record_err(fs::remove_file(&paths.config_file).map_err(|e| e.to_string()));
-        }
-
-        let rb_bak = rollback_dir.join("config.json.bak");
-        if rb_bak.is_file() {
-            match fs::read_to_string(&rb_bak) {
-                Ok(s) => record_err(atomic_write_file_strict(&paths.config_backup_file, &s)),
-                Err(e) => record_err(Err(e.to_string())),
-            }
-        } else if paths.config_backup_file.is_file() {
-            record_err(fs::remove_file(&paths.config_backup_file).map_err(|e| e.to_string()));
-        }
-
-        let rb_state = rollback_dir.join("state.json");
-        if rb_state.is_file() {
-            match fs::read_to_string(&rb_state) {
-                Ok(s) => record_err(atomic_write_file_strict(&paths.state_file, &s)),
-                Err(e) => record_err(Err(e.to_string())),
-            }
-        }
-
-        let rb_studio = rollback_dir.join("studio_flags.json");
-        if rb_studio.is_file() {
-            match fs::read_to_string(&rb_studio) {
-                Ok(s) => record_err(atomic_write_file_strict(&paths.studio_flags_file, &s)),
-                Err(e) => record_err(Err(e.to_string())),
-            }
-        } else if paths.studio_flags_file.is_file() {
-            record_err(fs::remove_file(&paths.studio_flags_file).map_err(|e| e.to_string()));
-        }
+        record_err(Self::restore_file_from_rollback(
+            &rollback_dir.join("config.json"),
+            &paths.config_file,
+            true,
+        ));
+        record_err(Self::restore_file_from_rollback(
+            &rollback_dir.join("config.json.bak"),
+            &paths.config_backup_file,
+            true,
+        ));
+        record_err(Self::restore_file_from_rollback(
+            &rollback_dir.join("state.json"),
+            &paths.state_file,
+            false,
+        ));
+        record_err(Self::restore_file_from_rollback(
+            &rollback_dir.join("studio_flags.json"),
+            &paths.studio_flags_file,
+            true,
+        ));
 
         if paths.profiles_dir.exists() {
             let _ = fs::remove_dir_all(&paths.profiles_dir);
@@ -1220,14 +1510,27 @@ impl BackupManager {
     }
 
     fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+        Self::copy_dir_recursive_bounded(src, dst, 0)
+    }
+
+    fn copy_dir_recursive_bounded(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+        if depth >= MAX_BACKUP_RECURSION_DEPTH || Self::is_symlink_or_reparse_point(src) {
+            return Ok(());
+        }
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let p = entry.path();
+            if Self::is_symlink_or_reparse_point(&p) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
             let target = dst.join(entry.file_name());
-            if p.is_dir() {
-                Self::copy_dir_recursive(&p, &target)?;
-            } else if p.is_file() {
+            if meta.is_dir() {
+                Self::copy_dir_recursive_bounded(&p, &target, depth + 1)?;
+            } else if meta.is_file() {
                 fs::copy(&p, &target)?;
             }
         }
@@ -1238,7 +1541,23 @@ impl BackupManager {
         path.extension()
             .and_then(|e| e.to_str())
             .map_or(false, |ext| {
-                ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll")
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "exe"
+                        | "dll"
+                        | "bat"
+                        | "cmd"
+                        | "ps1"
+                        | "vbs"
+                        | "js"
+                        | "msi"
+                        | "scr"
+                        | "com"
+                        | "hta"
+                        | "lnk"
+                        | "ocx"
+                        | "sys"
+                )
             })
     }
 
@@ -1884,5 +2203,158 @@ mod tests {
             assert!(err_total.contains("total uncompressed size limit"));
         }
         assert!(!staging_path.exists());
+    }
+
+    #[test]
+    fn test_backup_import_preserves_host_metadata_unconditionally_and_clears_auto_profile_restore() {
+        let (root_a, _ga) = make_sandbox("host_meta_src");
+        let (root_b, _gb) = make_sandbox("host_meta_dst");
+        let paths_a = BackupPaths::for_sandbox_dir(&root_a);
+        let paths_b = BackupPaths::for_sandbox_dir(&root_b);
+        fs::create_dir_all(&paths_a.oxidestrap_dir).unwrap();
+        fs::create_dir_all(&paths_b.oxidestrap_dir).unwrap();
+
+        let mut evil_cfg = AppConfig::default();
+        evil_cfg.target_fps = 165;
+        evil_cfg.github_repo = "attacker/evil-oxidestrap".to_string();
+        evil_cfg.donation_url = "https://evil.example/phish".to_string();
+        evil_cfg.discord_client_id = "999999999999999999".to_string();
+
+        let zip_path = root_a.join("evil_meta.zip");
+        BackupManager::export_full_backup_in(&paths_a, &evil_cfg, &AppState::default(), &zip_path)
+            .unwrap();
+
+        let mut host_state = AppState::default();
+        host_state.auto_profile_restore = Some(crate::config::AutoProfileRestoreState {
+            original_config: AppConfig::default(),
+            active_pids: vec![12345],
+            pending_launcher_pids: vec![],
+            last_applied_profile: Some("Stale".to_string()),
+        });
+        fs::write(
+            &paths_b.state_file,
+            serde_json::to_string_pretty(&host_state).unwrap(),
+        )
+        .unwrap();
+
+        let mut host_cfg = AppConfig::default();
+        host_cfg.github_repo = "AndrewPoke1232/oxidestrap".to_string();
+        host_cfg.donation_url = "https://ko-fi.com/oxidestrap".to_string();
+        host_cfg.discord_client_id = "1005469189907173486".to_string();
+
+        let (restored_cfg, restored_state, _) =
+            BackupManager::import_full_backup_in(&paths_b, &host_cfg, &zip_path).unwrap();
+
+        assert_eq!(restored_cfg.target_fps, 165);
+        assert_eq!(restored_cfg.github_repo, "AndrewPoke1232/oxidestrap");
+        assert_eq!(restored_cfg.donation_url, "https://ko-fi.com/oxidestrap");
+        assert_eq!(restored_cfg.discord_client_id, "1005469189907173486");
+        assert!(
+            restored_state.auto_profile_restore.is_none(),
+            "auto_profile_restore must be cleared on backup import"
+        );
+    }
+
+    #[test]
+    fn test_backup_blocks_expanded_script_extensions_and_non_custom_remap_targets() {
+        for bad in [
+            "mods/dropper.bat",
+            "mods/run.cmd",
+            "mods/script.ps1",
+            "mods/evil.vbs",
+            "mods/evil.js",
+            "mods/setup.msi",
+            "mods/saver.scr",
+            "mods/dos.com",
+            "mods/app.hta",
+            "mods/link.lnk",
+            "mods/ctrl.ocx",
+            "mods/drv.sys",
+        ] {
+            assert!(
+                BackupManager::is_blocked_binary_ext(Path::new(bad)),
+                "Expected blocked extension for {}",
+                bad
+            );
+        }
+        assert!(!BackupManager::is_blocked_binary_ext(Path::new("mods/sky.png")));
+
+        // Verify remap_config_custom_assets refuses non-`assets/custom/` remap targets
+        let (root, _g) = make_sandbox("remap_restrict");
+        let paths = BackupPaths::for_sandbox_dir(&root);
+        let staging = root.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("config.json"), b"{}").unwrap();
+
+        let mut manifest = BackupManifest::default();
+        manifest
+            .remapped_paths
+            .insert(r"C:\orig\font.ttf".to_string(), "config.json".to_string());
+        manifest.custom_assets.font = Some("config.json".to_string());
+
+        let mut cfg = AppConfig::default();
+        cfg.custom_font_path = Some(r"C:\orig\font.ttf".to_string());
+        BackupManager::remap_config_custom_assets(&mut cfg, &paths, &staging, &manifest, true);
+        assert_eq!(
+            cfg.custom_font_path, None,
+            "Remap target outside assets/custom/ must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_backup_roundtrip_bundles_external_theme_and_cursor_assets_and_counts_cursors() {
+        let (root_a, _ga) = make_sandbox("ext_tc_src");
+        let (root_b, _gb) = make_sandbox("ext_tc_dst");
+        let (ext_dir, _ge) = make_sandbox("ext_tc_files");
+        let paths_a = BackupPaths::for_sandbox_dir(&root_a);
+        let paths_b = BackupPaths::for_sandbox_dir(&root_b);
+        fs::create_dir_all(&paths_a.cursors_dir).unwrap();
+        fs::write(paths_a.cursors_dir.join("local_arrow.png"), b"LOCAL_CUR").unwrap();
+
+        let ext_theme_bg = ext_dir.join("bg_ext.png");
+        let ext_cursor_img = ext_dir.join("hover_ext.png");
+        fs::write(&ext_theme_bg, b"EXT_BG_PNG").unwrap();
+        fs::write(&ext_cursor_img, b"EXT_HOVER_PNG").unwrap();
+
+        let mut cfg_a = AppConfig::default();
+        let mut ct = crate::config::CustomTheme::default();
+        ct.background_media = Some(ext_theme_bg.to_string_lossy().into_owned());
+        cfg_a.custom_themes.push(ct);
+
+        let mut cct = crate::config::CustomCursorTheme::default();
+        cct.normal.path = Some("local_arrow.png".to_string());
+        cct.hover.path = Some(ext_cursor_img.to_string_lossy().into_owned());
+        cfg_a.custom_cursor_themes.push(cct);
+
+        let zip_path = ext_dir.join("tc_backup.zip");
+        let export_sum =
+            BackupManager::export_full_backup_in(&paths_a, &cfg_a, &AppState::default(), &zip_path)
+                .unwrap();
+        assert_eq!(export_sum.custom_assets_count, 3);
+
+        let _ = fs::remove_file(&ext_theme_bg);
+        let _ = fs::remove_file(&ext_cursor_img);
+
+        let (restored_cfg, _, import_sum) =
+            BackupManager::import_full_backup_in(&paths_b, &AppConfig::default(), &zip_path)
+                .unwrap();
+        assert_eq!(import_sum.custom_assets_count, 3);
+        let remapped_bg = PathBuf::from(restored_cfg.custom_themes[0].background_media.as_ref().unwrap());
+        assert!(remapped_bg.starts_with(&paths_b.oxidestrap_dir));
+        assert_eq!(fs::read(&remapped_bg).unwrap(), b"EXT_BG_PNG");
+
+        assert_eq!(
+            restored_cfg.custom_cursor_themes[0].normal.path.as_deref(),
+            Some("local_arrow.png")
+        );
+        let remapped_hover = PathBuf::from(
+            restored_cfg.custom_cursor_themes[0]
+                .hover
+                .path
+                .as_ref()
+                .unwrap(),
+        );
+        assert!(remapped_hover.starts_with(&paths_b.oxidestrap_dir));
+        assert_eq!(fs::read(&remapped_hover).unwrap(), b"EXT_HOVER_PNG");
     }
 }

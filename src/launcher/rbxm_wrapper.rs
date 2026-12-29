@@ -325,8 +325,9 @@ fn sanitize_windows_stem(raw: &str) -> String {
         return "Model".to_string();
     }
     let upper = trimmed.to_ascii_uppercase();
+    let base_before_dot = upper.split('.').next().unwrap_or("").trim_end();
     let is_reserved = matches!(
-        upper.as_str(),
+        base_before_dot,
         "CON"
             | "PRN"
             | "AUX"
@@ -393,6 +394,74 @@ fn write_collision_free_preview(
     Err("Too many simultaneous RBXM preview files exist for this model. Close older preview windows or clear %LocalAppData%\\OxideStrap\\rbxm_workspace.".to_string())
 }
 
+fn latest_tree_mtime(path: &Path, depth: usize) -> SystemTime {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return UNIX_EPOCH;
+    };
+    let mut latest = meta.modified().unwrap_or(UNIX_EPOCH);
+    if depth >= 8 || !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return latest;
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let child_mtime = latest_tree_mtime(&entry.path(), depth + 1);
+            if child_mtime > latest {
+                latest = child_mtime;
+            }
+        }
+    }
+    latest
+}
+
+fn is_edited_preview_place_file(path: &Path) -> bool {
+    let is_place = matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("rbxl" | "rbxlx")
+    );
+    if !is_place {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    match (meta.created(), meta.modified()) {
+        (Ok(created), Ok(modified)) => modified
+            .duration_since(created)
+            .map_or(false, |d| d >= Duration::from_secs(2)),
+        _ => false,
+    }
+}
+
+fn prune_session_dir_preserving_edited(dir: &Path, depth: usize) {
+    if depth >= 8 {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                prune_session_dir_preserving_edited(&p, depth + 1);
+                let _ = fs::remove_dir(&p);
+            } else if !is_edited_preview_place_file(&p) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
 fn prune_stale_rbxm_workspaces(workspace_root: &Path) {
     let Ok(entries) = fs::read_dir(workspace_root) else {
         return;
@@ -401,10 +470,7 @@ fn prune_stale_rbxm_workspaces(workspace_root: &Path) {
     let mut dirs: Vec<(PathBuf, SystemTime)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(UNIX_EPOCH);
+        let modified = latest_tree_mtime(&path, 0);
         dirs.push((path, modified));
     }
     // Sort newest first
@@ -415,15 +481,15 @@ fn prune_stale_rbxm_workspaces(workspace_root: &Path) {
             .duration_since(modified)
             .map_or(false, |age| age >= Duration::from_secs(STALE_PREVIEW_MAX_AGE_SECS));
         if idx >= MAX_PREVIEW_SESSIONS_TO_KEEP || too_old {
-            if path.is_dir() {
-                // Remove unlocked preview files inside; remove dir if now empty
-                if let Ok(sub) = fs::read_dir(&path) {
-                    for f in sub.flatten() {
-                        let _ = fs::remove_file(f.path());
-                    }
-                }
-                let _ = fs::remove_dir(&path);
-            } else {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                prune_session_dir_preserving_edited(&path, 0);
+            } else if !is_edited_preview_place_file(&path) {
                 let _ = fs::remove_file(&path);
             }
         }
@@ -464,7 +530,7 @@ fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
             expected_len
         ));
     }
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(expected_len.min(src.len().saturating_mul(8).max(4096)));
     let mut ip: usize = 0;
 
     while ip < src.len() {
@@ -558,7 +624,7 @@ fn zstd_decompress_chunk(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
     }
     let mut decoder = ruzstd::StreamingDecoder::new(Cursor::new(src))
         .map_err(|e| format!("Invalid Zstd frame in Roblox binary chunk: {}", e))?;
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(expected_len.min(src.len().saturating_mul(8).max(4096)));
     // Read at most expected_len + 1 bytes to detect oversized decompression bombs cleanly.
     let mut limited = (&mut decoder).take((expected_len as u64).saturating_add(1));
     limited
@@ -766,9 +832,7 @@ pub fn wrap_binary_rbxm_bytes(input: &[u8]) -> Result<(Vec<u8>, usize), String> 
     }
 
     let mut decompressed_budget: usize = 0;
-    let mut seen_class_names: HashSet<String> = HashSet::new();
     let mut referent_class: HashMap<i32, String> = HashMap::new();
-    let mut first_ref_by_class: HashMap<String, i32> = HashMap::new();
     let mut prnt_children: Vec<i32> = Vec::new();
     let mut prnt_parents: Vec<i32> = Vec::new();
     let mut saw_prnt = false;
@@ -828,7 +892,6 @@ pub fn wrap_binary_rbxm_bytes(input: &[u8]) -> Result<(Vec<u8>, usize), String> 
                 }
 
                 let refs = decode_interleaved_referents(refs_slice, count)?;
-                seen_class_names.insert(class_name.clone());
                 for r in refs {
                     if r < 0 || (r as u32) >= orig_instance_count {
                         return Err(format!(
@@ -836,7 +899,6 @@ pub fn wrap_binary_rbxm_bytes(input: &[u8]) -> Result<(Vec<u8>, usize), String> 
                             r, orig_instance_count, class_name
                         ));
                     }
-                    first_ref_by_class.entry(class_name.clone()).or_insert(r);
                     referent_class.insert(r, class_name.clone());
                 }
             }
@@ -906,14 +968,15 @@ pub fn wrap_binary_rbxm_bytes(input: &[u8]) -> Result<(Vec<u8>, usize), String> 
         }
     }
 
-    // Inject missing core DataModel services without EVER creating duplicate ClassName INSTs
+    // Inject missing root DataModel services (keyed strictly by root_service_refs, NOT nested
+    // instances of the same class name, so a nested Workspace inside a Model never causes a PRNT cycle)
     let mut next_class_id = orig_class_count;
     let mut next_ref = i32::try_from(orig_instance_count)
         .map_err(|_| "Instance count exceeds signed i32 referent limit.".to_string())?;
 
     let mut injected_services: Vec<(u32, &'static str, i32)> = Vec::new();
     for &svc_name in CORE_PLACE_SERVICES {
-        if !seen_class_names.contains(svc_name) {
+        if !root_service_refs.contains_key(svc_name) {
             let cid = next_class_id;
             let r = next_ref;
             next_class_id = next_class_id
@@ -929,7 +992,6 @@ pub fn wrap_binary_rbxm_bytes(input: &[u8]) -> Result<(Vec<u8>, usize), String> 
 
     let workspace_ref = root_service_refs
         .get("Workspace")
-        .or_else(|| first_ref_by_class.get("Workspace"))
         .copied()
         .ok_or_else(|| "Unable to resolve Workspace referent for RBXM wrapper.".to_string())?;
     let starter_gui_ref = root_service_refs
@@ -1017,6 +1079,37 @@ pub fn wrap_binary_rbxm_bytes(input: &[u8]) -> Result<(Vec<u8>, usize), String> 
 // XML `.rbxmx` -> `.rbxlx` Lossless Wrapper (CDATA & Comment Safe)
 // ============================================================================
 
+fn find_xml_roblox_open_tag(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        if text[pos..].starts_with("<!--") {
+            let rel = text[pos + 4..].find("-->")?;
+            pos = pos + 4 + rel + 3;
+            continue;
+        }
+        if text[pos..].starts_with("<?") {
+            let rel = text[pos + 2..].find("?>")?;
+            pos = pos + 2 + rel + 2;
+            continue;
+        }
+        if text[pos..].starts_with("<roblox") {
+            let next_b = bytes.get(pos + 7).copied();
+            if matches!(next_b, Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+                return Some(pos);
+            }
+        }
+        return None;
+    }
+    None
+}
+
 fn is_xml_roblox_header(bytes: &[u8]) -> bool {
     let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let trimmed = stripped
@@ -1024,7 +1117,15 @@ fn is_xml_roblox_header(bytes: &[u8]) -> bool {
         .position(|b| !b.is_ascii_whitespace())
         .map(|i| &stripped[i..])
         .unwrap_or(&[]);
-    trimmed.starts_with(b"<roblox") || trimmed.starts_with(b"<?xml")
+    if trimmed.starts_with(b"<roblox") || trimmed.starts_with(b"<?xml") {
+        return true;
+    }
+    if trimmed.starts_with(b"<!--") {
+        if let Ok(s) = std::str::from_utf8(trimmed) {
+            return find_xml_roblox_open_tag(s).is_some();
+        }
+    }
+    false
 }
 
 /// Losslessly wraps a Roblox XML `.rbxmx` payload (or misnamed XML `.rbxm`) into a valid `.rbxlx`.
@@ -1036,11 +1137,9 @@ pub fn wrap_xml_rbxmx_bytes(input: &[u8]) -> Result<(Vec<u8>, usize), String> {
     let text = std::str::from_utf8(without_bom)
         .map_err(|_| "Roblox XML model file is not valid UTF-8.".to_string())?;
 
-    let open_start = text
-        .find("<roblox")
+    let open_start = find_xml_roblox_open_tag(text)
         .ok_or_else(|| "Missing <roblox> root tag in XML model file.".to_string())?;
-    let open_end_rel = text[open_start..]
-        .find('>')
+    let open_end_rel = find_xml_tag_close(&text[open_start..])
         .ok_or_else(|| "Unterminated <roblox> opening tag in XML model file.".to_string())?;
     let body_start = open_start + open_end_rel + 1;
     let close_start = text
@@ -1197,6 +1296,21 @@ fn append_children_inside_item(item_xml: &str, children: &[String]) -> String {
         }
         out.push('\n');
         out.push_str(&item_xml[close_idx..]);
+        return out;
+    }
+    let trimmed_end = item_xml.trim_end();
+    if let Some(prefix_before_slash) = trimmed_end.strip_suffix("/>") {
+        let trailing_ws = &item_xml[trimmed_end.len()..];
+        let extra: usize = children.iter().map(|c| c.len() + 1).sum();
+        let mut out = String::with_capacity(item_xml.len() + extra + 16);
+        out.push_str(prefix_before_slash);
+        out.push('>');
+        for c in children {
+            out.push('\n');
+            out.push_str(c);
+        }
+        out.push_str("\n</Item>");
+        out.push_str(trailing_ws);
         return out;
     }
     item_xml.to_string()
@@ -1499,8 +1613,80 @@ mod tests {
     #[test]
     fn test_sanitize_windows_stem_handles_reserved_and_long_names() {
         assert_eq!(sanitize_windows_stem("CON"), "_CON");
+        assert_eq!(sanitize_windows_stem("NUL.v2"), "_NUL.v2");
+        assert_eq!(sanitize_windows_stem("com1.rig"), "_com1.rig");
         assert_eq!(sanitize_windows_stem("my<bad>:model?"), "my_bad__model_");
         assert_eq!(sanitize_windows_stem("...   ..."), "Model");
         assert_eq!(sanitize_windows_stem(&"a".repeat(120)).len(), 64);
+    }
+
+    #[test]
+    fn test_xml_self_closing_service_and_leading_comment_preserve_children() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+            "<!-- comment mentioning <roblox version=\"fake\"> -->\n",
+            "<roblox version=\"4\" note=\"a>b\">\n",
+            "  <Item class=\"Workspace\" referent=\"RBX0\"/>\n",
+            "  <Item class=\"Part\" referent=\"RBX1\">\n",
+            "    <Properties><string name=\"Name\">KeptPart</string></Properties>\n",
+            "  </Item>\n",
+            "</roblox>"
+        );
+        assert!(is_xml_roblox_header(xml.as_bytes()));
+        let (wrapped, roots) = wrap_xml_rbxmx_bytes(xml.as_bytes()).expect("wrap should succeed");
+        assert_eq!(roots, 2);
+        let out = String::from_utf8(wrapped).unwrap();
+        assert!(out.contains("<Item class=\"Workspace\" referent=\"RBX0\">"));
+        assert!(out.contains("KeptPart"));
+        assert!(out.contains("</Item>"));
+        assert!(!out.contains("<Item class=\"Workspace\" referent=\"RBX0\"/>"));
+    }
+
+    #[test]
+    fn test_binary_nested_workspace_produces_zero_prnt_cycle() {
+        // Root Model (ref 0, parent -1) containing a nested Workspace (ref 1, parent 0)
+        let rbxm = build_synthetic_binary_rbxm(
+            &[(0, "Model", 0, &[0]), (1, "Workspace", 0, &[1])],
+            &[],
+            &[0, 1],
+            &[-1, 0],
+            false,
+        );
+        let (rbxl, root_count) = wrap_binary_rbxm_bytes(&rbxm).expect("wrap should succeed");
+        assert_eq!(root_count, 1);
+
+        let mut off = 32usize;
+        let mut prnt_map: HashMap<i32, i32> = HashMap::new();
+        while off + 16 <= rbxl.len() {
+            let name = [rbxl[off], rbxl[off + 1], rbxl[off + 2], rbxl[off + 3]];
+            let clen = read_u32_le(&rbxl, off + 4).unwrap();
+            let ulen = read_u32_le(&rbxl, off + 8).unwrap();
+            let dlen = if clen == 0 { ulen as usize } else { clen as usize };
+            let payload = &rbxl[off + 16..off + 16 + dlen];
+            if &name == b"PRNT" {
+                let cnt = read_u32_le(payload, 1).unwrap() as usize;
+                let kids = decode_interleaved_referents(&payload[5..5 + cnt * 4], cnt).unwrap();
+                let pars = decode_interleaved_referents(&payload[5 + cnt * 4..5 + cnt * 8], cnt).unwrap();
+                for (k, p) in kids.into_iter().zip(pars.into_iter()) {
+                    prnt_map.insert(k, p);
+                }
+            }
+            off += 16 + dlen;
+            if &name == b"END\0" {
+                break;
+            }
+        }
+
+        // Verify every node walks strictly to -1 with zero cycles
+        assert_ne!(prnt_map[&0], 1, "Model must NOT be reparented to its own child Workspace");
+        assert_eq!(prnt_map[&1], 0, "Nested Workspace must stay child of Model");
+        for &node in prnt_map.keys() {
+            let mut cur = node;
+            let mut visited = HashSet::new();
+            while cur != -1 {
+                assert!(visited.insert(cur), "PRNT cycle detected involving referent {}", cur);
+                cur = *prnt_map.get(&cur).expect("parent referent must exist");
+            }
+        }
     }
 }

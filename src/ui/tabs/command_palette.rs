@@ -9,6 +9,11 @@ use crate::launcher::crash_doctor::{CrashDoctor, DiagnosticReport};
 use crate::launcher::updater::RobloxUpdater;
 use crate::profiles::BuiltInPreset;
 use crate::ui::app::{ActiveTab, MainWindow};
+use crate::ui::i18n::{
+    effective_language, shape_arabic_for_egui, tr_owned, tr_str, AppLanguage,
+};
+use crate::ui::icons::{icon_button_colored, paint_ui_icon, UiIcon};
+use crate::ui::style::StyleManager;
 use crate::ui::tabs::{
     ModsSubTab, PerformanceSubTab, SettingsSubTab, SetupSubTab, SocialProfilesSubTab,
 };
@@ -405,8 +410,13 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
 ];
 
+#[allow(dead_code)]
 pub fn filter_palette_indices(query: &str) -> Vec<usize> {
-    let q = query.trim().to_ascii_lowercase();
+    filter_palette_indices_localized(query, AppLanguage::English)
+}
+
+pub fn filter_palette_indices_localized(query: &str, lang: AppLanguage) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
     if q.is_empty() {
         return (0..PALETTE_ITEMS.len()).collect();
     }
@@ -415,13 +425,24 @@ pub fn filter_palette_indices(query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, item)| {
-            let hay = format!(
+            let en_hay = format!(
                 "{} {} {}",
-                item.title.to_ascii_lowercase(),
-                item.subtitle.to_ascii_lowercase(),
-                item.keywords.to_ascii_lowercase()
+                item.title.to_lowercase(),
+                item.subtitle.to_lowercase(),
+                item.keywords.to_lowercase()
             );
-            terms.iter().all(|t| hay.contains(t))
+            let tr_title = tr_str(lang, item.title).to_lowercase();
+            let tr_sub = tr_str(lang, item.subtitle).to_lowercase();
+            terms.iter().all(|t| {
+                if en_hay.contains(t) || tr_title.contains(t) || tr_sub.contains(t) {
+                    return true;
+                }
+                if lang == AppLanguage::Arabic {
+                    let shaped_t = shape_arabic_for_egui(t).to_lowercase();
+                    return tr_title.contains(&shaped_t) || tr_sub.contains(&shaped_t);
+                }
+                false
+            })
         })
         .map(|(i, _)| i)
         .collect()
@@ -531,29 +552,34 @@ impl MainWindow {
         self.active_compact_density = self.config.compact_density;
         self.active_preview_theme = Some(self.config.font_theme.clone());
         self.active_preview_custom_path = self.config.custom_font_path.clone();
+        let ui_lang = effective_language(&self.config);
         self.status_msg = Some((
-            "Reverted all unsaved settings and FastFlags changes.".to_string(),
+            tr_str(ui_lang, "Reverted all unsaved settings and FastFlags changes.").to_string(),
             false,
             Instant::now(),
         ));
     }
 
     pub(in crate::ui) fn invalidate_version_and_pack_caches(&mut self) {
-        let expired = Instant::now() - std::time::Duration::from_secs(60);
-        self.qol.cached_studio_info.1 = expired;
-        self.qol.cached_player_versions.1 = expired;
-        self.mod_packs_cache.2 = expired;
+        self.qol.cached_studio_info.1 = None;
+        self.qol.cached_player_versions.1 = None;
+        self.mod_packs_cache.2 = None;
     }
 
     pub(in crate::ui) fn cached_local_studio_info(
         &mut self,
     ) -> Option<crate::launcher::updater::RobloxStudioInfo> {
-        if self.qol.cached_studio_info.1.elapsed() >= std::time::Duration::from_secs(3) {
+        if self
+            .qol
+            .cached_studio_info
+            .1
+            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(3))
+        {
             let info = RobloxUpdater::find_local_studio();
             if let Some(ref s) = info {
                 self.installed_studio_version = Some(s.version_name.clone());
             }
-            self.qol.cached_studio_info = (info, Instant::now());
+            self.qol.cached_studio_info = (info, Some(Instant::now()));
         }
         self.qol.cached_studio_info.0.clone()
     }
@@ -561,26 +587,35 @@ impl MainWindow {
     pub(in crate::ui) fn cached_installed_player_versions(
         &mut self,
     ) -> Vec<crate::launcher::updater::InstalledPlayerVersion> {
-        if self.qol.cached_player_versions.1.elapsed() >= std::time::Duration::from_secs(3) {
+        if self
+            .qol
+            .cached_player_versions
+            .1
+            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(3))
+        {
             let list = RobloxUpdater::list_installed_player_versions();
-            self.qol.cached_player_versions = (list, Instant::now());
+            self.qol.cached_player_versions = (list, Some(Instant::now()));
         }
         self.qol.cached_player_versions.0.clone()
     }
 
     pub(in crate::ui) fn cached_crash_doctor_report(&mut self) -> DiagnosticReport {
         if !crate::launcher::gpu_driver::is_test_harness_active()
-            && self.qol.cached_log_crash.1.elapsed() >= std::time::Duration::from_secs(12)
+            && self
+                .qol
+                .cached_log_crash
+                .1
+                .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(12))
         {
             let fp = CrashDoctor::recent_logs_fingerprint(None);
             if self.qol.cached_log_crash_fp != Some(fp) {
                 self.qol.cached_log_crash = (
                     CrashDoctor::inspect_recent_logs_for_crashes(None),
-                    Instant::now(),
+                    Some(Instant::now()),
                 );
                 self.qol.cached_log_crash_fp = Some(fp);
             } else {
-                self.qol.cached_log_crash.1 = Instant::now();
+                self.qol.cached_log_crash.1 = Some(Instant::now());
             }
         }
         self.ensure_flags_metadata_cache();
@@ -726,10 +761,15 @@ impl MainWindow {
             self.show_active_server_hud();
         }
         if refresh_now {
+            let ui_lang = effective_language(&self.config);
             self.invalidate_version_and_pack_caches();
             self.spawn_server_history_probe();
             self.status_msg = Some((
-                "Refreshed live server ping, version cache, and mod packs.".to_string(),
+                tr_str(
+                    ui_lang,
+                    "Refreshed live server ping, version cache, and mod packs.",
+                )
+                .to_string(),
                 false,
                 Instant::now(),
             ));
@@ -792,42 +832,54 @@ impl MainWindow {
                 self.launch_roblox_studio(None);
             }
             PaletteAction::CleanCache => {
+                let ui_lang = effective_language(&self.config);
                 let res = RobloxCleaner::clean_with_config(None, &self.config);
                 self.qol.cached_cleaner_report =
                     Some(RobloxCleaner::analyze_cache_with_config(None, &self.config));
                 self.status_msg = Some((
-                    format!(
-                        "Cleaned {} across {} temporary cache and log files.",
-                        RobloxCleaner::format_bytes(res.bytes_freed),
-                        res.files_deleted
+                    tr_owned(
+                        ui_lang,
+                        &format!(
+                            "Cleaned {} across {} temporary cache and log files.",
+                            RobloxCleaner::format_bytes(res.bytes_freed),
+                            res.files_deleted
+                        ),
                     ),
                     false,
                     Instant::now(),
                 ));
             }
             PaletteAction::KillRoblox => {
+                let ui_lang = effective_language(&self.config);
                 let killed = crate::launcher::process::kill_roblox_processes();
                 self.cached_roblox_running = false;
                 self.cached_active_sessions.clear();
                 self.status_msg = Some((
-                    format!("Terminated {} Roblox process(es).", killed),
+                    tr_owned(
+                        ui_lang,
+                        &format!("Terminated {} Roblox process(es).", killed),
+                    ),
                     false,
                     Instant::now(),
                 ));
             }
             PaletteAction::ApplyPreset(preset) => {
+                let ui_lang = effective_language(&self.config);
                 let msg = preset.apply_to_config(&mut self.config);
                 self.refresh_after_config_replace();
-                self.status_msg = Some((msg.to_string(), false, Instant::now()));
+                self.status_msg = Some((tr_str(ui_lang, msg).to_string(), false, Instant::now()));
             }
             PaletteAction::TogglePrivacyMode => {
+                let ui_lang = effective_language(&self.config);
                 self.config.hide_server_ip = !self.config.hide_server_ip;
-                let _ = self.config.save();
-                self.last_saved_config = self.config.clone();
+                self.save_config_if_autosave();
                 let label = if self.config.hide_server_ip {
-                    "Enabled Streamer / Privacy Mode (Public Server IPs masked)."
+                    tr_str(
+                        ui_lang,
+                        "Enabled Streamer / Privacy Mode (Public Server IPs masked).",
+                    )
                 } else {
-                    "Disabled Streamer / Privacy Mode."
+                    tr_str(ui_lang, "Disabled Streamer / Privacy Mode.")
                 };
                 self.status_msg = Some((label.to_string(), false, Instant::now()));
             }
@@ -837,10 +889,15 @@ impl MainWindow {
                 self.switch_fastflags_profile_target(to_studio);
             }
             PaletteAction::CopyDiagReport => {
+                let ui_lang = effective_language(&self.config);
                 let report = self.build_sanitized_diagnostic_report();
                 ctx.output_mut(|o| o.copied_text = report);
                 self.status_msg = Some((
-                    "Copied sanitized OxideStrap diagnostic report to clipboard!".to_string(),
+                    tr_str(
+                        ui_lang,
+                        "Copied sanitized OxideStrap diagnostic report to clipboard!",
+                    )
+                    .to_string(),
                     false,
                     Instant::now(),
                 ));
@@ -855,9 +912,14 @@ impl MainWindow {
                 self.start_launcher_update_check();
             }
             PaletteAction::ToggleTray => {
+                let ui_lang = effective_language(&self.config);
                 let _ = crate::tray::TrayCompanion::spawn_background_tray();
                 self.status_msg = Some((
-                    "System Tray Companion is active in notification area.".to_string(),
+                    tr_str(
+                        ui_lang,
+                        "System Tray Companion is active in notification area.",
+                    )
+                    .to_string(),
                     false,
                     Instant::now(),
                 ));
@@ -869,9 +931,13 @@ impl MainWindow {
     }
 
     pub(in crate::ui) fn render_command_palette_and_shortcuts_modals(&mut self, ctx: &egui::Context) {
+        let ui_lang = effective_language(&self.config);
+        let palette = ThemePalette::for_config(&self.config);
+
         if self.qol.command_palette_open {
-            let static_matches = filter_palette_indices(&self.qol.command_palette_query);
-            let q_lower = self.qol.command_palette_query.trim().to_ascii_lowercase();
+            let static_matches =
+                filter_palette_indices_localized(&self.qol.command_palette_query, ui_lang);
+            let q_lower = self.qol.command_palette_query.trim().to_lowercase();
             let q_terms: Vec<&str> = q_lower.split_whitespace().collect();
             let custom_matches: Vec<(String, String, String)> = self
                 .config
@@ -881,28 +947,34 @@ impl MainWindow {
                     if q_terms.is_empty() {
                         return true;
                     }
+                    let eff_en = ct.effect_style.label().to_lowercase();
+                    let eff_tr = tr_str(ui_lang, ct.effect_style.label()).to_lowercase();
                     let hay = format!(
-                        "custom theme gif {} {} {}",
-                        ct.name.to_ascii_lowercase(),
-                        ct.id.to_ascii_lowercase(),
-                        ct.effect_style.label().to_ascii_lowercase()
+                        "custom theme gif {} {} {} {}",
+                        ct.name.to_lowercase(),
+                        ct.id.to_lowercase(),
+                        eff_en,
+                        eff_tr
                     );
                     q_terms.iter().all(|t| hay.contains(t))
                 })
                 .map(|ct| {
                     let media_tag = if ct.background_media.is_some() {
-                        "with media/GIF"
+                        tr_str(ui_lang, "with media/GIF")
                     } else {
-                        "procedural"
+                        tr_str(ui_lang, "procedural")
                     };
                     (
                         ct.id.clone(),
-                        format!("Custom Theme: {}", ct.name),
-                        format!(
-                            "Deterministic custom theme ({}, effect: {}, seed: {})",
-                            media_tag,
-                            ct.effect_style.label(),
-                            ct.seed
+                        tr_owned(ui_lang, &format!("Custom Theme: {}", ct.name)),
+                        tr_owned(
+                            ui_lang,
+                            &format!(
+                                "Deterministic custom theme ({}, effect: {}, seed: {})",
+                                media_tag,
+                                tr_str(ui_lang, ct.effect_style.label()),
+                                ct.seed
+                            ),
                         ),
                     )
                 })
@@ -940,113 +1012,140 @@ impl MainWindow {
             });
 
             let mut open = self.qol.command_palette_open;
-            egui::Window::new("Quick Command & Settings Palette (Ctrl+K)")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
-                .fixed_size(egui::vec2(540.0, 340.0))
-                .show(ctx, |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.qol.command_palette_query)
-                            .hint_text("Type a tab, setting, theme, preset, or action...")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if self.qol.command_palette_just_opened {
-                        resp.request_focus();
-                        self.qol.command_palette_just_opened = false;
-                    }
-                    if resp.changed() {
-                        self.qol.command_palette_sel = 0;
-                    }
-                    ui.add_space(6.0);
-
-                    egui::ScrollArea::vertical()
-                        .max_height(255.0)
-                        .auto_shrink([false, false])
-                        .drag_to_scroll(false)
-                        .show(ui, |ui| {
-                            if total_matches == 0 {
-                                ui.weak("No matching OxideStrap actions or settings found.");
-                            } else {
-                                let palette = ThemePalette::for_config(&self.config);
-                                for (row_i, &item_idx) in static_matches.iter().enumerate() {
-                                    let item = &PALETTE_ITEMS[item_idx];
-                                    let selected = row_i == self.qol.command_palette_sel;
-                                    let fill = if selected {
-                                        palette.selection_fill
-                                    } else {
-                                        palette.card_bg
-                                    };
-                                    let stroke_c = if selected {
-                                        palette.accent_primary
-                                    } else {
-                                        palette.card_border
-                                    };
-                                    let frame_resp = egui::Frame::none()
-                                        .fill(fill)
-                                        .stroke(egui::Stroke::new(1.0_f32, stroke_c))
-                                        .rounding(5.0)
-                                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(ui.available_width());
-                                            ui.label(
-                                                egui::RichText::new(item.title)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(palette.title_color),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(item.subtitle)
-                                                    .size(10.5)
-                                                    .color(palette.text_muted),
-                                            );
-                                        });
-                                    if frame_resp.response.interact(egui::Sense::click()).clicked() {
-                                        commit_action = Some(item.action);
-                                    }
-                                    ui.add_space(3.0);
-                                }
-                                for (c_i, (cid, ctitle, csub)) in custom_matches.iter().enumerate() {
-                                    let row_i = static_matches.len() + c_i;
-                                    let selected = row_i == self.qol.command_palette_sel;
-                                    let fill = if selected {
-                                        palette.selection_fill
-                                    } else {
-                                        palette.card_bg
-                                    };
-                                    let stroke_c = if selected {
-                                        palette.accent_primary
-                                    } else {
-                                        palette.card_border
-                                    };
-                                    let frame_resp = egui::Frame::none()
-                                        .fill(fill)
-                                        .stroke(egui::Stroke::new(1.0_f32, stroke_c))
-                                        .rounding(5.0)
-                                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(ui.available_width());
-                                            ui.label(
-                                                egui::RichText::new(ctitle)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(palette.accent_primary),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(csub)
-                                                    .size(10.5)
-                                                    .color(palette.text_muted),
-                                            );
-                                        });
-                                    if frame_resp.response.interact(egui::Sense::click()).clicked() {
-                                        commit_custom_theme = Some(cid.clone());
-                                    }
-                                    ui.add_space(3.0);
-                                }
+            egui::Window::new(tr_str(
+                ui_lang,
+                "Quick Command & Settings Palette (Ctrl+K)",
+            ))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .frame(StyleManager::card_frame(&palette))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            .fixed_size(egui::vec2(540.0, 348.0))
+            .show(ctx, |ui| {
+                StyleManager::inset_frame(&palette)
+                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(15.0, 15.0),
+                                egui::Sense::hover(),
+                            );
+                            if ui.is_rect_visible(icon_rect) {
+                                paint_ui_icon(
+                                    ui.painter(),
+                                    icon_rect,
+                                    UiIcon::Search,
+                                    palette.accent_primary,
+                                );
+                            }
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.qol.command_palette_query)
+                                    .hint_text(tr_str(
+                                        ui_lang,
+                                        "Type a tab, setting, theme, preset, or action...",
+                                    ))
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if self.qol.command_palette_just_opened {
+                                resp.request_focus();
+                                self.qol.command_palette_just_opened = false;
+                            }
+                            if resp.changed() {
+                                self.qol.command_palette_sel = 0;
                             }
                         });
-                });
+                    });
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .auto_shrink([false, false])
+                    .drag_to_scroll(false)
+                    .show(ui, |ui| {
+                        if total_matches == 0 {
+                            ui.weak(tr_str(
+                                ui_lang,
+                                "No matching OxideStrap actions or settings found.",
+                            ));
+                        } else {
+                            for (row_i, &item_idx) in static_matches.iter().enumerate() {
+                                let item = &PALETTE_ITEMS[item_idx];
+                                let selected = row_i == self.qol.command_palette_sel;
+                                let fill = if selected {
+                                    palette.selection_fill
+                                } else {
+                                    palette.card_bg
+                                };
+                                let stroke_c = if selected {
+                                    palette.accent_primary
+                                } else {
+                                    palette.card_border
+                                };
+                                let frame_resp = StyleManager::inset_frame(&palette)
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::new(1.0_f32, stroke_c))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new(tr_str(ui_lang, item.title))
+                                                .strong()
+                                                .size(12.0)
+                                                .color(palette.title_color),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(tr_str(ui_lang, item.subtitle))
+                                                .size(10.5)
+                                                .color(palette.text_muted),
+                                        );
+                                    });
+                                if frame_resp.response.interact(egui::Sense::click()).clicked() {
+                                    commit_action = Some(item.action);
+                                }
+                            }
+                            for (c_i, (cid, ctitle, csub)) in custom_matches.iter().enumerate() {
+                                let row_i = static_matches.len() + c_i;
+                                let selected = row_i == self.qol.command_palette_sel;
+                                let fill = if selected {
+                                    palette.selection_fill
+                                } else {
+                                    palette.card_bg
+                                };
+                                let stroke_c = if selected {
+                                    palette.accent_primary
+                                } else {
+                                    palette.card_border
+                                };
+                                let frame_resp = StyleManager::inset_frame(&palette)
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::new(1.0_f32, stroke_c))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new(ctitle)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(palette.accent_primary),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(csub)
+                                                .size(10.5)
+                                                .color(palette.text_muted),
+                                        );
+                                    });
+                                if frame_resp.response.interact(egui::Sense::click()).clicked() {
+                                    commit_custom_theme = Some(cid.clone());
+                                }
+                                ui.add_space(3.0);
+                            }
+                        }
+                    });
+            });
             self.qol.command_palette_open = open;
 
             if let Some(act) = commit_action {
@@ -1060,10 +1159,11 @@ impl MainWindow {
 
         if self.qol.shortcuts_modal_open {
             let mut open = self.qol.shortcuts_modal_open;
-            egui::Window::new("Keyboard Shortcuts & Tips (F1)")
+            egui::Window::new(tr_str(ui_lang, "Keyboard Shortcuts & Tips (F1)"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .frame(StyleManager::card_frame(&palette))
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.set_max_width(470.0);
@@ -1071,7 +1171,6 @@ impl MainWindow {
                         .num_columns(2)
                         .spacing([18.0, 6.0])
                         .show(ui, |ui| {
-                            let palette = ThemePalette::for_config(&self.config);
                             for (key_combo, desc) in [
                                 ("Ctrl + K", "Open Quick Command & Settings Palette (20 UI Themes + Custom)"),
                                 ("Ctrl + S", "Save Settings & Sync FastFlags Now"),
@@ -1090,13 +1189,21 @@ impl MainWindow {
                                         .strong()
                                         .color(palette.accent_primary),
                                 );
-                                ui.label(desc);
+                                ui.label(tr_str(ui_lang, desc));
                                 ui.end_row();
                             }
                         });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Close (Esc)").clicked() {
+                        if icon_button_colored(
+                            ui,
+                            UiIcon::Close,
+                            palette.text_muted,
+                            tr_str(ui_lang, "Close (Esc)"),
+                            palette.text_primary,
+                        )
+                        .clicked()
+                        {
                             self.qol.shortcuts_modal_open = false;
                         }
                     });

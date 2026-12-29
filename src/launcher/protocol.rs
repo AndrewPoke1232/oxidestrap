@@ -24,9 +24,13 @@ impl LaunchParams {
     /// Returns true if raw CLI arg is a supported Roblox Player or Roblox Studio protocol URI.
     pub fn is_supported_uri_arg(raw_arg: &str) -> bool {
         let clean = raw_arg.trim_matches('"').trim_matches('\'').trim();
-        let after_deeplink = if let Some(idx) = clean.find("--deeplink") {
-            let after = &clean[idx + "--deeplink".len()..];
-            after.trim_matches(|c: char| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+        let after_deeplink = if clean.starts_with('-') {
+            if let Some(idx) = clean.find("--deeplink") {
+                let after = &clean[idx + "--deeplink".len()..];
+                after.trim_matches(|c: char| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+            } else {
+                clean
+            }
         } else {
             clean
         };
@@ -67,10 +71,14 @@ impl LaunchParams {
             ..Default::default()
         };
 
-        // Normalize if prefixed with --app or --deeplink
-        let stripped = if let Some(idx) = trimmed.find("--deeplink") {
-            let after = &trimmed[idx + "--deeplink".len()..];
-            after.trim_matches(|c: char| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+        // Normalize if prefixed with --app or --deeplink (only when the raw arg starts with '-')
+        let stripped = if trimmed.starts_with('-') {
+            if let Some(idx) = trimmed.find("--deeplink") {
+                let after = &trimmed[idx + "--deeplink".len()..];
+                after.trim_matches(|c: char| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+            } else {
+                trimmed
+            }
         } else {
             trimmed
         };
@@ -166,6 +174,7 @@ impl LaunchParams {
             return params;
         }
 
+        params.raw = normalized.clone();
         let payload = &normalized["roblox-player:".len()..];
         // The payload usually starts with "1+" or similar version prefix
         for part in payload.split('+') {
@@ -194,7 +203,7 @@ impl LaunchParams {
     }
 
     pub fn extract_place_id(url_str: &str) -> Option<u64> {
-        let lower = url_str.to_lowercase();
+        let lower = url_str.to_ascii_lowercase();
         let patterns = ["placeid=", "place_id=", "placeid:"];
         for pat in patterns {
             if let Some(idx) = lower.find(pat) {
@@ -212,7 +221,7 @@ impl LaunchParams {
     }
 
     pub fn extract_job_id(url_str: &str) -> Option<String> {
-        let lower = url_str.to_lowercase();
+        let lower = url_str.to_ascii_lowercase();
         let patterns = [
             "gameinstanceid=", "gameinstanceid:",
             "game_instance_id=", "game_instance_id:",
@@ -249,35 +258,31 @@ impl LaunchParams {
     }
 
     fn url_decode(s: &str) -> String {
-        let mut result = String::with_capacity(s.len());
-        let mut chars = s.bytes();
+        let mut out = Vec::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
 
-        while let Some(b) = chars.next() {
-            if b == b'%' {
-                let h1 = chars.next();
-                let h2 = chars.next();
-                if let (Some(c1), Some(c2)) = (h1, h2) {
-                    let hex_str = [c1, c2];
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 < bytes.len() {
+                    let hex_str = [bytes[i + 1], bytes[i + 2]];
                     if let Ok(hex_val) = std::str::from_utf8(&hex_str) {
                         if let Ok(byte_val) = u8::from_str_radix(hex_val, 16) {
-                            result.push(byte_val as char);
+                            out.push(byte_val);
+                            i += 3;
                             continue;
                         }
                     }
-                    result.push('%');
-                    result.push(c1 as char);
-                    result.push(c2 as char);
-                } else {
-                    result.push('%');
                 }
-            } else if b == b'+' {
-                result.push(' ');
+                out.push(b'%');
+                i += 1;
             } else {
-                result.push(b as char);
+                out.push(bytes[i]);
+                i += 1;
             }
         }
 
-        result
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     /// Concise human-readable description of the active launch handshake for the splash HUD.
@@ -345,9 +350,9 @@ impl LaunchParams {
     /// Generates arguments to pass to RobloxPlayerBeta.exe
     pub fn to_exec_args(&self) -> Vec<String> {
         let clean = self.raw.trim_matches('"').trim_matches('\'').trim();
-        if starts_with_ignore_ascii_case(clean, "roblox-player:")
-            || starts_with_ignore_ascii_case(clean, "roblox:")
-            || !clean.is_empty()
+        if (starts_with_ignore_ascii_case(clean, "roblox-player:")
+            || starts_with_ignore_ascii_case(clean, "roblox:"))
+            && !clean.bytes().any(|b| b.is_ascii_control())
         {
             vec![clean.to_string()]
         } else {
@@ -366,9 +371,9 @@ impl LaunchParams {
             ];
         }
         let clean = self.raw.trim_matches('"').trim_matches('\'').trim();
-        if starts_with_ignore_ascii_case(clean, "roblox-studio:")
-            || starts_with_ignore_ascii_case(clean, "roblox-studio-auth:")
-            || !clean.is_empty()
+        if (starts_with_ignore_ascii_case(clean, "roblox-studio:")
+            || starts_with_ignore_ascii_case(clean, "roblox-studio-auth:"))
+            && !clean.bytes().any(|b| b.is_ascii_control())
         {
             vec![std::ffi::OsString::from(clean)]
         } else {
@@ -405,7 +410,31 @@ impl LaunchParams {
             None => None,
         };
 
+        if starts_with_ignore_ascii_case(trimmed, "roblox-studio:")
+            || starts_with_ignore_ascii_case(trimmed, "roblox-studio-auth:")
+            || starts_with_ignore_ascii_case(trimmed, "roblox-studio%3a")
+            || starts_with_ignore_ascii_case(trimmed, "roblox-studio-auth%3a")
+        {
+            return Err(
+                "Studio URIs are not supported for Player Quick Join. Use a Place ID, roblox.com URL, or roblox:// / roblox-player: link."
+                    .to_string(),
+            );
+        }
+
         if Self::is_supported_uri_arg(trimmed) {
+            let is_player_scheme = starts_with_ignore_ascii_case(trimmed, "roblox-player:")
+                || starts_with_ignore_ascii_case(trimmed, "roblox:")
+                || starts_with_ignore_ascii_case(trimmed, "roblox-player%3a")
+                || starts_with_ignore_ascii_case(trimmed, "roblox%3a");
+            if !is_player_scheme {
+                return Err(
+                    "Only roblox:// and roblox-player: URIs are supported for Player Quick Join."
+                        .to_string(),
+                );
+            }
+            if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err("Invalid launch URI: control characters are not allowed.".to_string());
+            }
             if let Some(ref jid) = job_override {
                 if !trimmed.to_ascii_lowercase().contains("gameinstanceid=")
                     && trimmed.to_ascii_lowercase().starts_with("roblox://")
@@ -639,5 +668,78 @@ mod tests {
             "roblox://experiences/start?placeId=10449761463&gameInstanceId=srv-99"
         );
         assert!(LaunchParams::parse_quick_join_input("not-a-place", None).is_err());
+    }
+
+    #[test]
+    fn test_protocol_hardening_unicode_deeplink_injection_and_quick_join_scheme_checks() {
+        // 1. UTF-8 byte-length-expanding Unicode char 'İ' (U+0130) must not panic extract_job_id
+        let unicode_url = "https://example.invalid/\u{0130}\u{0130}/start?placeId=1818&gameInstanceId=AbC-123-XyZ";
+        assert_eq!(
+            LaunchParams::extract_job_id(unicode_url).as_deref(),
+            Some("AbC-123-XyZ")
+        );
+        assert_eq!(LaunchParams::extract_place_id(unicode_url), Some(1818));
+
+        // 2. roblox-player: --deeplink and percent-encoded '+' preservation + UTF-8 decoding + trailing %X
+        let dl = LaunchParams::parse("--deeplink=roblox-player:1+launchmode:play+gameinfo:TK1");
+        assert_eq!(dl.raw, "roblox-player:1+launchmode:play+gameinfo:TK1");
+        assert_eq!(
+            dl.to_exec_args(),
+            vec!["roblox-player:1+launchmode:play+gameinfo:TK1".to_string()]
+        );
+
+        let encoded_plus = "roblox-player%3A1+launchmode%3Aplay+gameinfo%3ATOKEN1";
+        let parsed_plus = LaunchParams::parse(encoded_plus);
+        assert_eq!(parsed_plus.raw, "roblox-player:1+launchmode:play+gameinfo:TOKEN1");
+        assert_eq!(parsed_plus.launch_mode.as_deref(), Some("play"));
+        assert_eq!(parsed_plus.ticket.as_deref(), Some("TOKEN1"));
+        assert_eq!(
+            parsed_plus.to_exec_args(),
+            vec!["roblox-player:1+launchmode:play+gameinfo:TOKEN1".to_string()]
+        );
+
+        // UTF-8 percent decoding (no mojibake) and verbatim preservation of truncated trailing %A
+        assert_eq!(LaunchParams::url_decode("%E6%97%A5%E6%9C%AC%E8%AA%9E"), "日本語");
+        assert_eq!(LaunchParams::url_decode("abc+def%2"), "abc+def%2");
+        assert_eq!(LaunchParams::url_decode("abc%"), "abc%");
+
+        // Mid-URI '--deeplink' must NOT be stripped when raw arg does not start with '-'
+        let mid_uri = "roblox-player:1+launchmode:play+extra:--deeplink+gameinfo:KEEPME";
+        let parsed_mid = LaunchParams::parse(mid_uri);
+        assert_eq!(parsed_mid.raw, mid_uri);
+        assert_eq!(parsed_mid.launch_mode.as_deref(), Some("play"));
+        assert_eq!(parsed_mid.ticket.as_deref(), Some("KEEPME"));
+
+        // 3. to_exec_args & to_studio_exec_args reject arbitrary --flag injection and control chars
+        let injected = LaunchParams::parse("--evil-flag");
+        assert_eq!(injected.to_exec_args(), vec!["--app".to_string()]);
+        assert!(injected.to_studio_exec_args().is_empty());
+
+        let ctrl_player = LaunchParams {
+            raw: "roblox-player:1+launchmode:play\r\n--bad".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(ctrl_player.to_exec_args(), vec!["--app".to_string()]);
+
+        let ctrl_studio = LaunchParams {
+            raw: "roblox-studio:1+launchmode:edit\0--bad".to_string(),
+            is_studio: true,
+            ..Default::default()
+        };
+        assert!(ctrl_studio.to_studio_exec_args().is_empty());
+
+        // 4. parse_quick_join_input rejects roblox-studio: and roblox-studio-auth:
+        assert!(LaunchParams::parse_quick_join_input("roblox-studio:1+placeId:445566", None).is_err());
+        assert!(LaunchParams::parse_quick_join_input("roblox-studio-auth:1+code:abc", None).is_err());
+        assert!(LaunchParams::parse_quick_join_input("roblox-studio%3A1+placeId%3A445566", None).is_err());
+        assert!(LaunchParams::parse_quick_join_input("--deeplink=roblox-studio:1+placeId:445566", None).is_err());
+        assert_eq!(
+            LaunchParams::parse_quick_join_input("roblox://experiences/start?placeId=1818", None).unwrap(),
+            "roblox://experiences/start?placeId=1818"
+        );
+        assert_eq!(
+            LaunchParams::parse_quick_join_input("roblox-player:1+launchmode:play", None).unwrap(),
+            "roblox-player:1+launchmode:play"
+        );
     }
 }

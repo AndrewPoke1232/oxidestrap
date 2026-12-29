@@ -79,6 +79,9 @@ pub fn evaluate_launch_update_decision(
 }
 
 pub const LAUNCH_UPDATE_TTL_SECS: u64 = 600;
+/// Short 90-second fresh-check TTL when Player auto-update is enabled so freshly released Roblox
+/// updates are caught promptly on website Play without adding latency to back-to-back rejoins.
+pub const LAUNCH_AUTO_UPDATE_TTL_SECS: u64 = 90;
 
 /// Result of pre-launch local asset/flag/GPU preparation executed in parallel with a live CDN update check.
 #[derive(Debug, Clone)]
@@ -86,29 +89,175 @@ pub struct PreflightPrepOutcome {
     pub version_dir: std::path::PathBuf,
     pub stage1_warn: bool,
     pub stage2_warn: bool,
+    /// Pre-wrapped local Studio file result `(launch_path, was_wrapped, model_name, root_instance_count)`
+    /// computed in parallel with Studio Stage 1 & Stage 2 during preflight.
+    pub wrapped_local_place_file: Option<Result<(String, bool, String, usize), String>>,
+    /// Active non-blocking page-cache warmer started as soon as `version_dir` was resolved.
+    pub warm_handle: Option<crate::launcher::load_accelerator::WarmHandle>,
 }
 
-/// Returns `true` when `state` confirms `local_version` was already verified up-to-date
-/// within the 10-minute launch update TTL window.
-pub fn is_player_update_check_fresh(
+/// Returns `true` when `state` confirms `local_version` on `channel` was already verified
+/// up-to-date within `ttl_secs`.
+pub fn is_player_update_check_fresh_within(
     state: &AppState,
     local_version: &str,
+    channel: &str,
     now_secs: u64,
+    ttl_secs: u64,
 ) -> bool {
+    let target_channel = RobloxUpdater::normalize_channel_name(channel);
+    let cached_channel = state
+        .cached_version_channel
+        .as_deref()
+        .map(RobloxUpdater::normalize_channel_name)
+        .unwrap_or_else(|| "LIVE".to_string());
     state.last_version_check > 0
         && now_secs >= state.last_version_check
-        && (now_secs - state.last_version_check) < LAUNCH_UPDATE_TTL_SECS
+        && (now_secs - state.last_version_check) < ttl_secs
+        && cached_channel.eq_ignore_ascii_case(&target_channel)
         && state
             .cached_version_guid
             .as_deref()
             .map_or(false, |cached| cached.eq_ignore_ascii_case(local_version))
 }
 
+/// Returns `true` when `state` confirms Studio `local_version` was already verified up-to-date
+/// within `ttl_secs`.
+pub fn is_studio_update_check_fresh_within(
+    state: &AppState,
+    local_version: &str,
+    now_secs: u64,
+    ttl_secs: u64,
+) -> bool {
+    state.last_studio_version_check > 0
+        && now_secs >= state.last_studio_version_check
+        && (now_secs - state.last_studio_version_check) < ttl_secs
+        && state
+            .cached_studio_version
+            .as_deref()
+            .map_or(false, |cached| cached.eq_ignore_ascii_case(local_version))
+}
+
+/// Persists a verified `UpToDate` CDN check timestamp for Player (with deployment channel)
+/// or Studio using fast atomic non-fsync cache persistence (`save_cache_fast`).
+pub fn record_deferred_update_check_timestamp_for_channel(
+    is_studio: bool,
+    local_ver: &str,
+    channel: &str,
+    now_secs: u64,
+) {
+    let _lock = crate::config::ConfigFileLock::acquire();
+    let mut state = AppState::load_raw();
+    if is_studio {
+        state.cached_studio_version = Some(local_ver.to_string());
+        state.last_studio_version_check = now_secs;
+    } else {
+        state.cached_version_guid = Some(local_ver.to_string());
+        state.cached_version_channel = Some(RobloxUpdater::normalize_channel_name(channel));
+        state.last_version_check = now_secs;
+    }
+    let _ = state.save_cache_fast();
+}
+
+/// Persists a verified `UpToDate` CDN check timestamp for Player or Studio using fast atomic
+/// non-fsync cache persistence (`save_cache_fast`).
+#[allow(dead_code)]
+pub fn record_deferred_update_check_timestamp(is_studio: bool, local_ver: &str, now_secs: u64) {
+    record_deferred_update_check_timestamp_for_channel(is_studio, local_ver, "LIVE", now_secs);
+}
+
+/// Returns `true` when `state` confirms `local_version` was already verified up-to-date
+/// within the 10-minute launch update TTL window.
+#[allow(dead_code)]
+pub fn is_player_update_check_fresh(
+    state: &AppState,
+    local_version: &str,
+    now_secs: u64,
+) -> bool {
+    is_player_update_check_fresh_within(state, local_version, "LIVE", now_secs, LAUNCH_UPDATE_TTL_SECS)
+}
+
+/// Cross-process RAII mutex serializing Stage 1 + Stage 2 launch preparation mutations
+/// (`FastFlags`, `AssetModManager`, `.oxidestrap_vanilla_backup`, and `GlobalBasicSettings_13*.xml`)
+/// so simultaneous double-clicks on Play/Edit never corrupt shared version directories.
+struct LaunchPrepLock {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(not(windows))]
+static LAUNCH_PREP_LOCAL_PLAYER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(not(windows))]
+static LAUNCH_PREP_LOCAL_STUDIO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn acquire_launch_prep_lock(is_studio: bool) -> Option<LaunchPrepLock> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+        let name = if is_studio {
+            "Local\\OxideStrap_LaunchPrep_Studio\0"
+        } else {
+            "Local\\OxideStrap_LaunchPrep_Player\0"
+        };
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return None;
+            }
+            let res = WaitForSingleObject(handle, 5_000);
+            // 0 = WAIT_OBJECT_0, 0x80 = WAIT_ABANDONED
+            if res == 0 || res == 0x80 {
+                Some(LaunchPrepLock { handle })
+            } else {
+                CloseHandle(handle);
+                None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let m = if is_studio {
+            &LAUNCH_PREP_LOCAL_STUDIO_LOCK
+        } else {
+            &LAUNCH_PREP_LOCAL_PLAYER_LOCK
+        };
+        Some(LaunchPrepLock {
+            _guard: m.lock().unwrap_or_else(|e| e.into_inner()),
+        })
+    }
+}
+
+impl Drop for LaunchPrepLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            unsafe {
+                if !self.handle.is_null() {
+                    let _ = ReleaseMutex(self.handle);
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+}
+
 const NORMAL_PRIORITY_CLASS_FLAG: u32 = 0x0000_0020;
 const ABOVE_NORMAL_PRIORITY_CLASS_FLAG: u32 = 0x0000_8000;
+const HIGH_PRIORITY_CLASS_FLAG: u32 = 0x0000_0080;
+const CREATE_NEW_PROCESS_GROUP_FLAG: u32 = 0x0000_0200;
+const CREATE_DEFAULT_ERROR_MODE_FLAG: u32 = 0x0400_0000;
+pub const STARTUP_PRIORITY_BURST_MIN_THREADS: usize = 6;
 
 /// Computes the explicit Win32 `CreateProcess` priority creation flag so Roblox Player/Studio
 /// never inherits `BELOW_NORMAL_PRIORITY_CLASS` or EcoQoS from a background/tray launcher.
+#[allow(dead_code)]
 pub(crate) fn compute_spawn_priority_creation_flags(config: &AppConfig, safe_mode: bool) -> u32 {
     if config.high_priority_process && !safe_mode {
         ABOVE_NORMAL_PRIORITY_CLASS_FLAG
@@ -117,14 +266,59 @@ pub(crate) fn compute_spawn_priority_creation_flags(config: &AppConfig, safe_mod
     }
 }
 
+/// Computes explicit Win32 `CreateProcess` creation flags plus whether a bounded startup
+/// `HIGH_PRIORITY_CLASS` burst was armed (requires `>= 6` logical threads and non-Safe-Mode).
+pub(crate) fn compute_spawn_creation_flags_with_threads(
+    config: &AppConfig,
+    safe_mode: bool,
+    logical_threads: usize,
+) -> (u32, bool) {
+    let base = CREATE_NEW_PROCESS_GROUP_FLAG | CREATE_DEFAULT_ERROR_MODE_FLAG;
+    if config.high_priority_process && !safe_mode {
+        if logical_threads >= STARTUP_PRIORITY_BURST_MIN_THREADS {
+            (base | HIGH_PRIORITY_CLASS_FLAG, true)
+        } else {
+            (base | ABOVE_NORMAL_PRIORITY_CLASS_FLAG, false)
+        }
+    } else {
+        (base | NORMAL_PRIORITY_CLASS_FLAG, false)
+    }
+}
+
 #[cfg(windows)]
-fn apply_spawn_priority_flags(cmd: &mut Command, config: &AppConfig, safe_mode: bool) {
+fn apply_spawn_priority_flags(cmd: &mut Command, config: &AppConfig, safe_mode: bool) -> bool {
     use std::os::windows::process::CommandExt;
-    cmd.creation_flags(compute_spawn_priority_creation_flags(config, safe_mode));
+    let (flags, startup_burst_active) = compute_spawn_creation_flags_with_threads(
+        config,
+        safe_mode,
+        crate::launcher::perf_runtime::logical_processor_count(),
+    );
+    cmd.creation_flags(flags);
+    startup_burst_active
 }
 
 #[cfg(not(windows))]
-fn apply_spawn_priority_flags(_cmd: &mut Command, _config: &AppConfig, _safe_mode: bool) {}
+fn apply_spawn_priority_flags(_cmd: &mut Command, _config: &AppConfig, _safe_mode: bool) -> bool {
+    false
+}
+
+/// Cancels an active non-blocking standby page-cache warmer immediately on drop or explicit stop
+/// so Roblox/Studio never competes with our warmer once spawned or on early error return.
+struct CancelWarmOnDrop(Option<crate::launcher::load_accelerator::WarmHandle>);
+
+impl CancelWarmOnDrop {
+    fn cancel_now(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.cancel();
+        }
+    }
+}
+
+impl Drop for CancelWarmOnDrop {
+    fn drop(&mut self) {
+        self.cancel_now();
+    }
+}
 
 fn spawn_auto_clean_on_launch_if_enabled(params: &LaunchParams, config: &AppConfig) {
     if params.safe_mode || !config.auto_clean_on_launch {
@@ -137,7 +331,7 @@ fn spawn_auto_clean_on_launch_if_enabled(params: &LaunchParams, config: &AppConf
         let _ = thread::Builder::new()
             .name("oxidestrap-auto-clean".to_string())
             .spawn(move || {
-                let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_launch(
+                let _ = crate::launcher::cleaner::RobloxCleaner::run_auto_clean_on_launch_preserve_asset_cache(
                     None,
                     &cfg_clone,
                 );
@@ -154,47 +348,80 @@ pub struct LaunchResult {
 }
 
 impl FastLaunchEngine {
-    /// Applies or strips version-directory FastFlags, mods, crash handler, GPU overrides, and XML settings
-    /// for optimistic launch, honoring `params.safe_mode` without mutating user config or `mods/`.
-    pub fn prepare_optimistic_launch_version_dir(
+    fn prepare_optimistic_launch_version_dir_with_state(
         version_path: &Path,
         params: &LaunchParams,
         config: &AppConfig,
+        preloaded_state: Option<&AppState>,
     ) {
+        let _prep_lock = acquire_launch_prep_lock(false);
         spawn_auto_clean_on_launch_if_enabled(params, config);
-        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        if !params.safe_mode {
+            crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        }
+        let _ = crate::launcher::perf_runtime::detect_cpu_topology();
         if params.safe_mode {
+            let _ = crate::launcher::process::configure_crash_handler(version_path, false);
             let _ = FastFlagManager::clear_version_flags_for_safe_mode(version_path, false, config);
             let _ = RobloxUpdater::ensure_app_settings_xml(version_path);
             let _ = AssetModManager::strip_mods_for_safe_mode(version_path);
         } else {
-            let _ = crate::launcher::process::configure_crash_handler(version_path, config.disable_crash_handler);
-            let _ = FastFlagManager::apply_to_version(version_path, config);
+            let _ = crate::launcher::process::configure_crash_handler(
+                version_path,
+                config.disable_crash_handler,
+            );
+            let _ = FastFlagManager::apply_to_version_with_state(
+                version_path,
+                config,
+                preloaded_state,
+                true,
+            );
             let _ = RobloxUpdater::ensure_app_settings_xml(version_path);
 
             // Apply asset mods (sound and font themes, or restore defaults) BEFORE spawning Roblox so they take effect on launch
             let _ = AssetModManager::apply_mods(version_path, config);
 
-            // Synchronize native XML FramerateCap & per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
-            // so swapchain initialization and engine startup observe the exact target FPS without any race condition
+            // Synchronize native Player XML FramerateCap & dirty-gated per-app GPU VSync/DirectX flip-model BEFORE spawning Roblox
+            let player_exe = version_path.join("RobloxPlayerBeta.exe");
             let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
-            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_force_with_policy(
+            let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy_and_state(
                 config.target_fps,
+                &player_exe,
+                false,
                 gpu_policy,
+                preloaded_state,
             );
+            if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
+                crate::launcher::perf_runtime::engage_prelaunch_power_and_game_mode(config);
+            }
             if let Some(profile) = config
                 .active_network_boost
                 .as_deref()
                 .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
             {
-                let _ = FastFlagManager::apply_engine_xml_boost_profile_xml_only(
+                let _ = FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
                     config.target_fps,
                     Some(profile),
+                    false,
                 );
             } else {
-                let _ = FastFlagManager::update_global_basic_settings_xml_only(config.target_fps);
+                let _ = FastFlagManager::update_global_basic_settings_for_target_xml_only(
+                    config.target_fps,
+                    false,
+                );
             }
         }
+    }
+
+    /// Applies or strips version-directory FastFlags, mods, crash handler, GPU overrides, and XML settings
+    /// for optimistic launch, honoring `params.safe_mode` without mutating user config or `mods/`.
+    #[allow(dead_code)]
+    pub fn prepare_optimistic_launch_version_dir(
+        version_path: &Path,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) {
+        Self::prepare_optimistic_launch_version_dir_with_state(version_path, params, config, None);
     }
 
     /// Ultra-fast sub-5ms optimistic launch.
@@ -204,17 +431,37 @@ impl FastLaunchEngine {
         params: &LaunchParams,
         config: &AppConfig,
     ) -> Result<LaunchResult, String> {
+        crate::launcher::load_accelerator::spawn_dns_prewarm(false);
+        let preloaded_state = AppState::load_raw();
+
         // 1. Instant cached or pinned Player path resolution
-        let (version_name, version_path) = RobloxUpdater::resolve_player_version_for_launch(config)
-            .ok_or_else(|| "No cached or pinned local Roblox Player version found".to_string())?;
+        let (version_name, version_path) =
+            RobloxUpdater::resolve_player_version_for_launch_with_state(config, &preloaded_state)
+                .ok_or_else(|| {
+                    "No cached or pinned local Roblox Player version found".to_string()
+                })?;
 
         let player_exe = version_path.join("RobloxPlayerBeta.exe");
         if !player_exe.is_file() {
             return Err(format!("Roblox executable not found at {:?}", player_exe));
         }
 
+        let mut warm_guard = CancelWarmOnDrop(Some(
+            crate::launcher::load_accelerator::spawn_target_binary_prefetch(
+                crate::launcher::load_accelerator::player_warm_paths(
+                    &version_path,
+                    config.rendering_api.clone(),
+                ),
+            ),
+        ));
+
         // 2. Pre-inject FastFlags (or strip in Safe Mode), guarantee AppSettings.xml, and configure mods/GPU/XML
-        Self::prepare_optimistic_launch_version_dir(&version_path, params, config);
+        Self::prepare_optimistic_launch_version_dir_with_state(
+            &version_path,
+            params,
+            config,
+            Some(&preloaded_state),
+        );
 
         // 3. Spawn process cleanly with Instruction-0 priority class when enabled
         let exec_args = params.to_exec_args();
@@ -224,58 +471,74 @@ impl FastLaunchEngine {
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
-        apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
+        let startup_burst_active = apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn Roblox process: {}", e))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if !params.safe_mode {
+                    crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                    crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
+                }
+                return Err(format!("Failed to spawn Roblox process: {}", e));
+            }
+        };
+        warm_guard.cancel_now();
 
         crate::launcher::process::invalidate_process_cache();
 
         let pid = child.id();
         if params.safe_mode {
-            crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+            crate::launcher::process::apply_process_qos(pid, false);
         } else {
-            crate::launcher::process::apply_lossless_process_qos(pid, config);
-        }
-        if config.high_res_timer_enabled {
-            crate::launcher::process::enable_high_resolution_timer_with_mode(
-                !params.safe_mode && config.sub_ms_timer_enabled,
+            crate::launcher::process::apply_lossless_process_qos_with_burst(
+                pid,
+                config,
+                startup_burst_active,
             );
         }
-        let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(pid, params.safe_mode);
+        if crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(pid, params.safe_mode).is_err() {
+            if startup_burst_active {
+                let _ = crate::launcher::process::step_down_startup_priority_burst(
+                    pid,
+                    config.high_priority_process,
+                );
+            }
+            crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+            crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
+        }
 
-        // 4. Detached background worker for non-latency-critical background synchronization
+        // 4. Stamp fast local state synchronously (never lost on instant-launch process exit)
+        // and only offload network version verification to a background thread.
         if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
-            let config_clone = config.clone();
-            let version_path_clone = version_path.clone();
-            let version_name_clone = version_name.clone();
-            let place_id_opt = params.place_id;
-            let job_id_opt = params.job_id.clone();
-
-            thread::spawn(move || {
-                // Update app state
-                let mut state = AppState::load();
-                if let Some(pid) = place_id_opt {
-                    state.last_place_id = Some(pid);
+            let norm_channel = RobloxUpdater::normalize_channel_name(&config.roblox_channel);
+            {
+                let _lock = crate::config::ConfigFileLock::acquire();
+                let mut state = AppState::load_raw();
+                if let Some(place_id) = params.place_id {
+                    state.last_place_id = Some(place_id);
                 }
-                if let Some(ref jid) = job_id_opt {
+                if let Some(ref jid) = params.job_id {
                     state.last_job_id = Some(jid.clone());
                 }
-                state.cached_version_dir = Some(version_path_clone);
-                state.cached_version_guid = Some(version_name_clone.clone());
+                state.cached_version_dir = Some(version_path.clone());
+                state.cached_version_guid = Some(version_name.clone());
+                state.cached_version_channel = Some(norm_channel);
                 state.last_server_ip = None;
                 state.last_server_location = None;
                 state.last_server_ping = None;
                 state.server_status = crate::config::ServerStatus::Connecting;
-                crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
-                let _ = state.save();
+                let _ = state.save_cache_fast();
+            }
+            crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
 
-                // Background update verifier
-                if config_clone.fast_launch_cache_enabled {
+            if config.fast_launch_cache_enabled {
+                let config_clone = config.clone();
+                let version_name_clone = version_name.clone();
+                thread::spawn(move || {
                     Self::background_version_verifier(version_name_clone, &config_clone);
-                }
-            });
+                });
+            }
         }
 
         Ok(LaunchResult {
@@ -299,12 +562,14 @@ impl FastLaunchEngine {
     }
 
     /// Pre-evaluates whether the pre-launch update check can be answered locally without network I/O
-    /// (OAuth callback, auto-update disabled, pinned build, or fresh 10-minute `UpToDate` TTL).
+    /// (OAuth callback, auto-update disabled, pinned build, or fresh Player/Studio `UpToDate` TTL)
+    /// using an optional caller-preloaded `AppState` (eliminating redundant `state.json` parses).
     /// Returns `None` when a live CDN check is required.
-    pub fn try_resolve_launch_update_locally(
+    pub fn try_resolve_launch_update_locally_with_state(
         params: &LaunchParams,
         config: &AppConfig,
         resolved_local_version: Option<&str>,
+        preloaded_state: Option<&AppState>,
     ) -> Option<LaunchUpdateCheckOutcome> {
         let is_studio_auth = params
             .raw
@@ -320,6 +585,20 @@ impl FastLaunchEngine {
         } else {
             config.auto_update_roblox_player
         };
+        let channel = if params.is_studio {
+            "LIVE".to_string()
+        } else {
+            RobloxUpdater::normalize_channel_name(&config.roblox_channel)
+        };
+        let valid_pinned = if !params.is_studio {
+            config
+                .pinned_player_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && RobloxUpdater::validate_version_hash(v).is_ok())
+        } else {
+            None
+        };
         let is_pinned = !params.is_studio
             && config
                 .pinned_player_version
@@ -330,6 +609,16 @@ impl FastLaunchEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        // When no local build exists and a valid pinned Player build is configured, download the pinned build.
+        if local_ver.is_none() {
+            if let Some(pinned) = valid_pinned {
+                return Some(LaunchUpdateCheckOutcome::MissingLocal {
+                    latest_version: Some(pinned.to_string()),
+                    channel,
+                });
+            }
+        }
+
         // Fast-path skip when a local build exists and auto-update is off or Player is explicitly pinned
         // (unless the user explicitly requested `--install-and-play`).
         if local_ver.is_some()
@@ -339,15 +628,33 @@ impl FastLaunchEngine {
             return Some(LaunchUpdateCheckOutcome::Skipped);
         }
 
-        // 10-minute UpToDate TTL for Roblox Player so repeat launches skip blocking HTTPS wait
-        if !params.is_studio && !params.install_and_play_update {
+        // UpToDate TTL for BOTH Roblox Player and Roblox Studio: 90s when auto-update is enabled
+        // (catches fresh releases promptly while keeping back-to-back launches instant), 10 minutes otherwise.
+        if !params.install_and_play_update {
             if let Some(ver) = local_ver {
                 let now_secs = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let state = AppState::load_raw();
-                if is_player_update_check_fresh(&state, ver, now_secs) {
+                let loaded_state;
+                let state = match preloaded_state {
+                    Some(s) => s,
+                    None => {
+                        loaded_state = AppState::load_raw();
+                        &loaded_state
+                    }
+                };
+                let ttl_secs = if auto_update_enabled {
+                    LAUNCH_AUTO_UPDATE_TTL_SECS
+                } else {
+                    LAUNCH_UPDATE_TTL_SECS
+                };
+                let is_fresh = if params.is_studio {
+                    is_studio_update_check_fresh_within(state, ver, now_secs, ttl_secs)
+                } else {
+                    is_player_update_check_fresh_within(state, ver, &channel, now_secs, ttl_secs)
+                };
+                if is_fresh {
                     return Some(LaunchUpdateCheckOutcome::UpToDate);
                 }
             }
@@ -356,13 +663,32 @@ impl FastLaunchEngine {
         None
     }
 
-    fn check_launch_update_status_with_fetcher<F>(
+    /// Pre-evaluates whether the pre-launch update check can be answered locally without network I/O
+    /// (OAuth callback, auto-update disabled, pinned build, or fresh `UpToDate` TTL).
+    /// Returns `None` when a live CDN check is required.
+    #[allow(dead_code)]
+    pub fn try_resolve_launch_update_locally(
         params: &LaunchParams,
         config: &AppConfig,
         resolved_local_version: Option<&str>,
+    ) -> Option<LaunchUpdateCheckOutcome> {
+        Self::try_resolve_launch_update_locally_with_state(
+            params,
+            config,
+            resolved_local_version,
+            None,
+        )
+    }
+
+    fn check_launch_update_status_with_fetcher_and_state<F>(
+        params: &LaunchParams,
+        config: &AppConfig,
+        resolved_local_version: Option<&str>,
+        preloaded_state: Option<&AppState>,
         now_secs: u64,
+        persist_ttl_immediately: bool,
         fetch_remote: F,
-    ) -> LaunchUpdateCheckOutcome
+    ) -> (LaunchUpdateCheckOutcome, Option<(bool, String, u64)>)
     where
         F: FnOnce(&str) -> Option<String>,
     {
@@ -372,7 +698,7 @@ impl FastLaunchEngine {
             .to_ascii_lowercase()
             .starts_with("roblox-studio-auth:");
         if is_studio_auth {
-            return LaunchUpdateCheckOutcome::Skipped;
+            return (LaunchUpdateCheckOutcome::Skipped, None);
         }
 
         let channel = if params.is_studio {
@@ -385,6 +711,15 @@ impl FastLaunchEngine {
         } else {
             config.auto_update_roblox_player
         };
+        let valid_pinned = if !params.is_studio {
+            config
+                .pinned_player_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && RobloxUpdater::validate_version_hash(v).is_ok())
+        } else {
+            None
+        };
         let is_pinned = !params.is_studio
             && config
                 .pinned_player_version
@@ -395,21 +730,53 @@ impl FastLaunchEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        // When no local Player installation exists and a valid pinned version is set, instruct Splash
+        // to download the pinned build directly instead of resolving latest.
+        if local_version.is_none() {
+            if let Some(pinned) = valid_pinned {
+                return (
+                    LaunchUpdateCheckOutcome::MissingLocal {
+                        latest_version: Some(pinned.to_string()),
+                        channel,
+                    },
+                    None,
+                );
+            }
+        }
+
         // Fast-path skip when a local build exists and auto-update is off or Player is explicitly pinned
         // (unless the user explicitly requested `--install-and-play`).
         if local_version.is_some()
             && !params.install_and_play_update
             && (!auto_update_enabled || is_pinned)
         {
-            return LaunchUpdateCheckOutcome::Skipped;
+            return (LaunchUpdateCheckOutcome::Skipped, None);
         }
 
-        // 10-minute UpToDate TTL for Roblox Player so repeat launches avoid blocking HTTPS waits
-        if !params.is_studio && !params.install_and_play_update {
+        // UpToDate TTL for BOTH Roblox Player and Roblox Studio: 90s when auto-update is enabled,
+        // 10 minutes otherwise.
+        if !params.install_and_play_update {
             if let Some(local_ver) = local_version {
-                let state = AppState::load_raw();
-                if is_player_update_check_fresh(&state, local_ver, now_secs) {
-                    return LaunchUpdateCheckOutcome::UpToDate;
+                let loaded_state;
+                let state = match preloaded_state {
+                    Some(s) => s,
+                    None => {
+                        loaded_state = AppState::load_raw();
+                        &loaded_state
+                    }
+                };
+                let ttl_secs = if auto_update_enabled {
+                    LAUNCH_AUTO_UPDATE_TTL_SECS
+                } else {
+                    LAUNCH_UPDATE_TTL_SECS
+                };
+                let is_fresh = if params.is_studio {
+                    is_studio_update_check_fresh_within(state, local_ver, now_secs, ttl_secs)
+                } else {
+                    is_player_update_check_fresh_within(state, local_ver, &channel, now_secs, ttl_secs)
+                };
+                if is_fresh {
+                    return (LaunchUpdateCheckOutcome::UpToDate, None);
                 }
             }
         }
@@ -425,37 +792,70 @@ impl FastLaunchEngine {
         );
 
         // Stamp UpToDate TTL only after a real live HTTPS response confirmed local == remote
-        if !params.is_studio && outcome == LaunchUpdateCheckOutcome::UpToDate {
+        let mut deferred_stamp = None;
+        if outcome == LaunchUpdateCheckOutcome::UpToDate {
             if let (Some(local_ver), Some(_remote_ver)) = (local_version, remote_version.as_deref())
             {
-                let _lock = crate::config::ConfigFileLock::acquire();
-                let mut state = AppState::load_raw();
-                state.cached_version_guid = Some(local_ver.to_string());
-                state.last_version_check = now_secs;
-                let _ = state.save();
+                if persist_ttl_immediately {
+                    record_deferred_update_check_timestamp_for_channel(
+                        params.is_studio,
+                        local_ver,
+                        &channel,
+                        now_secs,
+                    );
+                } else {
+                    deferred_stamp = Some((params.is_studio, local_ver.to_string(), now_secs));
+                }
             }
         }
 
-        outcome
+        (outcome, deferred_stamp)
+    }
+
+    #[allow(dead_code)]
+    fn check_launch_update_status_with_fetcher<F>(
+        params: &LaunchParams,
+        config: &AppConfig,
+        resolved_local_version: Option<&str>,
+        now_secs: u64,
+        fetch_remote: F,
+    ) -> LaunchUpdateCheckOutcome
+    where
+        F: FnOnce(&str) -> Option<String>,
+    {
+        Self::check_launch_update_status_with_fetcher_and_state(
+            params,
+            config,
+            resolved_local_version,
+            None,
+            now_secs,
+            true,
+            fetch_remote,
+        )
+        .0
     }
 
     /// Performs a bounded pre-launch check against Roblox CDN using an already-resolved local
-    /// Player or Studio version string (avoids duplicate local version scans in Splash).
-    pub fn check_launch_update_status_with_local(
+    /// Player or Studio version and optional preloaded `AppState`, deferring `UpToDate` TTL
+    /// persistence so callers can flush it off-thread post-spawn without blocking `CreateProcessW`.
+    pub fn check_launch_update_status_with_local_and_state(
         params: &LaunchParams,
         config: &AppConfig,
         timeout: std::time::Duration,
         resolved_local_version: Option<&str>,
-    ) -> LaunchUpdateCheckOutcome {
+        preloaded_state: Option<&AppState>,
+    ) -> (LaunchUpdateCheckOutcome, Option<(bool, String, u64)>) {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        Self::check_launch_update_status_with_fetcher(
+        Self::check_launch_update_status_with_fetcher_and_state(
             params,
             config,
             resolved_local_version,
+            preloaded_state,
             now_secs,
+            false,
             |channel| {
                 if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
                     return None;
@@ -470,6 +870,33 @@ impl FastLaunchEngine {
                 remote_res.ok().map(|r| r.client_version_upload)
             },
         )
+    }
+
+    /// Performs a bounded pre-launch check against Roblox CDN using an already-resolved local
+    /// Player or Studio version string (avoids duplicate local version scans in Splash).
+    #[allow(dead_code)]
+    pub fn check_launch_update_status_with_local(
+        params: &LaunchParams,
+        config: &AppConfig,
+        timeout: std::time::Duration,
+        resolved_local_version: Option<&str>,
+    ) -> LaunchUpdateCheckOutcome {
+        let (outcome, deferred_stamp) = Self::check_launch_update_status_with_local_and_state(
+            params,
+            config,
+            timeout,
+            resolved_local_version,
+            None,
+        );
+        if let Some((is_studio, local_ver, now_secs)) = deferred_stamp {
+            record_deferred_update_check_timestamp_for_channel(
+                is_studio,
+                &local_ver,
+                &config.roblox_channel,
+                now_secs,
+            );
+        }
+        outcome
     }
 
     /// Performs a bounded pre-launch check against Roblox CDN to determine whether the Splash Window
@@ -497,10 +924,16 @@ impl FastLaunchEngine {
         version_path: &Path,
         params: &LaunchParams,
         config: &AppConfig,
+        preloaded_state: Option<&AppState>,
     ) -> bool {
         let mut warn = false;
-        crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        if !params.safe_mode {
+            crate::launcher::process::set_multi_instance_enabled(config.multi_instance_enabled);
+        }
         if params.safe_mode {
+            if crate::launcher::process::configure_crash_handler(version_path, false).is_err() {
+                warn = true;
+            }
             if let Err(e) =
                 FastFlagManager::clear_version_flags_for_safe_mode(version_path, false, config)
             {
@@ -519,7 +952,12 @@ impl FastLaunchEngine {
             {
                 warn = true;
             }
-            if let Err(e) = FastFlagManager::apply_to_version(version_path, config) {
+            if let Err(e) = FastFlagManager::apply_to_version_with_state(
+                version_path,
+                config,
+                preloaded_state,
+                true,
+            ) {
                 eprintln!("[OxideStrap] Warning: Failed to apply FastFlags: {}", e);
                 warn = true;
             }
@@ -534,28 +972,38 @@ impl FastLaunchEngine {
         player_exe: &Path,
         params: &LaunchParams,
         config: &AppConfig,
+        preloaded_state: Option<&AppState>,
     ) -> bool {
+        let _ = crate::launcher::perf_runtime::detect_cpu_topology();
         if params.safe_mode {
             return false;
         }
         let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
-        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy(
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy_and_state(
             config.target_fps,
             player_exe,
             false,
             gpu_policy,
+            preloaded_state,
         );
+        if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
+            crate::launcher::perf_runtime::engage_prelaunch_power_and_game_mode(config);
+        }
         let xml_res = if let Some(profile) = config
             .active_network_boost
             .as_deref()
             .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
         {
-            FastFlagManager::apply_engine_xml_boost_profile_xml_only(
+            FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
                 config.target_fps,
                 Some(profile),
+                false,
             )
         } else {
-            FastFlagManager::update_global_basic_settings_xml_only(config.target_fps)
+            FastFlagManager::update_global_basic_settings_for_target_xml_only(
+                config.target_fps,
+                false,
+            )
         };
         xml_res.is_err()
     }
@@ -573,17 +1021,37 @@ impl FastLaunchEngine {
     }
 
     /// Runs idempotent Player Stage 1 (FastFlags, CrashHandler, AppSettings, GPU/XML) and Stage 2 (Mods)
-    /// preparation in parallel so Splash can overlap local prep with live CDN update checks.
-    pub fn prepare_player_launch_stages(
+    /// preparation in parallel using an optional caller-preloaded `AppState` so Splash can overlap local
+    /// prep with live CDN update checks without redundant `state.json` reads or duplicate binary prefetches.
+    pub fn prepare_player_launch_stages_with_state(
         version_path: &Path,
         player_exe: &Path,
         params: &LaunchParams,
         config: &AppConfig,
+        preloaded_state: Option<&AppState>,
+        start_prefetch: bool,
     ) -> PreflightPrepOutcome {
+        let warm_handle = if start_prefetch {
+            Some(
+                crate::launcher::load_accelerator::spawn_target_binary_prefetch(
+                    crate::launcher::load_accelerator::player_warm_paths(
+                        version_path,
+                        config.rendering_api.clone(),
+                    ),
+                ),
+            )
+        } else {
+            None
+        };
+        let _prep_lock = acquire_launch_prep_lock(false);
         spawn_auto_clean_on_launch_if_enabled(params, config);
         let (stage1_warn, mod_res) = std::thread::scope(|s| {
-            let h_flags = s.spawn(|| Self::run_player_stage1_flags(version_path, params, config));
-            let h_gpu_xml = s.spawn(|| Self::run_player_stage1_gpu_xml(player_exe, params, config));
+            let h_flags = s.spawn(|| {
+                Self::run_player_stage1_flags(version_path, params, config, preloaded_state)
+            });
+            let h_gpu_xml = s.spawn(|| {
+                Self::run_player_stage1_gpu_xml(player_exe, params, config, preloaded_state)
+            });
             let h_mods = s.spawn(|| Self::run_player_stage2_mods(version_path, params, config));
 
             let flags_warn = h_flags.join().unwrap_or(true);
@@ -606,7 +1074,28 @@ impl FastLaunchEngine {
             version_dir: version_path.to_path_buf(),
             stage1_warn,
             stage2_warn,
+            wrapped_local_place_file: None,
+            warm_handle,
         }
+    }
+
+    /// Runs idempotent Player Stage 1 (FastFlags, CrashHandler, AppSettings, GPU/XML) and Stage 2 (Mods)
+    /// preparation in parallel so Splash can overlap local prep with live CDN update checks.
+    #[allow(dead_code)]
+    pub fn prepare_player_launch_stages(
+        version_path: &Path,
+        player_exe: &Path,
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> PreflightPrepOutcome {
+        Self::prepare_player_launch_stages_with_state(
+            version_path,
+            player_exe,
+            params,
+            config,
+            None,
+            true,
+        )
     }
 
     /// Launches Roblox Player Beta while reporting real per-stage completion and failure state.
@@ -639,25 +1128,51 @@ impl FastLaunchEngine {
 
     /// Launches Roblox Player Beta targeting an optional explicit version and optional already-completed
     /// parallel preflight preparation result (eliminates duplicate prep when Splash ran prep alongside CDN check).
+    #[allow(dead_code)]
     pub fn launch_with_telemetry_prepared(
         params: &LaunchParams,
         config: &AppConfig,
         explicit_version: Option<(String, std::path::PathBuf)>,
         preflight_prep: Option<PreflightPrepOutcome>,
         suppress_update_toast: bool,
+        telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        Self::launch_with_telemetry_prepared_with_state(
+            params,
+            config,
+            explicit_version,
+            preflight_prep,
+            None,
+            None,
+            suppress_update_toast,
+            telemetry_cb,
+        )
+    }
+
+    /// Launches Roblox Player Beta reusing an optional caller-preloaded `AppState` and optional
+    /// already-started page-cache `WarmHandle`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_with_telemetry_prepared_with_state(
+        params: &LaunchParams,
+        config: &AppConfig,
+        explicit_version: Option<(String, std::path::PathBuf)>,
+        preflight_prep: Option<PreflightPrepOutcome>,
+        preloaded_state: Option<&AppState>,
+        warm_handle: Option<crate::launcher::load_accelerator::WarmHandle>,
+        suppress_update_toast: bool,
         mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
     ) -> Result<LaunchResult, String> {
+        if preflight_prep.is_none() && warm_handle.is_none() {
+            crate::launcher::load_accelerator::spawn_dns_prewarm(false);
+        }
+        let mut warm_guard = CancelWarmOnDrop(warm_handle);
+
         let mut stages = [
             StageState::Active,
             StageState::Pending,
             StageState::Pending,
             StageState::Pending,
         ];
-
-        let active_sessions = crate::launcher::server_tracker::ActiveServerState::get_active_sessions();
-        if active_sessions.is_empty() {
-            crate::launcher::server_tracker::ActiveServerState::set_connecting(None);
-        }
 
         let handshake_label = params.handshake_summary();
         telemetry_cb(
@@ -667,56 +1182,53 @@ impl FastLaunchEngine {
         );
 
         // Stage 0: Locate or download local Player installation and verify executable
-        let local_version = explicit_version.or_else(|| RobloxUpdater::resolve_player_version_for_launch(config));
+        let local_version = explicit_version.or_else(|| match preloaded_state {
+            Some(st) => RobloxUpdater::resolve_player_version_for_launch_with_state(config, st),
+            None => RobloxUpdater::resolve_player_version_for_launch(config),
+        });
 
         let (version_name, version_path) = match local_version {
             Some((name, path)) => (name, path),
             None => {
-                if let Some(ref pinned_guid) = config.pinned_player_version {
-                    let pinned_trimmed = pinned_guid.trim().to_string();
-                    if !pinned_trimmed.is_empty() {
-                        telemetry_cb(
-                            0.15,
-                            &format!("Downloading pinned Roblox Player build ({})...", pinned_trimmed),
-                            stages,
+                let pinned_trimmed = config
+                    .pinned_player_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                if let Some(pinned) = pinned_trimmed {
+                    if let Err(err_msg) = RobloxUpdater::validate_version_hash(pinned) {
+                        let msg = format!(
+                            "Invalid pinned Roblox Player version '{}': {}",
+                            pinned, err_msg
                         );
-                        match RobloxUpdater::download_and_install(&pinned_trimmed, |p, msg| {
+                        stages[0] = StageState::Failed;
+                        telemetry_cb(0.15, &msg, stages);
+                        return Err(msg);
+                    }
+                    telemetry_cb(
+                        0.15,
+                        &format!("Downloading pinned Roblox Player build ({})...", pinned),
+                        stages,
+                    );
+                    match RobloxUpdater::download_and_install_for_channel(
+                        pinned,
+                        &config.roblox_channel,
+                        |p, msg| {
                             telemetry_cb(0.15 + p * 0.15, msg, stages);
-                        }) {
-                            Ok(dir) => (pinned_trimmed, dir),
-                            Err(e) => {
-                                stages[0] = StageState::Failed;
-                                telemetry_cb(0.15, &e, stages);
-                                return Err(e);
-                            }
+                        },
+                    ) {
+                        Ok(dir) => (pinned.to_string(), dir),
+                        Err(e) => {
+                            stages[0] = StageState::Failed;
+                            telemetry_cb(0.15, &e, stages);
+                            return Err(e);
                         }
-                    } else {
-                        telemetry_cb(0.15, "No local Roblox found. Fetching latest build...", stages);
-                        let remote = match RobloxUpdater::fetch_latest_version() {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let msg = format!("Failed to fetch Roblox version: {}", e);
-                                stages[0] = StageState::Failed;
-                                telemetry_cb(0.15, &msg, stages);
-                                return Err(msg);
-                            }
-                        };
-                        let dir = match RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
-                            telemetry_cb(0.15 + p * 0.15, msg, stages);
-                        }) {
-                            Ok(d) => d,
-                            Err(e) => {
-                                stages[0] = StageState::Failed;
-                                telemetry_cb(0.15, &e, stages);
-                                return Err(e);
-                            }
-                        };
-                        (remote.client_version_upload, dir)
                     }
                 } else {
-                    // No local installation detected. Perform synchronous download
+                    // No local installation detected. Perform synchronous download for configured channel
                     telemetry_cb(0.15, "No local Roblox found. Fetching latest build...", stages);
-                    let remote = match RobloxUpdater::fetch_latest_version() {
+                    let remote = match RobloxUpdater::fetch_latest_version_for_channel(&config.roblox_channel) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("Failed to fetch Roblox version: {}", e);
@@ -726,9 +1238,13 @@ impl FastLaunchEngine {
                         }
                     };
 
-                    let target_dir = match RobloxUpdater::download_and_install(&remote.client_version_upload, |p, msg| {
-                        telemetry_cb(0.15 + p * 0.15, msg, stages);
-                    }) {
+                    let target_dir = match RobloxUpdater::download_and_install_for_channel(
+                        &remote.client_version_upload,
+                        &config.roblox_channel,
+                        |p, msg| {
+                            telemetry_cb(0.15 + p * 0.15, msg, stages);
+                        },
+                    ) {
                         Ok(d) => d,
                         Err(e) => {
                             stages[0] = StageState::Failed;
@@ -737,14 +1253,19 @@ impl FastLaunchEngine {
                         }
                     };
 
-                    let mut state = AppState::load();
-                    state.cached_version_guid = Some(remote.client_version_upload.clone());
-                    state.cached_version_dir = Some(target_dir.clone());
-                    state.last_version_check = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let _ = state.save();
+                    {
+                        let _lock = crate::config::ConfigFileLock::acquire();
+                        let mut state = AppState::load_raw();
+                        state.cached_version_guid = Some(remote.client_version_upload.clone());
+                        state.cached_version_dir = Some(target_dir.clone());
+                        state.cached_version_channel =
+                            Some(RobloxUpdater::normalize_channel_name(&config.roblox_channel));
+                        state.last_version_check = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let _ = state.save();
+                    }
 
                     (remote.client_version_upload, target_dir)
                 }
@@ -759,9 +1280,34 @@ impl FastLaunchEngine {
             return Err(msg);
         }
 
+        let mut matching_prep = match preflight_prep {
+            Some(p) if p.version_dir == version_path => Some(p),
+            Some(mut p) => {
+                if let Some(h) = p.warm_handle.take() {
+                    h.cancel();
+                }
+                None
+            }
+            None => None,
+        };
+        if warm_guard.0.is_none() {
+            if let Some(h) = matching_prep.as_mut().and_then(|p| p.warm_handle.take()) {
+                warm_guard.0 = Some(h);
+            } else {
+                warm_guard.0 = Some(
+                    crate::launcher::load_accelerator::spawn_target_binary_prefetch(
+                        crate::launcher::load_accelerator::player_warm_paths(
+                            &version_path,
+                            config.rendering_api.clone(),
+                        ),
+                    ),
+                );
+            }
+        }
+
         // Stage 0 verified -> transition cleanly to Stage 1
         stages[0] = StageState::Done;
-        if let Some(prep) = preflight_prep.filter(|p| p.version_dir == version_path) {
+        if let Some(prep) = matching_prep {
             stages[1] = if prep.stage1_warn {
                 StageState::Warned
             } else {
@@ -792,10 +1338,16 @@ impl FastLaunchEngine {
             }
 
             // Run Stage 1 (FastFlags, CrashHandler, AppSettings, GPU/XML) and Stage 2 (Mods) in parallel
+            // serialized across processes via LaunchPrepLock so simultaneous launches never collide.
+            let _prep_lock = acquire_launch_prep_lock(false);
             spawn_auto_clean_on_launch_if_enabled(params, config);
             let (stage1_warn, mod_res) = std::thread::scope(|s| {
-                let h_flags = s.spawn(|| Self::run_player_stage1_flags(&version_path, params, config));
-                let h_gpu_xml = s.spawn(|| Self::run_player_stage1_gpu_xml(&player_exe, params, config));
+                let h_flags = s.spawn(|| {
+                    Self::run_player_stage1_flags(&version_path, params, config, preloaded_state)
+                });
+                let h_gpu_xml = s.spawn(|| {
+                    Self::run_player_stage1_gpu_xml(&player_exe, params, config, preloaded_state)
+                });
                 let h_mods = s.spawn(|| Self::run_player_stage2_mods(&version_path, params, config));
 
                 let flags_warn = h_flags.join().unwrap_or(true);
@@ -843,71 +1395,88 @@ impl FastLaunchEngine {
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
-        apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
+        let startup_burst_active = apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                if !params.safe_mode {
+                    crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                    crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
+                }
                 let msg = format!("Failed to spawn Roblox process: {}", e);
                 stages[3] = StageState::Failed;
                 telemetry_cb(0.90, &msg, stages);
                 return Err(msg);
             }
         };
+        warm_guard.cancel_now();
 
         crate::launcher::process::invalidate_process_cache();
         let pid = child.id();
         if params.safe_mode {
-            crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+            crate::launcher::process::apply_process_qos(pid, false);
         } else {
-            crate::launcher::process::apply_lossless_process_qos(pid, config);
-        }
-        if config.high_res_timer_enabled {
-            crate::launcher::process::enable_high_resolution_timer_with_mode(
-                !params.safe_mode && config.sub_ms_timer_enabled,
+            crate::launcher::process::apply_lossless_process_qos_with_burst(
+                pid,
+                config,
+                startup_burst_active,
             );
         }
-        let _ = crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(pid, params.safe_mode);
+        if crate::rpc::discord::DiscordRpc::spawn_background_watcher_with_mode(pid, params.safe_mode).is_err() {
+            if startup_burst_active {
+                let _ = crate::launcher::process::step_down_startup_priority_burst(
+                    pid,
+                    config.high_priority_process,
+                );
+            }
+            crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+            crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
+        }
         crate::launcher::server_tracker::ActiveServerState::set_connecting(Some(pid));
 
         stages[3] = StageState::Done;
         telemetry_cb(1.0, &format!("Roblox client active (PID {})!", pid), stages);
 
-        // 5. Update state and spawn background verifier asynchronously
+        // 5. Stamp fast local state synchronously and spawn network version verifier asynchronously
         if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
-            let config_clone = config.clone();
-            let version_path_clone = version_path.clone();
-            let version_name_clone = version_name.clone();
-            let place_id_opt = params.place_id;
-            let job_id_opt = params.job_id.clone();
-
-            thread::spawn(move || {
+            let norm_channel = RobloxUpdater::normalize_channel_name(&config.roblox_channel);
+            {
+                let _lock = crate::config::ConfigFileLock::acquire();
                 let mut s = AppState::load_raw();
                 let mut dirty = false;
-                if place_id_opt.is_some() && s.last_place_id != place_id_opt {
-                    s.last_place_id = place_id_opt;
+                if params.place_id.is_some() && s.last_place_id != params.place_id {
+                    s.last_place_id = params.place_id;
                     dirty = true;
                 }
-                if job_id_opt.is_some() && s.last_job_id != job_id_opt {
-                    s.last_job_id = job_id_opt;
+                if params.job_id.is_some() && s.last_job_id != params.job_id {
+                    s.last_job_id = params.job_id.clone();
                     dirty = true;
                 }
-                if s.cached_version_dir.as_ref() != Some(&version_path_clone) {
-                    s.cached_version_dir = Some(version_path_clone);
+                if s.cached_version_dir.as_ref() != Some(&version_path) {
+                    s.cached_version_dir = Some(version_path.clone());
                     dirty = true;
                 }
-                if s.cached_version_guid.as_ref() != Some(&version_name_clone) {
-                    s.cached_version_guid = Some(version_name_clone.clone());
+                if s.cached_version_guid.as_ref() != Some(&version_name) {
+                    s.cached_version_guid = Some(version_name.clone());
+                    dirty = true;
+                }
+                if s.cached_version_channel.as_deref() != Some(norm_channel.as_str()) {
+                    s.cached_version_channel = Some(norm_channel);
                     dirty = true;
                 }
                 if dirty {
-                    let _ = s.save();
+                    let _ = s.save_cache_fast();
                 }
+            }
 
-                if config_clone.fast_launch_cache_enabled && !suppress_update_toast {
+            if config.fast_launch_cache_enabled && !suppress_update_toast {
+                let config_clone = config.clone();
+                let version_name_clone = version_name.clone();
+                thread::spawn(move || {
                     Self::background_version_verifier(version_name_clone, &config_clone);
-                }
-            });
+                });
+            }
         }
 
         Ok(LaunchResult {
@@ -918,9 +1487,9 @@ impl FastLaunchEngine {
         })
     }
 
-    /// Background thread to verify version without delaying the player's launch
+    /// Background thread to verify version without delaying the player's launch.
+    /// Never overwrites `cached_version_guid` with an uninstalled remote version.
     pub fn background_version_verifier(current_version: String, config: &AppConfig) {
-        // Do not overwrite cached_version_guid if the user has explicitly pinned an older Roblox Player version
         if config
             .pinned_player_version
             .as_ref()
@@ -928,23 +1497,30 @@ impl FastLaunchEngine {
         {
             return;
         }
-        if let Ok(remote) = RobloxUpdater::fetch_latest_version() {
+        if let Ok(remote) = RobloxUpdater::fetch_latest_version_for_channel(&config.roblox_channel) {
             if remote.client_version_upload != current_version {
                 println!(
                     "[OxideStrap Background] Newer version available: {} (currently running: {})",
                     remote.client_version_upload, current_version
                 );
-                let mut state = AppState::load();
-                state.cached_version_guid = Some(remote.client_version_upload.clone());
-                state.last_version_check = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-
-                if config.auto_alert_roblox_update
-                    && state.last_notified_roblox_version.as_deref() != Some(&remote.client_version_upload)
-                {
-                    state.last_notified_roblox_version = Some(remote.client_version_upload.clone());
+                let should_notify = {
+                    let _lock = crate::config::ConfigFileLock::acquire();
+                    let mut state = AppState::load_raw();
+                    state.last_version_check = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let notify = config.auto_alert_roblox_update
+                        && state.last_notified_roblox_version.as_deref()
+                            != Some(&remote.client_version_upload);
+                    if notify {
+                        state.last_notified_roblox_version =
+                            Some(remote.client_version_upload.clone());
+                    }
+                    let _ = state.save();
+                    notify
+                };
+                if should_notify {
                     let title = "Roblox Update Available";
                     let msg = format!(
                         "A new Roblox client update ({}) has been released! Open OxideStrap to update.",
@@ -952,8 +1528,6 @@ impl FastLaunchEngine {
                     );
                     crate::launcher::notification::OsNotifier::send_notification(title, &msg);
                 }
-
-                let _ = state.save();
             }
         }
     }
@@ -997,33 +1571,46 @@ impl FastLaunchEngine {
         params: &LaunchParams,
         config: &AppConfig,
     ) -> bool {
-        let flags_res: std::io::Result<()> = if params.safe_mode {
-            let r = FastFlagManager::clear_version_flags_for_safe_mode(&studio.version_dir, true, config);
-            let _ = AssetModManager::strip_mods_for_safe_mode(&studio.version_dir);
-            r
-        } else {
-            let r = FastFlagManager::apply_to_studio_version(&studio.version_dir, config).map(|_| ());
-            if let Err(ref e) = r {
-                eprintln!("[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}", e);
-            }
-            if config.apply_mods_to_studio {
-                let _ = AssetModManager::apply_mods(&studio.version_dir, config);
-            } else {
-                let _ = AssetModManager::sync_studio_cursor_overlay(&studio.version_dir, config);
-            }
-            r
-        };
-
-        let mut warn = flags_res.is_err();
-        if !crate::launcher::gpu_driver::is_test_harness_active() {
-            let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
-            if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
-                && !crate::installer::registry::RegistryManager::is_studio_registered(&oxidestrap_exe)
-                && crate::installer::registry::RegistryManager::register_studio_protocols(&oxidestrap_exe).is_err()
+        let mut warn = false;
+        if params.safe_mode {
+            if let Err(e) =
+                FastFlagManager::clear_version_flags_for_safe_mode(&studio.version_dir, true, config)
             {
+                eprintln!(
+                    "[OxideStrap] Warning: Failed to clear Studio FastFlags for Safe Mode: {}",
+                    e
+                );
+                warn = true;
+            }
+            if let Err(e) = AssetModManager::strip_mods_for_safe_mode(&studio.version_dir) {
+                eprintln!(
+                    "[OxideStrap] Warning: Failed to strip Studio mods for Safe Mode: {}",
+                    e
+                );
+                warn = true;
+            }
+        } else {
+            if let Err(e) = FastFlagManager::apply_to_studio_version(&studio.version_dir, config) {
+                eprintln!(
+                    "[OxideStrap] Warning: Failed to apply FastFlags to Roblox Studio: {}",
+                    e
+                );
+                warn = true;
+            }
+            let mod_res = if config.apply_mods_to_studio {
+                AssetModManager::apply_mods(&studio.version_dir, config)
+            } else {
+                AssetModManager::sync_studio_cursor_overlay(&studio.version_dir, config)
+            };
+            if let Err(e) = mod_res {
+                eprintln!(
+                    "[OxideStrap] Warning: Failed to sync Studio asset mods/cursor: {}",
+                    e
+                );
                 warn = true;
             }
         }
+
         warn
     }
 
@@ -1031,64 +1618,136 @@ impl FastLaunchEngine {
         studio: &crate::launcher::updater::RobloxStudioInfo,
         params: &LaunchParams,
         config: &AppConfig,
+        preloaded_state: Option<&AppState>,
     ) -> (std::io::Result<()>, std::io::Result<()>) {
+        let _ = crate::launcher::perf_runtime::detect_cpu_topology();
         let app_res = RobloxUpdater::ensure_app_settings_xml(&studio.version_dir);
         if params.safe_mode {
             return (app_res, Ok(()));
         }
         let gpu_policy = crate::launcher::gpu_driver::GpuTuningPolicy::from_config(config);
-        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy(
+        let _ = crate::launcher::gpu_driver::sync_gpu_presentation_for_target_with_policy_and_state(
             config.target_fps,
             &studio.exe_path,
             true,
             gpu_policy,
+            preloaded_state,
         );
+        if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
+            crate::launcher::perf_runtime::engage_prelaunch_power_and_game_mode(config);
+        }
         let eng_res = if let Some(profile) = config
             .active_network_boost
             .as_deref()
             .and_then(crate::fastflags::manager::NetworkBoostProfile::from_config_key)
         {
-            FastFlagManager::apply_engine_xml_boost_profile_xml_only(
+            FastFlagManager::apply_engine_xml_boost_profile_for_target_xml_only(
                 config.target_fps,
                 Some(profile),
+                true,
             )
         } else {
-            FastFlagManager::update_global_basic_settings_xml_only(config.target_fps)
+            FastFlagManager::update_global_basic_settings_for_target_xml_only(
+                config.target_fps,
+                true,
+            )
         };
         (app_res, eng_res)
     }
 
-    /// Runs idempotent Studio Stage 1 (isolated Studio FastFlags + mods/cursor + protocol check)
-    /// and Stage 2 (AppSettings + GPU/XML) in parallel so Splash can overlap local prep with live CDN checks.
+    fn wrap_studio_local_place_file(
+        place: &str,
+    ) -> Result<(String, bool, String, usize), String> {
+        crate::launcher::rbxm_wrapper::prepare_studio_file_for_launch(Path::new(place)).map(
+            |prepared| {
+                let model_name = prepared
+                    .original_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("model")
+                    .to_string();
+                (
+                    prepared.launch_path.to_string_lossy().into_owned(),
+                    prepared.was_wrapped,
+                    model_name,
+                    prepared.root_instance_count,
+                )
+            },
+        )
+    }
+
+    /// Runs idempotent Studio Stage 1 (isolated Studio FastFlags + mods/cursor), Stage 2
+    /// (AppSettings + Studio-only GPU/XML), and optional `.rbxm`/`.rbxmx` wrapping in parallel
+    /// using an optional preloaded `AppState`.
+    pub fn prepare_studio_launch_stages_with_state(
+        studio: &crate::launcher::updater::RobloxStudioInfo,
+        params: &LaunchParams,
+        config: &AppConfig,
+        preloaded_state: Option<&AppState>,
+        start_prefetch: bool,
+    ) -> PreflightPrepOutcome {
+        let warm_handle = if start_prefetch {
+            Some(
+                crate::launcher::load_accelerator::spawn_target_binary_prefetch(
+                    crate::launcher::load_accelerator::studio_warm_paths(
+                        &studio.version_dir,
+                        &studio.exe_path,
+                    ),
+                ),
+            )
+        } else {
+            None
+        };
+        let _prep_lock = acquire_launch_prep_lock(true);
+        let (stage1_warn, app_xml_res, engine_xml_res, wrapped_local_place_file) =
+            std::thread::scope(|s| {
+                let h_stage1 = s.spawn(|| Self::run_studio_stage1(studio, params, config));
+                let h_stage2 =
+                    s.spawn(|| Self::run_studio_stage2(studio, params, config, preloaded_state));
+                let h_wrap = params
+                    .local_place_file
+                    .as_deref()
+                    .map(|place| s.spawn(move || Self::wrap_studio_local_place_file(place)));
+
+                let s1_warn = h_stage1.join().unwrap_or(true);
+                let (app_res, eng_res) = h_stage2.join().unwrap_or_else(|_| {
+                    (
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "AppSettings worker panicked",
+                        )),
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "XML worker panicked",
+                        )),
+                    )
+                });
+                let wrapped = h_wrap.map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err("Studio file preparation worker panicked".to_string())
+                    })
+                });
+                (s1_warn, app_res, eng_res, wrapped)
+            });
+        PreflightPrepOutcome {
+            version_dir: studio.version_dir.clone(),
+            stage1_warn,
+            stage2_warn: app_xml_res.is_err() || engine_xml_res.is_err(),
+            wrapped_local_place_file,
+            warm_handle,
+        }
+    }
+
+    /// Runs idempotent Studio Stage 1 (isolated Studio FastFlags + mods/cursor)
+    /// and Stage 2 (AppSettings + GPU/XML) plus `.rbxm`/`.rbxmx` wrapping in parallel
+    /// so Splash can overlap local prep with live CDN checks.
+    #[allow(dead_code)]
     pub fn prepare_studio_launch_stages(
         studio: &crate::launcher::updater::RobloxStudioInfo,
         params: &LaunchParams,
         config: &AppConfig,
     ) -> PreflightPrepOutcome {
-        let (stage1_warn, app_xml_res, engine_xml_res) = std::thread::scope(|s| {
-            let h_stage1 = s.spawn(|| Self::run_studio_stage1(studio, params, config));
-            let h_stage2 = s.spawn(|| Self::run_studio_stage2(studio, params, config));
-
-            let s1_warn = h_stage1.join().unwrap_or(true);
-            let (app_res, eng_res) = h_stage2.join().unwrap_or_else(|_| {
-                (
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "AppSettings worker panicked",
-                    )),
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "XML worker panicked",
-                    )),
-                )
-            });
-            (s1_warn, app_res, eng_res)
-        });
-        PreflightPrepOutcome {
-            version_dir: studio.version_dir.clone(),
-            stage1_warn,
-            stage2_warn: app_xml_res.is_err() || engine_xml_res.is_err(),
-        }
+        Self::prepare_studio_launch_stages_with_state(studio, params, config, None, true)
     }
 
     /// Launches Roblox Studio targeting an optional explicit `RobloxStudioInfo` (used right after
@@ -1112,14 +1771,45 @@ impl FastLaunchEngine {
 
     /// Launches Roblox Studio targeting an optional explicit `RobloxStudioInfo` and optional already-completed
     /// parallel preflight preparation outcome.
+    #[allow(dead_code)]
     pub fn launch_studio_with_telemetry_prepared(
         params: &LaunchParams,
         config: &AppConfig,
         explicit_studio: Option<crate::launcher::updater::RobloxStudioInfo>,
         preflight_prep: Option<PreflightPrepOutcome>,
         suppress_update_toast: bool,
+        telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        Self::launch_studio_with_telemetry_prepared_with_state(
+            params,
+            config,
+            explicit_studio,
+            preflight_prep,
+            None,
+            None,
+            suppress_update_toast,
+            telemetry_cb,
+        )
+    }
+
+    /// Launches Roblox Studio reusing an optional caller-preloaded `AppState` and optional
+    /// already-started page-cache `WarmHandle`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_studio_with_telemetry_prepared_with_state(
+        params: &LaunchParams,
+        config: &AppConfig,
+        explicit_studio: Option<crate::launcher::updater::RobloxStudioInfo>,
+        preflight_prep: Option<PreflightPrepOutcome>,
+        preloaded_state: Option<&AppState>,
+        warm_handle: Option<crate::launcher::load_accelerator::WarmHandle>,
+        suppress_update_toast: bool,
         mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
     ) -> Result<LaunchResult, String> {
+        if preflight_prep.is_none() && warm_handle.is_none() {
+            crate::launcher::load_accelerator::spawn_dns_prewarm(true);
+        }
+        let mut warm_guard = CancelWarmOnDrop(warm_handle);
+
         let mut stages = [
             StageState::Active,
             StageState::Pending,
@@ -1134,7 +1824,10 @@ impl FastLaunchEngine {
         );
 
         // Stage 0: Verify local Studio build and executable
-        let studio = match explicit_studio.or_else(RobloxUpdater::find_local_studio) {
+        let studio = match explicit_studio.or_else(|| match preloaded_state {
+            Some(st) => RobloxUpdater::find_local_studio_with_state(st),
+            None => RobloxUpdater::find_local_studio(),
+        }) {
             Some(s) => s,
             None => {
                 let msg = "Roblox Studio installation not found on this system. Open OxideStrap -> Installation to download & install Studio.".to_string();
@@ -1151,41 +1844,93 @@ impl FastLaunchEngine {
             return Err(msg);
         }
 
-        // Verify local Studio file (.rbxl / .rbxlx / .rbxm / .rbxmx) and wrap models into a preview place
+        let mut matching_prep = match preflight_prep {
+            Some(p) if p.version_dir == studio.version_dir => Some(p),
+            Some(mut p) => {
+                if let Some(h) = p.warm_handle.take() {
+                    h.cancel();
+                }
+                None
+            }
+            None => None,
+        };
+        if warm_guard.0.is_none() {
+            if let Some(h) = matching_prep.as_mut().and_then(|p| p.warm_handle.take()) {
+                warm_guard.0 = Some(h);
+            } else {
+                warm_guard.0 = Some(
+                    crate::launcher::load_accelerator::spawn_target_binary_prefetch(
+                        crate::launcher::load_accelerator::studio_warm_paths(
+                            &studio.version_dir,
+                            &studio.exe_path,
+                        ),
+                    ),
+                );
+            }
+        }
+
+        // Verify local Studio file (.rbxl / .rbxlx / .rbxm / .rbxmx) and reuse parallel preflight wrap when available
         let mut effective_params = params.clone();
-        if let Some(ref place) = params.local_place_file {
-            let prepared = match crate::launcher::rbxm_wrapper::prepare_studio_file_for_launch(
-                Path::new(place),
-            ) {
-                Ok(p) => p,
+        let mut deferred_model_place: Option<&str> = None;
+        if let Some(wrap_res) = matching_prep
+            .as_mut()
+            .and_then(|p| p.wrapped_local_place_file.take())
+        {
+            match wrap_res {
+                Ok((launch_path, was_wrapped, model_name, root_count)) => {
+                    if was_wrapped {
+                        telemetry_cb(
+                            0.26,
+                            &format!(
+                                "Wrapped {} ({} root instance(s)) into preview Studio place...",
+                                model_name, root_count
+                            ),
+                            stages,
+                        );
+                        effective_params.local_place_file = Some(launch_path);
+                    }
+                }
                 Err(msg) => {
                     stages[0] = StageState::Failed;
                     telemetry_cb(0.24, &msg, stages);
                     return Err(msg);
                 }
-            };
-            if prepared.was_wrapped {
-                let model_name = prepared
-                    .original_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("model");
-                telemetry_cb(
-                    0.26,
-                    &format!(
-                        "Wrapped {} ({} root instance(s)) into preview Studio place...",
-                        model_name, prepared.root_instance_count
-                    ),
-                    stages,
-                );
-                effective_params.local_place_file =
-                    Some(prepared.launch_path.to_string_lossy().into_owned());
+            }
+        } else if let Some(ref place) = params.local_place_file {
+            let place_path = Path::new(place);
+            if matching_prep.is_none()
+                && crate::launcher::rbxm_wrapper::is_model_file_path(place_path)
+                && place_path.is_file()
+            {
+                // Overlap model unwrapping with Stage 1 & Stage 2 inside the parallel scope below
+                deferred_model_place = Some(place.as_str());
+            } else {
+                match Self::wrap_studio_local_place_file(place) {
+                    Ok((launch_path, was_wrapped, model_name, root_count)) => {
+                        if was_wrapped {
+                            telemetry_cb(
+                                0.26,
+                                &format!(
+                                    "Wrapped {} ({} root instance(s)) into preview Studio place...",
+                                    model_name, root_count
+                                ),
+                                stages,
+                            );
+                            effective_params.local_place_file = Some(launch_path);
+                        }
+                    }
+                    Err(msg) => {
+                        stages[0] = StageState::Failed;
+                        telemetry_cb(0.24, &msg, stages);
+                        return Err(msg);
+                    }
+                }
             }
         }
 
         // Stage 0 passed -> transition to Stage 1
         stages[0] = StageState::Done;
-        if let Some(prep) = preflight_prep.filter(|p| p.version_dir == studio.version_dir) {
+        if let Some(prep) = matching_prep {
             stages[1] = if prep.stage1_warn {
                 StageState::Warned
             } else {
@@ -1212,33 +1957,70 @@ impl FastLaunchEngine {
                 );
             }
 
-            // Run Stage 1 (isolated Studio FastFlags + protocol check) and Stage 2 (AppSettings, XML, GPU/Qt frame) in parallel
-            let (stage1_warn, app_xml_res, engine_xml_res) = std::thread::scope(|s| {
-                let h_stage1 = s.spawn(|| Self::run_studio_stage1(&studio, params, config));
-                let h_stage2 = s.spawn(|| Self::run_studio_stage2(&studio, params, config));
+            // Run Stage 1 (isolated Studio FastFlags), Stage 2 (AppSettings, Studio XML, GPU),
+            // and optional `.rbxm`/`.rbxmx` wrapping in parallel under LaunchPrepLock
+            let _prep_lock = acquire_launch_prep_lock(true);
+            let (stage1_warn, app_xml_res, engine_xml_res, deferred_wrap_res) =
+                std::thread::scope(|s| {
+                    let h_stage1 = s.spawn(|| Self::run_studio_stage1(&studio, params, config));
+                    let h_stage2 = s.spawn(|| {
+                        Self::run_studio_stage2(&studio, params, config, preloaded_state)
+                    });
+                    let h_wrap = deferred_model_place
+                        .map(|place| s.spawn(move || Self::wrap_studio_local_place_file(place)));
 
-                let s1_warn = h_stage1.join().unwrap_or(true);
-                stages[1] = if s1_warn {
-                    StageState::Warned
-                } else {
-                    StageState::Done
-                };
-                stages[2] = StageState::Active;
-                telemetry_cb(
-                    0.66,
-                    "Synchronizing Studio engine XML & GPU presentation...",
-                    stages,
-                );
+                    let s1_warn = h_stage1.join().unwrap_or(true);
+                    stages[1] = if s1_warn {
+                        StageState::Warned
+                    } else {
+                        StageState::Done
+                    };
+                    stages[2] = StageState::Active;
+                    telemetry_cb(
+                        0.66,
+                        "Synchronizing Studio engine XML & GPU presentation...",
+                        stages,
+                    );
 
-                let (app_res, eng_res) = h_stage2.join().unwrap_or_else(|_| {
-                    (
-                        Err(std::io::Error::new(std::io::ErrorKind::Other, "AppSettings worker panicked")),
-                        Err(std::io::Error::new(std::io::ErrorKind::Other, "XML worker panicked")),
-                    )
+                    let (app_res, eng_res) = h_stage2.join().unwrap_or_else(|_| {
+                        (
+                            Err(std::io::Error::new(std::io::ErrorKind::Other, "AppSettings worker panicked")),
+                            Err(std::io::Error::new(std::io::ErrorKind::Other, "XML worker panicked")),
+                        )
+                    });
+                    let wrap_res = h_wrap.map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err("Studio file preparation worker panicked".to_string())
+                        })
+                    });
+                    (s1_warn, app_res, eng_res, wrap_res)
                 });
-                (s1_warn, app_res, eng_res)
-            });
             let _ = stage1_warn;
+
+            if let Some(wrap_res) = deferred_wrap_res {
+                match wrap_res {
+                    Ok((launch_path, was_wrapped, model_name, root_count)) => {
+                        if was_wrapped {
+                            telemetry_cb(
+                                0.78,
+                                &format!(
+                                    "Wrapped {} ({} root instance(s)) into preview Studio place...",
+                                    model_name, root_count
+                                ),
+                                stages,
+                            );
+                            effective_params.local_place_file = Some(launch_path);
+                        }
+                    }
+                    Err(msg) => {
+                        stages[0] = StageState::Failed;
+                        stages[1] = StageState::Pending;
+                        stages[2] = StageState::Pending;
+                        telemetry_cb(0.24, &msg, stages);
+                        return Err(msg);
+                    }
+                }
+            }
 
             stages[2] = if app_xml_res.is_err() || engine_xml_res.is_err() {
                 StageState::Warned
@@ -1257,65 +2039,88 @@ impl FastLaunchEngine {
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
-        apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
+        let startup_burst_active = apply_spawn_priority_flags(&mut cmd, config, params.safe_mode);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                if !params.safe_mode {
+                    crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                    crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
+                }
                 let msg = format!("Failed to spawn Roblox Studio: {}", e);
                 stages[3] = StageState::Failed;
                 telemetry_cb(0.88, &msg, stages);
                 return Err(msg);
             }
         };
+        warm_guard.cancel_now();
 
         crate::launcher::process::invalidate_process_cache();
         let pid = child.id();
 
         if params.safe_mode {
-            crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+            crate::launcher::process::apply_process_qos(pid, false);
         } else {
-            crate::launcher::process::apply_lossless_process_qos(pid, config);
-        }
-        if config.high_res_timer_enabled {
-            crate::launcher::process::enable_high_resolution_timer_with_mode(
-                !params.safe_mode && config.sub_ms_timer_enabled,
+            crate::launcher::process::apply_lossless_process_qos_with_burst(
+                pid,
+                config,
+                startup_burst_active,
             );
         }
         if !params.safe_mode && !crate::launcher::process::is_watcher_running(pid) {
-            let _ = crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher(pid);
+            if crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher(pid).is_err() {
+                if startup_burst_active {
+                    let _ = crate::launcher::process::step_down_startup_priority_burst(
+                        pid,
+                        config.high_priority_process,
+                    );
+                }
+                crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
+            }
         }
 
         stages[3] = StageState::Done;
         telemetry_cb(1.0, &format!("Roblox Studio active (PID {})!", pid), stages);
 
-        // 4. Update cached state and check for Studio updates asynchronously
+        // 4. Stamp fast local state & protocol registration synchronously; run network update check off-thread
         if !cfg!(test) && !crate::launcher::gpu_driver::is_test_harness_active() {
-            let version_dir_clone = studio.version_dir.clone();
-            let exe_path_clone = studio.exe_path.clone();
-            let version_name_clone = studio.version_name.clone();
-            let config_clone = config.clone();
-            thread::spawn(move || {
-                if !crate::config::Paths::has_test_roblox_studio_dir() {
-                    let mut state = AppState::load_raw();
-                    if state.cached_studio_dir.as_ref() != Some(&version_dir_clone)
-                        || state.cached_studio_exe.as_ref() != Some(&exe_path_clone)
-                        || state.cached_studio_version.as_ref() != Some(&version_name_clone)
-                    {
-                        state.cached_studio_dir = Some(version_dir_clone);
-                        state.cached_studio_exe = Some(exe_path_clone);
-                        state.cached_studio_version = Some(version_name_clone.clone());
-                        let _ = state.save();
-                    }
-                }
-
-                if config_clone.fast_launch_cache_enabled
-                    && !suppress_update_toast
-                    && !crate::launcher::gpu_driver::is_test_harness_active()
+            if config.register_studio_protocol {
+                let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
+                if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
+                    && !crate::installer::registry::RegistryManager::is_studio_registered(
+                        &oxidestrap_exe,
+                    )
                 {
-                    Self::background_studio_version_verifier(version_name_clone, &config_clone);
+                    let _ =
+                        crate::installer::registry::RegistryManager::register_studio_protocols(
+                            &oxidestrap_exe,
+                        );
                 }
-            });
+            }
+
+            if !crate::config::Paths::has_test_roblox_studio_dir() {
+                let _lock = crate::config::ConfigFileLock::acquire();
+                let mut state = AppState::load_raw();
+                if state.cached_studio_dir.as_ref() != Some(&studio.version_dir)
+                    || state.cached_studio_exe.as_ref() != Some(&studio.exe_path)
+                    || state.cached_studio_version.as_ref() != Some(&studio.version_name)
+                {
+                    state.cached_studio_dir = Some(studio.version_dir.clone());
+                    state.cached_studio_exe = Some(studio.exe_path.clone());
+                    state.cached_studio_version = Some(studio.version_name.clone());
+                    let _ = state.save_cache_fast();
+                }
+            }
+
+            if config.fast_launch_cache_enabled && !suppress_update_toast {
+                let version_name_clone = studio.version_name.clone();
+                let config_clone = config.clone();
+                thread::spawn(move || {
+                    Self::background_studio_version_verifier(version_name_clone, &config_clone);
+                });
+            }
         }
 
         Ok(LaunchResult {
@@ -1346,14 +2151,24 @@ impl FastLaunchEngine {
                     "[OxideStrap Background] Newer Roblox Studio build available: {} (currently running: {})",
                     remote.client_version_upload, current_studio_version
                 );
-                let mut state = AppState::load();
-                if config.auto_alert_roblox_update
-                    && state.last_notified_studio_version.as_deref()
-                        != Some(&remote.client_version_upload)
-                {
-                    state.last_notified_studio_version =
-                        Some(remote.client_version_upload.clone());
+                let should_notify = {
+                    let _lock = crate::config::ConfigFileLock::acquire();
+                    let mut state = AppState::load_raw();
+                    state.last_studio_version_check = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let notify = config.auto_alert_roblox_update
+                        && state.last_notified_studio_version.as_deref()
+                            != Some(&remote.client_version_upload);
+                    if notify {
+                        state.last_notified_studio_version =
+                            Some(remote.client_version_upload.clone());
+                    }
                     let _ = state.save();
+                    notify
+                };
+                if should_notify {
                     let title = "Roblox Studio Update Available";
                     let msg = format!(
                         "A new Roblox Studio build ({}) has been released! Open OxideStrap to update.",
@@ -1887,12 +2702,12 @@ mod tests {
         assert_eq!(stamped.cached_version_guid.as_deref(), Some(local_ver));
         assert_eq!(stamped.last_version_check, t0);
 
-        // 2. Within 10-minute TTL (+120s): TTL hit -> skips live fetcher completely
+        // 2. Within 90-second auto-update TTL (+45s): TTL hit -> skips live fetcher completely
         let out_hit = FastLaunchEngine::check_launch_update_status_with_fetcher(
             &params,
             &cfg,
             Some(local_ver),
-            t0 + 120,
+            t0 + 45,
             |_| {
                 fetch_calls += 1;
                 Some("version-newer-should-not-be-fetched".to_string())
@@ -1901,14 +2716,14 @@ mod tests {
         assert_eq!(out_hit, LaunchUpdateCheckOutcome::UpToDate);
         assert_eq!(fetch_calls, 1, "TTL hit must skip blocking HTTPS fetch");
 
-        // 3. Explicit --install-and-play bypasses TTL even inside 10-minute window
+        // 3. Explicit --install-and-play bypasses TTL even inside 90-second window
         let mut install_params = LaunchParams::default();
         install_params.install_and_play_update = true;
         let out_force = FastLaunchEngine::check_launch_update_status_with_fetcher(
             &install_params,
             &cfg,
             Some(local_ver),
-            t0 + 125,
+            t0 + 50,
             |_| {
                 fetch_calls += 1;
                 Some("version-ttl-002".to_string())
@@ -1924,12 +2739,12 @@ mod tests {
         );
         assert_eq!(fetch_calls, 2);
 
-        // 4. After 10-minute TTL expires (+600s): TTL miss -> invokes live fetcher again
+        // 4. After 90-second auto-update TTL expires (+90s): TTL miss -> invokes live fetcher again
         let out_expired = FastLaunchEngine::check_launch_update_status_with_fetcher(
             &params,
             &cfg,
             Some(local_ver),
-            t0 + LAUNCH_UPDATE_TTL_SECS,
+            t0 + LAUNCH_AUTO_UPDATE_TTL_SECS,
             |_| {
                 fetch_calls += 1;
                 Some("version-ttl-002".to_string())
@@ -1965,7 +2780,7 @@ mod tests {
         assert_eq!(fetch_calls, 4);
         assert_eq!(AppState::load_raw().last_version_check, 0);
 
-        // 6. Helper check for try_resolve_launch_update_locally with fresh wall-clock stamp
+        // 6. Helper check for try_resolve_launch_update_locally with fresh vs >90s stale stamp
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1978,7 +2793,16 @@ mod tests {
             FastLaunchEngine::try_resolve_launch_update_locally(&params, &cfg, Some(local_ver)),
             Some(LaunchUpdateCheckOutcome::UpToDate)
         );
+        // 95 seconds old exceeds 90s auto-update TTL -> must trigger live check (None)
+        fresh_state.last_version_check = now_secs.saturating_sub(LAUNCH_AUTO_UPDATE_TTL_SECS + 5);
+        fresh_state.save().unwrap();
+        assert_eq!(
+            FastLaunchEngine::try_resolve_launch_update_locally(&params, &cfg, Some(local_ver)),
+            None
+        );
         // Different local version than cached_version_guid must miss local TTL
+        fresh_state.last_version_check = now_secs;
+        fresh_state.save().unwrap();
         assert_eq!(
             FastLaunchEngine::try_resolve_launch_update_locally(
                 &params,
@@ -2012,5 +2836,349 @@ mod tests {
             compute_spawn_priority_creation_flags(&cfg, true),
             NORMAL_PRIORITY_CLASS_FLAG
         );
+    }
+
+    #[test]
+    fn test_spawn_creation_flags_with_threads_startup_burst_and_safe_mode() {
+        let base = CREATE_NEW_PROCESS_GROUP_FLAG | CREATE_DEFAULT_ERROR_MODE_FLAG;
+        let mut cfg = AppConfig::default();
+        cfg.high_priority_process = true;
+
+        // >= 6 logical threads (non-Safe-Mode) -> HIGH_PRIORITY_CLASS + burst armed
+        assert_eq!(
+            compute_spawn_creation_flags_with_threads(&cfg, false, STARTUP_PRIORITY_BURST_MIN_THREADS),
+            (base | HIGH_PRIORITY_CLASS_FLAG, true)
+        );
+        assert_eq!(
+            compute_spawn_creation_flags_with_threads(&cfg, false, 16),
+            (base | HIGH_PRIORITY_CLASS_FLAG, true)
+        );
+
+        // <= 4 logical threads (or 5) -> ABOVE_NORMAL_PRIORITY_CLASS + burst NOT armed
+        assert_eq!(
+            compute_spawn_creation_flags_with_threads(&cfg, false, 4),
+            (base | ABOVE_NORMAL_PRIORITY_CLASS_FLAG, false)
+        );
+        assert_eq!(
+            compute_spawn_creation_flags_with_threads(&cfg, false, 5),
+            (base | ABOVE_NORMAL_PRIORITY_CLASS_FLAG, false)
+        );
+
+        // Safe Mode -> NORMAL_PRIORITY_CLASS even on 16-thread CPUs, burst NOT armed
+        assert_eq!(
+            compute_spawn_creation_flags_with_threads(&cfg, true, 16),
+            (base | NORMAL_PRIORITY_CLASS_FLAG, false)
+        );
+
+        // high_priority_process disabled -> NORMAL_PRIORITY_CLASS regardless of thread count
+        cfg.high_priority_process = false;
+        assert_eq!(
+            compute_spawn_creation_flags_with_threads(&cfg, false, 16),
+            (base | NORMAL_PRIORITY_CLASS_FLAG, false)
+        );
+        assert_eq!(
+            compute_spawn_creation_flags_with_threads(&cfg, false, 4),
+            (base | NORMAL_PRIORITY_CLASS_FLAG, false)
+        );
+    }
+
+    #[test]
+    fn test_studio_90s_and_600s_update_check_ttl_and_deferred_stamp() {
+        struct StudioTtlSandbox(PathBuf);
+        impl Drop for StudioTtlSandbox {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let ox_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_studio_ttl_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ox_dir);
+        fs::create_dir_all(&ox_dir).unwrap();
+        let _guard = StudioTtlSandbox(ox_dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(ox_dir));
+
+        let mut cfg = AppConfig::default();
+        cfg.auto_update_roblox_studio = true;
+        let studio_params = LaunchParams::from_studio_place(None);
+        let local_ver = "version-studio-ttl-001";
+        let t0: u64 = 1_760_000_000;
+
+        // 1. Freshness helper respects 90s and 600s windows and case-insensitive GUID match
+        let mut st = AppState::default();
+        assert!(!is_studio_update_check_fresh_within(
+            &st,
+            local_ver,
+            t0,
+            LAUNCH_AUTO_UPDATE_TTL_SECS
+        ));
+        st.cached_studio_version = Some("VERSION-STUDIO-TTL-001".to_string());
+        st.last_studio_version_check = t0;
+        assert!(is_studio_update_check_fresh_within(
+            &st,
+            local_ver,
+            t0 + 45,
+            LAUNCH_AUTO_UPDATE_TTL_SECS
+        ));
+        assert!(!is_studio_update_check_fresh_within(
+            &st,
+            local_ver,
+            t0 + LAUNCH_AUTO_UPDATE_TTL_SECS,
+            LAUNCH_AUTO_UPDATE_TTL_SECS
+        ));
+        assert!(is_studio_update_check_fresh_within(
+            &st,
+            local_ver,
+            t0 + 300,
+            LAUNCH_UPDATE_TTL_SECS
+        ));
+        assert!(!is_studio_update_check_fresh_within(
+            &st,
+            "version-studio-other",
+            t0 + 10,
+            LAUNCH_AUTO_UPDATE_TTL_SECS
+        ));
+
+        // 2. Deferred stamp path returns stamp without touching disk until record_deferred_update_check_timestamp runs
+        let mut fetches = 0usize;
+        let (out_deferred, deferred_stamp) =
+            FastLaunchEngine::check_launch_update_status_with_fetcher_and_state(
+                &studio_params,
+                &cfg,
+                Some(local_ver),
+                Some(&AppState::default()),
+                t0,
+                false,
+                |_| {
+                    fetches += 1;
+                    Some(local_ver.to_string())
+                },
+            );
+        assert_eq!(out_deferred, LaunchUpdateCheckOutcome::UpToDate);
+        assert_eq!(fetches, 1);
+        assert_eq!(
+            deferred_stamp,
+            Some((true, local_ver.to_string(), t0))
+        );
+        assert_eq!(
+            AppState::load_raw().last_studio_version_check,
+            0,
+            "Deferred mode must not block pre-spawn writing state.json"
+        );
+
+        // 3. Flushing deferred stamp writes Studio TTL via save_cache_fast
+        let (is_s, ver, ts) = deferred_stamp.unwrap();
+        record_deferred_update_check_timestamp(is_s, &ver, ts);
+        let persisted = AppState::load_raw();
+        assert_eq!(persisted.cached_studio_version.as_deref(), Some(local_ver));
+        assert_eq!(persisted.last_studio_version_check, t0);
+
+        // 4. Within 90s TTL using preloaded state skips live fetcher completely
+        let (out_hit, hit_stamp) =
+            FastLaunchEngine::check_launch_update_status_with_fetcher_and_state(
+                &studio_params,
+                &cfg,
+                Some(local_ver),
+                Some(&persisted),
+                t0 + 60,
+                false,
+                |_| {
+                    fetches += 1;
+                    Some("version-studio-newer".to_string())
+                },
+            );
+        assert_eq!(out_hit, LaunchUpdateCheckOutcome::UpToDate);
+        assert_eq!(hit_stamp, None);
+        assert_eq!(fetches, 1);
+
+        // 5. try_resolve_launch_update_locally_with_state resolves Studio locally with preloaded state
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut live_studio_state = AppState::default();
+        live_studio_state.cached_studio_version = Some(local_ver.to_string());
+        live_studio_state.last_studio_version_check = now_secs;
+        assert_eq!(
+            FastLaunchEngine::try_resolve_launch_update_locally_with_state(
+                &studio_params,
+                &cfg,
+                Some(local_ver),
+                Some(&live_studio_state),
+            ),
+            Some(LaunchUpdateCheckOutcome::UpToDate)
+        );
+        live_studio_state.last_studio_version_check =
+            now_secs.saturating_sub(LAUNCH_AUTO_UPDATE_TTL_SECS + 5);
+        assert_eq!(
+            FastLaunchEngine::try_resolve_launch_update_locally_with_state(
+                &studio_params,
+                &cfg,
+                Some(local_ver),
+                Some(&live_studio_state),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_studio_prepare_launch_stages_wraps_rbxmx_in_parallel() {
+        let sb = StudioSandboxGuard::new("test_studio_parallel_wrap");
+        let temp_dir = &sb.temp_dir;
+        let studio_fake_exe = temp_dir.join("RobloxStudioBeta.exe");
+        let sys_exe = Path::new(r"C:\Windows\System32\where.exe");
+        if sys_exe.is_file() {
+            fs::copy(sys_exe, &studio_fake_exe).unwrap();
+        } else {
+            fs::copy(r"C:\Windows\System32\cmd.exe", &studio_fake_exe).unwrap();
+        }
+
+        let model_path = temp_dir.join("SamplePart.rbxmx");
+        fs::write(
+            &model_path,
+            "<roblox version=\"4\"><Item class=\"Part\" referent=\"RBX0\"><Properties><string name=\"Name\">Box</string></Properties></Item></roblox>",
+        )
+        .unwrap();
+
+        let studio_info = crate::launcher::updater::RobloxStudioInfo {
+            version_dir: temp_dir.clone(),
+            exe_path: studio_fake_exe,
+            version_name: "version-studio-wrap".to_string(),
+        };
+        let params = LaunchParams::from_studio_place(Some(&model_path));
+        let cfg = AppConfig::default();
+        let prep = FastLaunchEngine::prepare_studio_launch_stages(&studio_info, &params, &cfg);
+        assert!(!prep.stage1_warn);
+        assert!(!prep.stage2_warn);
+        match prep.wrapped_local_place_file {
+            Some(Ok((ref wrapped_path, was_wrapped, ref model_name, root_count))) => {
+                assert!(was_wrapped);
+                assert_eq!(model_name, "SamplePart.rbxmx");
+                assert_eq!(root_count, 1);
+                assert!(Path::new(wrapped_path).is_file());
+            }
+            other => panic!("Expected parallel wrapped .rbxmx outcome, got {:?}", other),
+        }
+
+        let launch_res = FastLaunchEngine::launch_studio_with_telemetry_prepared(
+            &params,
+            &cfg,
+            Some(studio_info),
+            Some(prep),
+            true,
+            |_pct, _msg, _stages| {},
+        )
+        .expect("Launch with pre-wrapped studio prep must succeed");
+        wait_for_child_exit(launch_res.child_pid);
+        assert!(launch_res.success);
+    }
+
+    #[test]
+    fn test_player_channel_ttl_and_pinned_missing_local_resolution() {
+        let now_secs: u64 = 1_760_000_000;
+        let mut st = AppState::default();
+        st.cached_version_guid = Some("version-ch-001".to_string());
+        st.cached_version_channel = Some("LIVE".to_string());
+        st.last_version_check = now_secs;
+
+        // Matching channel hits TTL; switched channel misses TTL
+        assert!(is_player_update_check_fresh_within(
+            &st,
+            "version-ch-001",
+            "LIVE",
+            now_secs + 30,
+            LAUNCH_AUTO_UPDATE_TTL_SECS
+        ));
+        assert!(!is_player_update_check_fresh_within(
+            &st,
+            "version-ch-001",
+            "zcanary",
+            now_secs + 30,
+            LAUNCH_AUTO_UPDATE_TTL_SECS
+        ));
+
+        // Missing local + valid pinned_player_version returns MissingLocal with pinned version (never latest)
+        let mut cfg = AppConfig::default();
+        cfg.roblox_channel = "zcanary".to_string();
+        cfg.pinned_player_version = Some("version-pinned-123".to_string());
+        let params = LaunchParams::default();
+        assert_eq!(
+            FastLaunchEngine::try_resolve_launch_update_locally_with_state(
+                &params,
+                &cfg,
+                None,
+                Some(&st),
+            ),
+            Some(LaunchUpdateCheckOutcome::MissingLocal {
+                latest_version: Some("version-pinned-123".to_string()),
+                channel: "zcanary".to_string(),
+            })
+        );
+
+        let mut fetched = false;
+        let (out, stamp) = FastLaunchEngine::check_launch_update_status_with_fetcher_and_state(
+            &params,
+            &cfg,
+            None,
+            Some(&st),
+            now_secs,
+            false,
+            |_| {
+                fetched = true;
+                Some("version-latest-should-not-win".to_string())
+            },
+        );
+        assert!(!fetched, "Valid pinned missing-local must not fetch latest version");
+        assert_eq!(stamp, None);
+        assert_eq!(
+            out,
+            LaunchUpdateCheckOutcome::MissingLocal {
+                latest_version: Some("version-pinned-123".to_string()),
+                channel: "zcanary".to_string(),
+            }
+        );
+
+        // Invalid pinned version hash is rejected cleanly before download (isolated sandbox)
+        let _proc = crate::launcher::process::ProcessTestGuard::acquire();
+        struct PinSandbox(PathBuf);
+        impl Drop for PinSandbox {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_roblox_versions_dir(None);
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_bad_pin_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vers = root.join("Versions");
+        let ox = root.join("OxideStrap");
+        fs::create_dir_all(&vers).unwrap();
+        fs::create_dir_all(&ox).unwrap();
+        let _sb = PinSandbox(root);
+        crate::config::Paths::set_test_roblox_versions_dir(Some(vers));
+        crate::config::Paths::set_test_oxidestrap_dir(Some(ox));
+
+        let mut bad_cfg = AppConfig::default();
+        bad_cfg.pinned_player_version = Some("..\\LocalStorage".to_string());
+        let err = FastLaunchEngine::launch_with_telemetry_prepared_with_state(
+            &params,
+            &bad_cfg,
+            None,
+            None,
+            Some(&AppState::default()),
+            None,
+            true,
+            |_, _, _| {},
+        );
+        match err {
+            Err(msg) => assert!(msg.contains("Invalid pinned Roblox Player version"), "unexpected err: {}", msg),
+            Ok(_) => panic!("Expected invalid pinned version hash to fail"),
+        }
     }
 }
