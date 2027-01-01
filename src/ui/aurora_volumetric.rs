@@ -176,28 +176,33 @@ vec3 polar_sky_linear(float v) {
 }
 
 float aurora_macro_bands(vec2 xz, float t_s) {
-    float z1 = 2.05
-        + 0.72 * sin(xz.x * 0.58 + t_s * 0.22 + u_seed.x)
-        + 0.34 * cos(xz.x * 1.12 - t_s * 0.16 + u_seed.y);
-    float d1 = (xz.y - z1) * 0.72;
+    float z1 = 2.55
+        + 0.52 * sin(xz.x * 0.62 + t_s * 0.20 + u_seed.x)
+        + 0.22 * cos(xz.x * 1.18 - t_s * 0.14 + u_seed.y);
+    float d1 = (xz.y - z1) * 1.65;
     float b1 = exp(-(d1 * d1));
+    float cx1 = 0.22 * sin(t_s * 0.11 + u_seed.z);
+    float lx1 = (xz.x - cx1) * 0.36;
+    float lat1 = exp(-(lx1 * lx1));
+    b1 *= lat1;
 
-    float z2 = 4.25
-        + 1.05 * sin(xz.x * 0.44 - t_s * 0.17 + u_seed.y + 1.65)
-        + 0.42 * cos(xz.x * 0.88 + t_s * 0.12 + u_seed.x);
-    float d2 = (xz.y - z2) * 0.55;
+    float z2 = 4.15
+        + 0.68 * sin(xz.x * 0.46 - t_s * 0.15 + u_seed.y + 1.65)
+        + 0.28 * cos(xz.x * 0.90 + t_s * 0.11 + u_seed.x);
+    float d2 = (xz.y - z2) * 1.40;
     float b2 = exp(-(d2 * d2));
+    float cx2 = -0.35 + 0.28 * cos(t_s * 0.09 + u_seed.x);
+    float lx2 = (xz.x - cx2) * 0.30;
+    float lat2 = exp(-(lx2 * lx2));
+    b2 *= lat2 * 0.52;
 
-    float z3 = 1.12
-        + 0.44 * sin(xz.x * 0.82 + t_s * 0.26 + u_seed.z);
-    float d3 = (xz.y - z3) * 0.95;
-    float b3 = exp(-(d3 * d3));
-
-    return clamp(b1 + b2 * 0.85 + b3 * 0.58, 0.0, 1.35);
+    return clamp(b1 + b2, 0.0, 1.25);
 }
 
 vec4 march_volumetric_aurora(vec3 ro, vec3 rd, float t_s) {
-    if (rd.y <= 0.015) {
+    float elev = rd.y / max(rd.z, 0.25);
+    float elev_window = smoothstep(0.10, 0.24, elev) * (1.0 - smoothstep(0.56, 0.78, elev));
+    if (rd.y <= 0.015 || elev_window <= 0.002) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
 
@@ -220,11 +225,11 @@ vec4 march_volumetric_aurora(vec3 ro, vec3 rd, float t_s) {
         float dh = max(fi - prev_fi, INV_STEPS * 0.5);
         prev_fi = fi;
 
-        float h = mix(0.55, 2.65, fi);
+        float h = mix(0.72, 2.15, fi);
         float t_hit = (h - ro.y) / max(rd.y, 0.028);
         vec3 p = ro + rd * t_hit;
 
-        vec2 field_tilt = vec2(0.018, -0.024) * (h - 0.55);
+        vec2 field_tilt = vec2(0.018, -0.024) * (h - 0.72);
         float macro = aurora_macro_bands(p.xz + field_tilt * 3.0, t_s);
         if (macro < 0.015) {
             continue;
@@ -234,7 +239,7 @@ vec4 march_volumetric_aurora(vec3 ro, vec3 rd, float t_s) {
         float n = tri_noise_2d(sample_xz, drift_rot);
         float n_crisp = smoothstep(0.048, 0.24, n) * 0.72 + max(n - 0.04, 0.0) * 1.40;
 
-        float vert_env = smoothstep(0.0, 0.10, fi) * exp(-1.25 * fi);
+        float vert_env = smoothstep(0.0, 0.12, fi) * exp(-1.55 * fi);
         float dist_fade = exp(-0.045 * t_hit);
         float macro_w = smoothstep(0.015, 0.055, macro);
         float dens = n_crisp * (0.03 * macro_w + 1.05 * max(macro - 0.015, 0.0)) * vert_env * dist_fade;
@@ -248,8 +253,8 @@ vec4 march_volumetric_aurora(vec3 ro, vec3 rd, float t_s) {
         float rose_w = (1.0 - smoothstep(0.0, 0.14, fi)) * smoothstep(0.09, 0.26, n);
         em = mix(em, col_rose, rose_w * 0.58);
 
-        acc += em * dens * dh * 5.2 * trans;
-        trans *= exp(-dens * dh * 2.6);
+        acc += em * dens * dh * 6.0 * elev_window * trans;
+        trans *= exp(-dens * dh * 2.8 * elev_window);
         if (trans < 0.025) {
             break;
         }
@@ -458,7 +463,7 @@ void main() {
         vec3 rd = normalize(vec3(ndc_x * eff_aspect * 0.84, (uv.y - FJORD_SHORE_V) * 0.92, 1.0));
         vec3 stars = procedural_stars(rd.xy / max(rd.z, 0.25), uv.y, mtn_top, u_time);
         // Subtle ambient emerald-teal atmospheric horizon scatter from aurora overhead
-        float low_glow = exp(-max(uv.y - mtn_top, 0.0) * 6.5) * 0.018 * u_intensity;
+        float low_glow = exp(-max(uv.y - mtn_top, 0.0) * 6.5) * 0.005 * u_intensity;
         vec3 sky_total = sky_lin + stars * sky_s.a + vec3(0.06, 0.42, 0.34) * low_glow;
 
         // 1px anti-aliased edge smoothing right at the alpine ridge boundary
@@ -1048,20 +1053,23 @@ fn polar_sky_linear_cpu(v: f32) -> [f32; 3] {
 
 #[inline]
 fn aurora_macro_bands_cpu(px: f32, pz: f32, t_s: f32, seed_vec: [f32; 4]) -> f32 {
-    let z1 = 2.05
-        + 0.72 * (px * 0.58 + t_s * 0.22 + seed_vec[0]).sin()
-        + 0.34 * (px * 1.12 - t_s * 0.16 + seed_vec[1]).cos();
-    let b1 = (-((pz - z1) * 0.72).powi(2)).exp();
+    let z1 = 2.55
+        + 0.52 * (px * 0.62 + t_s * 0.20 + seed_vec[0]).sin()
+        + 0.22 * (px * 1.18 - t_s * 0.14 + seed_vec[1]).cos();
+    let d1 = (pz - z1) * 1.65;
+    let cx1 = 0.22 * (t_s * 0.11 + seed_vec[2]).sin();
+    let lx1 = (px - cx1) * 0.36;
+    let b1 = (-(d1 * d1)).exp() * (-(lx1 * lx1)).exp();
 
-    let z2 = 4.25
-        + 1.05 * (px * 0.44 - t_s * 0.17 + seed_vec[1] + 1.65).sin()
-        + 0.42 * (px * 0.88 + t_s * 0.12 + seed_vec[0]).cos();
-    let b2 = (-((pz - z2) * 0.55).powi(2)).exp();
+    let z2 = 4.15
+        + 0.68 * (px * 0.46 - t_s * 0.15 + seed_vec[1] + 1.65).sin()
+        + 0.28 * (px * 0.90 + t_s * 0.11 + seed_vec[0]).cos();
+    let d2 = (pz - z2) * 1.40;
+    let cx2 = -0.35 + 0.28 * (t_s * 0.09 + seed_vec[0]).cos();
+    let lx2 = (px - cx2) * 0.30;
+    let b2 = (-(d2 * d2)).exp() * (-(lx2 * lx2)).exp() * 0.52;
 
-    let z3 = 1.12 + 0.44 * (px * 0.82 + t_s * 0.26 + seed_vec[2]).sin();
-    let b3 = (-((pz - z3) * 0.95).powi(2)).exp();
-
-    (b1 + b2 * 0.85 + b3 * 0.58).clamp(0.0, 1.35)
+    (b1 + b2).clamp(0.0, 1.25)
 }
 
 #[inline]
@@ -1075,7 +1083,9 @@ fn march_volumetric_aurora_cpu(
     jitter: f32,
     steps: usize,
 ) -> [f32; 4] {
-    if rd[1] <= 0.015 {
+    let elev = rd[1] / rd[2].max(0.25);
+    let elev_window = smoothstep(0.10, 0.24, elev) * (1.0 - smoothstep(0.56, 0.78, elev));
+    if rd[1] <= 0.015 || elev_window <= 0.002 {
         return [0.0, 0.0, 0.0, 1.0];
     }
 
@@ -1098,13 +1108,13 @@ fn march_volumetric_aurora_cpu(
         let dh = (fi - prev_fi).max(inv_steps * 0.5);
         prev_fi = fi;
 
-        let h = mix_f32(0.55, 2.65, fi);
+        let h = mix_f32(0.72, 2.15, fi);
         let t_hit = (h - RO_Y) * inv_rdy;
         let px = rd[0] * t_hit;
         let pz = rd[2] * t_hit;
 
-        let tilt_x = 0.018 * (h - 0.55);
-        let tilt_z = -0.024 * (h - 0.55);
+        let tilt_x = 0.018 * (h - 0.72);
+        let tilt_z = -0.024 * (h - 0.72);
         let macro_v = aurora_macro_bands_cpu(px + tilt_x * 3.0, pz + tilt_z * 3.0, t_s, seed_vec);
         if macro_v < 0.015 {
             continue;
@@ -1116,7 +1126,7 @@ fn march_volumetric_aurora_cpu(
         let n = tri_noise_2d_cpu(sx, sz, drift_c, drift_s);
         let n_crisp = smoothstep(0.048, 0.24, n) * 0.72 + (n - 0.04).max(0.0) * 1.40;
 
-        let vert_env = smoothstep(0.0, 0.10, fi) * (-1.25 * fi).exp();
+        let vert_env = smoothstep(0.0, 0.12, fi) * (-1.55 * fi).exp();
         let dist_fade = (-0.045 * t_hit).exp();
         let macro_w = smoothstep(0.015, 0.055, macro_v);
         let dens = n_crisp
@@ -1133,12 +1143,12 @@ fn march_volumetric_aurora_cpu(
         let rose_w = (1.0 - smoothstep(0.0, 0.14, fi)) * smoothstep(0.09, 0.26, n);
         em = mix_vec3(em, COL_ROSE, rose_w * 0.58);
 
-        let w_em = dens * dh * 5.2 * trans;
+        let w_em = dens * dh * 6.0 * elev_window * trans;
         acc[0] += em[0] * w_em;
         acc[1] += em[1] * w_em;
         acc[2] += em[2] * w_em;
 
-        trans *= (-dens * dh * 2.6).exp();
+        trans *= (-dens * dh * 2.8 * elev_window).exp();
         if trans < 0.025 {
             break;
         }
@@ -1537,7 +1547,7 @@ fn render_volumetric_aurora_with_scratch(
                 let dir_x = ndc_x * eff_aspect * 0.84;
                 let dir_y = (v - FJORD_SHORE_V) * 0.92;
                 let stars = procedural_stars_cpu(dir_x, dir_y, v, mtn_top, t_s, seed_vec[3]);
-                let low_glow = (-(v - mtn_top).max(0.0) * 6.5).exp() * 0.018 * intensity;
+                let low_glow = (-(v - mtn_top).max(0.0) * 6.5).exp() * 0.005 * intensity;
                 let sky_tot = [
                     s[0] + stars[0] * s[3] + 0.06 * low_glow,
                     s[1] + stars[1] * s[3] + 0.42 * low_glow,
@@ -2352,5 +2362,71 @@ mod tests {
             SkyPassCacheKey::from_params(f32::NAN, seed, 1.5, f32::INFINITY),
             SkyPassCacheKey::from_params(0.0, seed, 1.5, 1.0)
         );
+    }
+
+    #[test]
+    fn test_nordic_aurora_preserves_dark_starry_sky_around_volumetric_curtains() {
+        let w = 192usize;
+        let h = 108usize;
+        let seed = default_seed_for_theme(UiTheme::NordicAurora);
+
+        for &t in &[3.25_f64, 12.0_f64] {
+            let rgba = render_volumetric_aurora_rgba(w, h, t, seed, 1.0);
+            assert_eq!(rgba.len(), w * h * 4);
+
+            let mut bright_curtain_px = 0usize;
+            let mut upper_sky_total = 0usize;
+            let mut upper_sky_dark = 0usize;
+            let mut zenith_g_sum = 0u64;
+            let mut zenith_count = 0u64;
+
+            for y in 0..h {
+                let v = 1.0 - (y as f32 + 0.5) / (h as f32);
+                if v <= 0.32 {
+                    continue;
+                }
+                for x in 0..w {
+                    let idx = (y * w + x) * 4;
+                    let r = rgba[idx];
+                    let g = rgba[idx + 1];
+                    let b = rgba[idx + 2];
+
+                    upper_sky_total += 1;
+                    if g < 48 {
+                        upper_sky_dark += 1;
+                    }
+                    if (g >= 110 && g > r.saturating_add(16))
+                        || (b >= 115 && (g >= 85 || r >= 80))
+                    {
+                        bright_curtain_px += 1;
+                    }
+                    if v > 0.88 {
+                        zenith_g_sum += g as u64;
+                        zenith_count += 1;
+                    }
+                }
+            }
+
+            assert!(
+                bright_curtain_px > 120,
+                "Expected luminous aurora curtains at t={:.2}s, found only {} bright pixels",
+                t,
+                bright_curtain_px
+            );
+            let dark_ratio = (upper_sky_dark as f32) / (upper_sky_total.max(1) as f32);
+            assert!(
+                dark_ratio >= 0.35,
+                "Expected >=35% dark starry sky around aurora at t={:.2}s, got {:.1}%",
+                t,
+                dark_ratio * 100.0
+            );
+            let zenith_mean_g = (zenith_g_sum as f32) / (zenith_count.max(1) as f32);
+            assert!(
+                zenith_mean_g < 42.0,
+                "Upper zenith band (v>0.88) should stay dark starry night at t={:.2}s, got mean green {:.1}",
+                t,
+                zenith_mean_g
+            );
+        }
     }
 }

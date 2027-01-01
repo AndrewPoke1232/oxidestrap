@@ -83,12 +83,17 @@ impl MainWindow {
                 ));
             }
             Err(err) => {
+                self.refresh_crash_reports_cache(true);
                 self.status_msg = Some((err, true, Instant::now()));
             }
         }
     }
 
-    pub(in crate::ui) fn start_submit_crash_report_to_developers(&mut self, report: &CrashReport) {
+    pub(in crate::ui) fn start_submit_crash_report_to_developers(
+        &mut self,
+        ctx: &egui::Context,
+        report: &CrashReport,
+    ) {
         if self
             .qol
             .crash_submit_active
@@ -107,12 +112,14 @@ impl MainWindow {
         let mut cloned = report.clone();
         let active_flag = std::sync::Arc::clone(&self.qol.crash_submit_active);
         let result_slot = std::sync::Arc::clone(&self.qol.crash_submit_result);
+        let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
             let _guard = crate::ui::app::ResetBoolOnDrop(active_flag);
             let res = CrashReportManager::submit_report_to_developers(&mut cloned);
             if let Ok(mut g) = result_slot.lock() {
                 *g = Some((local_id, res));
             }
+            ctx_clone.request_repaint();
         });
     }
 
@@ -310,7 +317,7 @@ impl MainWindow {
 
         if do_send_devs {
             let report = self.qol.cached_crash_reports.0[report_idx].clone();
-            self.start_submit_crash_report_to_developers(&report);
+            self.start_submit_crash_report_to_developers(ui.ctx(), &report);
         } else if do_github {
             let report = self.qol.cached_crash_reports.0[report_idx].clone();
             self.open_github_crash_issue(ui, &report);
@@ -371,16 +378,19 @@ impl MainWindow {
                 self.save_config_if_autosave();
             }
             if ui
-                .checkbox(
-                    &mut self.config.auto_send_crash_reports,
-                    tr_str(
-                        ui_lang,
-                        "Auto-Send Crash Reports to OxideStrap Developers (No Account Needed)",
+                .add_enabled(
+                    self.config.enable_crash_reports,
+                    egui::Checkbox::new(
+                        &mut self.config.auto_send_crash_reports,
+                        tr_str(
+                            ui_lang,
+                            "Auto-Send Crash Reports to OxideStrap Developers (No Account Needed)",
+                        ),
                     ),
                 )
                 .on_hover_text(tr_str(
                     ui_lang,
-                    "Optional opt-in: automatically submits redacted crash reports straight to OxideStrap's hardened developer crash inbox whenever Roblox Player or Studio crashes (usernames, cookies, and tokens are stripped both locally and on the server).",
+                    "Enabled by default: automatically sends privacy-redacted crash reports (Roblox Player, Studio, and OxideStrap crashes) to OxideStrap's developer inbox so crashes get fixed faster. Turn this off anytime here -- no account required, and all usernames, paths, cookies, and tokens are stripped.",
                 ))
                 .changed()
             {
@@ -517,7 +527,7 @@ impl MainWindow {
 
         if self.qol.cached_crash_reports.0.is_empty() {
             StyleManager::card_frame(&palette).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let (chk_rect, _) =
                         ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                     let ok_green = egui::Color32::from_rgb(130, 230, 165);
@@ -576,14 +586,34 @@ impl MainWindow {
                         } else {
                             tr_str(ui_lang, "CRASH")
                         };
+                        let status_tag = if rep.uploaded_report_id.is_some() {
+                            "[Sent]"
+                        } else if rep.auto_send_eligible && !rep.is_manual_snapshot {
+                            "[Queued]"
+                        } else {
+                            "[Local]"
+                        };
+                        let ts_short: String = rep.captured_at_utc.chars().take(19).collect();
                         let row_label = format!(
-                            "{} | {} | {} | {} | {}",
+                            "{} {} | {} | {} | {} | {}",
+                            status_tag,
                             rep.target.display_name(),
-                            tag,
                             rep.exit_code_hex,
                             rep.crash_reason,
-                            rep.captured_at_utc.chars().take(19).collect::<String>()
+                            tag,
+                            ts_short,
                         );
+                        let full_hover = format!(
+                            "{} ({})\nStatus: {}\nExit Code: {} ({})\nReason: {}\nCaptured: {} UTC",
+                            rep.target.display_name(),
+                            tag,
+                            status_tag,
+                            rep.exit_code_hex,
+                            rep.exit_code_name,
+                            rep.crash_reason,
+                            ts_short,
+                        );
+                        let row_w = ui.available_width().max(120.0);
                         let btn = egui::Button::new(
                             egui::RichText::new(row_label)
                                 .size(11.0)
@@ -594,6 +624,7 @@ impl MainWindow {
                                     badge_color
                                 }),
                         )
+                        .wrap_mode(egui::TextWrapMode::Truncate)
                         .fill(if selected {
                             palette.selection_fill
                         } else {
@@ -607,8 +638,12 @@ impl MainWindow {
                                 palette.card_border
                             },
                         ))
-                        .min_size(egui::vec2(ui.available_width(), 24.0));
-                        if ui.add(btn).clicked() {
+                        .min_size(egui::vec2(row_w, 24.0));
+                        if ui
+                            .add_sized(egui::vec2(row_w, 24.0), btn)
+                            .on_hover_text(full_hover)
+                            .clicked()
+                        {
                             clicked_report_id = Some(rep.id.clone());
                         }
                     }
@@ -740,6 +775,40 @@ impl MainWindow {
                 }
             });
 
+            if report.uploaded_report_id.is_none()
+                && report.auto_send_eligible
+                && !report.is_manual_snapshot
+            {
+                ui.add_space(3.0);
+                let queue_status = if let Some(ref err) = report.last_upload_error {
+                    if self.config.auto_send_crash_reports {
+                        format!(
+                            "Queued for automatic retry (attempts: {}): {}",
+                            report.upload_attempts, err
+                        )
+                    } else {
+                        format!(
+                            "Last auto-send attempt failed (attempts: {}): {} (auto-send is off).",
+                            report.upload_attempts, err
+                        )
+                    }
+                } else if !self.config.auto_send_crash_reports {
+                    "Queued locally (auto-send is currently off; click Send Report to Developers above to submit manually).".to_string()
+                } else if report.upload_attempts > 0 {
+                    format!(
+                        "Queued for automatic retry (attempts: {}).",
+                        report.upload_attempts
+                    )
+                } else {
+                    "Queued for automatic submission to OxideStrap developers (retries automatically on startup, or click Send now).".to_string()
+                };
+                ui.label(
+                    egui::RichText::new(queue_status)
+                        .size(10.5)
+                        .color(palette.text_muted),
+                );
+            }
+
             ui.add_space(6.0);
 
             // Detailed structured view
@@ -790,88 +859,100 @@ impl MainWindow {
                         });
 
                     ui.add_space(6.0);
-                    egui::Grid::new("crash_report_meta_grid")
-                        .num_columns(2)
-                        .spacing([14.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.strong(tr_str(ui_lang, "Report ID:"));
-                            ui.monospace(&report.id);
-                            ui.end_row();
+                    let mut meta_rows: Vec<(&str, String)> = vec![
+                        (tr_str(ui_lang, "Report ID:"), report.id.clone()),
+                        (
+                            tr_str(ui_lang, "Captured (UTC):"),
+                            report.captured_at_utc.clone(),
+                        ),
+                        (
+                            tr_str(ui_lang, "Exit Code:"),
+                            format!("{} ({})", report.exit_code_hex, report.exit_code_name),
+                        ),
+                    ];
+                    if let Some(secs) = report.session_duration_secs {
+                        meta_rows.push((tr_str(ui_lang, "Session Uptime:"), format!("{}s", secs)));
+                    }
+                    meta_rows.push((
+                        tr_str(ui_lang, "OxideStrap / Roblox:"),
+                        format!(
+                            "OxideStrap v{} | Roblox: {} | Safe Mode: {}",
+                            report.oxidestrap_version,
+                            report.roblox_version.as_deref().unwrap_or("N/A"),
+                            report.safe_mode
+                        ),
+                    ));
+                    if report.place_id.is_some() || report.job_id.is_some() {
+                        meta_rows.push((
+                            tr_str(ui_lang, "Experience:"),
+                            format!(
+                                "PlaceId={} | JobId={}",
+                                report
+                                    .place_id
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|| "N/A".to_string()),
+                                report.job_id.as_deref().unwrap_or("N/A")
+                            ),
+                        ));
+                    }
+                    meta_rows.push((
+                        tr_str(ui_lang, "OS / Hardware:"),
+                        format!("{} | {}", report.os_version, report.hardware_summary),
+                    ));
+                    meta_rows.push((
+                        tr_str(ui_lang, "CPU / GPU SDKs:"),
+                        format!(
+                            "{} | {}",
+                            report.cpu_pinning_strategy, report.vendor_gpu_sdks
+                        ),
+                    ));
+                    meta_rows.push((
+                        tr_str(ui_lang, "Renderer / FPS:"),
+                        format!(
+                            "{} | {} FPS | Boost: {}",
+                            report.rendering_api,
+                            report.target_fps,
+                            report.active_network_boost.as_deref().unwrap_or("None")
+                        ),
+                    ));
+                    if let Some(ref lf) = report.log_file_name {
+                        meta_rows.push((tr_str(ui_lang, "Matched Log:"), lf.clone()));
+                    }
+                    if !report.crash_dumps_detected.is_empty() {
+                        meta_rows.push((
+                            tr_str(ui_lang, "Crashpad Dumps:"),
+                            report.crash_dumps_detected.join(", "),
+                        ));
+                    }
 
-                            ui.strong(tr_str(ui_lang, "Captured (UTC):"));
-                            ui.monospace(&report.captured_at_utc);
-                            ui.end_row();
-
-                            ui.strong(tr_str(ui_lang, "Exit Code:"));
-                            ui.monospace(format!(
-                                "{} ({})",
-                                report.exit_code_hex, report.exit_code_name
-                            ));
-                            ui.end_row();
-
-                            if let Some(secs) = report.session_duration_secs {
-                                ui.strong(tr_str(ui_lang, "Session Uptime:"));
-                                ui.monospace(format!("{}s", secs));
-                                ui.end_row();
-                            }
-
-                            ui.strong(tr_str(ui_lang, "OxideStrap / Roblox:"));
-                            ui.monospace(format!(
-                                "OxideStrap v{} | Roblox: {} | Safe Mode: {}",
-                                report.oxidestrap_version,
-                                report.roblox_version.as_deref().unwrap_or("N/A"),
-                                report.safe_mode
-                            ));
-                            ui.end_row();
-
-                            if report.place_id.is_some() || report.job_id.is_some() {
-                                ui.strong(tr_str(ui_lang, "Experience:"));
-                                ui.monospace(format!(
-                                    "PlaceId={} | JobId={}",
-                                    report
-                                        .place_id
-                                        .map(|p| p.to_string())
-                                        .unwrap_or_else(|| "N/A".to_string()),
-                                    report.job_id.as_deref().unwrap_or("N/A")
-                                ));
-                                ui.end_row();
-                            }
-
-                            ui.strong(tr_str(ui_lang, "OS / Hardware:"));
-                            ui.monospace(format!(
-                                "{} | {}",
-                                report.os_version, report.hardware_summary
-                            ));
-                            ui.end_row();
-
-                            ui.strong(tr_str(ui_lang, "CPU / GPU SDKs:"));
-                            ui.monospace(format!(
-                                "{} | {}",
-                                report.cpu_pinning_strategy, report.vendor_gpu_sdks
-                            ));
-                            ui.end_row();
-
-                            ui.strong(tr_str(ui_lang, "Renderer / FPS:"));
-                            ui.monospace(format!(
-                                "{} | {} FPS | Boost: {}",
-                                report.rendering_api,
-                                report.target_fps,
-                                report.active_network_boost.as_deref().unwrap_or("None")
-                            ));
-                            ui.end_row();
-
-                            if let Some(ref lf) = report.log_file_name {
-                                ui.strong(tr_str(ui_lang, "Matched Log:"));
-                                ui.monospace(lf);
-                                ui.end_row();
-                            }
-
-                            if !report.crash_dumps_detected.is_empty() {
-                                ui.strong(tr_str(ui_lang, "Crashpad Dumps:"));
-                                ui.monospace(report.crash_dumps_detected.join(", "));
-                                ui.end_row();
-                            }
-                        });
+                    let meta_avail = ui.available_width();
+                    if meta_avail < 460.0 {
+                        for (lbl, val) in &meta_rows {
+                            ui.strong(*lbl);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(val).monospace()).wrap(),
+                            );
+                            ui.add_space(3.0);
+                        }
+                    } else {
+                        let val_w = (meta_avail - 148.0).max(160.0);
+                        egui::Grid::new("crash_report_meta_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 4.0])
+                            .show(ui, |ui| {
+                                for (lbl, val) in &meta_rows {
+                                    ui.strong(*lbl);
+                                    ui.allocate_ui(egui::vec2(val_w, 0.0), |ui| {
+                                        ui.set_max_width(val_w);
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(val).monospace())
+                                                .wrap(),
+                                        );
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    }
 
                     if let Some(ref msg) = report.panic_message {
                         ui.add_space(8.0);
@@ -879,12 +960,27 @@ impl MainWindow {
                             tr_str(ui_lang, "OxideStrap Panic Details & Backtrace"),
                             |ui| {
                                 if let Some(ref loc) = report.panic_location {
-                                    ui.monospace(tr_owned(
-                                        ui_lang,
-                                        &format!("Location: {}", loc),
-                                    ));
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(tr_owned(
+                                                ui_lang,
+                                                &format!("Location: {}", loc),
+                                            ))
+                                            .monospace(),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
-                                ui.monospace(tr_owned(ui_lang, &format!("Message: {}", msg)));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(tr_owned(
+                                            ui_lang,
+                                            &format!("Message: {}", msg),
+                                        ))
+                                        .monospace(),
+                                    )
+                                    .wrap(),
+                                );
                                 if let Some(ref bt) = report.panic_backtrace {
                                     ui.add_space(4.0);
                                     let mut bt_view = bt.clone();
@@ -995,7 +1091,7 @@ impl MainWindow {
 
         if do_send_devs {
             let report = self.qol.cached_crash_reports.0[selected_idx].clone();
-            self.start_submit_crash_report_to_developers(&report);
+            self.start_submit_crash_report_to_developers(ui.ctx(), &report);
         } else if do_github {
             let report = self.qol.cached_crash_reports.0[selected_idx].clone();
             self.open_github_crash_issue(ui, &report);

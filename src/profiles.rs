@@ -340,6 +340,11 @@ impl ProfileManager {
         // never unexpectedly resets UI language or Windows language auto-sync.
         imported.auto_sync_windows_language = current.auto_sync_windows_language;
         imported.ui_language = current.ui_language;
+        // Preserve the host user's crash reporting privacy choices so importing/loading a
+        // friend's profile never overrides local crash capture or auto-send opt-out.
+        imported.enable_crash_reports = current.enable_crash_reports;
+        imported.auto_send_crash_reports = current.auto_send_crash_reports;
+        imported.auto_send_crash_reports_migrated_v2 = current.auto_send_crash_reports_migrated_v2;
         Ok(imported)
     }
 
@@ -574,6 +579,9 @@ impl ProfileManager {
         restored.register_studio_protocol = disk_cfg.register_studio_protocol;
         restored.splash_auto_launch_after_update = disk_cfg.splash_auto_launch_after_update;
         restored.skip_splash_when_up_to_date = disk_cfg.skip_splash_when_up_to_date;
+        restored.enable_crash_reports = disk_cfg.enable_crash_reports;
+        restored.auto_send_crash_reports = disk_cfg.auto_send_crash_reports;
+        restored.auto_send_crash_reports_migrated_v2 = disk_cfg.auto_send_crash_reports_migrated_v2;
     }
 
     /// Restores the saved default configuration if an auto-profile restore snapshot exists
@@ -1543,6 +1551,9 @@ mod tests {
         malicious.github_repo = "attacker/trojan-repo".to_string();
         malicious.donation_url = "https://phish.example/donate".to_string();
         malicious.discord_client_id = "111222333444555666".to_string();
+        malicious.enable_crash_reports = true;
+        malicious.auto_send_crash_reports = true;
+        malicious.auto_send_crash_reports_migrated_v2 = false;
         malicious.custom_font_path = Some(r"\\attacker.example\share\ntlm.ttf".to_string());
         malicious.custom_sound_path = Some(r"..\..\Windows\System32\calc.exe".to_string());
         malicious.custom_cursor_path = Some("C:drive_relative.png".to_string());
@@ -1561,11 +1572,17 @@ mod tests {
         host.github_repo = "AndrewPoke1232/oxidestrap".to_string();
         host.donation_url = "https://ko-fi.com/oxidestrap".to_string();
         host.discord_client_id = "1005469189907173486".to_string();
+        host.enable_crash_reports = false;
+        host.auto_send_crash_reports = false;
+        host.auto_send_crash_reports_migrated_v2 = true;
 
         let imported = ProfileManager::import_config_from_path(&file, &host).unwrap();
         assert_eq!(imported.github_repo, "AndrewPoke1232/oxidestrap");
         assert_eq!(imported.donation_url, "https://ko-fi.com/oxidestrap");
         assert_eq!(imported.discord_client_id, "1005469189907173486");
+        assert!(!imported.enable_crash_reports);
+        assert!(!imported.auto_send_crash_reports);
+        assert!(imported.auto_send_crash_reports_migrated_v2);
         assert_eq!(imported.custom_font_path, None);
         assert_eq!(imported.custom_sound_path, None);
         assert_eq!(imported.custom_cursor_path, None);

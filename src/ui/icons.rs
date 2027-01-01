@@ -729,11 +729,22 @@ fn paint_icon_label_button(
     rounding: Rounding,
 ) -> Response {
     let font_id = FontId::proportional(font_size);
-    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id, text_color));
+    let avail_w = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let max_text_w = (avail_w - icon_size - gap - padding.x * 2.0).max(40.0);
+    let galley_flat = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), text_color));
+    let galley = if !label.is_empty() && galley_flat.size().x > max_text_w {
+        ui.fonts(|f| f.layout(label.to_owned(), font_id, text_color, max_text_w))
+    } else {
+        galley_flat
+    };
     let content_w = if label.is_empty() {
         icon_size
     } else {
-        icon_size + gap + galley.size().x
+        icon_size + gap + galley.size().x.min(max_text_w)
     };
     let content_h = galley.size().y.max(icon_size);
     let desired_size = Vec2::new(content_w + padding.x * 2.0, content_h + padding.y * 2.0);
@@ -741,14 +752,15 @@ fn paint_icon_label_button(
 
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&response);
-        let painter = ui.painter();
-        painter.rect(rect, rounding, visuals.bg_fill, visuals.bg_stroke);
+        ui.painter()
+            .rect(rect, rounding, visuals.bg_fill, visuals.bg_stroke);
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
 
         let icon_rect = Rect::from_min_size(
             Pos2::new(rect.left() + padding.x, rect.center().y - icon_size * 0.5),
             Vec2::splat(icon_size),
         );
-        paint_ui_icon(painter, icon_rect, icon, icon_color);
+        paint_ui_icon(&painter, icon_rect, icon, icon_color);
 
         if !label.is_empty() {
             let text_pos = Pos2::new(
@@ -779,9 +791,26 @@ fn paint_selectable_pill(
     } else {
         palette.text_primary
     };
-    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(font_size), text_color));
+    let font_id = FontId::proportional(font_size);
+    let avail_w = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let max_text_w = (avail_w - icon_size - gap - padding.x * 2.0).max(36.0);
+    let galley_flat = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), text_color));
+    let galley = if !label.is_empty() && galley_flat.size().x > max_text_w {
+        ui.fonts(|f| f.layout(label.to_owned(), font_id, text_color, max_text_w))
+    } else {
+        galley_flat
+    };
+    let content_w = if label.is_empty() {
+        icon_size
+    } else {
+        icon_size + gap + galley.size().x.min(max_text_w)
+    };
     let desired_size = Vec2::new(
-        icon_size + gap + galley.size().x + padding.x * 2.0,
+        content_w + padding.x * 2.0,
         galley.size().y.max(icon_size) + padding.y * 2.0,
     );
     let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
@@ -803,21 +832,23 @@ fn paint_selectable_pill(
         } else {
             (Color32::TRANSPARENT, Stroke::NONE, palette.text_muted)
         };
-        let painter = ui.painter();
         if fill != Color32::TRANSPARENT || stroke.width > 0.0 {
-            painter.rect(rect, rounding, fill, stroke);
+            ui.painter().rect(rect, rounding, fill, stroke);
         }
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let icon_rect = Rect::from_min_size(
             Pos2::new(rect.left() + padding.x, rect.center().y - icon_size * 0.5),
             Vec2::splat(icon_size),
         );
-        paint_ui_icon(painter, icon_rect, icon, icon_color);
+        paint_ui_icon(&painter, icon_rect, icon, icon_color);
 
-        let text_pos = Pos2::new(
-            icon_rect.right() + gap,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        painter.galley(text_pos, galley, text_color);
+        if !label.is_empty() {
+            let text_pos = Pos2::new(
+                icon_rect.right() + gap,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            painter.galley(text_pos, galley, text_color);
+        }
     }
 
     response.on_hover_cursor(CursorIcon::PointingHand)
@@ -1088,15 +1119,19 @@ pub fn icon_only_button(
 pub fn icon_heading(ui: &mut egui::Ui, palette: &ThemePalette, icon: UiIcon, text: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
         if ui.is_rect_visible(icon_rect) {
             paint_ui_icon(ui.painter(), icon_rect, icon, palette.accent_primary);
         }
-        ui.label(
-            egui::RichText::new(text)
-                .size(14.0)
-                .strong()
-                .color(palette.accent_primary),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .size(14.0)
+                    .strong()
+                    .color(palette.accent_primary),
+            )
+            .wrap(),
         );
     });
 }
@@ -1273,5 +1308,87 @@ mod tests {
             color_for_rendering_api(&RenderingApi::Direct3D10, &palette),
             Color32::from_rgb(245, 195, 90)
         );
+    }
+
+    #[test]
+    fn test_wrapping_icon_widgets_stay_within_narrow_200px_container() {
+        let palette = ThemePalette::for_theme(UiTheme::OxideMidnight);
+        let ctx = egui::Context::default();
+        let long_label =
+            "Configure Advanced Low-Latency Graphics Pipeline Preset and Custom Shader Engine";
+        assert_eq!(long_label.len(), 80);
+
+        let container_w = 200.0_f32;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(container_w, 480.0))),
+            ..Default::default()
+        };
+
+        let mut btn_rect = Rect::NOTHING;
+        let mut small_btn_rect = Rect::NOTHING;
+        let mut tab_rect = Rect::NOTHING;
+        let mut subtab_rect = Rect::NOTHING;
+        let mut heading_rect = Rect::NOTHING;
+
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    ui.set_max_width(container_w);
+                    btn_rect = icon_button(ui, &palette, UiIcon::Play, long_label).rect;
+                    small_btn_rect =
+                        icon_small_button(ui, UiIcon::Refresh, palette.accent_primary, long_label)
+                            .rect;
+                    tab_rect =
+                        icon_selectable_tab(ui, &palette, true, UiIcon::Performance, long_label)
+                            .rect;
+                    subtab_rect =
+                        icon_subtab_button(ui, &palette, false, UiIcon::Sliders, long_label).rect;
+                    heading_rect = ui
+                        .scope(|ui| {
+                            icon_heading(ui, &palette, UiIcon::Performance, long_label);
+                        })
+                        .response
+                        .rect;
+                });
+        });
+
+        for (name, rect) in [
+            ("icon_button", btn_rect),
+            ("icon_small_button", small_btn_rect),
+            ("icon_selectable_tab", tab_rect),
+            ("icon_subtab_button", subtab_rect),
+            ("icon_heading", heading_rect),
+        ] {
+            assert!(
+                rect.width() <= container_w + 0.5 && rect.right() <= container_w + 0.5,
+                "{} exceeded {}px container width: rect={:?}",
+                name,
+                container_w,
+                rect
+            );
+            assert!(
+                rect.height() > 26.0,
+                "{} should wrap 80-char label onto multiple lines inside 200px: rect={:?}",
+                name,
+                rect
+            );
+        }
+
+        // Verify no painted shape visually extends past the 200px container border
+        for clipped in &out.shapes {
+            let b = clipped.shape.visual_bounding_rect();
+            if b.is_positive() {
+                let visible = b.intersect(clipped.clip_rect);
+                if visible.is_positive() {
+                    assert!(
+                        visible.right() <= container_w + 1.0,
+                        "Painted shape overflowed 200px container: visible={:?}, shape={:?}",
+                        visible,
+                        clipped.shape
+                    );
+                }
+            }
+        }
     }
 }

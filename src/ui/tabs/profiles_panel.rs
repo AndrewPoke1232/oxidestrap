@@ -18,25 +18,59 @@ impl MainWindow {
         let ui_lang = effective_language(&self.config);
         let palette = ThemePalette::for_config(&self.config);
         StyleManager::card_frame(&palette).show(ui, |ui| {
-            let avail = ui.available_width();
-            let place_w = (avail * 0.42).clamp(160.0, 290.0);
-            let job_w = (avail * 0.26).clamp(120.0, 185.0);
+            let avail = ui.available_width().max(120.0);
             ui.horizontal_wrapped(|ui| {
                 let (icon_rect, _) =
                     ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                 if ui.is_rect_visible(icon_rect) {
                     paint_ui_icon(ui.painter(), icon_rect, UiIcon::Link, palette.accent_secondary);
                 }
-                ui.label(
-                    egui::RichText::new(tr_str(
-                        ui_lang,
-                        "Direct Quick-Join (Place ID / URL / Job ID):",
-                    ))
-                    .strong()
-                    .size(12.0)
-                    .color(palette.accent_secondary),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "Direct Quick-Join (Place ID / URL / Job ID):",
+                        ))
+                        .strong()
+                        .size(12.0)
+                        .color(palette.accent_secondary),
+                    )
+                    .wrap(),
                 );
+            });
+            ui.add_space(4.0);
 
+            // Keep singleline TextEdits strictly inside `avail` so they never push ScrollArea width past viewport
+            let inputs_side_by_side = avail >= 380.0;
+            let (place_w, job_w) = if inputs_side_by_side {
+                let p_w = ((avail - 10.0) * 0.58).clamp(150.0, 290.0);
+                let j_w = (avail - p_w - 10.0).clamp(110.0, 190.0);
+                (p_w, j_w)
+            } else {
+                let full_w = (avail - 8.0).max(120.0);
+                (full_w, full_w)
+            };
+
+            let mut enter_submitted = false;
+            if inputs_side_by_side {
+                ui.horizontal(|ui| {
+                    let place_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.quick_join_place_input)
+                            .hint_text(tr_str(
+                                ui_lang,
+                                "Place ID, placeId:jobId, roblox.com/games/..., or roblox://",
+                            ))
+                            .desired_width(place_w),
+                    );
+                    let job_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.quick_join_job_input)
+                            .hint_text(tr_str(ui_lang, "Optional Server Job ID"))
+                            .desired_width(job_w),
+                    );
+                    enter_submitted = (place_resp.lost_focus() || job_resp.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                });
+            } else {
                 let place_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.quick_join_place_input)
                         .hint_text(tr_str(
@@ -45,15 +79,18 @@ impl MainWindow {
                         ))
                         .desired_width(place_w),
                 );
+                ui.add_space(4.0);
                 let job_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.quick_join_job_input)
                         .hint_text(tr_str(ui_lang, "Optional Server Job ID"))
                         .desired_width(job_w),
                 );
-
-                let enter_submitted = (place_resp.lost_focus() || job_resp.lost_focus())
+                enter_submitted = (place_resp.lost_focus() || job_resp.lost_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            }
+            ui.add_space(4.0);
 
+            ui.horizontal_wrapped(|ui| {
                 let green = egui::Color32::from_rgb(80, 235, 145);
                 if icon_button_colored(
                     ui,
@@ -70,6 +107,32 @@ impl MainWindow {
                     || enter_submitted
                 {
                     self.launch_quick_join_from_inputs();
+                }
+
+                if self.config.use_rustudio_for_studio || self.cached_rustudio_exe.is_some() {
+                    if icon_small_button(
+                        ui,
+                        UiIcon::Code,
+                        palette.accent_primary,
+                        tr_str(ui_lang, "Edit in RuStudio"),
+                    )
+                    .on_hover_text(tr_str(
+                        ui_lang,
+                        "Open the entered Place ID, roblox.com/games/..., or create.roblox.com/.../places/... link directly in RuStudio",
+                    ))
+                    .clicked()
+                    {
+                        match crate::launcher::protocol::LaunchParams::parse_studio_edit_place_id(
+                            &self.quick_join_place_input,
+                        ) {
+                            Ok(place_id) => {
+                                self.launch_rustudio_place_id(place_id);
+                            }
+                            Err(err) => {
+                                self.status_msg = Some((err, true, Instant::now()));
+                            }
+                        }
+                    }
                 }
 
                 if icon_small_button(
@@ -217,6 +280,7 @@ impl MainWindow {
             ui.add_space(6.0);
 
             // Saved Named Profiles + Save As + Export/Import
+            let profiles_row_max_w = ui.available_width().max(120.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(tr_str(ui_lang, "Saved Profiles:"))
@@ -227,94 +291,113 @@ impl MainWindow {
                     ui.weak(tr_str(ui_lang, "(none saved yet)"));
                 } else {
                     let profiles_snapshot = self.available_profiles.clone();
+                    let btn_font = egui::TextStyle::Button.resolve(ui.style());
+                    let chip_h = ui.spacing().interact_size.y;
                     for name in profiles_snapshot {
                         let is_active =
                             self.config.active_profile_name.as_deref() == Some(name.as_str());
-                        if ui.selectable_label(is_active, &name).clicked() {
-                            match ProfileManager::load_profile(&name, &self.config) {
-                                Ok(loaded) => {
-                                    self.config = loaded;
-                                    self.refresh_after_config_replace();
-                                    self.status_msg = Some((
-                                        tr_owned(
-                                            ui_lang,
-                                            &format!("Loaded profile '{}'.", name),
-                                        ),
-                                        false,
-                                        Instant::now(),
-                                    ));
-                                }
-                                Err(e) => {
-                                    self.status_msg = Some((e, true, Instant::now()));
-                                }
-                            }
-                        }
-                        if icon_only_button(
-                            ui,
-                            UiIcon::Close,
-                            egui::Color32::from_rgb(255, 115, 115),
-                            18.0,
-                        )
-                        .on_hover_text(tr_owned(
-                            ui_lang,
-                            &format!("Delete saved profile '{}'", name),
-                        ))
-                        .clicked()
-                        {
-                            match ProfileManager::delete_profile(&name) {
-                                Ok(_) => {
-                                    let was_active = self.config.active_profile_name.as_deref()
-                                        == Some(name.as_str());
-                                    if was_active {
-                                        self.config.active_profile_name = None;
+                        let name_w = ui.fonts(|f| {
+                            f.layout_no_wrap(name.clone(), btn_font.clone(), egui::Color32::WHITE)
+                                .size()
+                                .x
+                        });
+                        let chip_w = (name_w + 34.0).min(profiles_row_max_w);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(chip_w, chip_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if ui.selectable_label(is_active, &name).clicked() {
+                                    match ProfileManager::load_profile(&name, &self.config) {
+                                        Ok(loaded) => {
+                                            self.config = loaded;
+                                            self.refresh_after_config_replace();
+                                            self.status_msg = Some((
+                                                tr_owned(
+                                                    ui_lang,
+                                                    &format!("Loaded profile '{}'.", name),
+                                                ),
+                                                false,
+                                                Instant::now(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.status_msg = Some((e, true, Instant::now()));
+                                        }
                                     }
-                                    let pruned = ProfileManager::prune_rules_for_deleted_profile(
-                                        &mut self.config,
-                                        &name,
-                                    );
-                                    if self.qol.selected_rule_profile.as_deref()
-                                        == Some(name.as_str())
-                                    {
-                                        self.qol.selected_rule_profile = None;
-                                    }
-                                    if was_active || pruned > 0 {
-                                        self.save_config_checked();
-                                    }
-                                    self.available_profiles = ProfileManager::list_profiles();
-                                    let msg = if pruned > 0 {
-                                        tr_owned(
-                                            ui_lang,
-                                            &format!(
-                                                "Deleted profile '{}' and removed {} bound PlaceId rule(s).",
-                                                name, pruned
-                                            ),
-                                        )
-                                    } else {
-                                        tr_owned(
-                                            ui_lang,
-                                            &format!("Deleted profile '{}'.", name),
-                                        )
-                                    };
-                                    self.status_msg = Some((msg, false, Instant::now()));
                                 }
-                                Err(e) => {
-                                    self.status_msg = Some((e, true, Instant::now()));
+                                if icon_only_button(
+                                    ui,
+                                    UiIcon::Close,
+                                    egui::Color32::from_rgb(255, 115, 115),
+                                    18.0,
+                                )
+                                .on_hover_text(tr_owned(
+                                    ui_lang,
+                                    &format!("Delete saved profile '{}'", name),
+                                ))
+                                .clicked()
+                                {
+                                    match ProfileManager::delete_profile(&name) {
+                                        Ok(_) => {
+                                            let was_active =
+                                                self.config.active_profile_name.as_deref()
+                                                    == Some(name.as_str());
+                                            if was_active {
+                                                self.config.active_profile_name = None;
+                                            }
+                                            let pruned =
+                                                ProfileManager::prune_rules_for_deleted_profile(
+                                                    &mut self.config,
+                                                    &name,
+                                                );
+                                            if self.qol.selected_rule_profile.as_deref()
+                                                == Some(name.as_str())
+                                            {
+                                                self.qol.selected_rule_profile = None;
+                                            }
+                                            if was_active || pruned > 0 {
+                                                self.save_config_checked();
+                                            }
+                                            self.available_profiles =
+                                                ProfileManager::list_profiles();
+                                            let msg = if pruned > 0 {
+                                                tr_owned(
+                                                    ui_lang,
+                                                    &format!(
+                                                        "Deleted profile '{}' and removed {} bound PlaceId rule(s).",
+                                                        name, pruned
+                                                    ),
+                                                )
+                                            } else {
+                                                tr_owned(
+                                                    ui_lang,
+                                                    &format!("Deleted profile '{}'.", name),
+                                                )
+                                            };
+                                            self.status_msg = Some((msg, false, Instant::now()));
+                                        }
+                                        Err(e) => {
+                                            self.status_msg = Some((e, true, Instant::now()));
+                                        }
+                                    }
                                 }
-                            }
-                        }
+                            },
+                        );
                     }
                 }
             });
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                let prof_input_w = ui.available_width().clamp(120.0, 185.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_profile_name_input)
                         .hint_text(tr_str(
                             ui_lang,
                             "Profile name (e.g. PvP, StudioWork)...",
                         ))
-                        .desired_width(185.0),
+                        .desired_width(prof_input_w),
                 );
                 if icon_small_button(
                     ui,
@@ -544,13 +627,14 @@ impl MainWindow {
                         }
                     });
 
+                let rule_input_w = ui.available_width().clamp(120.0, 295.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.qol.place_rule_input)
                         .hint_text(tr_str(
                             ui_lang,
                             "Place ID(s) or roblox.com/games/... URLs (comma/space separated)",
                         ))
-                        .desired_width(295.0),
+                        .desired_width(rule_input_w),
                 );
 
                 let can_bind = !self.available_profiles.is_empty()

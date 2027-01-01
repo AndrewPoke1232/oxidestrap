@@ -1,4 +1,4 @@
-//! Automatic Local Crash Reports & Pre-Filled GitHub Issue Submission
+//! Automatic Local Crash Reports & Privacy-Redacted Crash Submission
 //!
 //! Captures privacy-redacted crash diagnostics whenever:
 //! - Roblox Player (`RobloxPlayerBeta.exe`) crashes or emits fatal log/dump evidence,
@@ -6,19 +6,23 @@
 //! - OxideStrap itself encounters an unexpected Rust panic.
 //!
 //! Safety & privacy invariants:
-//! - 100% local on-disk storage (`%LocalAppData%\OxideStrap\crash_reports\`, capped at 25 files).
-//! - Zero automatic network uploads; users explicitly review and click Submit on the
-//!   pre-filled GitHub Issue (`AndrewPoke1232/oxidestrap/issues/new`) when they choose to share.
+//! - Local on-disk storage (`%LocalAppData%\OxideStrap\crash_reports\`, capped at 25 files).
+//! - Automatic privacy-redacted submission to OxideStrap's Crash Inbox is enabled by default
+//!   (`AppConfig::auto_send_crash_reports = true`) and can be disabled anytime in Settings;
+//!   manual submission and pre-filled GitHub Issues (`AndrewPoke1232/oxidestrap/issues/new`)
+//!   remain available in the Crash Reports tab.
 //! - Redacts Windows usernames (`C:\Users\<USER>\`), `.ROBLOSECURITY` cookies, auth tickets,
-//!   bearer/session tokens, and Crashpad `sentry_key` values before saving or copying.
+//!   bearer/session tokens, and Crashpad `sentry_key` values before saving or transmitting.
 //! - Zero process injection or debugging hooks: reads `GetExitCodeProcess` only after exit,
-//!   plus read-only scanning of Roblox's own logs and Crashpad `.dmp` metadata.
+//!   plus read-only scanning of Roblox's own logs and Crashpad/WER `.dmp` metadata.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -42,10 +46,154 @@ const MAX_GITHUB_ISSUE_URL_LEN: usize = 5_500;
 const MAX_INBOX_UPLOAD_BYTES: usize = 62_000;
 const MAX_ACCEPTED_POW_BITS: u32 = 22;
 const MAX_POW_ITERATIONS: u64 = 8_000_000;
+const AUTO_SEND_MAX_ATTEMPTS: u32 = 6;
+const AUTO_SEND_MAX_PER_WAVE: usize = 2;
+const AUTO_SEND_MAX_AGE_SECS: u64 = 14 * 86_400;
+const CRASH_UPLOAD_MUTEX_NAME: &str = "Local\\OxideStrap_CrashUpload_Lock";
 
 static PANIC_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CRASH_REPORTS_ENABLED_CACHE: AtomicBool = AtomicBool::new(true);
 static REPORT_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CRASH_UPLOAD_WAVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static INBOX_AGENT: OnceLock<Result<ureq::Agent, String>> = OnceLock::new();
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Returns the required retry backoff in seconds before the next automatic crash upload attempt.
+pub fn auto_send_backoff_secs(upload_attempts: u32) -> u64 {
+    match upload_attempts {
+        0 => 0,
+        1 => 30,
+        2 => 120,
+        3 => 600,
+        4 => 1800,
+        _ => 7200,
+    }
+}
+
+fn is_report_within_max_age(report: &CrashReport, now_unix: u64, max_age_secs: u64) -> bool {
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&report.captured_at_utc) else {
+        return false;
+    };
+    let ts = parsed.timestamp();
+    if ts < 0 {
+        return false;
+    }
+    now_unix.saturating_sub(ts as u64) <= max_age_secs
+}
+
+fn is_report_eligible_for_auto_send(report: &CrashReport, now_unix: u64) -> bool {
+    if !report.auto_send_eligible
+        || report.is_manual_snapshot
+        || report.uploaded_report_id.is_some()
+        || report.upload_attempts >= AUTO_SEND_MAX_ATTEMPTS
+    {
+        return false;
+    }
+    if !is_report_within_max_age(report, now_unix, AUTO_SEND_MAX_AGE_SECS) {
+        return false;
+    }
+    if report.upload_attempts > 0 {
+        if let Some(last_try) = report.last_upload_attempt_unix {
+            let required = auto_send_backoff_secs(report.upload_attempts);
+            if now_unix.saturating_sub(last_try) < required {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+struct CrashUploadLockGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    mutex_acquired: bool,
+}
+
+impl CrashUploadLockGuard {
+    fn try_acquire(timeout_ms: u32) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                CreateMutexW, ReleaseMutex, WaitForSingleObject,
+            };
+
+            let wide: Vec<u16> = CRASH_UPLOAD_MUTEX_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+                if !handle.is_null() {
+                    let wait_res = WaitForSingleObject(handle, timeout_ms);
+                    // 0 = WAIT_OBJECT_0, 0x80 = WAIT_ABANDONED
+                    if wait_res == 0 || wait_res == 0x80 {
+                        if CRASH_UPLOAD_WAVE_ACTIVE
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            let _ = ReleaseMutex(handle);
+                            CloseHandle(handle);
+                            return None;
+                        }
+                        return Some(Self {
+                            handle,
+                            mutex_acquired: true,
+                        });
+                    }
+                    CloseHandle(handle);
+                    return None;
+                }
+            }
+            // Fallback to in-process guard only if OS mutex could not be created
+            if CRASH_UPLOAD_WAVE_ACTIVE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return None;
+            }
+            Some(Self {
+                handle: std::ptr::null_mut(),
+                mutex_acquired: false,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = timeout_ms;
+            if CRASH_UPLOAD_WAVE_ACTIVE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return None;
+            }
+            Some(Self {})
+        }
+    }
+}
+
+impl Drop for CrashUploadLockGuard {
+    fn drop(&mut self) {
+        CRASH_UPLOAD_WAVE_ACTIVE.store(false, Ordering::Release);
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            if !self.handle.is_null() {
+                if self.mutex_acquired {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
 
 /// Updates the lock-free cache of `AppConfig::enable_crash_reports` read by the Rust panic hook.
 #[allow(dead_code)]
@@ -158,6 +306,14 @@ pub struct CrashReport {
     pub uploaded_report_id: Option<String>,
     #[serde(default)]
     pub uploaded_at_utc: Option<String>,
+    #[serde(default)]
+    pub auto_send_eligible: bool,
+    #[serde(default)]
+    pub upload_attempts: u32,
+    #[serde(default)]
+    pub last_upload_attempt_unix: Option<u64>,
+    #[serde(default)]
+    pub last_upload_error: Option<String>,
 }
 
 impl Default for CrashReport {
@@ -199,6 +355,10 @@ impl Default for CrashReport {
             panic_backtrace: None,
             uploaded_report_id: None,
             uploaded_at_utc: None,
+            auto_send_eligible: false,
+            upload_attempts: 0,
+            last_upload_attempt_unix: None,
+            last_upload_error: None,
         }
     }
 }
@@ -208,6 +368,35 @@ pub struct CrashSubmitReceipt {
     pub report_id: String,
     pub fingerprint: String,
     pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SubmitWaveError {
+    message: String,
+    abort_wave: bool,
+}
+
+impl SubmitWaveError {
+    fn rate_limited(message: String) -> Self {
+        Self {
+            message,
+            abort_wave: true,
+        }
+    }
+
+    fn transport(message: String) -> Self {
+        Self {
+            message,
+            abort_wave: true,
+        }
+    }
+
+    fn permanent(message: String) -> Self {
+        Self {
+            message,
+            abort_wave: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,9 +439,25 @@ pub fn count_leading_zero_bits(bytes: &[u8]) -> u32 {
     count
 }
 
+#[inline]
+fn format_u64_ascii(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut i = 20usize;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[i..]
+}
+
 /// Solves a SHA-256 Proof-of-Work challenge (`SHA-256("<challenge_id>:<nonce>")` having
-/// at least `difficulty_bits` leading zero bits). Bounded to `1..=22` bits and `8M` iterations
-/// so an untrusted server can never hang the client CPU.
+/// at least `difficulty_bits` leading zero bits). Pre-hashes `<challenge_id>:` once,
+/// formats decimal nonces onto a stack buffer, and fast-checks leading zero bytes.
+/// Bounded to `1..=22` bits and `8M` iterations so an untrusted server can never hang the CPU.
 pub fn solve_pow_challenge(challenge_id: &str, difficulty_bits: u32) -> Option<String> {
     use sha2::{Digest, Sha256};
 
@@ -264,17 +469,36 @@ pub fn solve_pow_challenge(challenge_id: &str, difficulty_bits: u32) -> Option<S
         return None;
     }
 
-    let mut buf = Vec::with_capacity(challenge_id.len() + 24);
-    buf.extend_from_slice(challenge_id.as_bytes());
-    buf.push(b':');
-    let prefix_len = buf.len();
+    let mut base_hasher = Sha256::new();
+    base_hasher.update(challenge_id.as_bytes());
+    base_hasher.update(b":");
 
+    let full_zero_bytes = (difficulty_bits / 8) as usize;
+    let rem_bits = difficulty_bits % 8;
+    let rem_mask: u8 = if rem_bits == 0 {
+        0
+    } else {
+        !((1u8 << (8 - rem_bits)) - 1)
+    };
+
+    let mut digits = [0u8; 20];
     for nonce in 0..MAX_POW_ITERATIONS {
-        buf.truncate(prefix_len);
-        use std::io::Write;
-        let _ = write!(&mut buf, "{}", nonce);
-        let digest = Sha256::digest(&buf);
-        if count_leading_zero_bits(&digest) >= difficulty_bits {
+        let slice = format_u64_ascii(nonce, &mut digits);
+        let mut hasher = base_hasher.clone();
+        hasher.update(slice);
+        let digest = hasher.finalize();
+
+        let mut ok = true;
+        let mut idx = 0usize;
+        while idx < full_zero_bytes {
+            if digest[idx] != 0 {
+                ok = false;
+                break;
+            }
+            idx += 1;
+        }
+        if ok && (rem_mask == 0 || (digest[full_zero_bytes] & rem_mask) == 0) {
+            debug_assert!(count_leading_zero_bits(&digest) >= difficulty_bits);
             return Some(nonce.to_string());
         }
     }
@@ -290,6 +514,8 @@ pub fn build_compact_upload_report(report: &CrashReport) -> CrashReport {
         .max(report.active_fastflags.len());
     let mut r = report.clone();
     r.active_fastflags_count = original_flags_count;
+    // Strip local-only transport error text so wire payloads stay minimal and never leak local URLs
+    r.last_upload_error = None;
 
     // Re-redact defensively before any network transmission and cap individual fields
     r.crash_reason = truncate_chars(&sanitize_text(&r.crash_reason), 1_024);
@@ -426,6 +652,7 @@ pub struct CrashCaptureContext {
     pub safe_mode: bool,
     pub place_id: Option<u64>,
     pub job_id: Option<String>,
+    pub known_log_path: Option<PathBuf>,
 }
 
 pub struct CrashReportManager;
@@ -649,18 +876,41 @@ pub fn decode_windows_exit_code(code: u32) -> (String, &'static str, bool) {
         0x0000_0103 => (hex, "STILL_ACTIVE (259)", false),
         0xC000_013A => (hex, "STATUS_CONTROL_C_EXIT (User/Console Close)", false),
         0x4001_0004 => (hex, "DBG_TERMINATE_PROCESS (System/User Close)", false),
+        0x4001_0005 => (hex, "DBG_CONTROL_C", false),
+        0x4001_0008 => (hex, "DBG_CONTROL_BREAK", false),
+        0x8007_04C7 => (hex, "ERROR_CANCELLED", false),
+        0xC000_010A => (hex, "STATUS_PROCESS_IS_TERMINATING", false),
+        0xFFFF_FFFF => (hex, "External Termination (-1)", false),
+        0x0000_0003 => (hex, "CRT Abort / SIGABRT (3)", true),
+        0x0000_023E => (hex, "ERROR_UNHANDLED_EXCEPTION (574)", true),
+        0x0000_042B => (hex, "ERROR_PROCESS_ABORTED (1067)", true),
         0x4000_0015 => (hex, "STATUS_FATAL_APP_EXIT", true),
         0xC000_0005 => (hex, "STATUS_ACCESS_VIOLATION", true),
         0xC000_00FD => (hex, "STATUS_STACK_OVERFLOW", true),
         0xC000_0409 => (hex, "STATUS_STACK_BUFFER_OVERRUN (Fail-Fast)", true),
         0xC000_001D => (hex, "STATUS_ILLEGAL_INSTRUCTION", true),
+        0xC000_0096 => (hex, "STATUS_PRIVILEGED_INSTRUCTION", true),
         0xC000_0374 => (hex, "STATUS_HEAP_CORRUPTION", true),
         0xC000_0094 => (hex, "STATUS_INTEGER_DIVIDE_BY_ZERO", true),
+        0xC000_008E => (hex, "STATUS_FLOAT_DIVIDE_BY_ZERO", true),
+        0xC000_0090 => (hex, "STATUS_FLOAT_INVALID_OPERATION", true),
+        0xC000_0095 => (hex, "STATUS_INTEGER_OVERFLOW", true),
+        0xC000_008C => (hex, "STATUS_ARRAY_BOUNDS_EXCEEDED", true),
         0xC000_0006 => (hex, "STATUS_IN_PAGE_ERROR", true),
         0xC000_0017 => (hex, "STATUS_NO_MEMORY", true),
         0xC000_0135 => (hex, "STATUS_DLL_NOT_FOUND", true),
+        0xC000_0139 => (hex, "STATUS_ENTRYPOINT_NOT_FOUND", true),
+        0xC000_0138 => (hex, "STATUS_ORDINAL_NOT_FOUND", true),
+        0xC000_007B => (hex, "STATUS_INVALID_IMAGE_FORMAT", true),
         0xC000_0142 => (hex, "STATUS_DLL_INIT_FAILED", true),
+        0xC000_0420 => (hex, "STATUS_ASSERTION_FAILURE", true),
+        0xC000_0602 => (hex, "STATUS_FAIL_FAST_EXCEPTION", true),
+        0xC000_0008 => (hex, "STATUS_INVALID_HANDLE", true),
+        0xC000_0025 => (hex, "STATUS_NONCONTINUABLE_EXCEPTION", true),
+        0xC000_0194 => (hex, "STATUS_POSSIBLE_DEADLOCK", true),
+        0x8000_0002 => (hex, "STATUS_DATATYPE_MISALIGNMENT", true),
         0x8000_0003 => (hex, "STATUS_BREAKPOINT (Assertion/Trap)", true),
+        0xCFFF_FFFF => (hex, "WER Hung Application Termination", true),
         0xE06D_7363 => (hex, "MSVC C++ Unhandled Exception", true),
         0xE043_4352 => (hex, "CLR Unhandled Exception", true),
         c if c >= 0x8000_0000 => (hex, "Abnormal Windows Exception / NTSTATUS", true),
@@ -668,8 +918,8 @@ pub fn decode_windows_exit_code(code: u32) -> (String, &'static str, bool) {
     }
 }
 
-/// Scans log text (typically last 256 KB of the session log) line-by-line (excluding
-/// `[FLog::Output]` Lua script print lines) for fatal Roblox / GPU / anti-cheat crash signatures.
+/// Scans log text (typically last 256 KB of the session log) line-by-line (excluding noisy
+/// script/UI/warning/HTTP channels) for fatal Roblox / GPU / native / anti-cheat crash signatures.
 pub fn detect_log_crash_signature(log_text: &str) -> Option<String> {
     let mut best: Option<(u8, &'static str)> = None;
     let mut record = |prio: u8, msg: &'static str| {
@@ -680,7 +930,14 @@ pub fn detect_log_crash_signature(log_text: &str) -> Option<String> {
 
     for line in log_text.lines() {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("[flog::output]") {
+        if lower.contains("[flog::output]")
+            || lower.contains("[flog::creatoroutput]")
+            || lower.contains("[flog::studiooutput]")
+            || lower.contains("[flog::luaapp]")
+            || lower.contains("[flog::scriptcontext]")
+            || lower.contains("[flog::warning]")
+            || lower.contains("[flog::http]")
+        {
             continue;
         }
         if lower.contains("0xc0000005") || lower.contains("access violation") {
@@ -689,43 +946,117 @@ pub fn detect_log_crash_signature(log_text: &str) -> Option<String> {
         if lower.contains("0xc000001d") || lower.contains("illegal instruction") {
             record(2, "Illegal Instruction (0xC000001D) - unsupported CPU instruction");
         }
-        if lower.contains("dxgi_error_device_removed") || lower.contains("dxgi_error_device_reset") {
-            record(3, "Direct3D GPU Device Reset (DXGI_ERROR_DEVICE_REMOVED / RESET)");
+        if lower.contains("0xc0000374") || lower.contains("heap corruption") {
+            record(3, "Heap Corruption (0xC0000374)");
+        }
+        if lower.contains("0xc0000409") || lower.contains("stack buffer overrun") {
+            record(4, "Stack Buffer Overrun (0xC0000409)");
+        }
+        if lower.contains("0xc00000fd") || lower.contains("stack overflow") {
+            record(5, "Stack Overflow (0xC00000FD)");
+        }
+        if lower.contains("0xc0000094") || lower.contains("integer divide by zero") {
+            record(6, "Integer Divide by Zero (0xC0000094)");
+        }
+        if lower.contains("0xc0000096") {
+            record(7, "Privileged Instruction (0xC0000096)");
+        }
+        if lower.contains("0xc0000135") {
+            record(8, "Missing DLL Dependency (0xC0000135)");
+        }
+        if lower.contains("0xc0000139") {
+            record(9, "DLL Entrypoint Not Found (0xC0000139)");
+        }
+        if lower.contains("0xc0000420") {
+            record(10, "Native Assertion Failure (0xC0000420)");
+        }
+        if lower.contains("0xe06d7363") {
+            record(11, "MSVC C++ Unhandled Exception (0xE06D7363)");
+        }
+        if lower.contains("pure virtual function call")
+            || lower.contains("abort() has been called")
+            || lower.contains("std::terminate")
+        {
+            record(12, "C++ Runtime Abort / Fatal Termination");
+        }
+        if lower.contains("dxgi_error_device_removed")
+            || lower.contains("dxgi_error_device_reset")
+            || lower.contains("dxgi_error_device_hung")
+            || lower.contains("dxgi_error_driver_internal_error")
+        {
+            record(13, "Direct3D GPU Device Reset (DXGI_ERROR_DEVICE_REMOVED / RESET)");
+        }
+        if lower.contains("d3d11createdevice failed")
+            || lower.contains("failed to create d3d11 device")
+        {
+            record(14, "Direct3D 11 Device Initialization Failure");
         }
         if lower.contains("vk_error_device_lost") {
-            record(4, "Vulkan GPU Device Lost (VK_ERROR_DEVICE_LOST)");
+            record(15, "Vulkan GPU Device Lost (VK_ERROR_DEVICE_LOST)");
         }
-        if lower.contains("vk_error_out_of_date_khr") || lower.contains("vk_error_surface_lost_khr") {
-            record(5, "Vulkan Swapchain Desync (VK_ERROR_OUT_OF_DATE_KHR)");
+        if lower.contains("vk_error_initialization_failed")
+            || lower.contains("vk_error_incompatible_driver")
+        {
+            record(16, "Vulkan Graphics Initialization / Driver Failure");
+        }
+        if lower.contains("vk_error_out_of_host_memory")
+            || lower.contains("vk_error_out_of_device_memory")
+        {
+            record(17, "Vulkan Out of Memory (VK_ERROR_OUT_OF_MEMORY)");
         }
         if (lower.contains("byfron") || lower.contains("hyperion"))
             && (lower.contains("violation")
                 || lower.contains("tamper")
-                || lower.contains("security error"))
+                || lower.contains("security error")
+                || lower.contains("unexpected error")
+                || lower.contains("integrity")
+                || lower.contains("terminated"))
         {
-            record(6, "Anti-Cheat Security Violation (Byfron/Hyperion)");
+            record(18, "Anti-Cheat Security Violation (Byfron/Hyperion)");
         }
         if lower.contains("failed to initialize crash reporter")
             || lower.contains("invaid_handler_path")
         {
-            record(7, "Startup Crash Reporter Initialization Failure");
+            record(19, "Startup Crash Reporter Initialization Failure");
         }
-        if lower.contains("std::bad_alloc") || lower.contains("out of memory") {
-            record(8, "Out of Memory (std::bad_alloc)");
+        if lower.contains("std::bad_alloc")
+            || (lower.contains("out of memory")
+                && !lower.contains("memory pressure")
+                && !lower.contains("memory budget")
+                && (lower.contains("fatal")
+                    || lower.contains("crash")
+                    || lower.contains("alloc")
+                    || lower.contains("failed")
+                    || lower.contains("dxgi")
+                    || lower.contains("vk_error")
+                    || lower.contains("critical")
+                    || lower.contains("[flog::graphics]")
+                    || lower.contains("[dflog::mimalloc]")))
+        {
+            record(20, "Out of Memory (std::bad_alloc)");
         }
         if lower.contains("hanging past timeout") {
-            record(9, "Client Hang Past Timeout (Process Freeze)");
+            record(21, "Client Hang Past Timeout (Process Freeze)");
         }
-        if lower.contains("roblox has crashed")
+        if lower.contains("an unexpected error occurred and roblox needs to quit")
+            || lower.contains("roblox has crashed")
             || lower.contains("fatal error occurred")
             || lower.contains("unhandled exception")
         {
-            record(10, "Fatal Engine Crash / Unhandled Exception");
+            record(22, "Fatal Engine Crash / Unhandled Exception");
         }
-        if lower.contains("error 280")
-            || (lower.contains("disconnection notification") && lower.contains("reason: 280"))
-        {
-            record(11, "Roblox Version Mismatch (Error 280)");
+        if let Some(tag_pos) = lower.find("[flog::crashreportlog]") {
+            let msg_after = &lower[tag_pos + "[flog::crashreportlog]".len()..];
+            if !msg_after.contains("added file")
+                && (msg_after.contains("uploading")
+                    || msg_after.contains("minidump")
+                    || msg_after.contains("exception")
+                    || (msg_after.contains("crash")
+                        && !msg_after.contains("crashhandler")
+                        && !msg_after.contains("crashreporter")))
+            {
+                record(23, "Roblox Crashpad Minidump / Exception Reported");
+            }
         }
     }
 
@@ -757,15 +1088,28 @@ pub fn classify_exit_and_log_with_evidence(
     };
 
     let has_dump = !crash_dumps.is_empty();
+    // A transient freeze that later exited cleanly with exit code 0 and no minidump is a
+    // recovered hang, not a crash.
+    let effective_log_signature = match log_signature {
+        Some(sig)
+            if sig == "Client Hang Past Timeout (Process Freeze)"
+                && exit_code == Some(0)
+                && !has_dump =>
+        {
+            None
+        }
+        other => other,
+    };
+
     let is_crash = if was_intentional_cleanup {
         // Intentional cleanup after user closed the window should only file a report if
         // Roblox itself emitted an explicit crash log signature or a new minidump.
-        log_signature.is_some() || has_dump
+        effective_log_signature.is_some() || has_dump
     } else {
-        exit_is_crash || log_signature.is_some() || has_dump
+        exit_is_crash || effective_log_signature.is_some() || has_dump
     };
 
-    let crash_reason = if let Some(sig) = log_signature {
+    let crash_reason = if let Some(sig) = effective_log_signature {
         sig.to_string()
     } else if exit_is_crash {
         format!("{} ({})", exit_code_name, exit_code_hex)
@@ -787,6 +1131,13 @@ pub fn classify_exit_and_log_with_evidence(
         .iter()
         .chain(log_tail.iter())
         .any(|l| l.contains("HttpError: Unknown"));
+    let log_has_vulkan_swapchain_error = error_highlights
+        .iter()
+        .chain(log_tail.iter())
+        .any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("vk_error_out_of_date_khr") || low.contains("vk_error_surface_lost_khr")
+        });
     let is_early_startup = session_duration_secs.map_or(false, |s| s <= 3);
     let ran_past_early_startup = session_duration_secs.map_or(false, |s| s > 3);
 
@@ -798,10 +1149,26 @@ pub fn classify_exit_and_log_with_evidence(
     {
         "Corrupted or incomplete Roblox/Studio installation (missing content, SSL certificates, or reflection files - crashed before graphics initialized). Reinstall or repair from Setup & Maintenance."
             .to_string()
-    } else if reason_lower.contains("vulkan") {
-        "Graphics backend instability under Vulkan; test switching Rendering API to Direct3D 11."
+    } else if matches!(
+        exit_code,
+        Some(0xC000_0135 | 0xC000_0139 | 0xC000_0138 | 0xC000_0142 | 0xC000_007B)
+    ) || reason_lower.contains("0xc0000135")
+        || reason_lower.contains("0xc0000139")
+        || reason_lower.contains("0xc0000138")
+        || reason_lower.contains("0xc0000142")
+        || reason_lower.contains("0xc000007b")
+        || reason_lower.contains("status_dll_")
+        || reason_lower.contains("missing dll")
+        || reason_lower.contains("dll entrypoint")
+    {
+        "Missing, mismatched, or corrupted DLL/runtime dependency (install or repair Visual C++ Redistributable and reinstall Roblox from Setup & Maintenance)."
             .to_string()
-    } else if reason_lower.contains("dxgi_error") {
+    } else if reason_lower.contains("vulkan")
+        || ((exit_is_crash || has_dump) && log_has_vulkan_swapchain_error)
+    {
+        "Graphics backend instability under Vulkan (swapchain/device error); test switching Rendering API to Direct3D 11."
+            .to_string()
+    } else if reason_lower.contains("dxgi_error") || reason_lower.contains("d3d11") {
         "GPU driver reset (TDR) or unstable GPU overclock/driver; check GPU driver version."
             .to_string()
     } else if reason_lower.contains("out of memory")
@@ -816,8 +1183,30 @@ pub fn classify_exit_and_log_with_evidence(
     } else if reason_lower.contains("byfron") || reason_lower.contains("hyperion") {
         "Anti-cheat security check triggered (Byfron/Hyperion); disable third-party overlays/hooks or test Safe Mode."
             .to_string()
-    } else if reason_lower.contains("illegal instruction") || exit_code == Some(0xC000_001D) {
-        "Unsupported CPU instruction executed (0xC000001D); verify OS/CPU compatibility and GPU drivers."
+    } else if reason_lower.contains("illegal instruction")
+        || matches!(exit_code, Some(0xC000_001D | 0xC000_0096))
+    {
+        "Unsupported or privileged CPU instruction executed; verify OS/CPU compatibility and GPU drivers."
+            .to_string()
+    } else if exit_code == Some(0xC000_00FD) || reason_lower.contains("stack overflow") {
+        "Stack overflow (0xC00000FD) caused by runaway recursion or a conflicting driver/overlay hook; test Safe Mode or disable overlays."
+            .to_string()
+    } else if exit_code == Some(0xC000_0006) {
+        "Disk or memory paging I/O error (0xC0000006 - STATUS_IN_PAGE_ERROR); check storage health, antivirus quarantine, or reinstall Roblox."
+            .to_string()
+    } else if matches!(
+        exit_code,
+        Some(0x0000_0003 | 0x4000_0015 | 0x8000_0003 | 0xC000_0420)
+    ) || reason_lower.contains("assertion failure")
+        || reason_lower.contains("runtime abort")
+    {
+        "Process terminated via C++ runtime abort or failed assertion; test Safe Mode to rule out FastFlag or mod conflicts."
+            .to_string()
+    } else if matches!(exit_code, Some(0xC000_0194 | 0xCFFF_FFFF))
+        || reason_lower.contains("hang past timeout")
+        || reason_lower.contains("deadlock")
+    {
+        "Application freeze or thread deadlock detected (hung-app termination); check overlays, GPU drivers, or test Safe Mode."
             .to_string()
     } else if !crash_doctor_issues.is_empty() {
         format!(
@@ -836,7 +1225,7 @@ pub fn classify_exit_and_log_with_evidence(
     } else if exit_code == Some(0xC000_0005) {
         "Invalid memory access inside Roblox or a graphics/overlay driver (try disabling third-party overlays or testing Safe Mode)."
             .to_string()
-    } else if exit_code == Some(0xC000_0409) || exit_code == Some(0xC000_0374) {
+    } else if matches!(exit_code, Some(0xC000_0409 | 0xC000_0374 | 0xC000_0602)) {
         "Memory/stack guard termination inside Roblox or an injected third-party hook/overlay."
             .to_string()
     } else {
@@ -1362,12 +1751,10 @@ fn log_matches_pid(path: &Path, lower_name: &str, pid: u32) -> bool {
     let dec_pid_col = format!("pid: {}", pid);
     let proc_eq = format!("processid={}", pid);
     let proc_col = format!("processid: {}", pid);
-    let hex_field = format!(",{:x},", pid);
     head.contains(&dec_pid_eq)
         || head.contains(&dec_pid_col)
         || head.contains(&proc_eq)
         || head.contains(&proc_col)
-        || head.contains(&hex_field)
 }
 
 fn find_matching_session_log(
@@ -1429,17 +1816,126 @@ fn find_matching_session_log(
     candidates.into_iter().next().map(|(_, _, p)| p)
 }
 
-fn find_recent_crash_dumps(
+fn contains_utf16le_ascii_ci(haystack: &[u8], ascii_needle: &[u8]) -> bool {
+    let needle_bytes = ascii_needle.len() * 2;
+    if needle_bytes == 0 || haystack.len() < needle_bytes {
+        return false;
+    }
+    let last_start = haystack.len() - needle_bytes;
+    let first_lo = ascii_needle[0].to_ascii_lowercase();
+    let first_hi = ascii_needle[0].to_ascii_uppercase();
+    for start in 0..=last_start {
+        let b0 = haystack[start];
+        if (b0 != first_lo && b0 != first_hi) || haystack[start + 1] != 0 {
+            continue;
+        }
+        let mut matched = true;
+        for j in 1..ascii_needle.len() {
+            let hb = haystack[start + j * 2];
+            if haystack[start + j * 2 + 1] != 0 || !hb.eq_ignore_ascii_case(&ascii_needle[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn dump_belongs_to_other_target(path: &Path, target: CrashTarget) -> bool {
+    const MAX_DUMP_INSPECT_BYTES: u64 = 128 * 1024;
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(MAX_DUMP_INSPECT_BYTES).read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return false;
+    }
+    let has_player = contains_utf16le_ascii_ci(&buf, b"RobloxPlayerBeta.exe");
+    let has_studio = contains_utf16le_ascii_ci(&buf, b"RobloxStudioBeta.exe");
+    match target {
+        CrashTarget::RobloxPlayer => has_studio && !has_player,
+        CrashTarget::RobloxStudio => has_player && !has_studio,
+        CrashTarget::OxideStrap => true,
+    }
+}
+
+fn extract_dump_filename_lower(entry: &str) -> String {
+    let trimmed = entry.trim();
+    let name_part = match trimmed.rfind(" (") {
+        Some(idx) if trimmed.ends_with(')') => trimmed[..idx].trim(),
+        _ => trimmed,
+    };
+    name_part.to_ascii_lowercase()
+}
+
+fn collect_claimed_dump_filenames_in(reports_dir: &Path) -> HashSet<String> {
+    let mut claimed = HashSet::new();
+    for report in CrashReportManager::list_reports_in(reports_dir) {
+        for entry in &report.crash_dumps_detected {
+            let lower = extract_dump_filename_lower(entry);
+            if !lower.is_empty() {
+                claimed.insert(lower);
+            }
+        }
+    }
+    claimed
+}
+
+fn wer_dump_matches_target_and_pid(lower_fname: &str, target: CrashTarget, pid: u32) -> bool {
+    let prefix = match target {
+        CrashTarget::RobloxPlayer => "robloxplayerbeta.exe.",
+        CrashTarget::RobloxStudio => "robloxstudiobeta.exe.",
+        CrashTarget::OxideStrap => return false,
+    };
+    let Some(rest) = lower_fname.strip_prefix(prefix) else {
+        return false;
+    };
+    let pid_part = rest
+        .strip_suffix(".dmp")
+        .or_else(|| rest.strip_suffix(".mdmp"))
+        .unwrap_or("");
+    if pid_part.is_empty() || !pid_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if pid > 0 {
+        pid_part.parse::<u32>().ok() == Some(pid)
+    } else {
+        true
+    }
+}
+
+fn find_recent_crash_dumps_with_options(
     logs_dir: &Path,
+    wer_dir: Option<&Path>,
     target: CrashTarget,
+    pid: u32,
     min_mtime: SystemTime,
+    reports_dir_for_dedup: Option<&Path>,
 ) -> Vec<String> {
+    if matches!(target, CrashTarget::OxideStrap) {
+        return Vec::new();
+    }
     let candidate_dirs = [
         logs_dir.join("crashes").join("reports"),
         logs_dir.join("crashes").join("completed"),
+        logs_dir.join("crashes").join("pending"),
+        logs_dir.join("crashes").join("new"),
         logs_dir.join("archive"),
         logs_dir.to_path_buf(),
     ];
+    let mut claimed_cache: Option<HashSet<String>> = None;
+    let mut is_claimed = |fname: &str, lower_fname: &str| -> bool {
+        let Some(rdir) = reports_dir_for_dedup else {
+            return false;
+        };
+        let set = claimed_cache.get_or_insert_with(|| collect_claimed_dump_filenames_in(rdir));
+        let sanitized_lower = sanitize_text(fname).to_ascii_lowercase();
+        set.contains(lower_fname) || set.contains(&sanitized_lower)
+    };
+
     let mut found: Vec<(SystemTime, String)> = Vec::new();
     for dir in candidate_dirs {
         if !dir.is_dir() {
@@ -1460,15 +1956,17 @@ fn find_recent_crash_dumps(
                     .and_then(|n| n.to_str())
                     .unwrap_or("dump.dmp");
                 let lower_fname = fname.to_ascii_lowercase();
+                let has_player_name = lower_fname.contains("player");
+                let has_studio_name = lower_fname.contains("studio");
                 // Separate Player vs Studio crash dumps when filename indicates process kind
                 match target {
                     CrashTarget::RobloxPlayer => {
-                        if lower_fname.contains("studio") && !lower_fname.contains("player") {
+                        if has_studio_name && !has_player_name {
                             continue;
                         }
                     }
                     CrashTarget::RobloxStudio => {
-                        if lower_fname.contains("player") && !lower_fname.contains("studio") {
+                        if has_player_name && !has_studio_name {
                             continue;
                         }
                     }
@@ -1481,6 +1979,17 @@ fn find_recent_crash_dumps(
                 if mtime < min_mtime {
                     continue;
                 }
+                if is_claimed(fname, &lower_fname) {
+                    continue;
+                }
+                // For UUID .dmp files without player/studio in filename, inspect first 128 KB
+                // for UTF-16LE RobloxPlayerBeta.exe vs RobloxStudioBeta.exe module paths.
+                if !has_player_name
+                    && !has_studio_name
+                    && dump_belongs_to_other_target(&path, target)
+                {
+                    continue;
+                }
                 let kb = (meta.len() + 1023) / 1024;
                 let label = sanitize_text(&format!("{} ({} KB)", fname, kb));
                 if !found.iter().any(|(_, existing)| existing == &label) {
@@ -1489,8 +1998,72 @@ fn find_recent_crash_dumps(
             }
         }
     }
+
+    // Also inspect Windows Error Reporting (%LocalAppData%\CrashDumps) when explicitly enabled
+    // (only for the real Roblox logs dir in production, or explicit test wer_dir).
+    if let Some(wer) = wer_dir {
+        if wer.is_dir() {
+            if let Ok(entries) = fs::read_dir(wer) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    let lower_fname = fname.to_ascii_lowercase();
+                    if !wer_dump_matches_target_and_pid(&lower_fname, target, pid) {
+                        continue;
+                    }
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    if mtime < min_mtime {
+                        continue;
+                    }
+                    if is_claimed(fname, &lower_fname) {
+                        continue;
+                    }
+                    let kb = (meta.len() + 1023) / 1024;
+                    let label = sanitize_text(&format!("{} ({} KB)", fname, kb));
+                    if !found.iter().any(|(_, existing)| existing == &label) {
+                        found.push((mtime, label));
+                    }
+                }
+            }
+        }
+    }
+
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found.into_iter().take(5).map(|(_, l)| l).collect()
+}
+
+fn find_recent_crash_dumps(
+    logs_dir: &Path,
+    target: CrashTarget,
+    pid: u32,
+    min_mtime: SystemTime,
+    reports_dir_for_dedup: Option<&Path>,
+) -> Vec<String> {
+    let include_wer = !cfg!(test)
+        && !crate::launcher::gpu_driver::is_test_harness_active()
+        && logs_dir == Paths::roblox_logs_dir().as_path();
+    let wer_path = if include_wer {
+        Some(Paths::local_app_data().join("CrashDumps"))
+    } else {
+        None
+    };
+    find_recent_crash_dumps_with_options(
+        logs_dir,
+        wer_path.as_deref(),
+        target,
+        pid,
+        min_mtime,
+        reports_dir_for_dedup,
+    )
 }
 
 fn extract_error_highlights_and_tail(raw_log: &str) -> (Vec<String>, Vec<String>) {
@@ -1505,13 +2078,17 @@ fn extract_error_highlights_and_tail(raw_log: &str) -> (Vec<String>, Vec<String>
             || lower.contains("crash")
             || lower.contains("exception")
             || lower.contains("0xc000")
+            || lower.contains("0xe06d7363")
             || lower.contains("dxgi_error")
+            || lower.contains("d3d11createdevice failed")
             || lower.contains("vk_error")
             || lower.contains("access violation")
             || lower.contains("hanging past timeout")
             || lower.contains("assert")
             || lower.contains("out of memory")
             || lower.contains("bad_alloc")
+            || lower.contains("std::terminate")
+            || lower.contains("pure virtual")
             || lower.contains("error 280")
             || lower.contains("httperror: unknown");
         if is_interesting {
@@ -1652,7 +2229,7 @@ impl CrashReportManager {
             exit_code_hex: "PANIC".to_string(),
             exit_code_name: "OxideStrap Rust Panic".to_string(),
             crash_reason: sanitize_text(&msg),
-            probable_cause: "OxideStrap encountered an internal panic. Please click 'Report Crash on GitHub' so we can fix it."
+            probable_cause: "OxideStrap encountered an internal panic. This report is queued for automatic submission on next launch (or open the Crash Reports tab to inspect/send manually)."
                 .to_string(),
             is_manual_snapshot: false,
             safe_mode: false,
@@ -1680,6 +2257,10 @@ impl CrashReportManager {
             panic_backtrace: Some(bt_text),
             uploaded_report_id: None,
             uploaded_at_utc: None,
+            auto_send_eligible: true,
+            upload_attempts: 0,
+            last_upload_attempt_unix: None,
+            last_upload_error: None,
         };
 
         if Self::save_report_in(&Paths::crash_reports_dir(), &report).is_ok() {
@@ -1739,28 +2320,48 @@ impl CrashReportManager {
     ) -> Option<CrashReport> {
         let min_log_time = ctx
             .session_start
-            .checked_sub(Duration::from_secs(15))
+            .checked_sub(Duration::from_secs(2))
             .unwrap_or(ctx.session_start);
-        let min_dump_time = ctx
-            .session_start
-            .checked_sub(Duration::from_secs(5))
-            .unwrap_or(ctx.session_start);
+        let duration_secs = ctx.session_start.elapsed().ok().map(|d| d.as_secs());
 
-        let matched_log = find_matching_session_log(
-            logs_dir,
-            ctx.target,
-            Some(min_log_time),
-            Some(ctx.pid),
-        );
+        // Strict dump recency: never look before session_start, and on a clean exit (0) after >45s
+        // require dump mtime within the final 45 seconds so stale mid-session dumps cannot false-fire.
+        let mut min_dump_time = ctx.session_start;
+        if ctx.exit_code == Some(0) && duration_secs.map_or(false, |d| d > 45) {
+            if let Some(recent_cutoff) = SystemTime::now().checked_sub(Duration::from_secs(45)) {
+                if recent_cutoff > min_dump_time {
+                    min_dump_time = recent_cutoff;
+                }
+            }
+        }
+
+        let matched_log = ctx
+            .known_log_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .cloned()
+            .or_else(|| {
+                find_matching_session_log(
+                    logs_dir,
+                    ctx.target,
+                    Some(min_log_time),
+                    Some(ctx.pid),
+                )
+            });
         let raw_log_tail = matched_log
             .as_deref()
             .and_then(|p| read_tail_utf8_lossy(p, MAX_LOG_TAIL_READ_BYTES));
         let log_sig = raw_log_tail
             .as_deref()
             .and_then(detect_log_crash_signature);
-        let dumps = find_recent_crash_dumps(logs_dir, ctx.target, min_dump_time);
+        let dumps = find_recent_crash_dumps(
+            logs_dir,
+            ctx.target,
+            ctx.pid,
+            min_dump_time,
+            Some(reports_dir),
+        );
 
-        let duration_secs = ctx.session_start.elapsed().ok().map(|d| d.as_secs());
         let rendering_str = format!("{:?}", config.rendering_api);
 
         // Classify exit code / log signature / crash dumps FIRST so normal exits skip
@@ -1894,13 +2495,17 @@ impl CrashReportManager {
             panic_backtrace: None,
             uploaded_report_id: None,
             uploaded_at_utc: None,
+            auto_send_eligible: true,
+            upload_attempts: 0,
+            last_upload_attempt_unix: None,
+            last_upload_error: None,
         };
 
         if Self::save_report_in(reports_dir, &report).is_ok() {
             if mark_unread_in_state {
-                let mut state = AppState::load_raw();
-                state.last_unread_crash_report_id = Some(id);
-                let _ = state.save();
+                let _ = AppState::update_atomic(|s| {
+                    s.last_unread_crash_report_id = Some(id.clone());
+                });
             }
             Some(report)
         } else {
@@ -1939,7 +2544,7 @@ impl CrashReportManager {
         let recent_window = SystemTime::now()
             .checked_sub(Duration::from_secs(3600))
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let dumps = find_recent_crash_dumps(logs_dir, target, recent_window);
+        let dumps = find_recent_crash_dumps(logs_dir, target, 0, recent_window, None);
         let (error_highlights, sanitized_log_tail) = raw_log_tail
             .as_deref()
             .map(extract_error_highlights_and_tail)
@@ -2013,11 +2618,98 @@ impl CrashReportManager {
             panic_backtrace: None,
             uploaded_report_id: None,
             uploaded_at_utc: None,
+            auto_send_eligible: false,
+            upload_attempts: 0,
+            last_upload_attempt_unix: None,
+            last_upload_error: None,
         };
 
         Self::save_report_in(reports_dir, &report)
             .map_err(|e| format!("Failed to save crash report snapshot: {}", e))?;
         Ok(report)
+    }
+
+    /// Promotes recent unread OxideStrap panic reports to `AppState` and flushes up to 2
+    /// pending automatic crash uploads (newest first, respecting retry backoff and 14-day window).
+    pub fn flush_pending_auto_sends(config: &AppConfig) -> usize {
+        set_crash_reports_enabled_cache(config.enable_crash_reports);
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            return 0;
+        }
+        Self::flush_pending_auto_sends_in(
+            &Paths::crash_reports_dir(),
+            config,
+            CRASH_INBOX_BASE_URL,
+            true,
+        )
+    }
+
+    /// Testable variant of `flush_pending_auto_sends` allowing explicit `reports_dir` and `base_url`.
+    pub fn flush_pending_auto_sends_in(
+        reports_dir: &Path,
+        config: &AppConfig,
+        base_url: &str,
+        update_unread_state: bool,
+    ) -> usize {
+        if !config.enable_crash_reports {
+            return 0;
+        }
+
+        let now_unix = now_unix_secs();
+
+        // Promote any recent unread OxideStrap panic report (within 14 days, not yet uploaded)
+        // before gating on auto_send_crash_reports so GUI users still see local panic alerts.
+        if update_unread_state {
+            let initial_reports = Self::list_reports_in(reports_dir);
+            if let Some(newest_panic) = initial_reports.iter().find(|r| {
+                r.target == CrashTarget::OxideStrap
+                    && !r.is_manual_snapshot
+                    && r.uploaded_report_id.is_none()
+                    && is_report_within_max_age(r, now_unix, AUTO_SEND_MAX_AGE_SECS)
+            }) {
+                let panic_id = newest_panic.id.clone();
+                let _ = AppState::update_atomic(|state| {
+                    if state.last_unread_crash_report_id.is_none() {
+                        state.last_unread_crash_report_id = Some(panic_id);
+                    }
+                });
+            }
+        }
+
+        if !config.auto_send_crash_reports {
+            return 0;
+        }
+
+        // Prevent concurrent GUI startup and --watch uploads from double-sending the same report.
+        let Some(_lock_guard) = CrashUploadLockGuard::try_acquire(150) else {
+            return 0;
+        };
+
+        // Re-read reports after acquiring lock so reports just uploaded by a sibling process are skipped.
+        let reports = Self::list_reports_in(reports_dir);
+        let now_unix = now_unix_secs();
+        let mut uploaded = 0usize;
+
+        for mut report in reports {
+            if !is_report_eligible_for_auto_send(&report, now_unix) {
+                continue;
+            }
+            match Self::submit_report_to_endpoint_in(base_url, &mut report, Some(reports_dir)) {
+                Ok(_) => {
+                    uploaded += 1;
+                    if uploaded >= AUTO_SEND_MAX_PER_WAVE {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if err.abort_wave {
+                        break;
+                    }
+                }
+            }
+        }
+
+        uploaded
     }
 
     /// Submits a redacted `CrashReport` to OxideStrap's hardened Cloudflare Workers + D1 Crash Inbox
@@ -2029,38 +2721,111 @@ impl CrashReportManager {
         if crate::launcher::gpu_driver::is_test_harness_active() {
             return Err("Crash report upload is disabled inside automated tests.".to_string());
         }
-        Self::submit_report_to_endpoint(CRASH_INBOX_BASE_URL, report, true)
+        let _lock_guard = CrashUploadLockGuard::try_acquire(2_000);
+        // If another process uploaded this exact report while we waited for the lock, reuse its receipt.
+        if !report.id.is_empty() {
+            if let Some(path) = Self::report_file_path(&report.id) {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    if let Ok(existing) = serde_json::from_str::<CrashReport>(&content) {
+                        if let Some(existing_id) = existing.uploaded_report_id {
+                            report.uploaded_report_id = Some(existing_id.clone());
+                            report.uploaded_at_utc = existing.uploaded_at_utc;
+                            report.last_upload_error = None;
+                            return Ok(CrashSubmitReceipt {
+                                report_id: existing_id,
+                                fingerprint: String::new(),
+                                deduplicated: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Self::submit_report_to_endpoint_in(
+            CRASH_INBOX_BASE_URL,
+            report,
+            Some(&Paths::crash_reports_dir()),
+        )
+        .map_err(|e| e.message)
     }
 
     fn create_inbox_agent() -> Result<ureq::Agent, String> {
-        crate::fastflags::catalog::DynamicFlagAggregator::create_agent()
+        let cached = INBOX_AGENT.get_or_init(|| {
+            let tls = ureq::native_tls::TlsConnector::new()
+                .map_err(|e| format!("Failed to initialize native-tls connector: {}", e))?;
+            Ok(ureq::builder()
+                .tls_connector(std::sync::Arc::new(tls))
+                .max_idle_connections_per_host(4)
+                .timeout_connect(Duration::from_secs(4))
+                .timeout_read(Duration::from_secs(8))
+                .timeout_write(Duration::from_secs(6))
+                .user_agent(&format!("OxideStrap/{}", env!("CARGO_PKG_VERSION")))
+                .build())
+        });
+        cached.clone()
     }
 
-    fn submit_report_to_endpoint(
+    fn retry_backoff_sleep(try_idx: usize) {
+        let base_ms: u64 = if try_idx == 0 { 150 } else { 450 };
+        let jitter_ms = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as u64)
+            % 50;
+        std::thread::sleep(Duration::from_millis(base_ms + jitter_ms));
+    }
+
+    fn submit_report_to_endpoint_in(
         base_url: &str,
         report: &mut CrashReport,
-        persist_receipt_locally: bool,
-    ) -> Result<CrashSubmitReceipt, String> {
+        persist_dir: Option<&Path>,
+    ) -> Result<CrashSubmitReceipt, SubmitWaveError> {
+        let now_unix = now_unix_secs();
+        report.upload_attempts = report.upload_attempts.saturating_add(1);
+        report.last_upload_attempt_unix = Some(now_unix);
+
+        let persist_failure = |rep: &mut CrashReport, err: SubmitWaveError| -> SubmitWaveError {
+            rep.last_upload_error = Some(truncate_chars(&err.message, 200));
+            if let Some(dir) = persist_dir {
+                if !rep.id.is_empty() {
+                    let _ = Self::save_report_in(dir, rep);
+                }
+            }
+            err
+        };
+
         let base = base_url.trim_end_matches('/');
-        let agent = Self::create_inbox_agent()
-            .map_err(|e| format!("Could not initialize HTTPS client for Crash Inbox: {}", e))?;
+        let agent = match Self::create_inbox_agent() {
+            Ok(a) => a,
+            Err(e) => {
+                return Err(persist_failure(
+                    report,
+                    SubmitWaveError::transport(format!(
+                        "Could not initialize HTTPS client for Crash Inbox: {}",
+                        e
+                    )),
+                ));
+            }
+        };
         let ua = format!("OxideStrap/{}", env!("CARGO_PKG_VERSION"));
         let chal_url = format!("{}/v1/challenge", base);
         let post_url = format!("{}/v1/report", base);
         let compact_report = build_compact_upload_report(report);
 
-        let mut last_err = String::new();
-        for attempt in 0..2 {
+        let mut last_err: Option<SubmitWaveError> = None;
+        for attempt in 0..3 {
+            let can_retry = attempt < 2;
+
             // 1. Request short-lived IP-bound HMAC-signed PoW challenge
-            let chal_resp = match agent
-                .get(&chal_url)
-                .set("User-Agent", &ua)
-                .timeout(Duration::from_secs(12))
-                .call()
-            {
+            let chal_resp = match agent.get(&chal_url).set("User-Agent", &ua).call() {
                 Ok(r) => r,
                 Err(ureq::Error::Status(429, _)) => {
-                    return Err("Too many crash reports sent recently from this network. Please wait a few minutes and try again.".to_string());
+                    return Err(persist_failure(
+                        report,
+                        SubmitWaveError::rate_limited(
+                            "Too many crash reports sent recently from this network. Please wait a few minutes and try again.".to_string(),
+                        ),
+                    ));
                 }
                 Err(ureq::Error::Status(code, resp)) => {
                     let detail = resp.into_string().unwrap_or_default();
@@ -2068,43 +2833,73 @@ impl CrashReportManager {
                         "Crash inbox rejected challenge request (HTTP {}): {}",
                         code, detail
                     );
-                    if attempt == 0 && (500..=599).contains(&code) {
-                        last_err = err_str;
-                        std::thread::sleep(Duration::from_millis(350));
-                        continue;
+                    if (500..=599).contains(&code) {
+                        let werr = SubmitWaveError::transport(err_str);
+                        if can_retry {
+                            last_err = Some(werr);
+                            Self::retry_backoff_sleep(attempt);
+                            continue;
+                        }
+                        return Err(persist_failure(report, werr));
                     }
-                    return Err(err_str);
+                    return Err(persist_failure(report, SubmitWaveError::permanent(err_str)));
                 }
                 Err(e) => {
-                    let err_str = format!("Could not reach OxideStrap Crash Inbox: {}", e);
-                    if attempt == 0 {
-                        last_err = err_str;
-                        std::thread::sleep(Duration::from_millis(350));
+                    let werr = SubmitWaveError::transport(format!(
+                        "Could not reach OxideStrap Crash Inbox: {}",
+                        e
+                    ));
+                    if can_retry {
+                        last_err = Some(werr);
+                        Self::retry_backoff_sleep(attempt);
                         continue;
                     }
-                    return Err(err_str);
+                    return Err(persist_failure(report, werr));
                 }
             };
-            let chal_data: InboxChallengeResponse = chal_resp
-                .into_json()
-                .map_err(|e| format!("Invalid challenge response from Crash Inbox: {}", e))?;
+            let chal_data: InboxChallengeResponse = match chal_resp.into_json() {
+                Ok(d) => d,
+                Err(e) => {
+                    return Err(persist_failure(
+                        report,
+                        SubmitWaveError::permanent(format!(
+                            "Invalid challenge response from Crash Inbox: {}",
+                            e
+                        )),
+                    ));
+                }
+            };
             if !chal_data.ok {
-                return Err(chal_data
-                    .error
-                    .unwrap_or_else(|| "Crash Inbox declined challenge.".to_string()));
+                return Err(persist_failure(
+                    report,
+                    SubmitWaveError::permanent(
+                        chal_data
+                            .error
+                            .unwrap_or_else(|| "Crash Inbox declined challenge.".to_string()),
+                    ),
+                ));
             }
-            let challenge = chal_data
-                .challenge
-                .ok_or_else(|| "Crash Inbox returned an empty challenge.".to_string())?;
+            let Some(challenge) = chal_data.challenge else {
+                return Err(persist_failure(
+                    report,
+                    SubmitWaveError::permanent(
+                        "Crash Inbox returned an empty challenge.".to_string(),
+                    ),
+                ));
+            };
 
-            // 2. Solve SHA-256 Proof-of-Work locally (~15-30ms for 16 bits in release Rust)
-            let nonce = solve_pow_challenge(&challenge.challenge_id, challenge.difficulty_bits)
-                .ok_or_else(|| {
-                    format!(
+            // 2. Solve SHA-256 Proof-of-Work locally
+            let Some(nonce) =
+                solve_pow_challenge(&challenge.challenge_id, challenge.difficulty_bits)
+            else {
+                return Err(persist_failure(
+                    report,
+                    SubmitWaveError::permanent(format!(
                         "Failed to solve anti-spam challenge ({} bits).",
                         challenge.difficulty_bits
-                    )
-                })?;
+                    )),
+                ));
+            };
 
             // 3. POST compacted & re-redacted envelope
             let envelope = serde_json::json!({
@@ -2117,12 +2912,16 @@ impl CrashReportManager {
                 .post(&post_url)
                 .set("User-Agent", &ua)
                 .set("Content-Type", "application/json")
-                .timeout(Duration::from_secs(15))
                 .send_json(envelope)
             {
                 Ok(r) => r,
                 Err(ureq::Error::Status(429, _)) => {
-                    return Err("Crash report rate limit reached (max 3 per 10 min / 10 per day per network).".to_string());
+                    return Err(persist_failure(
+                        report,
+                        SubmitWaveError::rate_limited(
+                            "Crash report rate limit reached (max 3 per 10 min / 10 per day per network).".to_string(),
+                        ),
+                    ));
                 }
                 Err(ureq::Error::Status(code, resp)) => {
                     let err_msg = resp
@@ -2134,49 +2933,80 @@ impl CrashReportManager {
                     let is_expired_challenge = matches!(code, 400 | 401 | 403)
                         && (err_lower.contains("expired") || err_lower.contains("challenge"));
                     let full_err = format!("Crash Inbox rejected report ({}): {}", code, err_msg);
-                    if attempt == 0 && ((500..=599).contains(&code) || is_expired_challenge) {
-                        last_err = full_err;
-                        std::thread::sleep(Duration::from_millis(350));
+                    if (500..=599).contains(&code) {
+                        let werr = SubmitWaveError::transport(full_err);
+                        if can_retry {
+                            last_err = Some(werr);
+                            Self::retry_backoff_sleep(attempt);
+                            continue;
+                        }
+                        return Err(persist_failure(report, werr));
+                    }
+                    if is_expired_challenge && can_retry {
+                        last_err = Some(SubmitWaveError::permanent(full_err));
+                        Self::retry_backoff_sleep(attempt);
                         continue;
                     }
-                    return Err(full_err);
+                    return Err(persist_failure(report, SubmitWaveError::permanent(full_err)));
                 }
                 Err(e) => {
-                    let err_str = format!("Failed sending crash report: {}", e);
-                    if attempt == 0 {
-                        last_err = err_str;
-                        std::thread::sleep(Duration::from_millis(350));
+                    let werr = SubmitWaveError::transport(format!(
+                        "Failed sending crash report: {}",
+                        e
+                    ));
+                    if can_retry {
+                        last_err = Some(werr);
+                        Self::retry_backoff_sleep(attempt);
                         continue;
                     }
-                    return Err(err_str);
+                    return Err(persist_failure(report, werr));
                 }
             };
 
-            let submit_data: InboxSubmitResponse = post_resp
-                .into_json()
-                .map_err(|e| format!("Invalid response from Crash Inbox: {}", e))?;
+            let submit_data: InboxSubmitResponse = match post_resp.into_json() {
+                Ok(d) => d,
+                Err(e) => {
+                    return Err(persist_failure(
+                        report,
+                        SubmitWaveError::permanent(format!(
+                            "Invalid response from Crash Inbox: {}",
+                            e
+                        )),
+                    ));
+                }
+            };
             if !submit_data.ok {
                 let err_msg = submit_data
                     .error
                     .unwrap_or_else(|| "Crash Inbox rejected report.".to_string());
                 let err_lower = err_msg.to_ascii_lowercase();
-                if attempt == 0 && (err_lower.contains("expired") || err_lower.contains("challenge")) {
-                    last_err = err_msg;
-                    std::thread::sleep(Duration::from_millis(350));
+                if can_retry
+                    && (err_lower.contains("expired") || err_lower.contains("challenge"))
+                {
+                    last_err = Some(SubmitWaveError::permanent(err_msg));
+                    Self::retry_backoff_sleep(attempt);
                     continue;
                 }
-                return Err(err_msg);
+                return Err(persist_failure(report, SubmitWaveError::permanent(err_msg)));
             }
 
-            let server_id = submit_data
-                .report_id
-                .ok_or_else(|| "Crash Inbox response missing report_id.".to_string())?;
+            let Some(server_id) = submit_data.report_id else {
+                return Err(persist_failure(
+                    report,
+                    SubmitWaveError::permanent(
+                        "Crash Inbox response missing report_id.".to_string(),
+                    ),
+                ));
+            };
             let fingerprint = submit_data.fingerprint.unwrap_or_default();
 
             report.uploaded_report_id = Some(server_id.clone());
             report.uploaded_at_utc = Some(Utc::now().to_rfc3339());
-            if persist_receipt_locally && !report.id.is_empty() {
-                let _ = Self::save_report_in(&Paths::crash_reports_dir(), report);
+            report.last_upload_error = None;
+            if let Some(dir) = persist_dir {
+                if !report.id.is_empty() {
+                    let _ = Self::save_report_in(dir, report);
+                }
             }
 
             return Ok(CrashSubmitReceipt {
@@ -2186,11 +3016,12 @@ impl CrashReportManager {
             });
         }
 
-        Err(if last_err.is_empty() {
-            "Failed sending crash report.".to_string()
-        } else {
-            last_err
-        })
+        Err(persist_failure(
+            report,
+            last_err.unwrap_or_else(|| {
+                SubmitWaveError::transport("Failed sending crash report.".to_string())
+            }),
+        ))
     }
 
     pub fn report_file_path_in(reports_dir: &Path, report_id: &str) -> Option<PathBuf> {
@@ -2422,6 +3253,7 @@ mod tests {
             safe_mode: false,
             place_id: None,
             job_id: None,
+            known_log_path: None,
         };
 
         let captured = CrashReportManager::capture_if_crashed_in(
@@ -2651,6 +3483,7 @@ mod tests {
             safe_mode: false,
             place_id: None,
             job_id: None,
+            known_log_path: None,
         };
 
         let result = CrashReportManager::capture_if_crashed_in(
@@ -2803,6 +3636,7 @@ mod tests {
             safe_mode: false,
             place_id: None,
             job_id: None,
+            known_log_path: None,
         };
         let captured = CrashReportManager::capture_if_crashed_in(
             &ctx,
@@ -2820,6 +3654,694 @@ mod tests {
             captured.probable_cause
         );
         assert!(!captured.probable_cause.contains("Vulkan"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_vulkan_swapchain_zero_false_positive_and_real_crash_hint() {
+        // 1. VK_ERROR_OUT_OF_DATE_KHR and VK_ERROR_SURFACE_LOST_KHR on clean exit (0) with no dump -> NOT a crash
+        let swapchain_log = "2026-12-29T01:00:00Z,5.0,1a,6,Error [FLog::Graphics] vkAcquireNextImageKHR returned VK_ERROR_OUT_OF_DATE_KHR\n\
+                             2026-12-29T01:00:01Z,6.0,1a,6,Error [FLog::Graphics] VK_ERROR_SURFACE_LOST_KHR recreating swapchain\n";
+        assert!(
+            detect_log_crash_signature(swapchain_log).is_none(),
+            "Recoverable Vulkan swapchain states must not trigger standalone crash signature"
+        );
+        let (highlights, tail) = extract_error_highlights_and_tail(swapchain_log);
+        let benign = classify_exit_and_log_with_evidence(
+            Some(0),
+            None,
+            &[],
+            false,
+            Some(300),
+            "Vulkan",
+            &[],
+            &highlights,
+            &tail,
+            true,
+        );
+        assert!(!benign.is_crash);
+
+        // 2. Real crash (0xC0000005) WITH VK_ERROR_OUT_OF_DATE_KHR in log -> IS a crash + Vulkan hint
+        let real_crash = classify_exit_and_log_with_evidence(
+            Some(0xC000_0005),
+            None,
+            &[],
+            false,
+            Some(120),
+            "Direct3D11",
+            &[],
+            &highlights,
+            &tail,
+            true,
+        );
+        assert!(real_crash.is_crash);
+        assert!(
+            real_crash.probable_cause.contains("Vulkan"),
+            "Real crash with VK_ERROR_OUT_OF_DATE_KHR must include Vulkan hint, got: {}",
+            real_crash.probable_cause
+        );
+        assert!(real_crash.probable_cause.contains("Direct3D 11"));
+    }
+
+    #[test]
+    fn test_noisy_channels_error_280_benign_oom_and_recovered_hang_zero_false_positives() {
+        let noisy_log = "2026-12-29T01:00:00Z,1.0,1a,6,Info [FLog::CreatorOutput] 0xC0000005 Access Violation\n\
+                         2026-12-29T01:00:01Z,2.0,1a,6,Info [FLog::StudioOutput] Roblox has crashed\n\
+                         2026-12-29T01:00:02Z,3.0,1a,6,Info [FLog::LuaApp] DXGI_ERROR_DEVICE_REMOVED\n\
+                         2026-12-29T01:00:03Z,4.0,1a,6,Info [FLog::ScriptContext] unhandled exception\n\
+                         2026-12-29T01:00:04Z,5.0,1a,6,Warning [FLog::Warning] VK_ERROR_DEVICE_LOST\n\
+                         2026-12-29T01:00:05Z,6.0,1a,6,Error [FLog::Http] fatal error occurred 0xC0000005\n\
+                         2026-12-29T01:00:06Z,7.0,1a,6,Info [FLog::Network] Disconnection Notification. Reason: 280 (Error 280)\n\
+                         2026-12-29T01:00:07Z,8.0,1a,6,Info [FLog::Graphics] out of memory pressure detected, trimming mip cache\n\
+                         2026-12-29T01:00:08Z,9.0,1a,6,Info [FLog::Graphics] out of memory budget warning\n\
+                         2026-12-29T01:00:09Z,10.0,1a,6,Info [FLog::CrashReportLog] added file: 0.749_last.log\n";
+        assert!(
+            detect_log_crash_signature(noisy_log).is_none(),
+            "Noisy channels, Error 280, memory pressure/budget, and CrashReportLog added file must not false-fire"
+        );
+
+        // Real OOM and real Crashpad log lines DO match
+        assert!(detect_log_crash_signature(
+            "2026-12-29T01:00:10Z,11.0,1a,6,Error [FLog::Graphics] Fatal out of memory allocation failed\n"
+        )
+        .is_some());
+        assert!(detect_log_crash_signature(
+            "2026-12-29T01:00:11Z,12.0,1a,6,Error [FLog::CrashReportLog] Uploading minidump report\n"
+        )
+        .is_some());
+
+        // "hanging past timeout" on clean exit (0) without dump -> recovered freeze -> NOT a crash
+        let hang_sig = detect_log_crash_signature(
+            "2026-12-29T01:00:12Z,13.0,1a,6,Error [FLog::Engine] Main thread hanging past timeout\n",
+        );
+        assert_eq!(
+            hang_sig.as_deref(),
+            Some("Client Hang Past Timeout (Process Freeze)")
+        );
+        let recovered = classify_exit_and_log(
+            Some(0),
+            hang_sig.as_deref(),
+            &[],
+            false,
+            Some(200),
+            "Direct3D11",
+            &[],
+        );
+        assert!(!recovered.is_crash, "Recovered hang with exit code 0 and no dump must not file crash");
+
+        // Same hang signature with non-zero exit (1) or None -> IS a crash with hang/deadlock hint
+        let real_hang = classify_exit_and_log(
+            Some(1),
+            hang_sig.as_deref(),
+            &[],
+            false,
+            Some(200),
+            "Direct3D11",
+            &[],
+        );
+        assert!(real_hang.is_crash);
+        assert!(real_hang.probable_cause.contains("freeze") || real_hang.probable_cause.contains("deadlock"));
+    }
+
+    #[test]
+    fn test_expanded_benign_and_crash_exit_codes_with_actionable_causes() {
+        // Explicit benign termination codes
+        for benign_code in [0xFFFF_FFFF, 0x8007_04C7, 0xC000_010A, 0x4001_0005, 0x4001_0008] {
+            let (_, _, is_crash) = decode_windows_exit_code(benign_code);
+            assert!(
+                !is_crash,
+                "Benign exit code 0x{:08X} must not be classified as a crash",
+                benign_code
+            );
+        }
+
+        // Expanded deterministic crash codes + actionable probable causes
+        let crt_abort = classify_exit_and_log(Some(3), None, &[], false, Some(60), "Direct3D11", &[]);
+        assert!(crt_abort.is_crash);
+        assert!(crt_abort.exit_code_name.contains("SIGABRT"));
+        assert!(crt_abort.probable_cause.contains("abort"));
+
+        let entrypoint = classify_exit_and_log(
+            Some(0xC000_0139),
+            None,
+            &[],
+            false,
+            Some(2),
+            "Direct3D11",
+            &[],
+        );
+        assert!(entrypoint.is_crash);
+        assert!(entrypoint.exit_code_name.contains("ENTRYPOINT_NOT_FOUND"));
+        assert!(entrypoint.probable_cause.contains("DLL"));
+
+        let assert_fail = classify_exit_and_log(
+            Some(0xC000_0420),
+            None,
+            &[],
+            false,
+            Some(60),
+            "Direct3D11",
+            &[],
+        );
+        assert!(assert_fail.is_crash);
+        assert!(assert_fail.exit_code_name.contains("ASSERTION_FAILURE"));
+        assert!(assert_fail.probable_cause.contains("assertion"));
+
+        let priv_instr = classify_exit_and_log(
+            Some(0xC000_0096),
+            None,
+            &[],
+            false,
+            Some(60),
+            "Direct3D11",
+            &[],
+        );
+        assert!(priv_instr.is_crash);
+        assert!(priv_instr.exit_code_name.contains("PRIVILEGED_INSTRUCTION"));
+        assert!(priv_instr.probable_cause.contains("CPU instruction"));
+
+        let wer_hang = classify_exit_and_log(
+            Some(0xCFFF_FFFF),
+            None,
+            &[],
+            false,
+            Some(120),
+            "Direct3D11",
+            &[],
+        );
+        assert!(wer_hang.is_crash);
+        assert!(wer_hang.exit_code_name.contains("WER Hung"));
+        assert!(wer_hang.probable_cause.contains("freeze") || wer_hang.probable_cause.contains("deadlock"));
+
+        let stack_ovf = classify_exit_and_log(
+            Some(0xC000_00FD),
+            None,
+            &[],
+            false,
+            Some(60),
+            "Direct3D11",
+            &[],
+        );
+        assert!(stack_ovf.is_crash);
+        assert!(stack_ovf.probable_cause.contains("Stack overflow"));
+
+        let in_page = classify_exit_and_log(
+            Some(0xC000_0006),
+            None,
+            &[],
+            false,
+            Some(60),
+            "Direct3D11",
+            &[],
+        );
+        assert!(in_page.is_crash);
+        assert!(in_page.probable_cause.contains("STATUS_IN_PAGE_ERROR"));
+
+        // Verify remaining expanded crash codes decode with is_crash == true
+        for code in [
+            0x0000_023E,
+            0x0000_042B,
+            0xC000_008E,
+            0xC000_0090,
+            0xC000_0095,
+            0xC000_008C,
+            0xC000_0138,
+            0xC000_007B,
+            0xC000_0602,
+            0xC000_0008,
+            0xC000_0025,
+            0xC000_0194,
+            0x8000_0002,
+        ] {
+            let (_, _, is_crash) = decode_windows_exit_code(code);
+            assert!(is_crash, "Expected exit code 0x{:08X} to be a crash", code);
+        }
+    }
+
+    #[test]
+    fn test_cross_process_uuid_dump_isolation_and_already_claimed_dedup() {
+        let base = std::env::temp_dir().join(format!(
+            "test_crash_dump_isolation_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let logs_dir = base.join("logs");
+        let crashes_reports = logs_dir.join("crashes").join("reports");
+        let wer_dir = base.join("wer_dumps");
+        let reports_dir = base.join("reports");
+        fs::create_dir_all(&crashes_reports).unwrap();
+        fs::create_dir_all(&wer_dir).unwrap();
+        fs::create_dir_all(&reports_dir).unwrap();
+
+        // Build UTF-16LE payloads inside UUID .dmp files
+        let studio_utf16: Vec<u8> = "C:\\Roblox\\RobloxStudioBeta.exe"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let player_utf16: Vec<u8> = "C:\\Roblox\\RobloxPlayerBeta.exe"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+
+        fs::write(crashes_reports.join("11111111-aaaa-bbbb-cccc-000000000001.dmp"), &studio_utf16)
+            .unwrap();
+        fs::write(crashes_reports.join("22222222-aaaa-bbbb-cccc-000000000002.dmp"), &player_utf16)
+            .unwrap();
+
+        // WER dumps with exact PID matching
+        fs::write(wer_dir.join("RobloxPlayerBeta.exe.4444.dmp"), b"MDMP").unwrap();
+        fs::write(wer_dir.join("RobloxPlayerBeta.exe.5555.dmp"), b"MDMP").unwrap();
+        fs::write(wer_dir.join("RobloxStudioBeta.exe.4444.dmp"), b"MDMP").unwrap();
+
+        let min_time = SystemTime::now() - Duration::from_secs(30);
+
+        // Player (PID 4444) must skip Studio UUID dump & wrong-PID/Studio WER dumps
+        let player_dumps = find_recent_crash_dumps_with_options(
+            &logs_dir,
+            Some(&wer_dir),
+            CrashTarget::RobloxPlayer,
+            4444,
+            min_time,
+            Some(&reports_dir),
+        );
+        assert!(player_dumps
+            .iter()
+            .any(|d| d.contains("22222222-aaaa-bbbb-cccc-000000000002.dmp")));
+        assert!(player_dumps
+            .iter()
+            .any(|d| d.contains("RobloxPlayerBeta.exe.4444.dmp")));
+        assert!(!player_dumps
+            .iter()
+            .any(|d| d.contains("11111111-aaaa-bbbb-cccc-000000000001.dmp")));
+        assert!(!player_dumps
+            .iter()
+            .any(|d| d.contains("RobloxPlayerBeta.exe.5555.dmp")));
+        assert!(!player_dumps
+            .iter()
+            .any(|d| d.contains("RobloxStudioBeta.exe.4444.dmp")));
+
+        // Studio must skip Player UUID dump
+        let studio_dumps = find_recent_crash_dumps_with_options(
+            &logs_dir,
+            Some(&wer_dir),
+            CrashTarget::RobloxStudio,
+            4444,
+            min_time,
+            Some(&reports_dir),
+        );
+        assert!(studio_dumps
+            .iter()
+            .any(|d| d.contains("11111111-aaaa-bbbb-cccc-000000000001.dmp")));
+        assert!(!studio_dumps
+            .iter()
+            .any(|d| d.contains("22222222-aaaa-bbbb-cccc-000000000002.dmp")));
+
+        // Already-claimed dump deduplication across two reports: first capture claims the Player UUID dump;
+        // a second clean-exit capture must NOT claim the exact same UUID dump again!
+        let cfg = AppConfig::default();
+        let ctx1 = CrashCaptureContext {
+            target: CrashTarget::RobloxPlayer,
+            pid: 7001,
+            exit_code: Some(0),
+            session_start: min_time,
+            was_intentional_cleanup: false,
+            safe_mode: false,
+            place_id: None,
+            job_id: None,
+            known_log_path: None,
+        };
+        let first = CrashReportManager::capture_if_crashed_in(
+            &ctx1,
+            &cfg,
+            &logs_dir,
+            &reports_dir,
+            false,
+        )
+        .expect("First process should claim unclaimed Player UUID dump");
+        assert!(first
+            .crash_dumps_detected
+            .iter()
+            .any(|d| d.contains("22222222-aaaa-bbbb-cccc-000000000002.dmp")));
+
+        let ctx2 = CrashCaptureContext {
+            target: CrashTarget::RobloxPlayer,
+            pid: 7002,
+            exit_code: Some(0),
+            session_start: min_time,
+            was_intentional_cleanup: false,
+            safe_mode: false,
+            place_id: None,
+            job_id: None,
+            known_log_path: None,
+        };
+        let second = CrashReportManager::capture_if_crashed_in(
+            &ctx2,
+            &cfg,
+            &logs_dir,
+            &reports_dir,
+            false,
+        );
+        assert!(
+            second.is_none(),
+            "Second clean-exit process must NOT re-claim already-recorded UUID dump"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_known_log_path_auto_send_eligibility_and_fast_pow_parity() {
+        use sha2::{Digest, Sha256};
+
+        let base = std::env::temp_dir().join(format!(
+            "test_crash_known_log_and_pow_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let logs_dir = base.join("logs");
+        let reports_dir = base.join("reports");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&reports_dir).unwrap();
+
+        // Create two Player logs; the newer one is clean, the pinned known_log_path has the real crash!
+        let exact_log = logs_dir.join("0.749_20261229_Player_EXACT_last.log");
+        fs::write(
+            &exact_log,
+            "2026-12-29T05:00:00Z,1.0,1a,6,Error [FLog::Graphics] VK_ERROR_DEVICE_LOST fatal\n",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            logs_dir.join("0.749_20261229_Player_OTHER_last.log"),
+            "2026-12-29T05:00:05Z,1.0,2b,6,Info [FLog::Output] Normal session\n",
+        )
+        .unwrap();
+
+        let cfg = AppConfig::default();
+        let ctx = CrashCaptureContext {
+            target: CrashTarget::RobloxPlayer,
+            pid: 8888,
+            exit_code: Some(0),
+            session_start: SystemTime::now() - Duration::from_secs(10),
+            was_intentional_cleanup: false,
+            safe_mode: false,
+            place_id: None,
+            job_id: None,
+            known_log_path: Some(exact_log.clone()),
+        };
+
+        let auto_rep = CrashReportManager::capture_if_crashed_in(
+            &ctx,
+            &cfg,
+            &logs_dir,
+            &reports_dir,
+            false,
+        )
+        .expect("known_log_path with VK_ERROR_DEVICE_LOST must capture crash");
+        assert_eq!(
+            auto_rep.log_file_name.as_deref(),
+            Some("0.749_20261229_Player_EXACT_last.log")
+        );
+        assert!(
+            auto_rep.auto_send_eligible,
+            "Automatic crash captures must set auto_send_eligible = true"
+        );
+
+        let manual_rep = CrashReportManager::capture_manual_snapshot_in(
+            CrashTarget::RobloxPlayer,
+            &cfg,
+            &logs_dir,
+            &reports_dir,
+        )
+        .expect("Manual snapshot must succeed");
+        assert!(
+            !manual_rep.auto_send_eligible,
+            "Manual snapshots must set auto_send_eligible = false"
+        );
+
+        // Pre-hashed fast PoW solver parity across byte-aligned and non-byte-aligned bit difficulties
+        let cid = "fedcba9876543210fedcba9876543210";
+        for bits in [1u32, 4, 7, 8, 9, 12, 13] {
+            let nonce = solve_pow_challenge(cid, bits).expect("PoW must solve");
+            let digest = Sha256::digest(format!("{}:{}", cid, nonce).as_bytes());
+            assert!(
+                count_leading_zero_bits(&digest) >= bits,
+                "Solved nonce '{}' for {} bits did not satisfy Sha256 zero-bit check",
+                nonce,
+                bits
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_flush_pending_auto_sends_backoff_wave_cap_legacy_skip_and_429_stop() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        fn spawn_mock_inbox(
+            max_requests: usize,
+            return_429: bool,
+        ) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let req_count = Arc::new(AtomicUsize::new(0));
+            let req_count_bg = Arc::clone(&req_count);
+            let handle = std::thread::spawn(move || {
+                let mut seq = 0usize;
+                for _ in 0..max_requests {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut raw = Vec::with_capacity(2048);
+                    let mut buf = [0u8; 1024];
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) =
+                                        raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let end = pos + 4;
+                                        header_end = Some(end);
+                                        let hdrs = String::from_utf8_lossy(&raw[..end]);
+                                        for line in hdrs.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end {
+                                    if raw.len() >= end + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    req_count_bg.fetch_add(1, Ordering::AcqRel);
+                    let head =
+                        String::from_utf8_lossy(&raw[..header_end.unwrap_or(raw.len())]);
+                    let first_line = head.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.starts_with("GET /v1/challenge") {
+                        if return_429 {
+                            (
+                                "429 Too Many Requests",
+                                r#"{"ok":false,"error":"rate limited"}"#.to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"challenge":{"challenge_id":"mockchal00112233","issued_at":1700000000,"expires_at":2000000000,"difficulty_bits":4,"sig":"mocksig"}}"#
+                                    .to_string(),
+                            )
+                        }
+                    } else if first_line.starts_with("POST /v1/report") {
+                        seq += 1;
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"ok":true,"report_id":"CR-MOCK-{}","fingerprint":"fp{}","deduplicated":false}}"#,
+                                seq, seq
+                            ),
+                        )
+                    } else {
+                        (
+                            "404 Not Found",
+                            r#"{"ok":false,"error":"not found"}"#.to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Write);
+                }
+            });
+            (format!("http://{}", addr), req_count, handle)
+        }
+
+        // Verify backoff schedule values
+        assert_eq!(auto_send_backoff_secs(0), 0);
+        assert_eq!(auto_send_backoff_secs(1), 30);
+        assert_eq!(auto_send_backoff_secs(2), 120);
+        assert_eq!(auto_send_backoff_secs(3), 600);
+        assert_eq!(auto_send_backoff_secs(4), 1800);
+        assert_eq!(auto_send_backoff_secs(5), 7200);
+
+        let base = std::env::temp_dir().join(format!(
+            "test_crash_flush_autosend_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let reports_dir = base.join("reports");
+        fs::create_dir_all(&reports_dir).unwrap();
+
+        let now = Utc::now();
+        let now_u = now_unix_secs();
+
+        let make_rep = |id: &str, secs_ago: i64, eligible: bool, manual: bool, attempts: u32, last_try: Option<u64>| {
+            let mut r = CrashReport::default();
+            r.id = id.to_string();
+            r.captured_at_utc = (now - chrono::Duration::seconds(secs_ago)).to_rfc3339();
+            r.crash_reason = "STATUS_ACCESS_VIOLATION (0xC0000005)".to_string();
+            r.auto_send_eligible = eligible;
+            r.is_manual_snapshot = manual;
+            r.upload_attempts = attempts;
+            r.last_upload_attempt_unix = last_try;
+            r
+        };
+
+        // 1. Historical pre-upgrade report (auto_send_eligible = false) -> MUST be skipped
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_010001_legacy", 10, false, false, 0, None),
+        )
+        .unwrap();
+        // 2. Manual snapshot -> MUST be skipped
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_010002_manual", 10, false, true, 0, None),
+        )
+        .unwrap();
+        // 3. Backoff not yet elapsed (attempt 2 requires 120s, last tried 20s ago) -> MUST be skipped
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_010003_backoff", 10, true, false, 2, Some(now_u.saturating_sub(20))),
+        )
+        .unwrap();
+        // 4. Exhausted attempts (6) -> MUST be skipped
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_010004_exhausted", 10, true, false, 6, Some(now_u.saturating_sub(99_999))),
+        )
+        .unwrap();
+        // 5. Too old (> 14 days) -> MUST be skipped
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261201_010005_expired", 20 * 86_400, true, false, 0, None),
+        )
+        .unwrap();
+        // 6-8. Three eligible reports (newest first: ok_c, ok_b, ok_a) -> Wave 1 caps at 2!
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_010006_ok_a", 300, true, false, 1, Some(now_u.saturating_sub(60))),
+        )
+        .unwrap();
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_010007_ok_b", 60, true, false, 0, None),
+        )
+        .unwrap();
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_010008_ok_c", 5, true, false, 0, None),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.enable_crash_reports = true;
+        cfg.auto_send_crash_reports = true;
+
+        // Disabled auto_send returns 0 without touching server
+        cfg.auto_send_crash_reports = false;
+        assert_eq!(
+            CrashReportManager::flush_pending_auto_sends_in(&reports_dir, &cfg, "http://127.0.0.1:1", false),
+            0
+        );
+        cfg.auto_send_crash_reports = true;
+
+        // Wave 1: uploads exactly 2 newest eligible reports (ok_c and ok_b)
+        let (url1, count1, h1) = spawn_mock_inbox(4, false);
+        let sent1 = CrashReportManager::flush_pending_auto_sends_in(&reports_dir, &cfg, &url1, false);
+        h1.join().unwrap();
+        assert_eq!(sent1, 2, "Wave must cap at 2 reports per flush");
+        assert_eq!(count1.load(Ordering::Acquire), 4);
+
+        let after_wave1 = CrashReportManager::list_reports_in(&reports_dir);
+        let by_id = |id: &str| after_wave1.iter().find(|r| r.id == id).unwrap().clone();
+        assert!(by_id("20261229_010008_ok_c").uploaded_report_id.is_some());
+        assert!(by_id("20261229_010007_ok_b").uploaded_report_id.is_some());
+        assert!(by_id("20261229_010006_ok_a").uploaded_report_id.is_none());
+        assert!(by_id("20261229_010001_legacy").uploaded_report_id.is_none());
+        assert!(by_id("20261229_010002_manual").uploaded_report_id.is_none());
+        assert!(by_id("20261229_010003_backoff").uploaded_report_id.is_none());
+        assert!(by_id("20261229_010004_exhausted").uploaded_report_id.is_none());
+        assert!(by_id("20261201_010005_expired").uploaded_report_id.is_none());
+
+        // Wave 2: uploads remaining ok_a (which had 1 prior attempt with elapsed 60s >= 30s backoff)
+        let (url2, count2, h2) = spawn_mock_inbox(2, false);
+        let sent2 = CrashReportManager::flush_pending_auto_sends_in(&reports_dir, &cfg, &url2, false);
+        h2.join().unwrap();
+        assert_eq!(sent2, 1);
+        assert_eq!(count2.load(Ordering::Acquire), 2);
+        let after_wave2 = CrashReportManager::list_reports_in(&reports_dir);
+        let ok_a_done = after_wave2.iter().find(|r| r.id == "20261229_010006_ok_a").unwrap();
+        assert!(ok_a_done.uploaded_report_id.is_some());
+        assert_eq!(ok_a_done.upload_attempts, 2);
+        assert!(ok_a_done.last_upload_error.is_none());
+
+        // Wave 3: HTTP 429 stops wave immediately after 1st report without touching 2nd report
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_020001_rl_first", 2, true, false, 0, None),
+        )
+        .unwrap();
+        CrashReportManager::save_report_in(
+            &reports_dir,
+            &make_rep("20261229_020000_rl_second", 3, true, false, 0, None),
+        )
+        .unwrap();
+        let (url3, count3, h3) = spawn_mock_inbox(1, true);
+        let sent3 = CrashReportManager::flush_pending_auto_sends_in(&reports_dir, &cfg, &url3, false);
+        h3.join().unwrap();
+        assert_eq!(sent3, 0);
+        assert_eq!(count3.load(Ordering::Acquire), 1, "HTTP 429 must never retry or continue wave");
+        let after_wave3 = CrashReportManager::list_reports_in(&reports_dir);
+        let rl_first = after_wave3.iter().find(|r| r.id == "20261229_020001_rl_first").unwrap();
+        let rl_second = after_wave3.iter().find(|r| r.id == "20261229_020000_rl_second").unwrap();
+        assert_eq!(rl_first.upload_attempts, 1);
+        assert!(rl_first.last_upload_attempt_unix.is_some());
+        assert!(rl_first.last_upload_error.is_some());
+        assert_eq!(rl_second.upload_attempts, 0, "Wave must stop immediately on HTTP 429");
+        assert!(rl_second.last_upload_attempt_unix.is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

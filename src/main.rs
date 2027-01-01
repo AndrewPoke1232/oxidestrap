@@ -123,6 +123,14 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         .iter()
         .skip(1)
         .any(|a| a.eq_ignore_ascii_case("--install-and-play"));
+    let force_official_studio = args
+        .iter()
+        .skip(1)
+        .any(|a| a.eq_ignore_ascii_case("--official-studio"));
+    let force_rustudio = args
+        .iter()
+        .skip(1)
+        .any(|a| a.eq_ignore_ascii_case("--rustudio"));
 
     let positional: Vec<&str> = args
         .iter()
@@ -132,6 +140,8 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
             !a.eq_ignore_ascii_case("--safe-mode")
                 && !a.eq_ignore_ascii_case("--skip-crash-guard")
                 && !a.eq_ignore_ascii_case("--install-and-play")
+                && !a.eq_ignore_ascii_case("--official-studio")
+                && !a.eq_ignore_ascii_case("--rustudio")
         })
         .collect();
 
@@ -146,6 +156,8 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
         params.install_and_play_update = install_and_play_update;
+        params.force_official_studio = force_official_studio;
+        params.force_rustudio = force_rustudio;
         return Some(CliLaunchIntent::LaunchSplash(params));
     }
 
@@ -167,6 +179,8 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
         params.install_and_play_update = install_and_play_update;
+        params.force_official_studio = force_official_studio;
+        params.force_rustudio = force_rustudio;
         return Some(CliLaunchIntent::LaunchSplash(params));
     }
 
@@ -208,6 +222,8 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
         params.install_and_play_update = install_and_play_update;
+        params.force_official_studio = force_official_studio;
+        params.force_rustudio = force_rustudio;
         return Some(CliLaunchIntent::LaunchSplash(params));
     }
 
@@ -220,6 +236,8 @@ fn parse_cli_launch_intent(args: &[String]) -> Option<CliLaunchIntent> {
         params.safe_mode = safe_mode;
         params.skip_crash_guard = skip_crash_guard;
         params.install_and_play_update = install_and_play_update;
+        params.force_official_studio = force_official_studio;
+        params.force_rustudio = force_rustudio;
         return Some(CliLaunchIntent::LaunchSplash(params));
     }
 
@@ -314,10 +332,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 && crate::launcher::process::find_roblox_studio_pids().contains(&pid));
                         let config = AppConfig::load();
                         if watch_studio {
-                            crate::rpc::discord::DiscordRpc::run_studio_process_monitor(
+                            crate::rpc::discord::DiscordRpc::run_studio_process_monitor_with_mode(
                                 pid,
                                 start_time_secs,
                                 &config,
+                                watch_safe_mode,
                             );
                         } else {
                             crate::rpc::discord::DiscordRpc::run_process_monitor_with_mode(
@@ -655,6 +674,33 @@ mod tests {
                 assert!(p.to_studio_exec_args().is_empty());
             }
             other => panic!("Unexpected intent for --studio --unexpected-flag: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_cli_rustudio_and_official_studio_override_flags() {
+        match parse_cli_launch_intent(&s(&["oxidestrap.exe", "--official-studio", "--splash-studio"])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.is_studio);
+                assert!(p.force_official_studio);
+                assert!(!p.force_rustudio);
+            }
+            other => panic!("Unexpected intent for --official-studio: {:?}", other),
+        }
+
+        match parse_cli_launch_intent(&s(&[
+            "oxidestrap.exe",
+            "--rustudio",
+            "--studio",
+            "roblox-studio:1+launchmode:edit+task:EditPlace+placeId:101225787418195",
+        ])) {
+            Some(CliLaunchIntent::LaunchSplash(p)) => {
+                assert!(p.is_studio);
+                assert!(p.force_rustudio);
+                assert!(!p.force_official_studio);
+                assert_eq!(p.place_id, Some(101225787418195));
+            }
+            other => panic!("Unexpected intent for --rustudio --studio: {:?}", other),
         }
     }
 }

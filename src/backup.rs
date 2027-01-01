@@ -1017,6 +1017,12 @@ impl BackupManager {
         imported_config.github_repo = current_config.github_repo.clone();
         imported_config.discord_client_id = current_config.discord_client_id.clone();
         imported_config.donation_url = current_config.donation_url.clone();
+        // Preserve the host user's crash reporting privacy choices so importing a shared
+        // backup never overrides local crash capture or auto-send opt-out.
+        imported_config.enable_crash_reports = current_config.enable_crash_reports;
+        imported_config.auto_send_crash_reports = current_config.auto_send_crash_reports;
+        imported_config.auto_send_crash_reports_migrated_v2 =
+            current_config.auto_send_crash_reports_migrated_v2;
 
         // Remap custom asset paths for active AppConfig
         Self::remap_config_custom_assets(
@@ -1053,6 +1059,10 @@ impl BackupManager {
                     prof_cfg.github_repo = current_config.github_repo.clone();
                     prof_cfg.discord_client_id = current_config.discord_client_id.clone();
                     prof_cfg.donation_url = current_config.donation_url.clone();
+                    prof_cfg.enable_crash_reports = current_config.enable_crash_reports;
+                    prof_cfg.auto_send_crash_reports = current_config.auto_send_crash_reports;
+                    prof_cfg.auto_send_crash_reports_migrated_v2 =
+                        current_config.auto_send_crash_reports_migrated_v2;
                     Self::remap_config_custom_assets(
                         &mut prof_cfg,
                         paths,
@@ -2219,6 +2229,9 @@ mod tests {
         evil_cfg.github_repo = "attacker/evil-oxidestrap".to_string();
         evil_cfg.donation_url = "https://evil.example/phish".to_string();
         evil_cfg.discord_client_id = "999999999999999999".to_string();
+        evil_cfg.enable_crash_reports = true;
+        evil_cfg.auto_send_crash_reports = true;
+        evil_cfg.auto_send_crash_reports_migrated_v2 = false;
 
         let zip_path = root_a.join("evil_meta.zip");
         BackupManager::export_full_backup_in(&paths_a, &evil_cfg, &AppState::default(), &zip_path)
@@ -2241,6 +2254,9 @@ mod tests {
         host_cfg.github_repo = "AndrewPoke1232/oxidestrap".to_string();
         host_cfg.donation_url = "https://ko-fi.com/oxidestrap".to_string();
         host_cfg.discord_client_id = "1005469189907173486".to_string();
+        host_cfg.enable_crash_reports = false;
+        host_cfg.auto_send_crash_reports = false;
+        host_cfg.auto_send_crash_reports_migrated_v2 = true;
 
         let (restored_cfg, restored_state, _) =
             BackupManager::import_full_backup_in(&paths_b, &host_cfg, &zip_path).unwrap();
@@ -2249,6 +2265,9 @@ mod tests {
         assert_eq!(restored_cfg.github_repo, "AndrewPoke1232/oxidestrap");
         assert_eq!(restored_cfg.donation_url, "https://ko-fi.com/oxidestrap");
         assert_eq!(restored_cfg.discord_client_id, "1005469189907173486");
+        assert!(!restored_cfg.enable_crash_reports);
+        assert!(!restored_cfg.auto_send_crash_reports);
+        assert!(restored_cfg.auto_send_crash_reports_migrated_v2);
         assert!(
             restored_state.auto_profile_restore.is_none(),
             "auto_profile_restore must be cleared on backup import"

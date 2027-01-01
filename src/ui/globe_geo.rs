@@ -2781,6 +2781,7 @@ mod tests {
             UiTheme::JapaneseSakura,
             UiTheme::NordicAurora,
             UiTheme::ObsidianGold,
+            UiTheme::ObsidianSilver,
         ] {
             let c = GlobeThemeColors::from_palette(&ThemePalette::for_theme(theme), false);
             assert!((luma(c.land_rgb) - luma(c.ocean_rgb)).abs() >= 24.0);

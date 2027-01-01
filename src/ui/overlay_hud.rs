@@ -1636,11 +1636,11 @@ impl ServerOverlayApp {
     ) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let mut avail_w = row_width.max(60.0);
+            let mut avail_w = row_width.max(0.0);
             if let Some((tex_id, fw, fh)) = subdiv_flag_info {
                 Self::render_native_flag(ui, tex_id, fw, fh, 11.5, flag_border);
                 avail_w = (avail_w - Self::flag_draw_width(Some((tex_id, fw, fh)), 11.5) - 6.0)
-                    .max(40.0);
+                    .max(0.0);
             }
             let text_font = egui::FontId::proportional(11.4);
             match (sub_display, city_name) {
@@ -1655,51 +1655,66 @@ impl ServerOverlayApp {
                         .rect
                         .width()
                         + 12.0;
-                    let text_budget = (avail_w - sep_w).max(40.0);
+                    let text_budget = (avail_w - sep_w).max(0.0);
                     let city_raw_w = ui
                         .painter()
                         .layout_no_wrap(city.to_string(), text_font.clone(), palette.text_primary)
                         .rect
                         .width();
-                    let city_cap = city_raw_w.min(text_budget * 0.42).max(36.0);
+                    let city_cap = city_raw_w.min(text_budget * 0.42);
                     let city_fit = truncate_to_pixel_width(ui.painter(), city, &text_font, city_cap);
                     let city_actual_w = ui
                         .painter()
                         .layout_no_wrap(city_fit.clone(), text_font.clone(), palette.text_primary)
                         .rect
                         .width();
-                    let sub_cap = (text_budget - city_actual_w).max(40.0);
+                    let sub_cap = (text_budget - city_actual_w).max(0.0);
                     let sub_fit = truncate_to_pixel_width(ui.painter(), sub, &text_font, sub_cap);
 
-                    ui.label(
-                        egui::RichText::new(sub_fit)
-                            .size(11.4)
-                            .color(palette.text_primary)
-                            .strong(),
-                    );
-                    ui.label(egui::RichText::new("|").size(11.0).color(palette.text_muted));
-                    ui.label(
-                        egui::RichText::new(city_fit)
-                            .size(11.4)
-                            .color(palette.text_primary),
-                    );
+                    let has_sub = !sub_fit.is_empty();
+                    if has_sub {
+                        ui.label(
+                            egui::RichText::new(sub_fit)
+                                .size(11.4)
+                                .color(palette.text_primary)
+                                .strong(),
+                        );
+                    }
+                    if !city_fit.is_empty() {
+                        if has_sub {
+                            ui.label(
+                                egui::RichText::new("|")
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(city_fit)
+                                .size(11.4)
+                                .color(palette.text_primary),
+                        );
+                    }
                 }
                 (Some(sub), None) => {
                     let sub_fit = truncate_to_pixel_width(ui.painter(), sub, &text_font, avail_w);
-                    ui.label(
-                        egui::RichText::new(sub_fit)
-                            .size(11.4)
-                            .color(palette.text_primary)
-                            .strong(),
-                    );
+                    if !sub_fit.is_empty() {
+                        ui.label(
+                            egui::RichText::new(sub_fit)
+                                .size(11.4)
+                                .color(palette.text_primary)
+                                .strong(),
+                        );
+                    }
                 }
                 (None, Some(city)) => {
                     let city_fit = truncate_to_pixel_width(ui.painter(), city, &text_font, avail_w);
-                    ui.label(
-                        egui::RichText::new(city_fit)
-                            .size(11.4)
-                            .color(palette.text_primary),
-                    );
+                    if !city_fit.is_empty() {
+                        ui.label(
+                            egui::RichText::new(city_fit)
+                                .size(11.4)
+                                .color(palette.text_primary),
+                        );
+                    }
                 }
                 (None, None) => {}
             }
@@ -3788,7 +3803,7 @@ impl NativeHudCardCache {
 
         {
             let ui = &mut child_ui;
-            let header_w = ui.available_width().max(240.0);
+            let header_w = ui.available_width().max(0.0);
             let (_, status_preview_label) = ServerOverlayApp::resolve_status_pill_content(
                 banner,
                 options.high_ping_alert_threshold_ms,
@@ -3813,9 +3828,9 @@ impl NativeHudCardCache {
                 )
                 .rect
                 .width();
-            let brand_w = 1.0 + 19.0 + 3.0 + brand_text_w + 14.0;
+            let brand_w = 1.0 + 19.0 + 8.0 + 3.0 + brand_text_w + 8.0;
             let right_w = 24.0 + 4.0 + status_text_w + 5.0 + 8.0 + 16.0 + 10.0;
-            let avail_badges_w = (header_w - brand_w - right_w).max(56.0);
+            let raw_avail = header_w - brand_w - right_w - 8.0;
 
             let badge_font = egui::FontId::proportional(10.5);
             let badge_label = match banner.kind {
@@ -3832,7 +3847,9 @@ impl NativeHudCardCache {
                     crate::ui::i18n::UiKey::HudBadgeSystemAlert,
                 ),
             };
-            let (badge_fit, high_ping_fit) = if high_ping {
+            let (badge_fit, high_ping_fit): (Option<String>, Option<String>) = if raw_avail < 40.0 {
+                (None, None)
+            } else if high_ping {
                 let hp_label = crate::ui::i18n::tr(
                     options.ui_language,
                     crate::ui::i18n::UiKey::HudBadgeHighPing,
@@ -3855,10 +3872,11 @@ impl NativeHudCardCache {
                     )
                     .rect
                     .width();
-                if (b_raw_w + 14.0) + 6.0 + (hp_raw_w + 14.0) <= avail_badges_w {
-                    (badge_label.to_string(), Some(hp_label.to_string()))
-                } else {
-                    let hp_cap = ((avail_badges_w * 0.36) - 14.0).clamp(32.0, hp_raw_w);
+                let pill_gap = 8.0_f32;
+                if (b_raw_w + 14.0) + pill_gap + (hp_raw_w + 14.0) <= raw_avail {
+                    (Some(badge_label.to_string()), Some(hp_label.to_string()))
+                } else if raw_avail >= 96.0 {
+                    let hp_cap = ((raw_avail * 0.40) - 14.0).clamp(24.0, hp_raw_w);
                     let hp_str =
                         truncate_to_pixel_width(ui.painter(), hp_label, &badge_font, hp_cap);
                     let hp_actual_w = ui
@@ -3866,17 +3884,38 @@ impl NativeHudCardCache {
                         .layout_no_wrap(hp_str.clone(), badge_font.clone(), palette.pill_text)
                         .rect
                         .width();
-                    let b_cap = (avail_badges_w - (hp_actual_w + 14.0) - 6.0 - 14.0).max(40.0);
-                    let b_str =
-                        truncate_to_pixel_width(ui.painter(), badge_label, &badge_font, b_cap);
-                    (b_str, Some(hp_str))
+                    let b_avail = raw_avail - (hp_actual_w + 14.0) - pill_gap - 14.0;
+                    if b_avail >= 30.0 {
+                        let b_str =
+                            truncate_to_pixel_width(ui.painter(), badge_label, &badge_font, b_avail);
+                        (
+                            (!b_str.is_empty()).then_some(b_str),
+                            (!hp_str.is_empty()).then_some(hp_str),
+                        )
+                    } else {
+                        // Drop badge_label pill first when tight; keep HIGH PING alert pill
+                        let hp_solo = truncate_to_pixel_width(
+                            ui.painter(),
+                            hp_label,
+                            &badge_font,
+                            (raw_avail - 14.0).max(0.0),
+                        );
+                        (None, (!hp_solo.is_empty()).then_some(hp_solo))
+                    }
+                } else {
+                    // Tight header: drop badge_label pill first and keep HIGH PING only if it fits
+                    let hp_solo = truncate_to_pixel_width(
+                        ui.painter(),
+                        hp_label,
+                        &badge_font,
+                        (raw_avail - 14.0).max(0.0),
+                    );
+                    (None, (!hp_solo.is_empty()).then_some(hp_solo))
                 }
             } else {
-                let b_cap = (avail_badges_w - 14.0).max(48.0);
-                (
-                    truncate_to_pixel_width(ui.painter(), badge_label, &badge_font, b_cap),
-                    None,
-                )
+                let b_cap = (raw_avail - 14.0).max(0.0);
+                let b_str = truncate_to_pixel_width(ui.painter(), badge_label, &badge_font, b_cap);
+                ((!b_str.is_empty()).then_some(b_str), None)
             };
 
             ui.horizontal(|ui| {
@@ -3888,7 +3927,9 @@ impl NativeHudCardCache {
                         .font(crate::ui::style::StyleManager::title_font(14.5))
                         .color(palette.title_color),
                 );
-                ServerOverlayApp::render_menu_blue_pill(ui, &badge_fit, &palette);
+                if let Some(ref badge_str) = badge_fit {
+                    ServerOverlayApp::render_menu_blue_pill(ui, badge_str, &palette);
+                }
                 if let Some(ref hp_str) = high_ping_fit {
                     ServerOverlayApp::render_high_ping_alert_pill(ui, hp_str);
                 }
@@ -3970,14 +4011,18 @@ impl NativeHudCardCache {
                         let row_h: f32 = if options.show_map { 76.0 } else { 72.0 };
                         let stack_top_pad: f32 = if has_sub_row { 1.0 } else { 10.0 };
 
+                        let globe_t = ((card_w - 290.0) / 40.0).clamp(0.0, 1.0);
+                        let globe_size = 52.0 + globe_t * 22.0;
+
                         ui.allocate_ui_with_layout(
                             egui::vec2(ui.available_width(), row_h),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.spacing_mut().item_spacing.x =
+                                    if card_w < 330.0 { 9.0 } else { 12.0 };
                                 if let Some((globe_tex_id, beacon_norm)) = globe_info {
                                     let (globe_rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(74.0, 74.0),
+                                        egui::vec2(globe_size, globe_size),
                                         egui::Sense::hover(),
                                     );
                                     ui.painter().image(
@@ -4000,7 +4045,7 @@ impl NativeHudCardCache {
                                     );
                                 }
 
-                                let stack_w = ui.available_width().max(120.0);
+                                let stack_w = ui.available_width().max(1.0);
                                 ui.vertical(|ui| {
                                     ui.set_width(stack_w);
                                     ui.spacing_mut().item_spacing.y = 2.5;
@@ -4038,19 +4083,21 @@ impl NativeHudCardCache {
                                                 0.0
                                             };
                                         let primary_font = egui::FontId::proportional(12.2);
-                                        let primary_max_w = (stack_w - 14.0 - flag_w).max(60.0);
+                                        let primary_max_w = (stack_w - 14.0 - flag_w).max(0.0);
                                         let primary_fit = truncate_to_pixel_width(
                                             ui.painter(),
                                             raw_primary,
                                             &primary_font,
                                             primary_max_w,
                                         );
-                                        ui.label(
-                                            egui::RichText::new(primary_fit)
-                                                .size(12.2)
-                                                .color(palette.accent_primary)
-                                                .strong(),
-                                        );
+                                        if !primary_fit.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(primary_fit)
+                                                    .size(12.2)
+                                                    .color(palette.accent_primary)
+                                                    .strong(),
+                                            );
+                                        }
                                     });
 
                                     // Row 2: State Flag + Formal/Short State | City
@@ -4108,18 +4155,20 @@ impl NativeHudCardCache {
                                             palette.text_primary
                                         };
                                         let ip_font = egui::FontId::monospace(10.8);
-                                        let ip_max_w = (stack_w - prefix_w - 8.0).max(60.0);
+                                        let ip_max_w = (stack_w - prefix_w - 8.0).max(0.0);
                                         let ip_fit = truncate_to_pixel_width(
                                             ui.painter(),
                                             ip_raw,
                                             &ip_font,
                                             ip_max_w,
                                         );
-                                        ui.label(
-                                            egui::RichText::new(ip_fit)
-                                                .font(ip_font)
-                                                .color(ip_color),
-                                        );
+                                        if !ip_fit.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(ip_fit)
+                                                    .font(ip_font)
+                                                    .color(ip_color),
+                                            );
+                                        }
                                     });
 
                                     // Row 4: Coordinates + Click HUD to Dismiss
@@ -4143,7 +4192,7 @@ impl NativeHudCardCache {
                                         };
                                         let hint_font = egui::FontId::proportional(9.8);
                                         let hint_cap = if options.show_coordinates {
-                                            (stack_w * 0.56).max(80.0)
+                                            (stack_w * 0.56).min(stack_w)
                                         } else {
                                             stack_w
                                         };
@@ -4173,28 +4222,32 @@ impl NativeHudCardCache {
                                                 .to_string(),
                                             };
                                             let coord_font = egui::FontId::monospace(9.8);
-                                            let coord_max_w = (stack_w - hint_w - 10.0).max(52.0);
+                                            let coord_max_w = (stack_w - hint_w - 10.0).max(0.0);
                                             let coord_fit = truncate_to_pixel_width(
                                                 ui.painter(),
                                                 &coord_text,
                                                 &coord_font,
                                                 coord_max_w,
                                             );
-                                            ui.label(
-                                                egui::RichText::new(coord_fit)
-                                                    .font(coord_font)
-                                                    .color(palette.text_muted),
-                                            );
+                                            if !coord_fit.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(coord_fit)
+                                                        .font(coord_font)
+                                                        .color(palette.text_muted),
+                                                );
+                                            }
                                         }
 
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(hint_fit)
-                                                        .size(9.8)
-                                                        .color(hint_color),
-                                                );
+                                                if !hint_fit.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(hint_fit)
+                                                            .size(9.8)
+                                                            .color(hint_color),
+                                                    );
+                                                }
                                             },
                                         );
                                     });
@@ -4203,7 +4256,7 @@ impl NativeHudCardCache {
                         );
                     }
                     OverlayBannerKind::UpdateAvailable | OverlayBannerKind::Generic => {
-                        let inner_w = ui.available_width().max(160.0);
+                        let inner_w = ui.available_width().max(1.0);
                         let accent = if banner.kind == OverlayBannerKind::UpdateAvailable {
                             egui::Color32::from_rgb(255, 200, 80)
                         } else {
@@ -4219,14 +4272,16 @@ impl NativeHudCardCache {
                                 ui.painter(),
                                 &banner.headline,
                                 &head_font,
-                                (inner_w - 16.0).max(80.0),
+                                (inner_w - 16.0).max(0.0),
                             );
-                            ui.label(
-                                egui::RichText::new(head_fit)
-                                    .size(12.5)
-                                    .color(accent)
-                                    .strong(),
-                            );
+                            if !head_fit.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(head_fit)
+                                        .size(12.5)
+                                        .color(accent)
+                                        .strong(),
+                                );
+                            }
                         });
                         if !banner.detail.is_empty() {
                             ui.add_space(3.0);
@@ -4253,7 +4308,7 @@ impl NativeHudCardCache {
                                     ui.painter(),
                                     hint_text,
                                     &hint_font,
-                                    (inner_w * 0.42).max(80.0),
+                                    (inner_w * 0.42).min(inner_w),
                                 );
                                 let hint_w = ui
                                     .painter()
@@ -4261,26 +4316,30 @@ impl NativeHudCardCache {
                                     .rect
                                     .width();
                                 let detail_font = egui::FontId::proportional(11.5);
-                                let detail_max_w = (inner_w - hint_w - 12.0).max(80.0);
+                                let detail_max_w = (inner_w - hint_w - 12.0).max(0.0);
                                 let detail_fit = truncate_to_pixel_width(
                                     ui.painter(),
                                     &banner.detail,
                                     &detail_font,
                                     detail_max_w,
                                 );
-                                ui.label(
-                                    egui::RichText::new(detail_fit)
-                                        .size(11.5)
-                                        .color(palette.text_primary),
-                                );
+                                if !detail_fit.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(detail_fit)
+                                            .size(11.5)
+                                            .color(palette.text_primary),
+                                    );
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.label(
-                                            egui::RichText::new(hint_fit)
-                                                .size(10.0)
-                                                .color(hint_color),
-                                        );
+                                        if !hint_fit.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(hint_fit)
+                                                    .size(10.0)
+                                                    .color(hint_color),
+                                            );
+                                        }
                                     },
                                 );
                             });
@@ -4437,14 +4496,19 @@ impl NativeHudCardCache {
             let has_sub_row = loc.subdivision_name.is_some() || loc.city_name.is_some();
             let stack_top_pad: f32 = if has_sub_row { 2.0 } else { 11.0 };
 
+            let globe_t = ((card_w - 290.0) / 40.0).clamp(0.0, 1.0);
+            let globe_size = 52.0 + globe_t * 24.0;
+
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), 78.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = if card_w < 330.0 { 9.0 } else { 12.0 };
                     if let Some((globe_tex_id, beacon_norm)) = globe_info {
-                        let (globe_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(76.0, 76.0), egui::Sense::hover());
+                        let (globe_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(globe_size, globe_size),
+                            egui::Sense::hover(),
+                        );
                         ui.painter().image(
                             globe_tex_id,
                             globe_rect,
@@ -4462,7 +4526,7 @@ impl NativeHudCardCache {
                         );
                     }
 
-                    let stack_w = ui.available_width().max(120.0);
+                    let stack_w = ui.available_width().max(1.0);
                     ui.vertical(|ui| {
                         ui.set_width(stack_w);
                         ui.spacing_mut().item_spacing.y = 2.5;
@@ -4470,7 +4534,7 @@ impl NativeHudCardCache {
                             ui.add_space(stack_top_pad);
                         }
 
-                        // Row 1: Green dot + Country Flag + Formal/Short Country + Right-Aligned Ping
+                        // Row 1: Green dot + Country Flag + Formal/Short Country + Right-Aligned Ping (when it fits)
                         let (ping_text, ping_color) = match banner.ping_ms {
                             Some(ms) => {
                                 let color = if high_ping {
@@ -4502,8 +4566,13 @@ impl NativeHudCardCache {
                             0.0
                         };
                         let country_font = egui::FontId::proportional(12.2);
-                        let country_max_w =
-                            (stack_w - 8.0 - 6.0 - flag_w - ping_w - 14.0).max(60.0);
+                        let raw_country_w = stack_w - 8.0 - 6.0 - flag_w - ping_w - 14.0;
+                        let show_ping_in_row1 = raw_country_w >= 48.0;
+                        let country_max_w = if show_ping_in_row1 {
+                            raw_country_w
+                        } else {
+                            (stack_w - flag_w - 20.0).max(0.0)
+                        };
                         let country_fit = truncate_to_pixel_width(
                             ui.painter(),
                             raw_country,
@@ -4530,23 +4599,27 @@ impl NativeHudCardCache {
                                     flag_border,
                                 );
                             }
-                            ui.label(
-                                egui::RichText::new(country_fit)
-                                    .size(12.2)
-                                    .color(palette.accent_primary)
-                                    .strong(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(ping_text)
-                                            .size(11.4)
-                                            .color(ping_color)
-                                            .strong(),
-                                    );
-                                },
-                            );
+                            if !country_fit.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(country_fit)
+                                        .size(12.2)
+                                        .color(palette.accent_primary)
+                                        .strong(),
+                                );
+                            }
+                            if show_ping_in_row1 {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(ping_text.as_str())
+                                                .size(11.4)
+                                                .color(ping_color)
+                                                .strong(),
+                                        );
+                                    },
+                                );
+                            }
                         });
 
                         // Row 2: State/Province Flag + Formal/Short State/Province | City
@@ -4571,7 +4644,7 @@ impl NativeHudCardCache {
                             );
                         }
 
-                        // Row 3: Monospace IP value ONLY (no "Server IP:" prefix)
+                        // Row 3: Monospace IP value ONLY (plus right-aligned ping when Row 1 is too narrow)
                         let ip_raw = ServerOverlayApp::localized_ip_text(
                             &banner.detail,
                             options.ui_language,
@@ -4584,9 +4657,50 @@ impl NativeHudCardCache {
                             palette.text_primary
                         };
                         let ip_font = egui::FontId::monospace(11.0);
-                        let ip_fit =
-                            truncate_to_pixel_width(ui.painter(), ip_raw, &ip_font, stack_w);
-                        ui.label(egui::RichText::new(ip_fit).font(ip_font).color(ip_color));
+                        if show_ping_in_row1 {
+                            let ip_fit =
+                                truncate_to_pixel_width(ui.painter(), ip_raw, &ip_font, stack_w);
+                            if !ip_fit.is_empty() {
+                                ui.label(egui::RichText::new(ip_fit).font(ip_font).color(ip_color));
+                            }
+                        } else {
+                            let footer_ping_font = egui::FontId::proportional(11.0);
+                            let ping_fit = truncate_to_pixel_width(
+                                ui.painter(),
+                                &ping_text,
+                                &footer_ping_font,
+                                (stack_w * 0.48).min(stack_w),
+                            );
+                            let ping_fit_w = ui
+                                .painter()
+                                .layout_no_wrap(ping_fit.clone(), footer_ping_font, ping_color)
+                                .rect
+                                .width();
+                            let ip_max_w = (stack_w - ping_fit_w - 8.0).max(0.0);
+                            let ip_fit =
+                                truncate_to_pixel_width(ui.painter(), ip_raw, &ip_font, ip_max_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if !ip_fit.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(ip_fit).font(ip_font).color(ip_color),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if !ping_fit.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(ping_fit)
+                                                    .size(11.0)
+                                                    .color(ping_color)
+                                                    .strong(),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        }
 
                         // Row 4: Compact coordinates or Global Edge (zero buttons/dismiss/bar)
                         if options.show_coordinates {
@@ -6343,5 +6457,170 @@ mod tests {
             truncated,
             start_word
         );
+    }
+
+    #[test]
+    fn test_narrow_hud_cards_have_zero_right_border_overflow_or_header_collision() {
+        fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let r = t.visual_bounding_rect();
+                    if r.is_positive() {
+                        out.push(r);
+                    }
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_text_rects(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::ui::style::StyleManager::setup_minimal_ascii_fonts(&ctx);
+
+        let title = "OxideStrap - Connected to Server";
+        let messages = [
+            "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (22 ms)",
+            "United States, Los Angeles, California (Roblox)\nServer IP: 128.116.63.1 (245 ms)",
+            "United Kingdom, London, England (Roblox)\nServer IP: 128.116.102.40",
+        ];
+        let opts = OverlayOptions {
+            show_map: true,
+            show_flags: true,
+            show_coordinates: true,
+            show_formal_country_name: true,
+            show_formal_state_name: true,
+            high_ping_alert_threshold_ms: 150,
+            theme_ambient_effects: false,
+            ..Default::default()
+        };
+
+        let mut live_cache = NativeHudCardCache::default();
+        let mut dash_cache = NativeHudCardCache::default();
+
+        for width in [290.0_f32, 350.0_f32] {
+            for msg in messages {
+                // 1. Live Preview Native Card
+                let mut raw_live = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 220.0),
+                    )),
+                    ..Default::default()
+                };
+                raw_live
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(1.0);
+                let live_out = ctx.run(raw_live, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| {
+                            live_cache.render_live_preview_native(ui, title, msg, &opts, 0.5);
+                        });
+                });
+                assert!(!live_out.shapes.is_empty());
+
+                let mut live_text_rects = Vec::new();
+                for clipped in &live_out.shapes {
+                    let b = clipped.shape.visual_bounding_rect();
+                    if b.is_positive() {
+                        let vis = b.intersect(clipped.clip_rect);
+                        if vis.is_positive() {
+                            assert!(
+                                vis.right() <= width + 0.5,
+                                "render_live_preview_native overflowed {}px right border: vis={:?}",
+                                width,
+                                vis
+                            );
+                        }
+                    }
+                    collect_text_rects(&clipped.shape, &mut live_text_rects);
+                }
+                for r in &live_text_rects {
+                    assert!(
+                        r.right() <= width + 0.5,
+                        "render_live_preview_native text exceeded {}px right border: rect={:?}",
+                        width,
+                        r
+                    );
+                }
+                for i in 0..live_text_rects.len() {
+                    for j in (i + 1)..live_text_rects.len() {
+                        let inter = live_text_rects[i].intersect(live_text_rects[j]);
+                        assert!(
+                            !(inter.width() > 0.5 && inter.height() > 1.0),
+                            "render_live_preview_native text collision at {}px: {:?} vs {:?}",
+                            width,
+                            live_text_rects[i],
+                            live_text_rects[j]
+                        );
+                    }
+                }
+
+                // 2. Dashboard Info-Only Native Card
+                let mut raw_dash = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 160.0),
+                    )),
+                    ..Default::default()
+                };
+                raw_dash
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(1.0);
+                let dash_out = ctx.run(raw_dash, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| {
+                            dash_cache.render_dashboard_info_card_native(ui, title, msg, &opts, 0.5);
+                        });
+                });
+                assert!(!dash_out.shapes.is_empty());
+
+                let mut dash_text_rects = Vec::new();
+                for clipped in &dash_out.shapes {
+                    let b = clipped.shape.visual_bounding_rect();
+                    if b.is_positive() {
+                        let vis = b.intersect(clipped.clip_rect);
+                        if vis.is_positive() {
+                            assert!(
+                                vis.right() <= width + 0.5,
+                                "render_dashboard_info_card_native overflowed {}px right border: vis={:?}",
+                                width,
+                                vis
+                            );
+                        }
+                    }
+                    collect_text_rects(&clipped.shape, &mut dash_text_rects);
+                }
+                for r in &dash_text_rects {
+                    assert!(
+                        r.right() <= width + 0.5,
+                        "render_dashboard_info_card_native text exceeded {}px right border: rect={:?}",
+                        width,
+                        r
+                    );
+                }
+                for i in 0..dash_text_rects.len() {
+                    for j in (i + 1)..dash_text_rects.len() {
+                        let inter = dash_text_rects[i].intersect(dash_text_rects[j]);
+                        assert!(
+                            !(inter.width() > 0.5 && inter.height() > 1.0),
+                            "render_dashboard_info_card_native text collision at {}px: {:?} vs {:?}",
+                            width,
+                            dash_text_rects[i],
+                            dash_text_rects[j]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

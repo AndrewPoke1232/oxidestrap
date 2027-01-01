@@ -386,14 +386,33 @@ impl SplashApp {
     }
 
     /// Spawns the Studio loader HUD as a dedicated child process with --splash-studio
+    #[allow(dead_code)]
     pub fn spawn_studio_loader_process(place_path: Option<&std::path::Path>) -> std::io::Result<std::process::Child> {
+        Self::spawn_studio_loader_process_with_flags(place_path, &[])
+    }
+
+    /// Spawns the Studio loader with optional extra modifier flags (e.g. `--official-studio` or `--rustudio`).
+    pub fn spawn_studio_loader_process_with_flags(
+        place_path: Option<&std::path::Path>,
+        extra_flags: &[&str],
+    ) -> std::io::Result<std::process::Child> {
         let current_exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("OxideStrap.exe"));
         let mut cmd = std::process::Command::new(current_exe);
+        cmd.args(extra_flags);
         cmd.arg("--splash-studio");
         if let Some(p) = place_path {
             cmd.arg(p);
         }
         cmd.spawn()
+    }
+
+    /// Spawns OxideStrap's Studio launcher targeting a published Roblox Place ID directly in RuStudio.
+    pub fn spawn_rustudio_place_loader(place_id: u64) -> std::io::Result<std::process::Child> {
+        let uri = format!(
+            "roblox-studio:1+launchmode:edit+task:EditPlace+placeId:{}",
+            place_id
+        );
+        Self::spawn_loader_process_with_args(&["--rustudio", "--studio", &uri])
     }
 
     /// Spawns the Splash Window directly in Install & Play mode (downloads latest Roblox Player
@@ -1538,15 +1557,42 @@ impl SplashApp {
         };
         let auto_profile_guard = AutoProfileDropGuard::new(auto_profile_applied && !is_studio);
 
+        // Ultra-fast RuStudio handoff: skip AppState disk load, Official Studio FastFlags/Crash Doctor,
+        // update checks, and OpenGL Splash window startup entirely for sub-5ms launch directly into RuStudio.
+        let mut instant_launch_error: Option<String> = None;
+        if !preview_mode && is_studio {
+            let rustudio_target = if params.force_rustudio {
+                Some(FastLaunchEngine::resolve_rustudio_exe(&config))
+            } else {
+                FastLaunchEngine::should_route_studio_to_rustudio(&params, &config).map(Some)
+            };
+            if let Some(resolved_opt) = rustudio_target {
+                match FastLaunchEngine::launch_rustudio_with_telemetry(
+                    &params,
+                    &config,
+                    resolved_opt,
+                    None,
+                    |_pct, _msg, _stages| {},
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(err) => {
+                        instant_launch_error = Some(err);
+                    }
+                }
+            }
+        }
+
         // Load AppState ONCE in run_internal (skipped in preview mode) and share across Crash Doctor,
         // Instant Launch version/TTL checks, and the preflight worker.
-        let initial_state = if !preview_mode {
+        let initial_state = if !preview_mode && instant_launch_error.is_none() {
             Some(AppState::load_raw())
         } else {
             None
         };
 
-        let pending_crash_guard = if should_run_splash_crash_guard(preview_mode, &params) {
+        let pending_crash_guard = if instant_launch_error.is_none()
+            && should_run_splash_crash_guard(preview_mode, &params)
+        {
             let flags_map = resolve_splash_crash_guard_flags_map(
                 &config,
                 is_studio,
@@ -1578,8 +1624,8 @@ impl SplashApp {
 
         // Instant Launch when Up-to-Date: bypass eframe/OpenGL completely when local build is verified
         // up-to-date or update checks are skipped; on launch error open Splash directly in error display mode.
-        let mut instant_launch_error: Option<String> = None;
         if !preview_mode
+            && instant_launch_error.is_none()
             && config.skip_splash_when_up_to_date
             && pending_crash_guard.is_none()
             && !params.install_and_play_update

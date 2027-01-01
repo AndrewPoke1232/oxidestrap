@@ -1618,9 +1618,58 @@ pub fn process_has_visible_window(pid: u32) -> bool {
     ctx.has_visible
 }
 
+fn intentional_kill_marker_path() -> std::path::PathBuf {
+    crate::config::Paths::state_file()
+        .parent()
+        .map(|p| p.join(".intentional_kill_ts"))
+        .unwrap_or_else(|| crate::config::Paths::oxidestrap_dir().join(".intentional_kill_ts"))
+}
+
+fn now_unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn is_intentional_kill_timestamp_recent(ts_ms: u128, now_ms: u128, window: Duration) -> bool {
+    const MAX_FUTURE_SKEW_MS: u128 = 5_000;
+    if ts_ms == 0 || now_ms == 0 {
+        return false;
+    }
+    if ts_ms > now_ms {
+        return ts_ms.saturating_sub(now_ms) <= MAX_FUTURE_SKEW_MS;
+    }
+    now_ms.saturating_sub(ts_ms) <= window.as_millis()
+}
+
+/// Records the current UTC unix-ms timestamp in `.intentional_kill_ts` so background crash
+/// watchers recognize OxideStrap-initiated kills and avoid false-positive crash reports.
+pub fn mark_intentional_roblox_kill() {
+    let path = intentional_kill_marker_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, now_unix_millis().to_string());
+}
+
+/// Returns `true` iff `.intentional_kill_ts` holds a valid UTC unix-ms timestamp within
+/// `window` of `SystemTime::now()` (returns `false` if missing, corrupt, expired, or >5s in future).
+pub fn was_intentional_roblox_kill_recent(window: std::time::Duration) -> bool {
+    let path = intentional_kill_marker_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(ts_ms) = raw.trim().parse::<u128>() else {
+        return false;
+    };
+    is_intentional_kill_timestamp_recent(ts_ms, now_unix_millis(), window)
+}
+
 /// Immediately terminates all active and hanging `RobloxPlayerBeta.exe` and `RobloxCrashHandler.exe` processes.
 /// Employs standard Win32 TerminateProcess calls with process scheduler yield, purges transient server state, and resets multi-instance locks.
 pub fn kill_roblox_processes() -> usize {
+    mark_intentional_roblox_kill();
     let mut killed = 0;
     let mut target_pids = find_roblox_pids();
     target_pids.extend(find_roblox_crash_handler_pids());
@@ -3513,5 +3562,48 @@ mod tests {
         assert!(!reset_process_qos_to_normal(4, true, true));
         assert!(!reset_process_qos_to_normal(std::process::id(), false, false));
         assert!(!reset_process_qos_to_normal(std::process::id(), true, true));
+    }
+
+    #[test]
+    fn test_intentional_roblox_kill_marker_recency_and_edge_cases() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_intentional_kill_ts_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::config::Paths::set_test_oxidestrap_dir(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(temp_dir.clone());
+        crate::config::Paths::set_test_oxidestrap_dir(Some(temp_dir.clone()));
+
+        let marker = temp_dir.join(".intentional_kill_ts");
+        assert!(!was_intentional_roblox_kill_recent(Duration::from_secs(10)));
+
+        // Marking writes a valid recent UTC unix-ms timestamp inside the configured directory
+        mark_intentional_roblox_kill();
+        assert!(marker.is_file());
+        assert!(was_intentional_roblox_kill_recent(Duration::from_secs(10)));
+
+        // Corrupt content safely returns false without panicking
+        std::fs::write(&marker, "corrupt-not-a-timestamp").unwrap();
+        assert!(!was_intentional_roblox_kill_recent(Duration::from_secs(10)));
+
+        // Expired timestamp (60s old vs 10s window) returns false
+        let now = now_unix_millis();
+        std::fs::write(&marker, now.saturating_sub(60_000).to_string()).unwrap();
+        assert!(!was_intentional_roblox_kill_recent(Duration::from_secs(10)));
+
+        // Small future clock skew (<= 5s) is tolerated, while > 5s future skew returns false
+        std::fs::write(&marker, now.saturating_add(2_000).to_string()).unwrap();
+        assert!(was_intentional_roblox_kill_recent(Duration::from_secs(10)));
+        std::fs::write(&marker, now.saturating_add(10_000).to_string()).unwrap();
+        assert!(!was_intentional_roblox_kill_recent(Duration::from_secs(10)));
     }
 }

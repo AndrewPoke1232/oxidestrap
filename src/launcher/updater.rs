@@ -3806,6 +3806,8 @@ pub struct OxideStrapReleaseInfo {
     pub asset_sha256: Option<String>,
     /// Set when a newer release exists but is still being published (assets missing / uploading).
     pub pending_publish_tag: Option<String>,
+    /// Raw GitHub Release markdown notes (used to build a plain-English post-update summary).
+    pub release_body: Option<String>,
 }
 
 /// Minimal GitHub release asset metadata (`GET /repos/{owner}/{repo}/releases`).
@@ -3841,6 +3843,8 @@ pub(crate) struct GhRelease {
     pub tag_name: String,
     #[serde(default)]
     pub html_url: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
     #[serde(default)]
     pub draft: bool,
     #[serde(default)]
@@ -4112,6 +4116,7 @@ impl OxideStrapUpdater {
                 asset_size: meta.map(|m| m.size).filter(|s| *s > 0),
                 asset_sha256: meta.and_then(|m| m.sha256_hex()),
                 pending_publish_tag: None,
+                release_body: release.body.clone().filter(|b| !b.trim().is_empty()),
             };
 
             if is_newer {
@@ -4133,6 +4138,7 @@ impl OxideStrapUpdater {
             asset_size: None,
             asset_sha256: None,
             pending_publish_tag: None,
+            release_body: None,
         });
         out.pending_publish_tag = pending;
         out
@@ -4285,12 +4291,460 @@ impl OxideStrapUpdater {
             0.12,
             &format!("Downloading OxideStrap {}...", fresh.tag_name),
         );
-        Self::download_and_apply_self_update_with_progress(
+        let updated_path = Self::download_and_apply_self_update_with_progress(
             &url,
             fresh.asset_size,
             fresh.asset_sha256.as_deref(),
             on_progress,
-        )
+        )?;
+        let post_notes = Self::build_post_update_release_notes(
+            Some(Self::CURRENT_VERSION),
+            &fresh.tag_name,
+            &fresh.html_url,
+            fresh.release_body.as_deref(),
+        );
+        let _ = crate::config::AppState::update_atomic(|state| {
+            state.pending_post_update_notes = Some(post_notes);
+        });
+        Ok(updated_path)
+    }
+
+    /// Hand-written plain-English highlights baked into each release so updates show a quick,
+    /// jargon-free summary immediately even offline or when upgrading from older builds.
+    pub fn builtin_plain_release_notes(tag: &str) -> Option<Vec<crate::config::PlainReleaseNoteItem>> {
+        use crate::config::PlainReleaseNoteItem;
+        let item = |t: &str, title: &str, detail: &str| PlainReleaseNoteItem {
+            tag: t.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+        };
+        match Self::parse_version_tuple(tag)? {
+            (0, 8, 0) => Some(vec![
+                item(
+                    "NEW",
+                    "3 UI Layouts",
+                    "Pick between Top Tabs, Left Sidebar, or Slim Dock right in Themes or Settings.",
+                ),
+                item(
+                    "FASTER",
+                    "Quicker Roblox & Studio Startup",
+                    "Added smart pre-warming and caching so Roblox and Roblox Studio open much faster.",
+                ),
+                item(
+                    "NEW",
+                    "Real 3D Nordic Aurora & 22 Languages",
+                    "Upgraded Nordic Aurora with smooth volumetric lights and translated the app into 22 languages.",
+                ),
+                item(
+                    "FIXED",
+                    "Your Roblox Settings Stay Safe",
+                    "Stopped Roblox graphics and volume settings from ever getting wiped or overwritten.",
+                ),
+            ]),
+            (0, 9, 0) => Some(vec![
+                item(
+                    "NEW",
+                    "Resize the Window Freely",
+                    "Drag any edge or corner to resize OxideStrap cleanly without overlapping or cut-off buttons.",
+                ),
+                item(
+                    "NEW",
+                    "Optional RuStudio Fast Editor",
+                    "Launch Roblox Studio places in RuStudio for a much snappier editor (off by default; toggle in Dashboard or Setup).",
+                ),
+                item(
+                    "NEW",
+                    "More Cursor Maker Freedom & Black & Silver Theme",
+                    "Draw custom pixel cursors, mix more shapes and animations, and try the new Black & Silver theme.",
+                ),
+                item(
+                    "FIXED",
+                    "Smarter Automatic Crash Reports",
+                    "Filtered out false crash alerts and enabled automatic crash sending to help fix real bugs faster (opt out anytime).",
+                ),
+                item(
+                    "FIXED",
+                    "Cleaner Theme Visuals & Update Notes",
+                    "Fixed Nordic Aurora sky framing, smoothed Abyssal Deep Sea waves, and added quick plain-English update summaries.",
+                ),
+            ]),
+            _ => None,
+        }
+    }
+
+    fn strip_markdown_to_plain_text(raw: &str) -> String {
+        // Convert markdown links `[label](url)` -> `label`, drop images `![alt](url)`.
+        let mut s = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if let Some(close_b) = raw[i + 2..].find(']') {
+                    let after_b = i + 2 + close_b + 1;
+                    if after_b < bytes.len() && bytes[after_b] == b'(' {
+                        if let Some(close_p) = raw[after_b + 1..].find(')') {
+                            i = after_b + 1 + close_p + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if bytes[i] == b'[' {
+                if let Some(close_b) = raw[i + 1..].find(']') {
+                    let after_b = i + 1 + close_b + 1;
+                    if after_b < bytes.len() && bytes[after_b] == b'(' {
+                        if let Some(close_p) = raw[after_b + 1..].find(')') {
+                            let label = &raw[i + 1..i + 1 + close_b];
+                            // Skip bare commit hash links like `([0c01696](...))`
+                            let is_hex_hash = label.len() >= 7
+                                && label.len() <= 40
+                                && label.chars().all(|c| c.is_ascii_hexdigit());
+                            if !is_hex_hash {
+                                s.push_str(label);
+                            }
+                            i = after_b + 1 + close_p + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = raw[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            if ch == '*' || ch == '`' || ch == '~' {
+                continue;
+            }
+            s.push(ch);
+        }
+
+        // Strip parenthetical developer noise: `(#123)`, `(0xC0000005)`, `(src/...)`, empty `()`
+        let mut no_dev_parens = String::with_capacity(s.len());
+        let mut idx = 0;
+        while idx < s.len() {
+            if s.as_bytes()[idx] == b'(' {
+                if let Some(rel_close) = s[idx + 1..].find(')') {
+                    let inner = s[idx + 1..idx + 1 + rel_close].trim();
+                    let lower = inner.to_ascii_lowercase();
+                    let is_dev_noise = inner.is_empty()
+                        || lower.starts_with('#')
+                        || lower.starts_with("0x")
+                        || lower.starts_with("src/")
+                        || lower.starts_with("src\\")
+                        || lower.contains(".rs")
+                        || lower.contains("status_")
+                        || lower.contains("sha-256")
+                        || lower.contains("sha256")
+                        || (inner.len() >= 7
+                            && inner.len() <= 40
+                            && inner.chars().all(|c| c.is_ascii_hexdigit()));
+                    if is_dev_noise {
+                        idx = idx + 1 + rel_close + 1;
+                        continue;
+                    }
+                }
+            }
+            let ch = s[idx..].chars().next().unwrap();
+            idx += ch.len_utf8();
+            no_dev_parens.push(ch);
+        }
+
+        // Strip bare https:// URLs and 64-hex hashes, replace common tech acronyms with plain words
+        let mut words: Vec<String> = Vec::new();
+        for tok in no_dev_parens.split_whitespace() {
+            let trimmed = tok.trim_matches(|c: char| c == ',' || c == ';' || c == '(' || c == ')');
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                continue;
+            }
+            if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let replaced = match trimmed {
+                "FBO" | "GLSL" => "graphics",
+                "NVAPI" | "ADLX" | "IGCL" => "GPU driver",
+                "HWND" => "window",
+                "OAuth" => "sign-in",
+                "CRT" | "+crt-static" => "Windows runtime",
+                "CLI" => "command-line",
+                "LTO" => "build",
+                "PTR" => "server location",
+                _ => tok,
+            };
+            words.push(replaced.to_string());
+        }
+
+        // Strip leading non-alphanumeric emoji/bullet noise (preserving `[NEW]` / `"..."` prefixes)
+        let joined = words.join(" ");
+        joined
+            .trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '"' && c != '[')
+            .replace(" ,", ",")
+            .replace(" .", ".")
+            .trim()
+            .to_string()
+    }
+
+    fn truncate_plain_sentence(text: &str, max_chars: usize) -> String {
+        let count = text.chars().count();
+        if count <= max_chars {
+            return text.to_string();
+        }
+        let budget = max_chars.saturating_sub(3);
+        let prefix: String = text.chars().take(budget).collect();
+        let cut = prefix.rfind(' ').unwrap_or(prefix.len());
+        let clean = prefix[..cut]
+            .trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '-' || c == ':');
+        format!("{}...", clean)
+    }
+
+    fn classify_plain_highlight(section_hint: &str, text: &str) -> &'static str {
+        let lower_t = text.to_ascii_lowercase();
+        let lower_s = section_hint.to_ascii_lowercase();
+        let has_word = |hay: &str, needle: &str| {
+            hay.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == needle)
+        };
+        if lower_t.starts_with("fix")
+            || lower_t.starts_with("resolv")
+            || lower_t.starts_with("stop")
+            || lower_t.starts_with("prevent")
+            || lower_t.contains("crash")
+            || has_word(&lower_t, "bug")
+            || has_word(&lower_t, "bugs")
+            || lower_s.contains("fix")
+            || has_word(&lower_s, "bug")
+        {
+            "FIXED"
+        } else if lower_t.contains("faster")
+            || lower_t.contains("speed")
+            || lower_t.contains("optim")
+            || has_word(&lower_t, "cpu")
+            || has_word(&lower_t, "memory")
+            || has_word(&lower_t, "ram")
+            || has_word(&lower_t, "latency")
+            || has_word(&lower_t, "ping")
+            || has_word(&lower_t, "fps")
+            || lower_s.contains("perf")
+            || lower_s.contains("speed")
+        {
+            "FASTER"
+        } else if lower_t.starts_with("add")
+            || has_word(&lower_t, "new")
+            || lower_t.starts_with("introduc")
+            || lower_t.contains("theme")
+            || has_word(&lower_t, "mode")
+            || lower_t.contains("resiz")
+            || has_word(&lower_s, "new")
+            || lower_s.contains("feature")
+            || lower_s.contains("added")
+        {
+            "NEW"
+        } else {
+            "CHANGE"
+        }
+    }
+
+    /// Distills arbitrary GitHub Release Markdown into up to `max_items` ultra-short,
+    /// jargon-free plain-English highlights designed for people who skim in 5 seconds.
+    pub fn summarize_release_notes_plain_english(
+        raw_markdown: &str,
+        max_items: usize,
+    ) -> Vec<crate::config::PlainReleaseNoteItem> {
+        use crate::config::PlainReleaseNoteItem;
+        if max_items == 0 || raw_markdown.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let mut priority_items: Vec<PlainReleaseNoteItem> = Vec::new();
+        let mut general_items: Vec<PlainReleaseNoteItem> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let mut in_code_block = false;
+        let mut current_heading = String::new();
+        let mut in_noise_section = false;
+        let mut in_priority_section = false;
+
+        for raw_line in raw_markdown.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("```") {
+                in_code_block = !in_code_block;
+                continue;
+            }
+            if in_code_block || trimmed.is_empty() || trimmed.starts_with('|') || trimmed.starts_with("<!--") {
+                continue;
+            }
+            if trimmed.chars().all(|c| c == '-' || c == '=' || c == '*' || c == '_') && trimmed.len() >= 3 {
+                continue;
+            }
+
+            if trimmed.starts_with('#') {
+                let heading = trimmed.trim_start_matches('#').trim();
+                let h_low = heading.to_ascii_lowercase();
+                current_heading = heading.to_string();
+                in_priority_section = h_low.contains("plain english")
+                    || h_low.contains("quick summary")
+                    || h_low.contains("tl;dr")
+                    || h_low.contains("tldr")
+                    || h_low.contains("highlights")
+                    || h_low.contains("what's new")
+                    || h_low.contains("whats new");
+                in_noise_section = h_low.contains("checksum")
+                    || h_low.contains("sha-256")
+                    || h_low.contains("sha256")
+                    || h_low.contains("download")
+                    || h_low.contains("asset")
+                    || h_low.contains("install")
+                    || h_low.contains("verif")
+                    || h_low.contains("technical")
+                    || h_low.contains("full changelog")
+                    || h_low.contains("contributor")
+                    || h_low.contains("build info");
+                continue;
+            }
+
+            if in_noise_section {
+                continue;
+            }
+
+            // Accept markdown bullets (`- `, `* `, `• `) or numbered items (`1. `)
+            let bullet_body = if let Some(rest) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("\u{2022} "))
+            {
+                rest
+            } else {
+                let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+                if digits > 0 && trimmed[digits..].starts_with(". ") {
+                    &trimmed[digits + 2..]
+                } else {
+                    continue;
+                }
+            };
+
+            let plain = Self::strip_markdown_to_plain_text(bullet_body);
+            if plain.len() < 8 {
+                continue;
+            }
+
+            // Skip lines that are still mostly file paths or checksum boilerplate
+            let low = plain.to_ascii_lowercase();
+            if low.starts_with("full changelog")
+                || low.starts_with("sha256")
+                || low.starts_with("sha-256")
+                || low.contains(".exe") && low.contains("mb")
+            {
+                continue;
+            }
+
+            // Extract optional explicit tag prefix like `[NEW] ...` / `NEW: ...`
+            let mut explicit_tag: Option<&'static str> = None;
+            let mut body_for_split = plain.as_str();
+            for (prefix, tag) in [
+                ("[NEW]", "NEW"),
+                ("[FASTER]", "FASTER"),
+                ("[FIXED]", "FIXED"),
+                ("[CHANGE]", "CHANGE"),
+                ("NEW:", "NEW"),
+                ("FASTER:", "FASTER"),
+                ("FIXED:", "FIXED"),
+            ] {
+                if let Some(rest) = body_for_split
+                    .get(..prefix.len())
+                    .filter(|p| p.eq_ignore_ascii_case(prefix))
+                    .map(|_| body_for_split[prefix.len()..].trim())
+                {
+                    explicit_tag = Some(tag);
+                    body_for_split = rest;
+                    break;
+                }
+            }
+
+            let tag = explicit_tag
+                .unwrap_or_else(|| Self::classify_plain_highlight(&current_heading, body_for_split));
+
+            // Split short `Title: Detail` or `Title - Detail` / `Title — Detail` for instant scanning
+            let (title, detail) = if let Some((l, r)) = body_for_split
+                .split_once(": ")
+                .or_else(|| body_for_split.split_once(" \u{2014} "))
+                .or_else(|| body_for_split.split_once(" -- "))
+                .or_else(|| body_for_split.split_once(" - "))
+            {
+                let lt = l.trim();
+                let rt = r.trim();
+                if !lt.is_empty() && lt.chars().count() <= 46 && !rt.is_empty() {
+                    (lt.to_string(), Self::truncate_plain_sentence(rt, 125))
+                } else {
+                    (String::new(), Self::truncate_plain_sentence(body_for_split, 125))
+                }
+            } else {
+                (String::new(), Self::truncate_plain_sentence(body_for_split, 125))
+            };
+
+            let dedupe_key = format!("{}|{}", title.to_ascii_lowercase(), detail.to_ascii_lowercase());
+            if !seen_keys.insert(dedupe_key) {
+                continue;
+            }
+
+            let item = PlainReleaseNoteItem {
+                tag: tag.to_string(),
+                title,
+                detail,
+            };
+            if in_priority_section {
+                priority_items.push(item);
+            } else {
+                general_items.push(item);
+            }
+        }
+
+        let mut out = Vec::with_capacity(max_items);
+        for item in priority_items.into_iter().chain(general_items) {
+            if out.len() >= max_items {
+                break;
+            }
+            out.push(item);
+        }
+        out
+    }
+
+    /// Builds a ready-to-display `PostUpdateReleaseNotes` payload from live GitHub notes,
+    /// built-in plain-English release highlights, or a clean universal fallback.
+    pub fn build_post_update_release_notes(
+        from_version: Option<&str>,
+        to_version: &str,
+        release_url: &str,
+        raw_body: Option<&str>,
+    ) -> crate::config::PostUpdateReleaseNotes {
+        use crate::config::{PlainReleaseNoteItem, PostUpdateReleaseNotes};
+
+        let raw_trimmed = raw_body.unwrap_or("").trim().to_string();
+        let distilled = if raw_trimmed.is_empty() {
+            Vec::new()
+        } else {
+            Self::summarize_release_notes_plain_english(&raw_trimmed, 5)
+        };
+
+        let items = if !distilled.is_empty() {
+            distilled
+        } else if let Some(builtin) = Self::builtin_plain_release_notes(to_version) {
+            builtin
+        } else {
+            vec![PlainReleaseNoteItem {
+                tag: "CHANGE".to_string(),
+                title: "Updated to the latest version".to_string(),
+                detail: "Includes the newest improvements, speedups, and bug fixes for OxideStrap."
+                    .to_string(),
+            }]
+        };
+
+        PostUpdateReleaseNotes {
+            from_version: from_version
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(to_version))
+                .map(|s| s.to_string()),
+            to_version: to_version.trim().to_string(),
+            release_url: release_url.trim().to_string(),
+            raw_body: raw_trimmed,
+            items,
+        }
     }
 
     /// Streams a self-update HTTP reader directly into `staging_path` using a 64 KB buffer while
@@ -4839,6 +5293,7 @@ mod tests {
         GhRelease {
             tag_name: tag.to_string(),
             html_url: Some(format!("https://github.com/AndrewPoke1232/oxidestrap/releases/tag/{}", tag)),
+            body: None,
             draft,
             assets,
         }
@@ -6704,5 +7159,87 @@ eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_plain_english_release_notes_distiller_strips_jargon_noise_and_caps_items() {
+        let raw_md = r#"
+## Technical Details
+- Refactored `ScrollArea` layout in (src/ui/app.rs) to prevent NVAPI and FBO drift (#123) ([0c01696](https://github.com/AndrewPoke1232/oxidestrap/commit/0c01696))
+
+## Quick Summary (Plain English)
+- [NEW] **Resizable Window**: Drag any edge or corner to resize OxideStrap without anything overlapping (src/ui/app.rs).
+- [FASTER] **Faster Startup**: Starts Roblox faster with lower CPU usage and smoother HWND rendering.
+- [FIXED] **No More Fake Crash Popups**: Fixed false crash alerts (0xC0000005) and sends real crashes automatically https://example.com/debug
+- **Black & Silver Theme**: Added a sleek dark platinum theme with smooth animations.
+- Fixed Abyssal Deep Sea wave loop so the ocean never jumps.
+- Extra sixth bullet that should be dropped by the 5-item cap for skimmers.
+
+## Checksums (SHA-256)
+| File | SHA-256 |
+| --- | --- |
+| OxideStrap-x64.exe | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa |
+```
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  OxideStrap-x64.exe
+```
+"#;
+        let items = OxideStrapUpdater::summarize_release_notes_plain_english(raw_md, 5);
+        assert_eq!(items.len(), 5, "Must cap highlights at 5 items: {:?}", items);
+        assert_eq!(items[0].tag, "NEW");
+        assert_eq!(items[0].title, "Resizable Window");
+        assert!(!items[0].detail.contains("src/ui/app.rs"));
+        assert_eq!(items[1].tag, "FASTER");
+        assert!(items[1].detail.contains("window"), "HWND should soften to window: {:?}", items[1]);
+        assert_eq!(items[2].tag, "FIXED");
+        assert!(!items[2].detail.contains("0xC0000005"));
+        assert!(!items[2].detail.contains("https://"));
+        for item in &items {
+            assert!(!item.detail.contains("aaaaaaaa"), "Checksums must never leak into summary");
+            assert!(!item.title.contains("**") && !item.detail.contains('`'));
+            assert!(item.detail.chars().count() <= 125);
+        }
+
+        // Verify select_update_candidate captures GitHub release body verbatim
+        let mut rel = gh_release("v0.9.0", false, full_asset_set());
+        rel.body = Some(raw_md.to_string());
+        let info = OxideStrapUpdater::select_update_candidate(
+            vec![rel],
+            "v0.8.0",
+            true,
+            "https://github.com/AndrewPoke1232/oxidestrap/releases",
+        );
+        assert!(info.is_newer);
+        assert_eq!(info.release_body.as_deref(), Some(raw_md));
+    }
+
+    #[test]
+    fn test_build_post_update_release_notes_fallbacks_builtin_and_universal() {
+        let builtin_v9 = OxideStrapUpdater::build_post_update_release_notes(
+            Some("v0.8.0"),
+            "v0.9.0",
+            "https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.9.0",
+            None,
+        );
+        assert_eq!(builtin_v9.from_version.as_deref(), Some("v0.8.0"));
+        assert_eq!(builtin_v9.to_version, "v0.9.0");
+        assert!(builtin_v9.items.len() >= 4 && builtin_v9.items.len() <= 5);
+        assert!(builtin_v9.items.iter().any(|i| i.title.contains("Resize")));
+
+        let builtin_v8 = OxideStrapUpdater::build_post_update_release_notes(
+            None,
+            "v0.8.0",
+            "https://github.com/AndrewPoke1232/oxidestrap/releases",
+            Some("   "),
+        );
+        assert!(builtin_v8.items.len() >= 3);
+
+        let unknown_future = OxideStrapUpdater::build_post_update_release_notes(
+            Some("v0.9.0"),
+            "v9.9.9",
+            "https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v9.9.9",
+            None,
+        );
+        assert_eq!(unknown_future.items.len(), 1);
+        assert!(!unknown_future.items[0].detail.is_empty());
     }
 }

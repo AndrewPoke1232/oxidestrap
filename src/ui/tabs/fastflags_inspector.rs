@@ -113,6 +113,7 @@ impl MainWindow {
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr_str(ui_lang, "Filter Active Keys:"));
+                let filter_w = ui.available_width().clamp(120.0, 220.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.qol.inspector_filter)
                         .id(egui::Id::new("flags_inspector_filter_input"))
@@ -120,7 +121,7 @@ impl MainWindow {
                             ui_lang,
                             "Type key name (e.g. D3D11, Fps, Render)...",
                         ))
-                        .desired_width(220.0),
+                        .desired_width(filter_w),
                 );
                 if !self.qol.inspector_filter.is_empty()
                     && icon_small_button(
@@ -155,45 +156,211 @@ impl MainWindow {
                     if !has_matches {
                         ui.weak(tr_str(ui_lang, "No matching active FastFlags found."));
                     } else {
-                        egui::Grid::new("active_overrides_inspector_grid")
-                            .num_columns(4)
-                            .spacing([12.0, 4.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for (k, (val_str, sec)) in all_rows.iter() {
-                                    if !filter_q.is_empty()
-                                        && !k.to_ascii_lowercase().contains(&filter_q)
-                                    {
-                                        continue;
+                        let avail = ui.available_width().max(120.0);
+                        if avail >= 560.0 {
+                            let col_gap = 8.0_f32;
+                            let rm_w = 92.0_f32;
+                            let key_w = (avail * 0.42).clamp(160.0, 340.0);
+                            let val_w = (avail * 0.22).clamp(80.0, 180.0);
+                            let sec_w = (avail - key_w - val_w - rm_w - col_gap * 3.0).max(70.0);
+
+                            egui::Grid::new("active_overrides_inspector_grid")
+                                .num_columns(4)
+                                .spacing([col_gap, 4.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for (k, (val_str, sec)) in all_rows.iter() {
+                                        if !filter_q.is_empty()
+                                            && !k.to_ascii_lowercase().contains(&filter_q)
+                                        {
+                                            continue;
+                                        }
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(key_w, 18.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_width(key_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(k)
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(palette.text_primary),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(k);
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(val_w, 18.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_width(val_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(val_str)
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(palette.accent_primary),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(val_str);
+                                            },
+                                        );
+                                        let sec_text = tr_str(ui_lang, *sec);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(sec_w, 18.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_width(sec_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(sec_text)
+                                                            .size(11.0)
+                                                            .color(palette.text_muted),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(sec_text);
+                                            },
+                                        );
+                                        if icon_small_button(
+                                            ui,
+                                            UiIcon::Close,
+                                            egui::Color32::from_rgb(255, 115, 115),
+                                            tr_str(ui_lang, "Remove"),
+                                        )
+                                        .on_hover_text(tr_owned(
+                                            ui_lang,
+                                            &format!("Remove '{}' from editor JSON", k),
+                                        ))
+                                        .clicked()
+                                        {
+                                            key_to_remove = Some(k.clone());
+                                        }
+                                        ui.end_row();
                                     }
-                                    ui.monospace(
-                                        egui::RichText::new(k)
-                                            .size(11.0)
-                                            .color(palette.text_primary),
-                                    );
-                                    ui.monospace(
-                                        egui::RichText::new(val_str)
-                                            .size(11.0)
-                                            .color(palette.accent_primary),
-                                    );
-                                    ui.weak(tr_str(ui_lang, *sec));
-                                    if icon_small_button(
-                                        ui,
-                                        UiIcon::Close,
-                                        egui::Color32::from_rgb(255, 115, 115),
-                                        tr_str(ui_lang, "Remove"),
-                                    )
-                                    .on_hover_text(tr_owned(
-                                        ui_lang,
-                                        &format!("Remove '{}' from editor JSON", k),
-                                    ))
-                                    .clicked()
-                                    {
-                                        key_to_remove = Some(k.clone());
-                                    }
-                                    ui.end_row();
+                                });
+                        } else {
+                            // Compact responsive 2-line rows so Remove is always 100% reachable on narrow windows
+                            let inner_w = (avail - 16.0).max(110.0);
+                            for (k, (val_str, sec)) in all_rows.iter() {
+                                if !filter_q.is_empty()
+                                    && !k.to_ascii_lowercase().contains(&filter_q)
+                                {
+                                    continue;
                                 }
-                            });
+                                StyleManager::inset_frame(&palette)
+                                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                                    .show(ui, |ui| {
+                                        if inner_w >= 210.0 {
+                                            let key_line_w = (inner_w - 94.0).max(90.0);
+                                            ui.horizontal(|ui| {
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(key_line_w, 18.0),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_width(key_line_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(k)
+                                                                    .monospace()
+                                                                    .size(11.0)
+                                                                    .color(palette.text_primary),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(k);
+                                                    },
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if icon_small_button(
+                                                            ui,
+                                                            UiIcon::Close,
+                                                            egui::Color32::from_rgb(255, 115, 115),
+                                                            tr_str(ui_lang, "Remove"),
+                                                        )
+                                                        .on_hover_text(tr_owned(
+                                                            ui_lang,
+                                                            &format!(
+                                                                "Remove '{}' from editor JSON",
+                                                                k
+                                                            ),
+                                                        ))
+                                                        .clicked()
+                                                        {
+                                                            key_to_remove = Some(k.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        } else {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(k)
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(palette.text_primary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                if icon_small_button(
+                                                    ui,
+                                                    UiIcon::Close,
+                                                    egui::Color32::from_rgb(255, 115, 115),
+                                                    tr_str(ui_lang, "Remove"),
+                                                )
+                                                .on_hover_text(tr_owned(
+                                                    ui_lang,
+                                                    &format!("Remove '{}' from editor JSON", k),
+                                                ))
+                                                .clicked()
+                                                {
+                                                    key_to_remove = Some(k.clone());
+                                                }
+                                            });
+                                        }
+
+                                        ui.add_space(2.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(val_str)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(palette.accent_primary),
+                                                )
+                                                .wrap(),
+                                            );
+                                            egui::Frame::none()
+                                                .fill(palette.pill_bg)
+                                                .stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    palette.pill_border,
+                                                ))
+                                                .rounding(4.0)
+                                                .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(tr_str(ui_lang, *sec))
+                                                            .size(10.0)
+                                                            .color(palette.pill_text),
+                                                    );
+                                                });
+                                        });
+                                    });
+                                ui.add_space(3.0);
+                            }
+                        }
                     }
                 });
 

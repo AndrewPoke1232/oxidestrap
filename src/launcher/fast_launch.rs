@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1167,6 +1167,28 @@ impl FastLaunchEngine {
         }
         let mut warm_guard = CancelWarmOnDrop(warm_handle);
 
+        // Optional RuStudio fast-editor routing (skips heavy Official Studio FastFlags/XML/CDN prep)
+        if params.force_rustudio {
+            warm_guard.cancel_now();
+            return Self::launch_rustudio_with_telemetry(
+                params,
+                config,
+                None,
+                preloaded_state,
+                telemetry_cb,
+            );
+        }
+        if let Some(rustudio_exe) = Self::should_route_studio_to_rustudio(params, config) {
+            warm_guard.cancel_now();
+            return Self::launch_rustudio_with_telemetry(
+                params,
+                config,
+                Some(rustudio_exe),
+                preloaded_state,
+                telemetry_cb,
+            );
+        }
+
         let mut stages = [
             StageState::Active,
             StageState::Pending,
@@ -1810,6 +1832,28 @@ impl FastLaunchEngine {
         }
         let mut warm_guard = CancelWarmOnDrop(warm_handle);
 
+        // Optional RuStudio fast-editor routing (skips heavy Official Studio FastFlags/XML/CDN prep)
+        if params.force_rustudio {
+            warm_guard.cancel_now();
+            return Self::launch_rustudio_with_telemetry(
+                params,
+                config,
+                None,
+                preloaded_state,
+                telemetry_cb,
+            );
+        }
+        if let Some(rustudio_exe) = Self::should_route_studio_to_rustudio(params, config) {
+            warm_guard.cancel_now();
+            return Self::launch_rustudio_with_telemetry(
+                params,
+                config,
+                Some(rustudio_exe),
+                preloaded_state,
+                telemetry_cb,
+            );
+        }
+
         let mut stages = [
             StageState::Active,
             StageState::Pending,
@@ -2068,16 +2112,23 @@ impl FastLaunchEngine {
                 startup_burst_active,
             );
         }
-        if !params.safe_mode && !crate::launcher::process::is_watcher_running(pid) {
-            if crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher(pid).is_err() {
+        if !crate::launcher::process::is_watcher_running(pid) {
+            if crate::rpc::discord::DiscordRpc::spawn_studio_background_watcher_with_mode(
+                pid,
+                params.safe_mode,
+            )
+            .is_err()
+            {
                 if startup_burst_active {
                     let _ = crate::launcher::process::step_down_startup_priority_burst(
                         pid,
                         config.high_priority_process,
                     );
                 }
-                crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
-                crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
+                if !params.safe_mode {
+                    crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
+                    crate::launcher::perf_runtime::recover_stale_game_mode_if_idle();
+                }
             }
         }
 
@@ -2139,6 +2190,218 @@ impl FastLaunchEngine {
     ) -> Result<LaunchResult, String> {
         let params = LaunchParams::from_studio_place(place_path);
         Self::launch_studio_with_params(&params, config, |_, _| {})
+    }
+
+    /// Resolves `rustudio.exe` from an explicit custom path first, then candidate install paths.
+    pub fn resolve_rustudio_exe_in_candidates(
+        custom: Option<&Path>,
+        candidates: &[PathBuf],
+    ) -> Option<PathBuf> {
+        if let Some(p) = custom {
+            if !p.as_os_str().is_empty() && p.is_file() {
+                return Some(p.to_path_buf());
+            }
+        }
+        candidates.iter().find(|p| p.is_file()).cloned()
+    }
+
+    /// Auto-detects `rustudio.exe` from user config, official Windows install locations, and `PATH`.
+    pub fn resolve_rustudio_exe(config: &AppConfig) -> Option<PathBuf> {
+        let custom = config
+            .rustudio_exe_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty());
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(8);
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let local_p = PathBuf::from(local);
+            candidates.push(local_p.join("Programs").join("rustudio").join("rustudio.exe"));
+            candidates.push(local_p.join("rustudio").join("rustudio.exe"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("rustudio").join("rustudio.exe"));
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            candidates.push(PathBuf::from(pf86).join("rustudio").join("rustudio.exe"));
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            candidates.push(
+                PathBuf::from(profile)
+                    .join(".cargo")
+                    .join("bin")
+                    .join("rustudio.exe"),
+            );
+        }
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                if !dir.as_os_str().is_empty() {
+                    candidates.push(dir.join("rustudio.exe"));
+                }
+            }
+        }
+        Self::resolve_rustudio_exe_in_candidates(custom, &candidates)
+    }
+
+    /// Determines whether a Studio launch should route to RuStudio instead of official `RobloxStudioBeta.exe`.
+    /// OAuth callbacks (`roblox-studio-auth:`), `--safe-mode`, `--official-studio`, and official Studio
+    /// update installs always stay on official Roblox Studio.
+    pub fn should_route_studio_to_rustudio(
+        params: &LaunchParams,
+        config: &AppConfig,
+    ) -> Option<PathBuf> {
+        if !params.is_studio
+            || params.force_official_studio
+            || params.is_studio_auth()
+            || params.safe_mode
+            || params.install_and_play_update
+        {
+            return None;
+        }
+        if !params.force_rustudio && !config.use_rustudio_for_studio {
+            return None;
+        }
+        Self::resolve_rustudio_exe(config)
+    }
+
+    fn rustudio_has_own_studio_content() -> bool {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|local| {
+                PathBuf::from(local)
+                    .join("rustudio")
+                    .join("studio")
+                    .join(".rustudio-studio-version")
+                    .is_file()
+            })
+            .unwrap_or(false)
+    }
+
+    /// Launches RuStudio directly for a blank start, local `.rbxl`/`.rbxlx`/`.rbxm`/`.rbxmx` file,
+    /// or Roblox website Edit place (`--open-roblox <place_id>` with automatic Team Create support).
+    pub fn launch_rustudio_with_telemetry(
+        params: &LaunchParams,
+        config: &AppConfig,
+        explicit_exe: Option<PathBuf>,
+        preloaded_state: Option<&AppState>,
+        mut telemetry_cb: impl FnMut(f32, &str, [StageState; 4]),
+    ) -> Result<LaunchResult, String> {
+        let mut stages = [
+            StageState::Active,
+            StageState::Pending,
+            StageState::Pending,
+            StageState::Pending,
+        ];
+        telemetry_cb(0.15, "Locating RuStudio executable...", stages);
+
+        let exe_path = match explicit_exe.or_else(|| Self::resolve_rustudio_exe(config)) {
+            Some(p) if p.is_file() => p,
+            _ => {
+                let msg = "RuStudio (rustudio.exe) was not found. Install RuStudio or select its path in Setup & Maintenance -> Updates & Install.".to_string();
+                stages[0] = StageState::Failed;
+                telemetry_cb(0.15, &msg, stages);
+                return Err(msg);
+            }
+        };
+
+        if let Some(ref place_str) = params.local_place_file {
+            let p = Path::new(place_str);
+            if !p.is_file() {
+                let msg = format!("Roblox Studio file does not exist: {}", p.display());
+                stages[0] = StageState::Failed;
+                telemetry_cb(0.20, &msg, stages);
+                return Err(msg);
+            }
+        }
+
+        stages[0] = StageState::Done;
+        stages[1] = StageState::Done;
+        stages[2] = StageState::Done;
+        stages[3] = StageState::Active;
+
+        let args = params.to_rustudio_exec_args();
+        let launch_desc = if let Some(ref place) = params.local_place_file {
+            let fname = Path::new(place)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file");
+            format!("Opening {} in RuStudio...", fname)
+        } else if let Some(pid) = params.place_id {
+            format!("Opening Place #{} in RuStudio...", pid)
+        } else {
+            "Launching RuStudio...".to_string()
+        };
+        telemetry_cb(0.85, &launch_desc, stages);
+
+        let mut cmd = Command::new(&exe_path);
+        cmd.args(&args);
+        if let Some(parent_dir) = exe_path.parent() {
+            if parent_dir.is_dir() {
+                cmd.current_dir(parent_dir);
+            }
+        }
+        // If RuStudio hasn't downloaded its own 60 MB Studio content yet, reuse local official Studio content.
+        if !cfg!(test)
+            && !crate::launcher::gpu_driver::is_test_harness_active()
+            && std::env::var_os("RUSTUDIO_STUDIO_DIR").is_none()
+            && !Self::rustudio_has_own_studio_content()
+        {
+            let official_studio = match preloaded_state {
+                Some(st) => RobloxUpdater::find_local_studio_with_state(st),
+                None => RobloxUpdater::find_local_studio(),
+            };
+            if let Some(s) = official_studio {
+                if s.version_dir.is_dir() {
+                    cmd.env("RUSTUDIO_STUDIO_DIR", &s.version_dir);
+                }
+            }
+        }
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("Failed to spawn RuStudio ({}): {}", exe_path.display(), e);
+                stages[3] = StageState::Failed;
+                telemetry_cb(0.85, &msg, stages);
+                return Err(msg);
+            }
+        };
+
+        let pid = child.id();
+        crate::launcher::process::apply_process_qos(pid, config.high_priority_process);
+
+        // Keep roblox-studio:// protocol bound to OxideStrap so website Edit links stay routed to RuStudio
+        if !cfg!(test)
+            && !crate::launcher::gpu_driver::is_test_harness_active()
+            && config.register_studio_protocol
+        {
+            let oxidestrap_exe = crate::installer::Installer::get_target_exe_path();
+            if crate::installer::registry::RegistryManager::is_registered(&oxidestrap_exe)
+                && !crate::installer::registry::RegistryManager::is_studio_registered(
+                    &oxidestrap_exe,
+                )
+            {
+                let _ = crate::installer::registry::RegistryManager::register_studio_protocols(
+                    &oxidestrap_exe,
+                );
+            }
+        }
+
+        stages[3] = StageState::Done;
+        let done_msg = if let Some(pid_num) = params.place_id {
+            format!("RuStudio opened Place #{} (PID {})!", pid_num, pid)
+        } else {
+            format!("RuStudio launched (PID {})!", pid)
+        };
+        telemetry_cb(1.0, &done_msg, stages);
+
+        Ok(LaunchResult {
+            success: true,
+            version_hash: "RuStudio".to_string(),
+            message: done_msg,
+            child_pid: Some(pid),
+        })
     }
 
     /// Background thread to verify Roblox Studio version without delaying launch
@@ -2203,7 +2466,6 @@ impl StudioLaunchEngine {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
 
     #[test]
     fn test_build_studio_args_empty_and_with_place() {
@@ -3179,6 +3441,137 @@ mod tests {
         match err {
             Err(msg) => assert!(msg.contains("Invalid pinned Roblox Player version"), "unexpected err: {}", msg),
             Ok(_) => panic!("Expected invalid pinned version hash to fail"),
+        }
+    }
+
+    #[test]
+    fn test_rustudio_resolution_routing_and_spawn() {
+        let _proc = crate::launcher::process::ProcessTestGuard::acquire();
+        struct RuStudioSandbox(PathBuf);
+        impl Drop for RuStudioSandbox {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "oxidestrap_rustudio_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _sb = RuStudioSandbox(root.clone());
+
+        let fake_custom = root.join("custom_rustudio.exe");
+        let fake_cand = root.join("cand_rustudio.exe");
+        let sys_bin = Path::new(r"C:\Windows\System32\where.exe");
+        if sys_bin.is_file() {
+            fs::copy(sys_bin, &fake_custom).unwrap();
+        } else {
+            fs::write(&fake_custom, b"stub").unwrap();
+        }
+        fs::write(&fake_cand, b"stub2").unwrap();
+
+        // 1. Resolution priority: custom > candidate > none
+        assert_eq!(
+            FastLaunchEngine::resolve_rustudio_exe_in_candidates(
+                Some(&fake_custom),
+                &[fake_cand.clone()]
+            ),
+            Some(fake_custom.clone())
+        );
+        let missing = root.join("does_not_exist.exe");
+        assert_eq!(
+            FastLaunchEngine::resolve_rustudio_exe_in_candidates(
+                Some(&missing),
+                &[fake_cand.clone()]
+            ),
+            Some(fake_cand.clone())
+        );
+        assert_eq!(
+            FastLaunchEngine::resolve_rustudio_exe_in_candidates(
+                Some(&missing),
+                &[root.join("also_missing.exe")]
+            ),
+            None
+        );
+
+        // 2. Routing safety gates
+        let mut cfg = AppConfig::default();
+        cfg.rustudio_exe_path = Some(fake_custom.clone());
+        let edit_params = LaunchParams::parse(
+            "roblox-studio:1+launchmode:edit+task:EditPlace+placeId:101225787418195",
+        );
+
+        // Disabled by default (opt-in)
+        assert!(!cfg.use_rustudio_for_studio);
+        assert!(FastLaunchEngine::should_route_studio_to_rustudio(&edit_params, &cfg).is_none());
+
+        // Forced --rustudio routes even when opt-in toggle is off
+        let mut forced_ru = edit_params.clone();
+        forced_ru.force_rustudio = true;
+        assert_eq!(
+            FastLaunchEngine::should_route_studio_to_rustudio(&forced_ru, &cfg),
+            Some(fake_custom.clone())
+        );
+
+        // Enabled routes website Edit URI to RuStudio
+        cfg.use_rustudio_for_studio = true;
+        assert_eq!(
+            FastLaunchEngine::should_route_studio_to_rustudio(&edit_params, &cfg),
+            Some(fake_custom.clone())
+        );
+
+        // OAuth callbacks ALWAYS stay on official Roblox Studio
+        let auth_params = LaunchParams::parse("roblox-studio-auth:1+code:abc");
+        assert!(FastLaunchEngine::should_route_studio_to_rustudio(&auth_params, &cfg).is_none());
+
+        // Safe Mode, --official-studio, --install-and-play, and Player launches NEVER route to RuStudio
+        let mut safe_edit = edit_params.clone();
+        safe_edit.safe_mode = true;
+        assert!(FastLaunchEngine::should_route_studio_to_rustudio(&safe_edit, &cfg).is_none());
+
+        let mut official_edit = edit_params.clone();
+        official_edit.force_official_studio = true;
+        assert!(FastLaunchEngine::should_route_studio_to_rustudio(&official_edit, &cfg).is_none());
+
+        let mut update_edit = edit_params.clone();
+        update_edit.install_and_play_update = true;
+        assert!(FastLaunchEngine::should_route_studio_to_rustudio(&update_edit, &cfg).is_none());
+
+        let player_params = LaunchParams::parse("roblox://experiences/start?placeId=1818");
+        assert!(FastLaunchEngine::should_route_studio_to_rustudio(&player_params, &cfg).is_none());
+
+        // 3. End-to-end spawn via launch_studio_with_telemetry_prepared_with_state routes directly to RuStudio
+        if sys_bin.is_file() {
+            let res = FastLaunchEngine::launch_studio_with_telemetry_prepared_with_state(
+                &edit_params,
+                &cfg,
+                None,
+                None,
+                None,
+                None,
+                true,
+                |_, _, _| {},
+            )
+            .expect("RuStudio launch must succeed even without an explicit official Studio build");
+            assert!(res.success);
+            assert_eq!(res.version_hash, "RuStudio");
+            assert!(res.child_pid.is_some());
+            assert!(res.message.contains("101225787418195"));
+
+            // Missing local file still fails cleanly with a clear error
+            let missing_file = root.join("missing_place.rbxl");
+            let bad_local = LaunchParams::from_studio_place(Some(&missing_file));
+            match FastLaunchEngine::launch_rustudio_with_telemetry(
+                &bad_local,
+                &cfg,
+                Some(fake_custom.clone()),
+                None,
+                |_, _, _| {},
+            ) {
+                Err(local_err) => assert!(local_err.contains("does not exist")),
+                Ok(_) => panic!("Expected missing local file to fail RuStudio launch"),
+            }
         }
     }
 }

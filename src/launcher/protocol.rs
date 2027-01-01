@@ -12,6 +12,8 @@ pub struct LaunchParams {
     pub safe_mode: bool,
     pub skip_crash_guard: bool,
     pub install_and_play_update: bool,
+    pub force_official_studio: bool,
+    pub force_rustudio: bool,
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -144,7 +146,8 @@ impl LaunchParams {
                     }
                 }
                 if params.place_id.is_none() {
-                    params.place_id = Self::extract_place_id(payload);
+                    params.place_id = Self::extract_place_id(payload)
+                        .or_else(|| Self::extract_place_id(&Self::url_decode(payload)));
                 }
                 if params.launch_mode.is_none() {
                     params.launch_mode = Some("edit".to_string());
@@ -204,7 +207,7 @@ impl LaunchParams {
 
     pub fn extract_place_id(url_str: &str) -> Option<u64> {
         let lower = url_str.to_ascii_lowercase();
-        let patterns = ["placeid=", "place_id=", "placeid:"];
+        let patterns = ["placeid=", "place_id=", "placeid:", "/places/", "/games/"];
         for pat in patterns {
             if let Some(idx) = lower.find(pat) {
                 let start = idx + pat.len();
@@ -218,6 +221,81 @@ impl LaunchParams {
             }
         }
         None
+    }
+
+    /// Returns true if this Studio URI is an OAuth sign-in callback (`roblox-studio-auth:`),
+    /// which must always route to official `RobloxStudioBeta.exe` and never to RuStudio.
+    pub fn is_studio_auth(&self) -> bool {
+        let clean = self.raw.trim_matches('"').trim_matches('\'').trim();
+        starts_with_ignore_ascii_case(clean, "roblox-studio-auth:")
+            || self
+                .launch_mode
+                .as_deref()
+                .map_or(false, |m| m.eq_ignore_ascii_case("auth"))
+    }
+
+    /// Generates CLI arguments for launching RuStudio (`rustudio.exe`):
+    /// - Local `.rbxl`/`.rbxlx`/`.rbxm`/`.rbxmx` files are opened natively as positional `[FILE]`.
+    /// - Published website Edit links (`place_id: Some(id)`) use `--open-roblox <id>`, which
+    ///   opens the place from Roblox cloud and joins live Team Create automatically when enabled.
+    /// - Blank Studio launches pass no arguments to open RuStudio's Home screen.
+    pub fn to_rustudio_exec_args(&self) -> Vec<std::ffi::OsString> {
+        if self.is_studio_auth() {
+            return Vec::new();
+        }
+        if let Some(ref place) = self.local_place_file {
+            return vec![std::ffi::OsString::from(place)];
+        }
+        if let Some(pid) = self.place_id.filter(|&id| id > 0) {
+            return vec![
+                std::ffi::OsString::from("--open-roblox"),
+                std::ffi::OsString::from(pid.to_string()),
+            ];
+        }
+        Vec::new()
+    }
+
+    /// Parses a numeric Place ID, `roblox.com/games/<id>/...`, `create.roblox.com/.../places/<id>`,
+    /// or `roblox-studio:` / `roblox:` URI into a Place ID for opening directly in RuStudio.
+    pub fn parse_studio_edit_place_id(target: &str) -> Result<u64, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "Enter a Place ID, roblox.com/games/... URL, or create.roblox.com/.../places/... link."
+                    .to_string(),
+            );
+        }
+        if trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return trimmed
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| "Place ID must be a positive number.".to_string());
+        }
+        let parsed = Self::parse(trimmed);
+        if let Some(pid) = parsed.place_id.filter(|&id| id > 0) {
+            return Ok(pid);
+        }
+        if let Some(pid) = Self::extract_place_id(trimmed)
+            .or_else(|| Self::extract_place_id(&Self::url_decode(trimmed)))
+        {
+            return Ok(pid);
+        }
+        // Handle `placeId:jobId` shorthand cleanly too
+        if let Some((left, _)) = trimmed.split_once(':') {
+            let clean_left = left.trim();
+            if !clean_left.is_empty() && clean_left.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(pid) = clean_left.parse::<u64>() {
+                    if pid > 0 {
+                        return Ok(pid);
+                    }
+                }
+            }
+        }
+        Err(
+            "Could not find a Place ID (try e.g. 101225787418195, a roblox.com/games/... URL, or a create.roblox.com/.../places/... link)."
+                .to_string(),
+        )
     }
 
     pub fn extract_job_id(url_str: &str) -> Option<String> {
@@ -741,5 +819,82 @@ mod tests {
             LaunchParams::parse_quick_join_input("roblox-player:1+launchmode:play", None).unwrap(),
             "roblox-player:1+launchmode:play"
         );
+    }
+
+    #[test]
+    fn test_rustudio_args_for_website_edit_auth_local_file_and_blank() {
+        // 1. Website Edit URI with PlaceId & UniverseId -> `--open-roblox <place_id>`
+        let edit_uri = "roblox-studio:1+launchmode:edit+task:EditPlace+placeId:101225787418195+universeId:9883450646+gameinfo:STUDIO_TICKET";
+        let parsed = LaunchParams::parse(edit_uri);
+        assert!(parsed.is_studio);
+        assert!(!parsed.is_studio_auth());
+        assert_eq!(parsed.place_id, Some(101225787418195));
+        assert_eq!(
+            parsed.to_rustudio_exec_args(),
+            vec![
+                std::ffi::OsString::from("--open-roblox"),
+                std::ffi::OsString::from("101225787418195"),
+            ]
+        );
+
+        // 2. Percent-encoded roblox-studio URI with placelauncherurl
+        let enc_edit = "roblox-studio%3A1%2Blaunchmode%3Aedit%2Bplacelauncherurl%3Ahttps%253A%252F%252Fassetgame.roblox.com%252Fgame%252FPlaceLauncher.ashx%253FplaceId%253D118452137375795";
+        let parsed_enc = LaunchParams::parse(enc_edit);
+        assert!(parsed_enc.is_studio);
+        assert_eq!(parsed_enc.place_id, Some(118452137375795));
+        assert_eq!(
+            parsed_enc.to_rustudio_exec_args(),
+            vec![
+                std::ffi::OsString::from("--open-roblox"),
+                std::ffi::OsString::from("118452137375795"),
+            ]
+        );
+
+        // 3. OAuth callback MUST be identified as auth and never produce RuStudio open args
+        let auth_uri = "roblox-studio-auth:1+code:oauth_secret_code";
+        let parsed_auth = LaunchParams::parse(auth_uri);
+        assert!(parsed_auth.is_studio);
+        assert!(parsed_auth.is_studio_auth());
+        assert!(parsed_auth.to_rustudio_exec_args().is_empty());
+
+        // 4. Local .rbxl and .rbxm files pass directly as positional [FILE] (native RuStudio support)
+        let local_rbxm = LaunchParams::from_studio_place(Some(std::path::Path::new(r"C:\Models\Sword.rbxm")));
+        assert_eq!(
+            local_rbxm.to_rustudio_exec_args(),
+            vec![std::ffi::OsString::from(r"C:\Models\Sword.rbxm")]
+        );
+
+        // 5. Blank Studio launch opens RuStudio Home screen with zero args
+        let blank = LaunchParams::from_studio_place(None);
+        assert!(blank.to_rustudio_exec_args().is_empty());
+
+        // 6. Direct Place ID / URL parsing for "Edit in RuStudio"
+        assert_eq!(
+            LaunchParams::parse_studio_edit_place_id("101225787418195").unwrap(),
+            101225787418195
+        );
+        assert_eq!(
+            LaunchParams::parse_studio_edit_place_id(
+                "https://www.roblox.com/games/101225787418195/World-Mandate"
+            )
+            .unwrap(),
+            101225787418195
+        );
+        assert_eq!(
+            LaunchParams::parse_studio_edit_place_id(
+                "https://create.roblox.com/dashboard/creations/experiences/9883450646/places/101225787418195/configure"
+            )
+            .unwrap(),
+            101225787418195
+        );
+        assert_eq!(
+            LaunchParams::parse_studio_edit_place_id("101225787418195:job-abc").unwrap(),
+            101225787418195
+        );
+        assert_eq!(
+            LaunchParams::parse_studio_edit_place_id(edit_uri).unwrap(),
+            101225787418195
+        );
+        assert!(LaunchParams::parse_studio_edit_place_id("not-a-valid-place").is_err());
     }
 }

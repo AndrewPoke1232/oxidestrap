@@ -34,6 +34,9 @@ pub(in crate::ui) enum PaletteAction {
     LaunchPlayer,
     LaunchSafeMode,
     LaunchStudio,
+    LaunchRuStudio,
+    LaunchOfficialStudio,
+    ToggleRuStudio,
     CleanCache,
     KillRoblox,
     ApplyPreset(BuiltInPreset),
@@ -41,6 +44,7 @@ pub(in crate::ui) enum PaletteAction {
     SwitchFastFlagsTarget(bool),
     CopyDiagReport,
     OpenShortcutsHelp,
+    OpenReleaseNotes,
     CheckLauncherUpdates,
     ToggleTray,
     ShowActiveServerHud,
@@ -167,6 +171,12 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         subtitle: "Matte carbon-black glass accented with brushed champagne gold & filigree",
         keywords: "theme obsidian gold black luxury champagne deco carbon",
         action: PaletteAction::SetUiTheme(UiTheme::ObsidianGold),
+    },
+    PaletteItem {
+        title: "Theme: Black & Silver (Platinum)",
+        subtitle: "Matte obsidian-black glass accented with brushed sterling silver prisms & chrome sheen",
+        keywords: "theme black silver obsidian platinum chrome sterling luxury prism bezel",
+        action: PaletteAction::SetUiTheme(UiTheme::ObsidianSilver),
     },
     PaletteItem {
         title: "Theme: Abyssal Deep Sea (Bioluminescent)",
@@ -308,9 +318,27 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         title: "Action: Launch Roblox Studio",
-        subtitle: "Open Studio Splash HUD with isolated Studio FastFlags",
-        keywords: "launch open roblox studio edit",
+        subtitle: "Open Studio (uses RuStudio if enabled, or official Roblox Studio with FastFlags)",
+        keywords: "launch open roblox studio edit rustudio",
         action: PaletteAction::LaunchStudio,
+    },
+    PaletteItem {
+        title: "Action: Launch RuStudio (Fast Native Editor)",
+        subtitle: "Launch RuStudio directly without toggling your default Studio setting",
+        keywords: "launch open rustudio fast rust studio editor",
+        action: PaletteAction::LaunchRuStudio,
+    },
+    PaletteItem {
+        title: "Action: Launch Official Roblox Studio",
+        subtitle: "Launch official RobloxStudioBeta.exe once even when RuStudio mode is enabled",
+        keywords: "launch open official roblox studio beta fastflags",
+        action: PaletteAction::LaunchOfficialStudio,
+    },
+    PaletteItem {
+        title: "Toggle: Use RuStudio for Roblox Studio",
+        subtitle: "Switch between RuStudio fast editor and official Roblox Studio for launches & website Edit links",
+        keywords: "toggle rustudio roblox studio fast editor website edit",
+        action: PaletteAction::ToggleRuStudio,
     },
     PaletteItem {
         title: "Action: Save Settings Now (Ctrl+S)",
@@ -401,6 +429,12 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         subtitle: "Show all OxideStrap global & editor hotkeys",
         keywords: "help shortcuts hotkeys keys f1",
         action: PaletteAction::OpenShortcutsHelp,
+    },
+    PaletteItem {
+        title: "Help: What's New (Plain-English Release Notes)",
+        subtitle: "Quick plain-English summary of recent OxideStrap updates",
+        keywords: "whats new release notes changelog update summary",
+        action: PaletteAction::OpenReleaseNotes,
     },
     PaletteItem {
         title: "Updater: Check for OxideStrap Updates",
@@ -831,6 +865,32 @@ impl MainWindow {
             PaletteAction::LaunchStudio => {
                 self.launch_roblox_studio(None);
             }
+            PaletteAction::LaunchRuStudio => {
+                self.launch_roblox_studio_with_mode(None, &["--rustudio"]);
+            }
+            PaletteAction::LaunchOfficialStudio => {
+                self.launch_roblox_studio_with_mode(None, &["--official-studio"]);
+            }
+            PaletteAction::ToggleRuStudio => {
+                self.config.use_rustudio_for_studio = !self.config.use_rustudio_for_studio;
+                self.refresh_rustudio_detection();
+                self.save_config_if_autosave();
+                let ui_lang = effective_language(&self.config);
+                let msg = if self.config.use_rustudio_for_studio {
+                    if self.cached_rustudio_exe.is_some() {
+                        "RuStudio enabled for Roblox Studio & website Edit links!"
+                    } else {
+                        "RuStudio enabled (browse for rustudio.exe in Setup & Maintenance)."
+                    }
+                } else {
+                    "Switched back to official Roblox Studio."
+                };
+                self.status_msg = Some((
+                    tr_str(ui_lang, msg).to_string(),
+                    false,
+                    Instant::now(),
+                ));
+            }
             PaletteAction::CleanCache => {
                 let ui_lang = effective_language(&self.config);
                 let res = RobloxCleaner::clean_with_config(None, &self.config);
@@ -904,6 +964,9 @@ impl MainWindow {
             }
             PaletteAction::OpenShortcutsHelp => {
                 self.qol.shortcuts_modal_open = true;
+            }
+            PaletteAction::OpenReleaseNotes => {
+                self.open_current_release_notes_modal();
             }
             PaletteAction::CheckLauncherUpdates => {
                 self.current_tab = ActiveTab::AboutDonate;
@@ -1012,6 +1075,11 @@ impl MainWindow {
             });
 
             let mut open = self.qol.command_palette_open;
+            let scr = ctx.screen_rect();
+            let top_y = (scr.height() * 0.08).clamp(12.0, 56.0);
+            // Account for egui::Window card_frame margins (20px) + title bar (~28px) so outer rect stays strictly inside scr
+            let pal_w = (scr.width() - 48.0).clamp(240.0, 540.0);
+            let pal_h = (scr.height() - top_y - 76.0).clamp(160.0, 348.0);
             egui::Window::new(tr_str(
                 ui_lang,
                 "Quick Command & Settings Palette (Ctrl+K)",
@@ -1020,8 +1088,8 @@ impl MainWindow {
             .collapsible(false)
             .resizable(false)
             .frame(StyleManager::card_frame(&palette))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
-            .fixed_size(egui::vec2(540.0, 348.0))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
+            .fixed_size(egui::vec2(pal_w, pal_h))
             .show(ctx, |ui| {
                 StyleManager::inset_frame(&palette)
                     .inner_margin(egui::Margin::symmetric(8.0, 5.0))
@@ -1060,7 +1128,7 @@ impl MainWindow {
                 ui.add_space(6.0);
 
                 egui::ScrollArea::vertical()
-                    .max_height(300.0)
+                    .max_height((pal_h - 52.0).max(90.0))
                     .auto_shrink([false, false])
                     .drag_to_scroll(false)
                     .show(ui, |ui| {
@@ -1159,38 +1227,76 @@ impl MainWindow {
 
         if self.qol.shortcuts_modal_open {
             let mut open = self.qol.shortcuts_modal_open;
+            let scr = ctx.screen_rect();
+            let modal_w = (scr.width() - 52.0).clamp(240.0, 480.0);
+            let scroll_h = (scr.height() - 136.0).clamp(120.0, 360.0);
+            let shortcuts = [
+                ("Ctrl + K", "Open Quick Command & Settings Palette (20 UI Themes + Custom)"),
+                ("Ctrl + S", "Save Settings & Sync FastFlags Now"),
+                ("Ctrl + 1 .. 8", "Switch directly between tabs 1..8"),
+                ("Ctrl + F", "Focus search box on active tab"),
+                ("Ctrl + Shift + L", "Launch Roblox Player from anywhere in OxideStrap"),
+                ("Ctrl + Shift + H", "Re-show Active Server HUD overlay on demand"),
+                ("F5", "Refresh Live Ping, Version Cache & Mod Packs"),
+                ("F1", "Toggle this Keyboard Shortcuts Help window"),
+                ("Esc", "Close active popup / dismiss modal / exit multi-cursor"),
+                ("Ctrl + Space", "Trigger Roblox FastFlags Autocomplete inside editor"),
+                ("Shift + Alt + Up/Down", "Add multiple synchronized cursors in JSON editor"),
+            ];
             egui::Window::new(tr_str(ui_lang, "Keyboard Shortcuts & Tips (F1)"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .max_width(modal_w)
                 .frame(StyleManager::card_frame(&palette))
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_max_width(470.0);
-                    egui::Grid::new("shortcuts_help_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 6.0])
+                    ui.set_max_width(modal_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("shortcuts_help_scroll")
+                        .max_height(scroll_h)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            for (key_combo, desc) in [
-                                ("Ctrl + K", "Open Quick Command & Settings Palette (20 UI Themes + Custom)"),
-                                ("Ctrl + S", "Save Settings & Sync FastFlags Now"),
-                                ("Ctrl + 1 .. 8", "Switch directly between tabs 1..8"),
-                                ("Ctrl + F", "Focus search box on active tab"),
-                                ("Ctrl + Shift + L", "Launch Roblox Player from anywhere in OxideStrap"),
-                                ("Ctrl + Shift + H", "Re-show Active Server HUD overlay on demand"),
-                                ("F5", "Refresh Live Ping, Version Cache & Mod Packs"),
-                                ("F1", "Toggle this Keyboard Shortcuts Help window"),
-                                ("Esc", "Close active popup / dismiss modal / exit multi-cursor"),
-                                ("Ctrl + Space", "Trigger Roblox FastFlags Autocomplete inside editor"),
-                                ("Shift + Alt + Up/Down", "Add multiple synchronized cursors in JSON editor"),
-                            ] {
-                                ui.monospace(
-                                    egui::RichText::new(key_combo)
-                                        .strong()
-                                        .color(palette.accent_primary),
-                                );
-                                ui.label(tr_str(ui_lang, desc));
-                                ui.end_row();
+                            let inner_w = (modal_w - 14.0).max(180.0);
+                            if modal_w < 340.0 {
+                                for (key_combo, desc) in shortcuts {
+                                    ui.monospace(
+                                        egui::RichText::new(key_combo)
+                                            .strong()
+                                            .color(palette.accent_primary),
+                                    );
+                                    ui.add(egui::Label::new(tr_str(ui_lang, desc)).wrap());
+                                    ui.add_space(4.0);
+                                }
+                            } else {
+                                let key_col_w = 142.0_f32;
+                                let desc_w = (inner_w - key_col_w - 22.0).max(120.0);
+                                egui::Grid::new("shortcuts_help_grid")
+                                    .num_columns(2)
+                                    .spacing([14.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for (key_combo, desc) in shortcuts {
+                                            ui.allocate_ui(egui::vec2(key_col_w, 0.0), |ui| {
+                                                ui.set_max_width(key_col_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(key_combo)
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(palette.accent_primary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                            ui.allocate_ui(egui::vec2(desc_w, 0.0), |ui| {
+                                                ui.set_max_width(desc_w);
+                                                ui.add(
+                                                    egui::Label::new(tr_str(ui_lang, desc)).wrap(),
+                                                );
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
                             }
                         });
                     ui.add_space(10.0);
@@ -1423,5 +1529,73 @@ mod tests {
                 .map_or(false, |(m, _, _)| m.contains("HUD")),
             "Ctrl+Shift+H must execute show_active_server_hud"
         );
+    }
+
+    #[test]
+    fn test_command_palette_and_shortcuts_modals_stay_within_viewport_bounds() {
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut win = MainWindow::new_fast_with_config(AppConfig::default(), warm_slot);
+
+        for (vw, vh) in [(512.0_f32, 352.0_f32), (640.0, 440.0), (1920.0, 1080.0)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vw, vh));
+
+            // 1. Quick Command & Settings Palette
+            let ctx = egui::Context::default();
+            crate::ui::style::StyleManager::setup_fonts(&ctx);
+            win.qol.command_palette_open = true;
+            win.qol.shortcuts_modal_open = false;
+            for _pass in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    win.render_command_palette_and_shortcuts_modals(ctx);
+                });
+            }
+            let pal_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("Quick Command & Settings Palette (Ctrl+K)")))
+                .expect("Command palette window must have a recorded area rect");
+            assert!(
+                pal_rect.left() >= screen.left() - 1.0
+                    && pal_rect.right() <= screen.right() + 1.0
+                    && pal_rect.top() >= screen.top() - 1.0
+                    && pal_rect.bottom() <= screen.bottom() + 1.0,
+                "Command palette {:?} escaped viewport {:?} ({}x{})",
+                pal_rect,
+                screen,
+                vw,
+                vh
+            );
+
+            // 2. Keyboard Shortcuts & Tips Modal
+            let ctx2 = egui::Context::default();
+            crate::ui::style::StyleManager::setup_fonts(&ctx2);
+            win.qol.command_palette_open = false;
+            win.qol.shortcuts_modal_open = true;
+            for _pass in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx2.run(raw, |ctx| {
+                    win.render_command_palette_and_shortcuts_modals(ctx);
+                });
+            }
+            let sc_rect = ctx2
+                .memory(|m| m.area_rect(egui::Id::new("Keyboard Shortcuts & Tips (F1)")))
+                .expect("Shortcuts modal window must have a recorded area rect");
+            assert!(
+                sc_rect.left() >= screen.left() - 1.0
+                    && sc_rect.right() <= screen.right() + 1.0
+                    && sc_rect.top() >= screen.top() - 1.0
+                    && sc_rect.bottom() <= screen.bottom() + 1.0,
+                "Shortcuts modal {:?} escaped viewport {:?} ({}x{})",
+                sc_rect,
+                screen,
+                vw,
+                vh
+            );
+        }
     }
 }

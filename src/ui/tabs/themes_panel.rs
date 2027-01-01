@@ -276,6 +276,21 @@ fn paint_mini_banner_chrome(
     }
 }
 
+fn themes_gallery_layout(gallery_avail_w: f32, gap: f32) -> (usize, f32) {
+    let avail = gallery_avail_w.max(120.0);
+    let cols = if avail < 540.0 {
+        1usize
+    } else if avail < 1040.0 {
+        2usize
+    } else {
+        3usize
+    };
+    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
+        .max(200.0)
+        .min(avail);
+    (cols, card_w)
+}
+
 fn render_theme_card(
     ui: &mut egui::Ui,
     theme: UiTheme,
@@ -289,7 +304,8 @@ fn render_theme_card(
     let p = ThemePalette::for_theme(theme);
     // Proportioned WYSIWYG preview viewport (~1.85:1, matching the isotropic SceneFrame composition)
     let banner_h = (card_w / 1.95).clamp(124.0, 174.0).round();
-    let card_h = banner_h + 76.0;
+    let body_h = if card_w < 300.0 { 92.0 } else { 78.0 };
+    let card_h = banner_h + body_h;
     let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if !ui.is_rect_visible(card_rect) {
         return false;
@@ -362,19 +378,32 @@ fn render_theme_card(
     );
     let mut body_ui = ui.new_child(
         egui::UiBuilder::new()
+            .id_salt(("builtin_theme_card_body", theme.label()))
             .max_rect(body_rect)
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
     );
+    body_ui.set_clip_rect(body_ui.clip_rect().intersect(body_rect));
+    let title_w = (body_rect.width() - 56.0).max(60.0);
     body_ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(tr_str(ui_lang, theme.label()))
-                .strong()
-                .size(12.5)
-                .color(if is_active {
-                    p.accent_primary
-                } else {
-                    p.title_color
-                }),
+        ui.allocate_ui_with_layout(
+            Vec2::new(title_w, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(title_w);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tr_str(ui_lang, theme.label()))
+                            .strong()
+                            .size(12.5)
+                            .color(if is_active {
+                                p.accent_primary
+                            } else {
+                                p.title_color
+                            }),
+                    )
+                    .truncate(),
+                );
+            },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             paint_swatch_dots(ui, p.swatch, 4.5);
@@ -417,7 +446,8 @@ fn render_custom_theme_card(
 ) -> CustomCardAction {
     let p = ThemePalette::from_custom(custom);
     let banner_h = (card_w / 1.95).clamp(124.0, 174.0).round();
-    let card_h = banner_h + 98.0;
+    let body_h = if card_w < 320.0 { 126.0 } else { 104.0 };
+    let card_h = banner_h + body_h;
     let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if !ui.is_rect_visible(card_rect) {
         return CustomCardAction::None;
@@ -505,19 +535,32 @@ fn render_custom_theme_card(
     );
     let mut body_ui = ui.new_child(
         egui::UiBuilder::new()
+            .id_salt(("custom_theme_card_body", custom.id.as_str()))
             .max_rect(body_rect)
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
     );
+    body_ui.set_clip_rect(body_ui.clip_rect().intersect(body_rect));
+    let title_w = (body_rect.width() - 56.0).max(60.0);
     body_ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(&custom.name)
-                .strong()
-                .size(12.5)
-                .color(if is_active {
-                    p.accent_primary
-                } else {
-                    p.title_color
-                }),
+        ui.allocate_ui_with_layout(
+            Vec2::new(title_w, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(title_w);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&custom.name)
+                            .strong()
+                            .size(12.5)
+                            .color(if is_active {
+                                p.accent_primary
+                            } else {
+                                p.title_color
+                            }),
+                    )
+                    .truncate(),
+                );
+            },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             paint_swatch_dots(ui, p.swatch, 4.5);
@@ -532,10 +575,13 @@ fn render_custom_theme_card(
             custom.seed
         ),
     );
-    body_ui.label(
-        egui::RichText::new(summary)
-            .size(10.0)
-            .color(p.text_muted),
+    body_ui.add(
+        egui::Label::new(
+            egui::RichText::new(summary)
+                .size(10.0)
+                .color(p.text_muted),
+        )
+        .wrap(),
     );
     body_ui.add_space(5.0);
     body_ui.horizontal_wrapped(|ui| {
@@ -769,7 +815,7 @@ impl MainWindow {
         let mut do_save_only = false;
 
         StyleManager::card_frame(palette).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let (icon_rect, _) =
                     ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
                 if ui.is_rect_visible(icon_rect) {
@@ -780,27 +826,28 @@ impl MainWindow {
                         palette.accent_primary,
                     );
                 }
-                ui.label(
-                    egui::RichText::new(tr_str(
-                        ui_lang,
-                        "Custom Theme Studio (Simplified & Deterministic)",
-                    ))
-                    .strong()
-                    .size(13.5)
-                    .color(palette.accent_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_small_button(
-                        ui,
-                        UiIcon::Close,
-                        palette.text_muted,
-                        tr_str(ui_lang, "Close"),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tr_str(
+                            ui_lang,
+                            "Custom Theme Studio (Simplified & Deterministic)",
+                        ))
+                        .strong()
+                        .size(13.5)
+                        .color(palette.accent_primary),
                     )
-                    .clicked()
-                    {
-                        close_editor = true;
-                    }
-                });
+                    .wrap(),
+                );
+                if icon_small_button(
+                    ui,
+                    UiIcon::Close,
+                    palette.text_muted,
+                    tr_str(ui_lang, "Close"),
+                )
+                .clicked()
+                {
+                    close_editor = true;
+                }
             });
             ui.label(
                 egui::RichText::new(tr_str(
@@ -814,7 +861,7 @@ impl MainWindow {
 
             // Live rounded-clipped preview of the draft theme (including animated GIF + seeded effects!)
             let preview_p = ThemePalette::from_custom(&draft);
-            let prev_w = ui.available_width().max(260.0);
+            let prev_w = ui.available_width().max(120.0);
             let prev_h = (prev_w / 4.2).clamp(118.0, 152.0).round();
             let (prev_rect, _) =
                 ui.allocate_exact_size(Vec2::new(prev_w, prev_h), Sense::hover());
@@ -857,16 +904,10 @@ impl MainWindow {
             }
             ui.add_space(8.0);
 
-            // 1. Name & Start-from-Preset
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr_str(ui_lang, "Name:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut draft.name)
-                        .desired_width(185.0)
-                        .hint_text(tr_str(ui_lang, "My Custom Theme")),
-                );
+            let studio_w = ui.available_width();
 
-                ui.separator();
+            // 1. Name & Start-from-Preset (split across 2 rows on narrow viewports so ComboBox never overflows)
+            let render_base_preset = |ui: &mut egui::Ui, draft: &mut CustomTheme| {
                 ui.label(tr_str(ui_lang, "Base Preset:"));
                 let mut preset_choice = draft.base_preset;
                 egui::ComboBox::from_id_salt("custom_theme_base_preset")
@@ -889,11 +930,30 @@ impl MainWindow {
                     draft.text_rgb = txt;
                     draft.effect_style = preset_choice.default_effect_style();
                 }
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr_str(ui_lang, "Name:"));
+                let name_w = (studio_w - 72.0).clamp(110.0, 185.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.name)
+                        .desired_width(name_w)
+                        .hint_text(tr_str(ui_lang, "My Custom Theme")),
+                );
+                if studio_w >= 520.0 {
+                    ui.separator();
+                    render_base_preset(ui, &mut draft);
+                }
             });
+            if studio_w < 520.0 {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    render_base_preset(ui, &mut draft);
+                });
+            }
 
             ui.add_space(6.0);
 
-            // 2. Simplified 4-Color Palette + Glass Opacity
+            // 2. Simplified 4-Color Palette + Glass Opacity (keep Slider on its own row when narrow)
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr_str(ui_lang, "Base:"));
                 ui.color_edit_button_srgb(&mut draft.bg_rgb);
@@ -903,14 +963,27 @@ impl MainWindow {
                 ui.color_edit_button_srgb(&mut draft.secondary_rgb);
                 ui.label(tr_str(ui_lang, "Text:"));
                 ui.color_edit_button_srgb(&mut draft.text_rgb);
-                ui.separator();
-                ui.label(tr_str(ui_lang, "Glass:"));
-                ui.add(
-                    egui::Slider::new(&mut draft.glass_opacity, 0.60..=1.00)
-                        .fixed_decimals(2)
-                        .show_value(true),
-                );
+                if studio_w >= 580.0 {
+                    ui.separator();
+                    ui.label(tr_str(ui_lang, "Glass:"));
+                    ui.add(
+                        egui::Slider::new(&mut draft.glass_opacity, 0.60..=1.00)
+                            .fixed_decimals(2)
+                            .show_value(true),
+                    );
+                }
             });
+            if studio_w < 580.0 {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr_str(ui_lang, "Glass:"));
+                    ui.add(
+                        egui::Slider::new(&mut draft.glass_opacity, 0.60..=1.00)
+                            .fixed_decimals(2)
+                            .show_value(true),
+                    );
+                });
+            }
 
             ui.add_space(6.0);
 
@@ -949,10 +1022,13 @@ impl MainWindow {
                 }
 
                 if let Some(desc) = describe_custom_theme_media(&draft) {
-                    ui.label(
-                        egui::RichText::new(desc)
-                            .size(10.5)
-                            .color(palette.accent_primary),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(desc)
+                                .size(10.5)
+                                .color(palette.accent_primary),
+                        )
+                        .wrap(),
                     );
                     if icon_small_button(
                         ui,
@@ -978,33 +1054,67 @@ impl MainWindow {
 
             if draft.background_media.is_some() {
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(tr_str(ui_lang, "Fit:"));
-                    egui::ComboBox::from_id_salt("custom_theme_media_fit")
-                        .selected_text(tr_str(ui_lang, draft.media_fit.label()))
-                        .show_ui(ui, |ui| {
-                            for &fit in &BackgroundFitMode::ALL {
-                                ui.selectable_value(
-                                    &mut draft.media_fit,
-                                    fit,
-                                    tr_str(ui_lang, fit.label()),
-                                );
-                            }
-                        });
-                    ui.separator();
-                    ui.label(tr_str(ui_lang, "Media Opacity:"));
-                    ui.add(
-                        egui::Slider::new(&mut draft.media_opacity, 0.10..=1.00)
-                            .fixed_decimals(2),
-                    );
-                    ui.separator();
-                    ui.label(tr_str(ui_lang, "GIF Speed:"));
-                    ui.add(
-                        egui::Slider::new(&mut draft.gif_speed, 0.25..=2.50)
-                            .suffix("x")
-                            .fixed_decimals(2),
-                    );
-                });
+                if studio_w >= 640.0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr_str(ui_lang, "Fit:"));
+                        egui::ComboBox::from_id_salt("custom_theme_media_fit")
+                            .selected_text(tr_str(ui_lang, draft.media_fit.label()))
+                            .show_ui(ui, |ui| {
+                                for &fit in &BackgroundFitMode::ALL {
+                                    ui.selectable_value(
+                                        &mut draft.media_fit,
+                                        fit,
+                                        tr_str(ui_lang, fit.label()),
+                                    );
+                                }
+                            });
+                        ui.separator();
+                        ui.label(tr_str(ui_lang, "Media Opacity:"));
+                        ui.add(
+                            egui::Slider::new(&mut draft.media_opacity, 0.10..=1.00)
+                                .fixed_decimals(2),
+                        );
+                        ui.separator();
+                        ui.label(tr_str(ui_lang, "GIF Speed:"));
+                        ui.add(
+                            egui::Slider::new(&mut draft.gif_speed, 0.25..=2.50)
+                                .suffix("x")
+                                .fixed_decimals(2),
+                        );
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr_str(ui_lang, "Fit:"));
+                        egui::ComboBox::from_id_salt("custom_theme_media_fit")
+                            .selected_text(tr_str(ui_lang, draft.media_fit.label()))
+                            .show_ui(ui, |ui| {
+                                for &fit in &BackgroundFitMode::ALL {
+                                    ui.selectable_value(
+                                        &mut draft.media_fit,
+                                        fit,
+                                        tr_str(ui_lang, fit.label()),
+                                    );
+                                }
+                            });
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr_str(ui_lang, "Media Opacity:"));
+                        ui.add(
+                            egui::Slider::new(&mut draft.media_opacity, 0.10..=1.00)
+                                .fixed_decimals(2),
+                        );
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr_str(ui_lang, "GIF Speed:"));
+                        ui.add(
+                            egui::Slider::new(&mut draft.gif_speed, 0.25..=2.50)
+                                .suffix("x")
+                                .fixed_decimals(2),
+                        );
+                    });
+                }
             }
 
             ui.add_space(6.0);
@@ -1023,19 +1133,33 @@ impl MainWindow {
                             );
                         }
                     });
-                ui.separator();
-                ui.label(tr_str(ui_lang, "Intensity:"));
-                ui.add(
-                    egui::Slider::new(&mut draft.effect_intensity, 0.0..=1.6).fixed_decimals(2),
-                );
+                if studio_w >= 480.0 {
+                    ui.separator();
+                    ui.label(tr_str(ui_lang, "Intensity:"));
+                    ui.add(
+                        egui::Slider::new(&mut draft.effect_intensity, 0.0..=1.6)
+                            .fixed_decimals(2),
+                    );
+                }
             });
+            if studio_w < 480.0 {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr_str(ui_lang, "Intensity:"));
+                    ui.add(
+                        egui::Slider::new(&mut draft.effect_intensity, 0.0..=1.6)
+                            .fixed_decimals(2),
+                    );
+                });
+            }
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr_str(ui_lang, "Deterministic Seed:"));
+                let seed_w = ui.available_width().clamp(100.0, 145.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.qol.custom_theme_seed_input)
-                        .desired_width(145.0)
+                        .desired_width(seed_w)
                         .hint_text(tr_str(ui_lang, "Numeric seed")),
                 );
                 if resp.changed() {
@@ -1174,8 +1298,12 @@ impl MainWindow {
         ui.add_space(10.0);
 
         // --- Active Theme Showcase Hero Banner ---
-        let avail_w = ui.available_width().max(240.0);
-        let hero_h = (avail_w / 5.2).clamp(124.0, 156.0).round();
+        let avail_w = ui.available_width().max(120.0);
+        let hero_h = if avail_w < 460.0 {
+            148.0
+        } else {
+            (avail_w / 5.0).clamp(132.0, 160.0).round()
+        };
         let (hero_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, hero_h), Sense::hover());
         if ui.is_rect_visible(hero_rect) {
             let painter = ui.painter();
@@ -1210,18 +1338,25 @@ impl MainWindow {
             );
         }
 
+        let hero_text_w = if avail_w < 460.0 {
+            (avail_w - 28.0).max(80.0)
+        } else {
+            (avail_w * 0.66).max(240.0)
+        };
         let hero_text_rect = Rect::from_min_max(
             hero_rect.min + Vec2::new(14.0, 12.0),
             Pos2::new(
-                (hero_rect.left() + (avail_w * 0.62).max(220.0)).min(hero_rect.right() - 12.0),
+                (hero_rect.left() + 14.0 + hero_text_w).min(hero_rect.right() - 12.0),
                 hero_rect.bottom() - 10.0,
             ),
         );
         let mut hero_ui = ui.new_child(
             egui::UiBuilder::new()
+                .id_salt("active_theme_hero_banner")
                 .max_rect(hero_text_rect)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
+        hero_ui.set_clip_rect(hero_ui.clip_rect().intersect(hero_rect));
         let (hero_name, hero_badge, hero_tagline) =
             if let Some(ct) = self.config.active_custom_theme() {
                 (
@@ -1277,7 +1412,7 @@ impl MainWindow {
             .wrap(),
         );
         hero_ui.add_space(6.0);
-        hero_ui.horizontal(|ui| {
+        hero_ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(tr_str(ui_lang, "Palette:"))
                     .size(10.5)
@@ -1457,12 +1592,7 @@ impl MainWindow {
 
         let gap = 10.0_f32;
         let gallery_avail_w = ui.available_width();
-        let gallery_cols = if gallery_avail_w < 460.0 { 1usize } else { 2usize };
-        let card_w = if gallery_cols == 1 {
-            gallery_avail_w.max(200.0)
-        } else {
-            ((gallery_avail_w - gap) * 0.5).max(220.0)
-        };
+        let (gallery_cols, card_w) = themes_gallery_layout(gallery_avail_w, gap);
 
         if !self.config.custom_themes.is_empty() {
             enum ThemeCardAction {
@@ -1591,7 +1721,7 @@ impl MainWindow {
         );
         ui.add_space(6.0);
 
-        // --- Built-In Aesthetic Themes Responsive Visual Gallery (2-col >= 460px, 1-col narrow) ---
+        // --- Built-In Aesthetic Themes Responsive Visual Gallery (1/2/3-col responsive) ---
         let mut clicked_theme: Option<UiTheme> = None;
         let active_is_builtin = self.config.active_custom_theme().is_none();
         let session_seed = self.session_effect_seed;
@@ -2158,10 +2288,11 @@ mod tests {
                 let mut bgra = Vec::with_capacity(width * height * 4);
 
                 for _pass in 0..2 {
+                    let zoom = ctx.zoom_factor().max(0.1);
                     let raw = egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             Pos2::ZERO,
-                            Vec2::new(width as f32, height as f32),
+                            Vec2::new(width as f32 / zoom, height as f32 / zoom),
                         )),
                         time: Some(0.5),
                         ..Default::default()
@@ -2268,6 +2399,79 @@ mod tests {
                 });
             });
             assert!(!out.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_themes_gallery_responsive_columns_and_bounds_narrow_to_wide() {
+        let _sb = ThemesTestSandbox::new("themes_responsive_bounds");
+        let gap = 10.0_f32;
+
+        // Verify 1 / 2 / 3 responsive column breakpoints and card width bounds
+        let (c_narrow, w_narrow) = themes_gallery_layout(340.0, gap);
+        assert_eq!(c_narrow, 1);
+        assert!((w_narrow - 340.0).abs() < 0.01);
+
+        let (c_tiny, w_tiny) = themes_gallery_layout(180.0, gap);
+        assert_eq!(c_tiny, 1);
+        assert!(w_tiny <= 180.0 + 0.01);
+
+        let (c_mid, w_mid) = themes_gallery_layout(760.0, gap);
+        assert_eq!(c_mid, 2);
+        assert!((w_mid * 2.0 + gap) <= 760.0 + 0.01);
+
+        let (c_wide, w_wide) = themes_gallery_layout(1680.0, gap);
+        assert_eq!(c_wide, 3);
+        assert!((w_wide * 3.0 + gap * 2.0) <= 1680.0 + 0.01);
+
+        let ctx = egui::Context::default();
+        StyleManager::setup_fonts(&ctx);
+        let mut win = MainWindow::new();
+        let custom = CustomTheme::from_preset(
+            "resp_custom".to_string(),
+            "Very Long Custom Theme Name That Must Truncate Cleanly".to_string(),
+            UiTheme::JapaneseSakura,
+            42_424_242,
+        );
+        win.config.custom_themes.push(custom.clone());
+        win.qol.custom_theme_draft = Some(custom);
+
+        for (vw, vh) in [(512.0_f32, 352.0_f32), (640.0, 440.0), (1920.0, 1080.0)] {
+            let mut content_w = 0.0_f32;
+            let mut last_out = egui::FullOutput::default();
+            for _pass in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(vw, vh))),
+                    time: Some(1.0),
+                    ..Default::default()
+                };
+                last_out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = egui::ScrollArea::vertical().show(ui, |ui| {
+                            win.render_themes(ui);
+                        });
+                        content_w = out.content_size.x;
+                    });
+                });
+            }
+            if content_w > vw + 2.0 {
+                let mut wide = Vec::new();
+                for cs in &last_out.shapes {
+                    let b = cs.shape.visual_bounding_rect();
+                    if b.max.x > vw + 1.0 {
+                        let label = match &cs.shape {
+                            egui::Shape::Text(t) => format!("Text({:?})", t.galley.text()),
+                            egui::Shape::Rect(_) => "Rect".to_string(),
+                            _ => "Other".to_string(),
+                        };
+                        wide.push(format!("{} max_x={:.1} rect={:?}", label, b.max.x, b));
+                    }
+                }
+                panic!(
+                    "Themes panel overflowed horizontally at {}x{}: content_w={} wide_shapes={:?}",
+                    vw, vh, content_w, wide
+                );
+            }
         }
     }
 }

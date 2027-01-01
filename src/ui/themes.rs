@@ -314,6 +314,37 @@ impl ThemePalette {
                     Color32::from_rgb(246, 232, 186),
                 ],
             },
+            UiTheme::ObsidianSilver => Self {
+                window_bg: Color32::from_rgba_unmultiplied(13, 14, 17, 242),
+                window_border: Color32::from_rgb(52, 56, 66),
+                card_bg: Color32::from_rgba_unmultiplied(21, 22, 26, 220),
+                card_border: Color32::from_rgb(46, 50, 60),
+                input_bg: Color32::from_rgba_unmultiplied(9, 10, 13, 246),
+                button_fill: Color32::from_rgba_unmultiplied(28, 30, 36, 230),
+                button_stroke: Color32::from_rgb(54, 59, 70),
+                button_hover_fill: Color32::from_rgba_unmultiplied(44, 48, 58, 244),
+                button_hover_stroke: Color32::from_rgb(214, 222, 234),
+                button_active_fill: Color32::from_rgb(78, 86, 100),
+                button_active_stroke: Color32::from_rgb(238, 243, 252),
+                selection_fill: Color32::from_rgb(76, 84, 98),
+                selection_stroke: Color32::from_rgb(214, 222, 234),
+                text_primary: Color32::from_rgb(244, 247, 252),
+                text_muted: Color32::from_rgb(172, 180, 194),
+                title_color: Color32::from_rgb(248, 250, 255),
+                accent_primary: Color32::from_rgb(214, 222, 234),
+                accent_secondary: Color32::from_rgb(240, 245, 252),
+                pill_bg: Color32::from_rgba_unmultiplied(30, 33, 40, 232),
+                pill_border: Color32::from_rgb(74, 80, 94),
+                pill_text: Color32::from_rgb(224, 232, 244),
+                hero_card_bg: Color32::from_rgba_unmultiplied(22, 24, 30, 214),
+                hero_card_border: Color32::from_rgb(118, 128, 146),
+                swatch: [
+                    Color32::from_rgb(13, 14, 17),
+                    Color32::from_rgb(52, 58, 68),
+                    Color32::from_rgb(214, 222, 234),
+                    Color32::from_rgb(240, 245, 252),
+                ],
+            },
             UiTheme::AbyssalOcean => Self {
                 window_bg: Color32::from_rgba_unmultiplied(11, 22, 31, 236),
                 window_border: Color32::from_rgb(32, 58, 72),
@@ -798,6 +829,7 @@ pub fn prefers_calm_fps(theme: UiTheme) -> bool {
         | UiTheme::KyotoMatcha
         | UiTheme::CrimsonTorii
         | UiTheme::ObsidianGold
+        | UiTheme::ObsidianSilver
         | UiTheme::AbyssalOcean
         | UiTheme::AmethystVelvet
         | UiTheme::SunsetVapor
@@ -874,6 +906,7 @@ pub fn default_seed_for_theme(theme: UiTheme) -> u64 {
         UiTheme::NordicAurora => 0xA020_2A00_6606_0006,
         UiTheme::SunsetVapor => 0x5045_E700_7707_0007,
         UiTheme::ObsidianGold => 0x0B51_D1A4_8808_0008,
+        UiTheme::ObsidianSilver => 0x0B51_511F_2100_0021,
         UiTheme::AbyssalOcean => 0xAB15_5A10_9909_0009,
         UiTheme::AmethystVelvet => 0xA4E7_4157_AA0A_000A,
         UiTheme::SolarSystem => 0x501A_5157_BB0B_000B,
@@ -3969,6 +4002,361 @@ fn paint_obsidian_gold_backdrop(
 }
 
 // ============================================================================
+// 8b. ObsidianSilver - Precision Swiss Horology Bezel, Faceted Prisms & Chrome Sheen
+// ============================================================================
+fn paint_obsidian_silver_backdrop(
+    canvas: &mut RoundedClipCanvas,
+    rect: Rect,
+    mode: BackdropMode,
+    time_secs: f64,
+    seed: u64,
+    intensity_mult: f32,
+) {
+    let sf = SceneFrame::new(rect, mode, intensity_mult);
+    let t = time_secs as f32;
+    let zero = Color32::TRANSPARENT;
+
+    let chrome_bright = Color32::from_rgb(242, 247, 255);
+    let sterling = Color32::from_rgb(212, 221, 234);
+    let titanium = Color32::from_rgb(138, 148, 166);
+    let gunmetal = Color32::from_rgb(68, 75, 88);
+
+    // 1. Matte obsidian-carbon vertical base + two counter-drifting brushed-platinum sheen planes
+    canvas.push_vertical_gradient_rect(
+        rect,
+        alpha_c(Color32::from_rgb(13, 14, 18), sf.a(84)),
+        alpha_c(Color32::from_rgb(21, 24, 30), sf.a(96)),
+    );
+
+    let sheen_a = organic_wave(t, 0.20, hash_range(seed, 2101, 0, 0, 0.0, TAU)) * 0.14;
+    let sa0 = sf.uv(0.22 + sheen_a, -0.06);
+    let sa1 = sf.uv(0.84 + sheen_a, 1.06);
+    let sa_mid = Pos2::new((sa0.x + sa1.x) * 0.5, (sa0.y + sa1.y) * 0.5);
+    let sheen_plane_a = [
+        (sa0, sf.len(76.0), alpha_c(titanium, sf.a(14))),
+        (sa_mid, sf.len(98.0), alpha_c(sterling, sf.a(24))),
+        (sa1, sf.len(76.0), alpha_c(gunmetal, sf.a(12))),
+    ];
+    art_a_feathered_ribbon(canvas, &sheen_plane_a);
+
+    let sheen_b = organic_wave(t, 0.27, hash_range(seed, 2102, 0, 0, 0.0, TAU)) * 0.12;
+    let sb0 = sf.uv(0.56 - sheen_b, -0.05);
+    let sb1 = sf.uv(0.96 - sheen_b, 0.94);
+    let sb_mid = Pos2::new((sb0.x + sb1.x) * 0.5, (sb0.y + sb1.y) * 0.5);
+    let sheen_plane_b = [
+        (sb0, sf.len(30.0), alpha_c(sterling, sf.a(10))),
+        (sb_mid, sf.len(42.0), alpha_c(chrome_bright, sf.a(22))),
+        (sb1, sf.len(30.0), alpha_c(titanium, sf.a(10))),
+    ];
+    art_a_feathered_ribbon(canvas, &sheen_plane_b);
+
+    let silver_breathe =
+        0.86 + 0.14 * organic_wave(t, 0.44, hash_range(seed, 2103, 0, 0, 0.0, TAU));
+
+    // 2. Twin stepped 45-degree chamfered corner bevel brackets + chrome spine & fading trims
+    let spine_w = sf.len(1.35).max(0.7);
+    let fine_w = sf.len(0.90).max(0.55);
+    let col_rail_hi = alpha_c(sterling, sf.a((126.0 * silver_breathe).round() as u8));
+    let col_rail_mid = alpha_c(titanium, sf.a((88.0 * silver_breathe).round() as u8));
+    let col_rail_low = alpha_c(gunmetal, sf.a(96));
+
+    // Top-right & bottom-right chamfered octagonal corner brackets (45-deg precision bevels)
+    let tr_outer = [
+        sf.top_right_pt(654.0, 22.0),
+        sf.top_right_pt(722.0, 22.0),
+        sf.top_right_pt(758.0, 58.0),
+        sf.top_right_pt(758.0, 126.0),
+    ];
+    let tr_inner = [
+        sf.top_right_pt(668.0, 34.0),
+        sf.top_right_pt(716.0, 34.0),
+        sf.top_right_pt(746.0, 64.0),
+        sf.top_right_pt(746.0, 114.0),
+    ];
+    let br_outer = [
+        sf.bot_right_pt(654.0, 558.0),
+        sf.bot_right_pt(722.0, 558.0),
+        sf.bot_right_pt(758.0, 522.0),
+        sf.bot_right_pt(758.0, 454.0),
+    ];
+    let br_inner = [
+        sf.bot_right_pt(668.0, 546.0),
+        sf.bot_right_pt(716.0, 546.0),
+        sf.bot_right_pt(746.0, 516.0),
+        sf.bot_right_pt(746.0, 466.0),
+    ];
+    for i in 0..3usize {
+        canvas.push_thick_segment(tr_outer[i], tr_outer[i + 1], spine_w, col_rail_hi);
+        canvas.push_thick_segment(tr_inner[i], tr_inner[i + 1], fine_w, col_rail_mid);
+        canvas.push_thick_segment(br_outer[i], br_outer[i + 1], spine_w, col_rail_hi);
+        canvas.push_thick_segment(br_inner[i], br_inner[i + 1], fine_w, col_rail_mid);
+    }
+
+    // Fading platinum trim hairlines gliding along top and bottom margins
+    canvas.push_thick_segment_gradient(
+        sf.top_right_pt(654.0, 22.0),
+        col_rail_hi,
+        sf.top_right_pt(420.0, 22.0),
+        zero,
+        sf.len(1.15).max(0.65),
+        sf.len(0.65).max(0.45),
+    );
+    canvas.push_thick_segment_gradient(
+        sf.bot_right_pt(654.0, 558.0),
+        col_rail_hi,
+        sf.bot_right_pt(420.0, 558.0),
+        zero,
+        sf.len(1.15).max(0.65),
+        sf.len(0.65).max(0.45),
+    );
+
+    // Machined vertical chrome spine & recessed gunmetal parallel rail connecting brackets
+    canvas.push_thick_segment(
+        sf.top_right_pt(758.0, 126.0),
+        sf.bot_right_pt(758.0, 454.0),
+        spine_w,
+        col_rail_mid,
+    );
+    canvas.push_thick_segment(
+        sf.top_right_pt(746.0, 140.0),
+        sf.bot_right_pt(746.0, 440.0),
+        fine_w,
+        col_rail_low,
+    );
+
+    // 3. Interlocking Chamfered Silver-Titanium Octagonal Prism Frames & Flanking Chevrons
+    let medallion_c = sf.right_pt(650.0, 290.0);
+    canvas.push_radial_glow(
+        medallion_c,
+        sf.len(136.0),
+        titanium,
+        sf.a((30.0 * silver_breathe).round() as u8),
+        16,
+    );
+
+    let oct_step = TAU / 8.0;
+    let oct_specs: &[(f32, f32, f32, Color32, u8)] = &[
+        (124.0, oct_step * 0.5, 1.35, sterling, 96),
+        (114.0, oct_step * 0.5, 0.85, gunmetal, 88),
+        (96.0, 0.0, 1.15, titanium, 102),
+    ];
+    for &(rad, rot, w, col, base_a) in oct_specs {
+        let r = sf.len(rad);
+        let stroke_col = alpha_c(col, sf.a(((base_a as f32) * silver_breathe).round() as u8));
+        let sw = sf.len(w).max(0.6);
+        let mut prev = medallion_c + Vec2::new(rot.cos() * r, rot.sin() * r);
+        for i in 1..=8usize {
+            let a = rot + (i as f32) * oct_step;
+            let cur = medallion_c + Vec2::new(a.cos() * r, a.sin() * r);
+            canvas.push_thick_segment(prev, cur, sw, stroke_col);
+            prev = cur;
+        }
+    }
+
+    // Precision 45-degree chamfered chevron prism wings flanking the octagonal bezel
+    let chev_top = [
+        sf.right_pt(562.0, 132.0),
+        sf.right_pt(650.0, 114.0),
+        sf.right_pt(732.0, 152.0),
+    ];
+    let chev_bot = [
+        sf.right_pt(562.0, 448.0),
+        sf.right_pt(650.0, 466.0),
+        sf.right_pt(732.0, 428.0),
+    ];
+    canvas.push_thick_segment_gradient(
+        chev_top[1],
+        col_rail_hi,
+        chev_top[0],
+        zero,
+        sf.len(1.25).max(0.65),
+        sf.len(0.65).max(0.45),
+    );
+    canvas.push_thick_segment(chev_top[1], chev_top[2], sf.len(1.15).max(0.65), col_rail_mid);
+    canvas.push_thick_segment_gradient(
+        chev_bot[1],
+        col_rail_hi,
+        chev_bot[0],
+        zero,
+        sf.len(1.25).max(0.65),
+        sf.len(0.65).max(0.45),
+    );
+    canvas.push_thick_segment(chev_bot[1], chev_bot[2], sf.len(1.15).max(0.65), col_rail_mid);
+
+    // 4. Brushed-Sterling Octagonal Horology Bezel Medallion
+    // Recessed matte obsidian dial octagon backing
+    let dial_r = sf.len(70.0);
+    let mut dial_pts = [Pos2::ZERO; 8];
+    for (i, slot) in dial_pts.iter_mut().enumerate() {
+        let a = oct_step * 0.5 + (i as f32) * oct_step;
+        *slot = medallion_c + Vec2::new(a.cos() * dial_r, a.sin() * dial_r);
+    }
+    canvas.push_convex_poly_solid(&dial_pts, alpha_c(Color32::from_rgb(10, 11, 15), sf.a(148)));
+
+    // Concentric crisp hairline bezel rings
+    canvas.push_circle_stroke(
+        medallion_c,
+        sf.len(74.0),
+        sf.len(1.5).max(0.75),
+        alpha_c(sterling, sf.a((138.0 * silver_breathe).round() as u8)),
+        32,
+    );
+    canvas.push_circle_stroke(
+        medallion_c,
+        sf.len(66.0),
+        sf.len(0.85).max(0.55),
+        alpha_c(titanium, sf.a((92.0 * silver_breathe).round() as u8)),
+        28,
+    );
+    canvas.push_circle_stroke(
+        medallion_c,
+        sf.len(46.0),
+        sf.len(0.85).max(0.55),
+        alpha_c(gunmetal, sf.a(118)),
+        24,
+    );
+
+    // Twelve Swiss chronometer radial chrome index ticks around the horology bezel
+    let sweep_ang = ((time_secs * 0.42 + hash_range(seed, 2104, 0, 0, 0.0, TAU) as f64)
+        .rem_euclid(TAU as f64)) as f32;
+
+    for hi in 0..12usize {
+        let ang = (hi as f32 / 12.0) * TAU - FRAC_PI_2;
+        let dir = Vec2::new(ang.cos(), ang.sin());
+        let cardinal = hi % 3 == 0;
+        let r_in = sf.len(if cardinal { 49.0 } else { 56.0 });
+        let r_out = sf.len(64.5);
+        // Subtle specular brightening as the rotating platinum sweep passes each index tick
+        let align = 0.5 + 0.5 * (sweep_ang - ang).cos();
+        let boost = align * align * align;
+        let tick_col = lerp_color32(
+            if cardinal { sterling } else { titanium },
+            chrome_bright,
+            boost * 0.85,
+        );
+        let tick_a = sf.a(
+            ((if cardinal { 148.0 } else { 96.0 } + 82.0 * boost) * silver_breathe)
+                .min(245.0)
+                .round() as u8,
+        );
+        canvas.push_thick_segment(
+            medallion_c + dir * r_in,
+            medallion_c + dir * r_out,
+            sf.len(if cardinal { 2.0 } else { 1.05 }).max(0.65),
+            alpha_c(tick_col, tick_a),
+        );
+    }
+
+    // Smooth rotating platinum specular sweep highlight gliding seamlessly around the bezel
+    canvas.push_ellipse_arc(
+        medallion_c,
+        sf.len(70.0),
+        sf.len(70.0),
+        0.0,
+        sweep_ang - 0.62,
+        sweep_ang + 0.62,
+        sf.len(3.4).max(1.2),
+        alpha_c(titanium, sf.a((74.0 * silver_breathe).round() as u8)),
+        14,
+    );
+    canvas.push_ellipse_arc(
+        medallion_c,
+        sf.len(74.0),
+        sf.len(74.0),
+        0.0,
+        sweep_ang - 0.24,
+        sweep_ang + 0.24,
+        sf.len(2.1).max(0.95),
+        alpha_c(chrome_bright, sf.a((214.0 * silver_breathe).round() as u8)),
+        10,
+    );
+    let sweep_tip = medallion_c + Vec2::new(sweep_ang.cos(), sweep_ang.sin()) * sf.len(74.0);
+    canvas.push_star_flare(
+        sweep_tip,
+        sf.len(11.5),
+        sf.len(6.5),
+        sf.len(1.15).max(0.6),
+        sweep_ang * 0.5,
+        alpha_c(chrome_bright, sf.a(228)),
+        alpha_c(sterling, sf.a(148)),
+    );
+
+    // Faceted center sterling-obsidian diamond prism (4 shaded bevel facets catching sweep light)
+    let px = sf.len(18.0);
+    let py = sf.len(27.0);
+    let d_top = medallion_c - Vec2::new(0.0, py);
+    let d_rgt = medallion_c + Vec2::new(px, 0.0);
+    let d_bot = medallion_c + Vec2::new(0.0, py);
+    let d_lft = medallion_c - Vec2::new(px, 0.0);
+    let facet_specs: &[(Pos2, Pos2, f32)] = &[
+        (d_top, d_rgt, -std::f32::consts::FRAC_PI_4),
+        (d_rgt, d_bot, std::f32::consts::FRAC_PI_4),
+        (d_bot, d_lft, std::f32::consts::FRAC_PI_4 * 3.0),
+        (d_lft, d_top, -std::f32::consts::FRAC_PI_4 * 3.0),
+    ];
+    for &(fa, fb, f_ang) in facet_specs {
+        let lit = 0.5 + 0.5 * (sweep_ang - f_ang).cos();
+        let edge_col = lerp_color32(gunmetal, sterling, 0.25 + 0.65 * lit);
+        let core_col = lerp_color32(titanium, chrome_bright, 0.35 + 0.60 * lit);
+        canvas.push_triangle(
+            medallion_c,
+            alpha_c(core_col, sf.a((156.0 * silver_breathe).round() as u8)),
+            fa,
+            alpha_c(edge_col, sf.a((118.0 * silver_breathe).round() as u8)),
+            fb,
+            alpha_c(edge_col, sf.a((92.0 * silver_breathe).round() as u8)),
+        );
+    }
+    let prism_outline = alpha_c(chrome_bright, sf.a((176.0 * silver_breathe).round() as u8));
+    let pw = sf.len(1.15).max(0.65);
+    canvas.push_thick_segment(d_top, d_rgt, pw, prism_outline);
+    canvas.push_thick_segment(d_rgt, d_bot, pw, prism_outline);
+    canvas.push_thick_segment(d_bot, d_lft, pw, prism_outline);
+    canvas.push_thick_segment(d_lft, d_top, pw, prism_outline);
+    canvas.push_circle_filled(
+        medallion_c,
+        sf.len(3.2).max(1.2),
+        alpha_c(chrome_bright, sf.a(224)),
+        8,
+    );
+
+    // 5. Sixteen floating 4-point sterling diamond micro-glints (seamless epoch_life!)
+    for idx in 0..16usize {
+        let stream = 2130 + idx as u64;
+        let rate = hash_range(seed, stream, 0, 0, 0.08, 0.155);
+        let init = hash_unit(seed, stream, 0, 1);
+        let (epoch, p) = epoch_life(t, rate, init);
+        let life = art_a_life_alpha(p, 0.22, 0.28);
+        if life <= 0.01 {
+            continue;
+        }
+        let pos = if idx < 9 {
+            // Grazing along the chamfered octagonal prism bevels
+            let ang = hash_range(seed, stream, epoch, 2, 0.0, TAU);
+            let rad = sf.len(hash_range(seed, stream, epoch, 3, 66.0, 132.0));
+            medallion_c + Vec2::new(ang.cos(), ang.sin()) * rad + Vec2::new(0.0, -sf.len(12.0 * p))
+        } else {
+            // Drifting subtly along the diagonal brushed-platinum specular axis
+            let su = hash_range(seed, stream, epoch, 2, 0.24, 0.90);
+            let sv = hash_range(seed, stream, epoch, 3, 0.08, 0.92);
+            sf.uv(su + sheen_a * 0.55 - p * 0.03, sv - p * 0.055)
+        };
+        let sz = sf.len(hash_range(seed, stream, epoch, 4, 4.8, 10.8)) * (0.55 + 0.45 * life);
+        let core_a = sf.a((240.0 * life).round() as u8);
+        let ray_a = sf.a((176.0 * life).round() as u8);
+        canvas.push_star_flare(
+            pos,
+            sz,
+            sz * 0.58,
+            sf.len(1.05).max(0.55),
+            p * 0.45 + std::f32::consts::FRAC_PI_4,
+            alpha_c(chrome_bright, core_a),
+            alpha_c(sterling, ray_a),
+        );
+    }
+}
+
+// ============================================================================
 // 9. AbyssalOcean - Volumetric Sunlight God-Rays, Kelp & Bioluminescent Jellyfish
 // ============================================================================
 // ============================================================================
@@ -6851,19 +7239,32 @@ fn paint_abyssal_ocean_backdrop(
         alpha_c(aqua_light, sf.a(48)),
         zero,
     );
-    let surf_scroll = (t * 0.85 + hash_range(seed, 900, 0, 0, 0.0, 1.0)).fract();
+    let wave_phase = time_secs * 0.68 + hash_range(seed, 900, 0, 0, 0.0, 6.0) as f64;
+    let base_epoch = wave_phase.floor() as i64;
+    let surf_scroll = (wave_phase - base_epoch as f64) as f32;
     for ri in 0..6usize {
-        let frac = ((ri as f32 + surf_scroll) / 6.0).clamp(0.02, 1.0);
+        let wave_id = base_epoch - (ri as i64);
+        let frac = ((ri as f32 + surf_scroll) / 6.0).clamp(0.0, 1.0);
+        let edge_fade =
+            art_a_smoothstep(0.0, 0.18, frac) * (1.0 - art_a_smoothstep(0.76, 1.0, frac));
+        if edge_fade <= 0.005 {
+            continue;
+        }
         let wz = 4.15 + 7.4 * frac * frac;
-        let depth_vis = (1.0 - frac * 0.78).clamp(0.15, 1.0);
+        let depth_vis = (1.0 - frac * 0.68) * edge_fade;
+        let wave_offset = hash_range(seed, 900, wave_id as u64, 1, 0.0, TAU);
+        let col = if wave_id.rem_euclid(2) == 0 {
+            aqua_light
+        } else {
+            seafoam
+        };
         let mut pts = Vec::with_capacity(9);
         for k in 0..=8usize {
             let kf = k as f32 / 8.0;
             let wx = -11.5 + 23.0 * kf;
-            let wy = 4.2 + (wx * 0.72 + t * 1.55 + ri as f32 * 1.2).sin() * 0.24;
+            let wy = 4.2 + (wx * 0.72 + t * 1.45 + wave_offset).sin() * 0.24;
             let (p, iz) = vol3d_project(sf, vp_vx, vp_vy, wx, wy, wz, focal);
             let env = art_a_smoothstep(0.0, 0.14, kf) * (1.0 - art_a_smoothstep(0.86, 1.0, kf));
-            let col = if ri % 2 == 0 { aqua_light } else { seafoam };
             let a = sf.a((74.0 * depth_vis * env).round() as u8);
             pts.push((p, (sf.len(22.0) * iz).clamp(1.2, 5.2), alpha_c(col, a)));
         }
@@ -9014,6 +9415,9 @@ fn paint_effect_style_to_canvas(
         ThemeEffectStyle::GoldFiligree => {
             paint_obsidian_gold_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
         }
+        ThemeEffectStyle::SilverPrism => {
+            paint_obsidian_silver_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
         ThemeEffectStyle::OceanCurrents => {
             paint_abyssal_ocean_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
         }
@@ -9083,6 +9487,9 @@ fn paint_builtin_to_canvas(
         }
         UiTheme::ObsidianGold => {
             paint_obsidian_gold_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
+        }
+        UiTheme::ObsidianSilver => {
+            paint_obsidian_silver_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
         }
         UiTheme::AbyssalOcean => {
             paint_abyssal_ocean_backdrop(canvas, rect, mode, time_secs, seed, intensity_mult)
@@ -9412,8 +9819,9 @@ mod tests {
     #[test]
     fn test_all_twenty_themes_have_unique_palettes_and_high_readability_contrast() {
         let themes = UiTheme::all();
-        assert_eq!(themes.len(), 20);
+        assert_eq!(themes.len(), 21);
         assert!(themes.contains(&UiTheme::JapaneseSakura));
+        assert!(themes.contains(&UiTheme::ObsidianSilver));
         assert!(themes.contains(&UiTheme::SolarSystem));
         assert!(themes.contains(&UiTheme::StarGazer));
         assert!(themes.contains(&UiTheme::GlacierFrost));
@@ -9469,8 +9877,8 @@ mod tests {
 
         assert_eq!(
             accents.len(),
-            20,
-            "All 20 themes must have visually distinct border + accent identities"
+            21,
+            "All 21 themes must have visually distinct border + accent identities"
         );
     }
 
@@ -9479,7 +9887,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 96.0));
         let radius = 8.0_f32;
         let rounding = Rounding::same(radius);
-        assert_eq!(ThemeEffectStyle::ALL.len(), 21);
+        assert_eq!(ThemeEffectStyle::ALL.len(), 22);
         for &style in &ThemeEffectStyle::ALL {
             let mut c = RoundedClipCanvas::new(rect, rounding);
             paint_effect_style_to_canvas(
@@ -9671,6 +10079,7 @@ mod tests {
             UiTheme::KyotoMatcha,
             UiTheme::CrimsonTorii,
             UiTheme::ObsidianGold,
+            UiTheme::ObsidianSilver,
             UiTheme::AbyssalOcean,
             UiTheme::AmethystVelvet,
             UiTheme::SunsetVapor,
@@ -9717,6 +10126,106 @@ mod tests {
         for v in &canvas.mesh.vertices {
             let d = rounded_rect_sdf(rect, radius, v.pos);
             assert!(d <= 0.15, "Straight-edge fast clip bled outside rect: {:?} sdf={:.3}", v.pos, d);
+        }
+    }
+
+    #[test]
+    fn test_abyssal_ocean_surface_ripples_have_zero_wrap_seam_discontinuity() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 580.0));
+        let rounding = Rounding::same(10.0);
+        let seed = default_seed_for_theme(UiTheme::AbyssalOcean);
+        let phase0 = hash_range(seed, 900, 0, 0, 0.0, 6.0) as f64;
+        let surface_y_cutoff = rect.top() + rect.height() * 0.22;
+
+        // Area-weighted RGBA color energy and vertex bounding box metrics
+        let mesh_metrics = |mesh: &Mesh| -> ([f64; 4], [f64; 4], (f32, f32, f32, f32)) {
+            let mut total = [0.0_f64; 4];
+            let mut surface = [0.0_f64; 4];
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for v in &mesh.vertices {
+                min_x = min_x.min(v.pos.x);
+                min_y = min_y.min(v.pos.y);
+                max_x = max_x.max(v.pos.x);
+                max_y = max_y.max(v.pos.y);
+            }
+            for tri in mesh.indices.chunks_exact(3) {
+                let va = mesh.vertices[tri[0] as usize];
+                let vb = mesh.vertices[tri[1] as usize];
+                let vc = mesh.vertices[tri[2] as usize];
+                let area = 0.5
+                    * (((vb.pos.x - va.pos.x) * (vc.pos.y - va.pos.y))
+                        - ((vb.pos.y - va.pos.y) * (vc.pos.x - va.pos.x)))
+                        .abs() as f64;
+                let avg = [
+                    (va.color.r() as f64 + vb.color.r() as f64 + vc.color.r() as f64) / 3.0,
+                    (va.color.g() as f64 + vb.color.g() as f64 + vc.color.g() as f64) / 3.0,
+                    (va.color.b() as f64 + vb.color.b() as f64 + vc.color.b() as f64) / 3.0,
+                    (va.color.a() as f64 + vb.color.a() as f64 + vc.color.a() as f64) / 3.0,
+                ];
+                let cy = (va.pos.y + vb.pos.y + vc.pos.y) / 3.0;
+                for ch in 0..4 {
+                    total[ch] += area * avg[ch];
+                    if cy <= surface_y_cutoff {
+                        surface[ch] += area * avg[ch];
+                    }
+                }
+            }
+            (total, surface, (min_x, min_y, max_x, max_y))
+        };
+
+        // Test both an even and an odd integer wrap epoch of `wave_phase`
+        let base_int = phase0.floor() as i64;
+        for step in [2_i64, 3_i64] {
+            let wrap_t = ((base_int + step) as f64 - phase0) / 0.68;
+            let t_before = wrap_t - 0.004;
+            let t_after = wrap_t + 0.004;
+
+            let mut c_before = RoundedClipCanvas::new(rect, rounding);
+            let mut c_after = RoundedClipCanvas::new(rect, rounding);
+            paint_abyssal_ocean_backdrop(
+                &mut c_before,
+                rect,
+                BackdropMode::WindowAmbient,
+                t_before,
+                seed,
+                1.0,
+            );
+            paint_abyssal_ocean_backdrop(
+                &mut c_after,
+                rect,
+                BackdropMode::WindowAmbient,
+                t_after,
+                seed,
+                1.0,
+            );
+
+            let (tot_b, surf_b, bb_b) = mesh_metrics(&c_before.mesh);
+            let (tot_a, surf_a, bb_a) = mesh_metrics(&c_after.mesh);
+
+            for ch in 0..4 {
+                let rel_tot = (tot_a[ch] - tot_b[ch]).abs() / tot_b[ch].max(1.0);
+                assert!(
+                    rel_tot < 0.015,
+                    "Total ocean energy snapped across wrap epoch +{} ch={}: {:.4}%",
+                    step,
+                    ch,
+                    rel_tot * 100.0
+                );
+                let rel_surf = (surf_a[ch] - surf_b[ch]).abs() / surf_b[ch].max(1.0);
+                assert!(
+                    rel_surf < 0.015,
+                    "Surface ripple energy snapped across wrap epoch +{} ch={}: {:.4}%",
+                    step,
+                    ch,
+                    rel_surf * 100.0
+                );
+            }
+
+            assert!((bb_a.0 - bb_b.0).abs() < 1.0 && (bb_a.2 - bb_b.2).abs() < 1.0);
+            assert!((bb_a.1 - bb_b.1).abs() < 1.0 && (bb_a.3 - bb_b.3).abs() < 1.0);
         }
     }
 }

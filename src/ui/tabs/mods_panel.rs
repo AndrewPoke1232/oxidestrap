@@ -13,10 +13,11 @@ use crate::launcher::cleaner::RobloxCleaner;
 use crate::mods::asset_manager::AssetModManager;
 use crate::mods::cursor_decoder;
 use crate::mods::cursor_studio::{
-    self, CursorMakerAnimation, CursorMakerShape, CursorMakerSpec,
+    self, CanvasTransform, CursorMakerAnimation, CursorMakerMode, CursorMakerShape,
+    CursorMakerSpec, CURSOR_MAKER_DRAW_GRID,
 };
 use crate::ui::app::MainWindow;
-use crate::ui::i18n::{effective_language, tr_owned, tr_str};
+use crate::ui::i18n::{effective_language, tr_owned, tr_str, AppLanguage};
 use crate::ui::icons::{
     icon_button, icon_heading, icon_small_button, icon_subtab_button, paint_ui_icon, UiIcon,
 };
@@ -125,6 +126,183 @@ pub(in crate::ui) struct CursorMakerPreviewCache {
     pub last_uploaded_frame_idx: usize,
     pub anim_idx: usize,
     pub anim_last_step: Instant,
+}
+
+fn push_maker_undo(stack: &mut Vec<String>, current_rle: &str) {
+    if stack.last().map(|s| s.as_str()) == Some(current_rle) {
+        return;
+    }
+    stack.push(current_rle.to_string());
+    if stack.len() > 24 {
+        stack.remove(0);
+    }
+}
+
+fn next_surprise_seed() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    now ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn render_maker_color_swatches(
+    ui: &mut egui::Ui,
+    ui_lang: AppLanguage,
+    palette: &ThemePalette,
+    color_rgb: &mut [u8; 3],
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(tr_str(ui_lang, "Color:")).size(11.0));
+        for (name, rgb) in CursorMakerSpec::COLOR_SWATCHES {
+            let col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            let selected = *color_rgb == rgb;
+            let text_col =
+                if (rgb[0] as u32 * 299 + rgb[1] as u32 * 587 + rgb[2] as u32 * 114) / 1000 > 140 {
+                    egui::Color32::from_rgb(16, 20, 28)
+                } else {
+                    egui::Color32::WHITE
+                };
+            let btn = egui::Button::new(
+                egui::RichText::new(tr_str(ui_lang, name))
+                    .size(10.5)
+                    .color(text_col),
+            )
+            .fill(col)
+            .stroke(if selected {
+                egui::Stroke::new(2.0_f32, egui::Color32::WHITE)
+            } else {
+                egui::Stroke::new(1.0_f32, palette.card_border)
+            });
+            if ui.add(btn).clicked() {
+                *color_rgb = rgb;
+            }
+        }
+        ui.label(
+            egui::RichText::new(tr_str(ui_lang, "Custom:"))
+                .size(10.5)
+                .color(palette.text_muted),
+        );
+        ui.color_edit_button_srgb(color_rgb);
+    });
+}
+
+fn render_maker_outline_row(
+    ui: &mut egui::Ui,
+    ui_lang: AppLanguage,
+    palette: &ThemePalette,
+    spec: &mut CursorMakerSpec,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(
+            &mut spec.outline,
+            tr_str(ui_lang, "Outline (easier to see on bright maps)"),
+        );
+        if spec.outline {
+            ui.add(
+                egui::Slider::new(&mut spec.outline_thickness, 1..=3)
+                    .text(tr_str(ui_lang, "Width"))
+                    .suffix(" px"),
+            );
+            ui.label(
+                egui::RichText::new(tr_str(ui_lang, "Outline Color:"))
+                    .size(10.5)
+                    .color(palette.text_muted),
+            );
+            ui.color_edit_button_srgb(&mut spec.outline_rgb);
+        }
+    });
+}
+
+fn render_maker_glow_row(
+    ui: &mut egui::Ui,
+    ui_lang: AppLanguage,
+    palette: &ThemePalette,
+    spec: &mut CursorMakerSpec,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut spec.glow_enabled, tr_str(ui_lang, "Soft Neon Glow"));
+        if spec.glow_enabled {
+            ui.add(
+                egui::Slider::new(&mut spec.glow_size, 2..=10)
+                    .text(tr_str(ui_lang, "Size"))
+                    .suffix(" px"),
+            );
+            ui.label(
+                egui::RichText::new(tr_str(ui_lang, "Glow Color:"))
+                    .size(10.5)
+                    .color(palette.text_muted),
+            );
+            ui.color_edit_button_srgb(&mut spec.glow_color_rgb);
+        }
+    });
+}
+
+fn render_maker_animation_step(
+    ui: &mut egui::Ui,
+    ui_lang: AppLanguage,
+    palette: &ThemePalette,
+    spec: &mut CursorMakerSpec,
+) {
+    ui.label(
+        egui::RichText::new(tr_str(ui_lang, "Step 3: Animate It (Optional)"))
+            .strong()
+            .size(11.5),
+    );
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        for anim in CursorMakerAnimation::ALL {
+            ui.selectable_value(&mut spec.animation, anim, tr_str(ui_lang, anim.label()))
+                .on_hover_text(tr_str(ui_lang, anim.hint()));
+        }
+    });
+    ui.label(
+        egui::RichText::new(tr_str(ui_lang, spec.animation.hint()))
+            .size(10.5)
+            .color(palette.text_muted),
+    );
+
+    if spec.mode == CursorMakerMode::FreehandDraw
+        && matches!(
+            spec.animation,
+            CursorMakerAnimation::ColorWave | CursorMakerAnimation::OrbitSpark
+        )
+    {
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(tr_str(ui_lang, "Effect Accent Color:"))
+                    .size(10.5)
+                    .color(palette.text_muted),
+            );
+            ui.color_edit_button_srgb(&mut spec.secondary_color_rgb);
+        });
+    }
+
+    if spec.is_animated() {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Slider::new(&mut spec.anim_speed, 0.5..=2.5)
+                .step_by(0.1)
+                .text(tr_str(ui_lang, "Animation Speed"))
+                .suffix("x"),
+        );
+        if spec.animation.uses_strength() {
+            let mut strength_pct = (spec.anim_strength * 100.0).round().clamp(20.0, 150.0) as u32;
+            if ui
+                .add(
+                    egui::Slider::new(&mut strength_pct, 20..=150)
+                        .text(tr_str(ui_lang, "Effect Strength"))
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                spec.anim_strength = (strength_pct as f32) / 100.0;
+            }
+        }
+    }
 }
 
 impl MainWindow {
@@ -314,11 +492,12 @@ impl MainWindow {
                                     .size(11.0)
                                     .color(palette.text_muted),
                             );
+                            let rename_w = ui.available_width().clamp(90.0, 135.0);
                             let rename_resp = ui.add(
                                 egui::TextEdit::singleline(
                                     &mut self.config.custom_cursor_themes[idx].name,
                                 )
-                                .desired_width(135.0)
+                                .desired_width(rename_w)
                                 .hint_text(tr_str(ui_lang, "Theme Name")),
                             );
                             if rename_resp.changed() {
@@ -489,7 +668,10 @@ impl MainWindow {
                                     .strong()
                                     .size(11.0),
                                 );
-                                ui.monospace(egui::RichText::new(p).size(10.5));
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(p).monospace().size(10.5))
+                                        .wrap(),
+                                );
                             });
                         } else if role == CursorRole::Normal {
                             ui.horizontal_wrapped(|ui| {
@@ -556,7 +738,10 @@ impl MainWindow {
                                     .strong()
                                     .size(11.0),
                             );
-                            ui.monospace(egui::RichText::new(p).size(10.5));
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(p).monospace().size(10.5))
+                                    .wrap(),
+                            );
                         });
                     } else {
                         ui.horizontal_wrapped(|ui| {
@@ -892,13 +1077,14 @@ impl MainWindow {
                 ui.add_space(6.0);
 
                 ui.horizontal_wrapped(|ui| {
+                    let pack_name_w = ui.available_width().clamp(120.0, 220.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_mod_pack_name_input)
                             .hint_text(tr_str(
                                 ui_lang,
                                 "New pack folder name (e.g. DarkSkyPack)...",
                             ))
-                            .desired_width(220.0),
+                            .desired_width(pack_name_w),
                     );
                     if icon_small_button(
                         ui,
@@ -1478,7 +1664,7 @@ impl MainWindow {
                     ui.label(
                         egui::RichText::new(tr_str(
                             ui_lang,
-                            "Make your own static or animated crosshair or custom-colored classic arrow right here (no image editor needed).",
+                            "Design your own crosshair, custom shape, or pixel-art cursor (still or animated) right here - no image editor needed.",
                         ))
                         .size(11.0)
                         .color(palette.text_muted),
@@ -1498,9 +1684,14 @@ impl MainWindow {
             return false;
         }
 
+        if window.qol.cursor_maker_saved_designs.is_none() {
+            window.qol.cursor_maker_saved_designs = Some(cursor_studio::load_saved_designs());
+        }
+
         let is_multi_state = window.config.cursor_theme == CursorTheme::Custom
             && window.config.active_custom_cursor_theme().is_some();
         let active_role = window.qol.selected_cursor_role;
+        let mut pending_status: Option<(String, bool)> = None;
 
         StyleManager::card_frame(&palette).show(ui, |ui| {
             // Header row
@@ -1524,7 +1715,7 @@ impl MainWindow {
                 ui.label(
                     egui::RichText::new(tr_str(
                         ui_lang,
-                        "Pick a starter or tweak the 3 simple steps below, then click Apply.",
+                        "Build from shapes or draw freely on the pixel canvas, then click Apply.",
                     ))
                     .size(11.0)
                     .color(palette.text_muted),
@@ -1548,51 +1739,256 @@ impl MainWindow {
 
             ui.add_space(6.0);
 
-            // Quick 1-click starters row
+            // 2-Tab Mode Switcher: Shape Builder vs Draw Your Own (Canvas)
+            ui.horizontal_wrapped(|ui| {
+                let is_shape = window.config.cursor_maker_spec.mode == CursorMakerMode::ShapeBuilder;
+                let is_draw = window.config.cursor_maker_spec.mode == CursorMakerMode::FreehandDraw;
+                if icon_subtab_button(
+                    ui,
+                    &palette,
+                    is_shape,
+                    UiIcon::Sliders,
+                    tr_str(ui_lang, "Shape Builder"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Pick from 12 crisp shapes, mix colors, gradients, outer rings, glow, and animations.",
+                ))
+                .clicked()
+                {
+                    window.config.cursor_maker_spec.mode = CursorMakerMode::ShapeBuilder;
+                    window.qol.cursor_maker_draw_prev_px = None;
+                    window.qol.cursor_maker_line_start = None;
+                }
+                if icon_subtab_button(
+                    ui,
+                    &palette,
+                    is_draw,
+                    UiIcon::Edit,
+                    tr_str(ui_lang, "Draw Your Own (Canvas)"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Paint any pixel-art cursor freely on a 32x32 canvas, or import an image to edit and animate.",
+                ))
+                .clicked()
+                {
+                    window.config.cursor_maker_spec.mode = CursorMakerMode::FreehandDraw;
+                    window.qol.cursor_maker_draw_prev_px = None;
+                    window.qol.cursor_maker_line_start = None;
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Quick Starters row (8 starters + Surprise Me!)
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(tr_str(ui_lang, "Quick Starters:"))
                         .strong()
                         .size(11.0),
                 );
-                if ui
-                    .small_button(tr_str(ui_lang, "Pro Cyan +"))
-                    .on_hover_text(tr_str(
-                        ui_lang,
+                let starters: [(&str, &str, fn() -> CursorMakerSpec); 8] = [
+                    (
+                        "Pro Cyan +",
                         "Clean cyan 4-line crosshair with center dot and outline",
-                    ))
-                    .clicked()
-                {
-                    window.config.cursor_maker_spec = CursorMakerSpec::preset_pro_cyan_crosshair();
-                }
-                if ui
-                    .small_button(tr_str(ui_lang, "Minimal White Dot"))
-                    .on_hover_text(tr_str(ui_lang, "Crisp white center dot with dark border"))
-                    .clicked()
-                {
-                    window.config.cursor_maker_spec = CursorMakerSpec::preset_minimal_white_dot();
-                }
-                if ui
-                    .small_button(tr_str(ui_lang, "Spinning Neon X"))
-                    .on_hover_text(tr_str(
-                        ui_lang,
+                        CursorMakerSpec::preset_pro_cyan_crosshair,
+                    ),
+                    (
+                        "Minimal White Dot",
+                        "Crisp white center dot with dark border",
+                        CursorMakerSpec::preset_minimal_white_dot,
+                    ),
+                    (
+                        "Spinning Neon X",
                         "Smoothly spinning neon green X-crosshair (animated GIF)",
-                    ))
-                    .clicked()
-                {
-                    window.config.cursor_maker_spec = CursorMakerSpec::preset_spinning_neon_ring();
-                }
-                if ui
-                    .small_button(tr_str(ui_lang, "Custom 2019 Arrow"))
-                    .on_hover_text(tr_str(
-                        ui_lang,
+                        CursorMakerSpec::preset_spinning_neon_ring,
+                    ),
+                    (
+                        "Custom 2019 Arrow",
                         "Sharp 2013-2021 angular pointer that you can recolor or animate",
-                    ))
-                    .clicked()
+                        CursorMakerSpec::preset_classic_2019_arrow,
+                    ),
+                    (
+                        "Neon Diamond Halo",
+                        "Glowing diamond reticle with secondary outer ring and smooth color shift",
+                        CursorMakerSpec::preset_neon_diamond_halo,
+                    ),
+                    (
+                        "Glowing Star",
+                        "Gradient sparkle star with soft neon glow and an orbiting spark",
+                        CursorMakerSpec::preset_glowing_star,
+                    ),
+                    (
+                        "Tactical Brackets",
+                        "Sci-fi corner brackets with center dot and pulsing target expand",
+                        CursorMakerSpec::preset_tactical_brackets,
+                    ),
+                    (
+                        "Pastel Heart",
+                        "Smooth gradient heart cursor with soft glow and gentle floating hover",
+                        CursorMakerSpec::preset_pastel_heart,
+                    ),
+                ];
+                for (label, tip, build_fn) in starters {
+                    if ui
+                        .small_button(tr_str(ui_lang, label))
+                        .on_hover_text(tr_str(ui_lang, tip))
+                        .clicked()
+                    {
+                        window.config.cursor_maker_spec = build_fn();
+                        window.qol.cursor_maker_draw_prev_px = None;
+                        window.qol.cursor_maker_line_start = None;
+                    }
+                }
+                if icon_small_button(
+                    ui,
+                    UiIcon::Sparkles,
+                    palette.accent_primary,
+                    tr_str(ui_lang, "Surprise Me!"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Generate a fresh, high-contrast random cursor idea automatically",
+                ))
+                .clicked()
                 {
-                    window.config.cursor_maker_spec = CursorMakerSpec::preset_classic_2019_arrow();
+                    window.config.cursor_maker_spec =
+                        CursorMakerSpec::randomized(next_surprise_seed());
+                    window.qol.cursor_maker_draw_prev_px = None;
+                    window.qol.cursor_maker_line_start = None;
                 }
             });
+
+            ui.add_space(5.0);
+
+            // Saved Custom Designs bar
+            let mut pending_save_design = false;
+            let mut pending_load_design: Option<CursorMakerSpec> = None;
+            let mut pending_delete_design: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(tr_str(ui_lang, "Saved Designs:"))
+                        .strong()
+                        .size(11.0),
+                );
+                let save_name_w = ui.available_width().clamp(100.0, 130.0);
+                let name_resp = ui.add(
+                    egui::TextEdit::singleline(&mut window.qol.cursor_maker_save_name)
+                        .desired_width(save_name_w)
+                        .hint_text(tr_str(ui_lang, "Name your design...")),
+                );
+                if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    pending_save_design = true;
+                }
+                if icon_small_button(
+                    ui,
+                    UiIcon::Plus,
+                    palette.accent_primary,
+                    tr_str(ui_lang, "Save Design"),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Save your current cursor design so you can load or tweak it again anytime",
+                ))
+                .clicked()
+                {
+                    pending_save_design = true;
+                }
+
+                if let Some(ref saved_list) = window.qol.cursor_maker_saved_designs {
+                    if saved_list.is_empty() {
+                        ui.label(
+                            egui::RichText::new(tr_str(ui_lang, "No saved designs yet"))
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                    } else {
+                        for design in saved_list {
+                            egui::Frame::none()
+                                .fill(palette.pill_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
+                                .rounding(4.0)
+                                .inner_margin(egui::Margin::symmetric(4.0, 1.5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let chip_label: String =
+                                            if design.name.chars().count() > 22 {
+                                                format!(
+                                                    "{}...",
+                                                    design.name.chars().take(19).collect::<String>()
+                                                )
+                                            } else {
+                                                design.name.clone()
+                                            };
+                                        if ui
+                                            .small_button(&chip_label)
+                                            .on_hover_text(tr_owned(
+                                                ui_lang,
+                                                &format!(
+                                                    "{}\nClick to load this saved cursor design",
+                                                    design.name
+                                                ),
+                                            ))
+                                            .clicked()
+                                        {
+                                            pending_load_design = Some(design.spec.clone());
+                                        }
+                                        let del_btn = egui::Button::new(
+                                            egui::RichText::new("x")
+                                                .size(10.0)
+                                                .color(egui::Color32::from_rgb(255, 115, 115)),
+                                        )
+                                        .frame(false);
+                                        if ui
+                                            .add(del_btn)
+                                            .on_hover_text(tr_str(ui_lang, "Delete saved design"))
+                                            .clicked()
+                                        {
+                                            pending_delete_design = Some(design.name.clone());
+                                        }
+                                    });
+                                });
+                        }
+                    }
+                }
+            });
+
+            if pending_save_design {
+                let name = window.qol.cursor_maker_save_name.clone();
+                match cursor_studio::save_custom_design(&name, &window.config.cursor_maker_spec) {
+                    Ok(updated) => {
+                        window.qol.cursor_maker_saved_designs = Some(updated);
+                        window.qol.cursor_maker_save_name.clear();
+                        pending_status = Some((
+                            tr_owned(
+                                ui_lang,
+                                &format!("Saved cursor design '{}'.", name.trim()),
+                            ),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        pending_status = Some((e, true));
+                    }
+                }
+            }
+            if let Some(loaded_spec) = pending_load_design {
+                window.config.cursor_maker_spec = loaded_spec;
+                window.qol.cursor_maker_draw_prev_px = None;
+                window.qol.cursor_maker_line_start = None;
+            }
+            if let Some(del_name) = pending_delete_design {
+                match cursor_studio::delete_custom_design(&del_name) {
+                    Ok(updated) => {
+                        window.qol.cursor_maker_saved_designs = Some(updated);
+                    }
+                    Err(e) => {
+                        pending_status = Some((e, true));
+                    }
+                }
+            }
 
             ui.add_space(8.0);
             ui.separator();
@@ -1678,36 +2074,28 @@ impl MainWindow {
             let mut apply_clicked = false;
             let mut reset_clicked = false;
 
-            ui.horizontal_top(|ui| {
-                // --- LEFT COLUMN: Live Zoomed Preview + Apply Button ---
-                ui.vertical(|ui| {
-                    ui.set_width(188.0);
-                    ui.label(
-                        egui::RichText::new(tr_str(ui_lang, "Live Preview (2x Zoom)"))
-                            .strong()
-                            .size(11.5),
-                    );
-                    ui.add_space(4.0);
+            let (bg_col, grid_col) = match window.qol.cursor_maker_bg {
+                1 => (
+                    egui::Color32::from_rgb(232, 236, 244),
+                    egui::Color32::from_rgb(214, 220, 232),
+                ),
+                2 => (
+                    egui::Color32::from_rgb(106, 166, 224),
+                    egui::Color32::from_rgb(92, 152, 212),
+                ),
+                _ => (
+                    egui::Color32::from_rgb(22, 26, 36),
+                    egui::Color32::from_rgb(30, 36, 50),
+                ),
+            };
 
-                    let box_size = egui::vec2(128.0, 128.0);
+            let paint_maker_preview_box =
+                |ui: &mut egui::Ui, box_side: f32, show_hotspot: bool| {
+                    let box_size = egui::vec2(box_side, box_side);
                     let (rect, _resp) = ui.allocate_exact_size(box_size, egui::Sense::hover());
-                    let (bg_col, grid_col) = match window.qol.cursor_maker_bg {
-                        1 => (
-                            egui::Color32::from_rgb(232, 236, 244),
-                            egui::Color32::from_rgb(214, 220, 232),
-                        ),
-                        2 => (
-                            egui::Color32::from_rgb(106, 166, 224),
-                            egui::Color32::from_rgb(92, 152, 212),
-                        ),
-                        _ => (
-                            egui::Color32::from_rgb(22, 26, 36),
-                            egui::Color32::from_rgb(30, 36, 50),
-                        ),
-                    };
                     let painter = ui.painter_at(rect);
                     painter.rect_filled(rect, 6.0, bg_col);
-                    let tile = 16.0_f32;
+                    let tile = box_side / 8.0;
                     for gy in 0..8 {
                         for gx in 0..8 {
                             if (gx + gy) % 2 == 1 {
@@ -1729,7 +2117,7 @@ impl MainWindow {
                         painter.image(tex_id, rect, uv, egui::Color32::WHITE);
                     }
 
-                    if window.qol.cursor_maker_show_hotspot {
+                    if show_hotspot {
                         let c = rect.center();
                         let hs_stroke = egui::Stroke::new(
                             1.0_f32,
@@ -1757,32 +2145,26 @@ impl MainWindow {
                         6.0,
                         egui::Stroke::new(1.0_f32, palette.card_border),
                     );
+                };
 
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+            let render_maker_preview_controls =
+                |ui: &mut egui::Ui,
+                 stacked_compact: bool,
+                 qol: &mut crate::ui::tabs::QolUiState,
+                 apply_clicked: &mut bool,
+                 reset_clicked: &mut bool| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(tr_str(ui_lang, "Backdrop:"))
                                 .size(10.5)
                                 .color(palette.text_muted),
                         );
-                        ui.selectable_value(
-                            &mut window.qol.cursor_maker_bg,
-                            0,
-                            tr_str(ui_lang, "Dark"),
-                        );
-                        ui.selectable_value(
-                            &mut window.qol.cursor_maker_bg,
-                            1,
-                            tr_str(ui_lang, "Bright"),
-                        );
-                        ui.selectable_value(
-                            &mut window.qol.cursor_maker_bg,
-                            2,
-                            tr_str(ui_lang, "Sky"),
-                        );
+                        ui.selectable_value(&mut qol.cursor_maker_bg, 0, tr_str(ui_lang, "Dark"));
+                        ui.selectable_value(&mut qol.cursor_maker_bg, 1, tr_str(ui_lang, "Bright"));
+                        ui.selectable_value(&mut qol.cursor_maker_bg, 2, tr_str(ui_lang, "Sky"));
                     });
                     ui.checkbox(
-                        &mut window.qol.cursor_maker_show_hotspot,
+                        &mut qol.cursor_maker_show_hotspot,
                         tr_str(ui_lang, "Show Click Point (+)"),
                     )
                     .on_hover_text(tr_str(
@@ -1843,261 +2225,1273 @@ impl MainWindow {
                         egui::RichText::new(apply_label).strong().color(apply_fg),
                     )
                     .fill(palette.accent_primary)
-                    .min_size(egui::vec2(180.0, 28.0));
-                    if ui
-                        .add(apply_btn)
+                    .min_size(egui::vec2(ui.available_width().min(180.0), 28.0));
+                    if stacked_compact {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(apply_btn)
+                                .on_hover_text(tr_str(
+                                    ui_lang,
+                                    "Saves your custom cursor and activates it immediately in Roblox Player & Studio.",
+                                ))
+                                .clicked()
+                            {
+                                *apply_clicked = true;
+                            }
+                            if icon_small_button(
+                                ui,
+                                UiIcon::Refresh,
+                                palette.text_muted,
+                                tr_str(ui_lang, "Reset Maker"),
+                            )
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Reset the Cursor Maker settings back to default",
+                            ))
+                            .clicked()
+                            {
+                                *reset_clicked = true;
+                            }
+                        });
+                    } else {
+                        if ui
+                            .add(apply_btn)
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Saves your custom cursor and activates it immediately in Roblox Player & Studio.",
+                            ))
+                            .clicked()
+                        {
+                            *apply_clicked = true;
+                        }
+                        ui.add_space(4.0);
+                        if icon_small_button(
+                            ui,
+                            UiIcon::Refresh,
+                            palette.text_muted,
+                            tr_str(ui_lang, "Reset Maker"),
+                        )
                         .on_hover_text(tr_str(
                             ui_lang,
-                            "Saves your custom cursor and activates it immediately in Roblox Player & Studio.",
+                            "Reset the Cursor Maker settings back to default",
                         ))
                         .clicked()
-                    {
-                        apply_clicked = true;
-                    }
-                    ui.add_space(4.0);
-                    if icon_small_button(
-                        ui,
-                        UiIcon::Refresh,
-                        palette.text_muted,
-                        tr_str(ui_lang, "Reset Maker"),
-                    )
-                    .on_hover_text(tr_str(
-                        ui_lang,
-                        "Reset the Cursor Maker sliders back to default",
-                    ))
-                    .clicked()
-                    {
-                        reset_clicked = true;
-                    }
-                });
-
-                ui.add_space(10.0);
-
-                // --- RIGHT COLUMN: 3 Plain-English Steps ---
-                ui.vertical(|ui| {
-                    let spec = &mut window.config.cursor_maker_spec;
-
-                    // STEP 1: Shape
-                    ui.label(
-                        egui::RichText::new(tr_str(ui_lang, "Step 1: Choose a Shape"))
-                            .strong()
-                            .size(11.5),
-                    );
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for shape in CursorMakerShape::ALL {
-                            ui.selectable_value(
-                                &mut spec.shape,
-                                shape,
-                                tr_str(ui_lang, shape.label()),
-                            )
-                            .on_hover_text(tr_str(ui_lang, shape.hint()));
+                        {
+                            *reset_clicked = true;
                         }
-                    });
-                    ui.label(
-                        egui::RichText::new(tr_str(ui_lang, spec.shape.hint()))
-                            .size(10.5)
-                            .color(palette.text_muted),
-                    );
+                    }
+                };
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    // STEP 2: Size & Color (only show sliders relevant to the selected shape)
-                    ui.label(
-                        egui::RichText::new(tr_str(ui_lang, "Step 2: Adjust Size & Color"))
-                            .strong()
-                            .size(11.5),
-                    );
-                    ui.add_space(3.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(tr_str(ui_lang, "Color:")).size(11.0));
-                        for (name, rgb) in CursorMakerSpec::COLOR_SWATCHES {
-                            let col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                            let selected = spec.color_rgb == rgb;
-                            let text_col = if (rgb[0] as u32 * 299
-                                + rgb[1] as u32 * 587
-                                + rgb[2] as u32 * 114)
-                                / 1000
-                                > 140
-                            {
-                                egui::Color32::from_rgb(16, 20, 28)
-                            } else {
-                                egui::Color32::WHITE
-                            };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(tr_str(ui_lang, name))
-                                    .size(10.5)
-                                    .color(text_col),
-                            )
-                            .fill(col)
-                            .stroke(if selected {
-                                egui::Stroke::new(2.0_f32, egui::Color32::WHITE)
-                            } else {
-                                egui::Stroke::new(1.0_f32, palette.card_border)
-                            });
-                            if ui.add(btn).clicked() {
-                                spec.color_rgb = rgb;
-                            }
-                        }
+            let render_maker_editor = |ui: &mut egui::Ui,
+                                       spec: &mut CursorMakerSpec,
+                                       qol: &mut crate::ui::tabs::QolUiState,
+                                       pending_status: &mut Option<(String, bool)>| {
+                if spec.mode == CursorMakerMode::ShapeBuilder {
+                        // STEP 1: Choose a Shape (12 shapes)
                         ui.label(
-                            egui::RichText::new(tr_str(ui_lang, "Custom:"))
+                            egui::RichText::new(tr_str(ui_lang, "Step 1: Choose a Shape"))
+                                .strong()
+                                .size(11.5),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for shape in CursorMakerShape::ALL {
+                                ui.selectable_value(
+                                    &mut spec.shape,
+                                    shape,
+                                    tr_str(ui_lang, shape.label()),
+                                )
+                                .on_hover_text(tr_str(ui_lang, shape.hint()));
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(tr_str(ui_lang, spec.shape.hint()))
                                 .size(10.5)
                                 .color(palette.text_muted),
                         );
-                        ui.color_edit_button_srgb(&mut spec.color_rgb);
-                    });
 
-                    ui.add_space(4.0);
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
 
-                    if spec.shape.uses_arm_length() {
-                        ui.add(
-                            egui::Slider::new(&mut spec.arm_length, 3..=18)
-                                .text(tr_str(ui_lang, "Line Length"))
-                                .suffix(" px"),
+                        // STEP 2: Style, Colors & Extras
+                        ui.label(
+                            egui::RichText::new(tr_str(ui_lang, "Step 2: Style, Colors & Extras"))
+                                .strong()
+                                .size(11.5),
                         );
-                    }
-                    if spec.shape.uses_thickness() {
-                        ui.add(
-                            egui::Slider::new(&mut spec.thickness, 1..=5)
-                                .text(tr_str(ui_lang, "Line Thickness"))
-                                .suffix(" px"),
-                        );
-                    }
-                    if spec.shape.uses_center_gap() {
-                        ui.add(
-                            egui::Slider::new(&mut spec.center_gap, 0..=12)
-                                .text(tr_str(ui_lang, "Center Gap"))
-                                .suffix(" px"),
-                        );
-                    }
-                    if spec.shape.uses_ring_radius() {
-                        ui.add(
-                            egui::Slider::new(&mut spec.ring_radius, 5..=20)
-                                .text(tr_str(ui_lang, "Circle Size"))
-                                .suffix(" px"),
-                        );
-                    }
-                    if spec.shape.uses_arrow_scale() {
-                        ui.add(
-                            egui::Slider::new(&mut spec.arrow_scale, 70..=135)
-                                .text(tr_str(ui_lang, "Arrow Size"))
-                                .suffix("%"),
-                        );
-                    }
-                    if spec.shape == CursorMakerShape::Dot {
-                        ui.add(
-                            egui::Slider::new(&mut spec.dot_size, 1..=6)
-                                .text(tr_str(ui_lang, "Dot Size"))
-                                .suffix(" px"),
-                        );
-                    }
+                        ui.add_space(3.0);
 
-                    if spec.shape.uses_center_dot_toggle() || spec.shape.uses_t_shape() {
+                        render_maker_color_swatches(ui, ui_lang, &palette, &mut spec.color_rgb);
+
+                        ui.add_space(3.0);
                         ui.horizontal_wrapped(|ui| {
-                            if spec.shape.uses_center_dot_toggle() {
-                                ui.checkbox(
-                                    &mut spec.show_center_dot,
-                                    tr_str(ui_lang, "Show Center Dot"),
-                                );
-                                if spec.show_center_dot {
-                                    ui.add(
-                                        egui::Slider::new(&mut spec.dot_size, 1..=5)
-                                            .text(tr_str(ui_lang, "Dot Size"))
-                                            .suffix(" px"),
-                                    );
-                                }
-                            }
-                            if spec.shape.uses_t_shape() {
-                                ui.checkbox(
-                                    &mut spec.t_shape,
-                                    tr_str(ui_lang, "Hide Top Line (T-Shape)"),
-                                )
-                                .on_hover_text(tr_str(
-                                    ui_lang,
-                                    "Hides the top crosshair arm so it never blocks targets above your aim point.",
-                                ));
-                            }
-                        });
-                    }
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(
-                            &mut spec.outline,
-                            tr_str(ui_lang, "Outline (easier to see on bright maps)"),
-                        );
-                        if spec.outline {
-                            ui.add(
-                                egui::Slider::new(&mut spec.outline_thickness, 1..=3)
-                                    .text(tr_str(ui_lang, "Width"))
-                                    .suffix(" px"),
-                            );
+                            ui.checkbox(
+                                &mut spec.use_gradient,
+                                tr_str(ui_lang, "Two-Tone Gradient"),
+                            )
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Blends smoothly from your main color into a second accent color across the cursor.",
+                            ));
                             ui.label(
-                                egui::RichText::new(tr_str(ui_lang, "Outline Color:"))
+                                egui::RichText::new(tr_str(ui_lang, "Second Color:"))
                                     .size(10.5)
                                     .color(palette.text_muted),
                             );
-                            ui.color_edit_button_srgb(&mut spec.outline_rgb);
+                            ui.color_edit_button_srgb(&mut spec.secondary_color_rgb);
+                        });
+
+                        ui.add_space(4.0);
+
+                        if spec.shape.uses_arm_length() {
+                            ui.add(
+                                egui::Slider::new(&mut spec.arm_length, 3..=20)
+                                    .text(tr_str(ui_lang, "Line Length"))
+                                    .suffix(" px"),
+                            );
                         }
+                        if spec.shape.uses_thickness()
+                            && !(spec.shape.uses_filled_toggle() && spec.filled)
+                        {
+                            ui.add(
+                                egui::Slider::new(&mut spec.thickness, 1..=5)
+                                    .text(tr_str(ui_lang, "Line Thickness"))
+                                    .suffix(" px"),
+                            );
+                        }
+                        if spec.shape.uses_center_gap() {
+                            ui.add(
+                                egui::Slider::new(&mut spec.center_gap, 0..=12)
+                                    .text(tr_str(ui_lang, "Center Gap"))
+                                    .suffix(" px"),
+                            );
+                        }
+                        if spec.shape.uses_ring_radius() {
+                            let radius_lbl = if spec.shape == CursorMakerShape::Ring {
+                                tr_str(ui_lang, "Circle Size")
+                            } else {
+                                tr_str(ui_lang, "Shape Size")
+                            };
+                            ui.add(
+                                egui::Slider::new(&mut spec.ring_radius, 5..=22)
+                                    .text(radius_lbl)
+                                    .suffix(" px"),
+                            );
+                        }
+                        if spec.shape.uses_arrow_scale() {
+                            let scale_lbl = if spec.shape == CursorMakerShape::Triangle {
+                                tr_str(ui_lang, "Pointer Size")
+                            } else {
+                                tr_str(ui_lang, "Arrow Size")
+                            };
+                            ui.add(
+                                egui::Slider::new(&mut spec.arrow_scale, 70..=135)
+                                    .text(scale_lbl)
+                                    .suffix("%"),
+                            );
+                        }
+                        if spec.shape == CursorMakerShape::Dot {
+                            ui.add(
+                                egui::Slider::new(&mut spec.dot_size, 1..=6)
+                                    .text(tr_str(ui_lang, "Dot Size"))
+                                    .suffix(" px"),
+                            );
+                        }
+
+                        // Rotation Angle slider + quick reset
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut spec.rotation_deg, -180..=180)
+                                    .text(tr_str(ui_lang, "Rotation Angle"))
+                                    .suffix(" deg"),
+                            );
+                            if spec.rotation_deg != 0 && ui.small_button("0 deg").clicked() {
+                                spec.rotation_deg = 0;
+                            }
+                        });
+
+                        // Shape toggles (Filled / Rounded Ends / Center Dot / T-Shape)
+                        if spec.shape.uses_filled_toggle()
+                            || spec.shape.uses_rounded_caps()
+                            || spec.shape.uses_center_dot_toggle()
+                            || spec.shape.uses_t_shape()
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                if spec.shape.uses_filled_toggle() {
+                                    ui.checkbox(&mut spec.filled, tr_str(ui_lang, "Filled Shape"));
+                                }
+                                if spec.shape.uses_rounded_caps() {
+                                    ui.checkbox(
+                                        &mut spec.rounded_caps,
+                                        tr_str(ui_lang, "Rounded Ends"),
+                                    );
+                                }
+                                if spec.shape.uses_center_dot_toggle() {
+                                    ui.checkbox(
+                                        &mut spec.show_center_dot,
+                                        tr_str(ui_lang, "Show Center Dot"),
+                                    );
+                                    if spec.show_center_dot {
+                                        ui.add(
+                                            egui::Slider::new(&mut spec.dot_size, 1..=5)
+                                                .text(tr_str(ui_lang, "Dot Size"))
+                                                .suffix(" px"),
+                                        );
+                                    }
+                                }
+                                if spec.shape.uses_t_shape() {
+                                    ui.checkbox(
+                                        &mut spec.t_shape,
+                                        tr_str(ui_lang, "Hide Top Line (T-Shape)"),
+                                    )
+                                    .on_hover_text(tr_str(
+                                        ui_lang,
+                                        "Hides the top crosshair arm so it never blocks targets above your aim point.",
+                                    ));
+                                }
+                            });
+                        }
+
+                        render_maker_outline_row(ui, ui_lang, &palette, spec);
+
+                        ui.add_space(4.0);
+
+                        // Collapsible More Freedom (Outer Ring, Glow & Position Offset)
+                        let extras_active = spec.add_outer_ring
+                            || spec.glow_enabled
+                            || spec.offset_x != 0
+                            || spec.offset_y != 0;
+                        let extras_title = if extras_active {
+                            tr_str(ui_lang, "More Freedom (Outer Ring, Glow & Position) [Active]")
+                        } else {
+                            tr_str(ui_lang, "More Freedom (Outer Ring, Glow & Position)")
+                        };
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(extras_title)
+                                .strong()
+                                .size(11.0)
+                                .color(if extras_active {
+                                    palette.accent_primary
+                                } else {
+                                    palette.text_primary
+                                }),
+                        )
+                        .id_salt("cursor_maker_more_freedom")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut spec.add_outer_ring,
+                                    tr_str(ui_lang, "Add Outer Ring around shape"),
+                                );
+                                if spec.add_outer_ring {
+                                    ui.checkbox(
+                                        &mut spec.outer_ring_use_secondary,
+                                        tr_str(ui_lang, "Use Second Color"),
+                                    );
+                                }
+                            });
+                            if spec.add_outer_ring {
+                                ui.add(
+                                    egui::Slider::new(&mut spec.outer_ring_radius, 6..=26)
+                                        .text(tr_str(ui_lang, "Outer Ring Size"))
+                                        .suffix(" px"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut spec.outer_ring_thickness, 1..=4)
+                                        .text(tr_str(ui_lang, "Outer Ring Width"))
+                                        .suffix(" px"),
+                                );
+                            }
+
+                            ui.add_space(3.0);
+                            render_maker_glow_row(ui, ui_lang, &palette, spec);
+
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut spec.offset_x, -16..=16)
+                                        .text(tr_str(ui_lang, "Shift Left/Right"))
+                                        .suffix(" px"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut spec.offset_y, -16..=16)
+                                        .text(tr_str(ui_lang, "Shift Up/Down"))
+                                        .suffix(" px"),
+                                );
+                                if (spec.offset_x != 0 || spec.offset_y != 0)
+                                    && ui.small_button(tr_str(ui_lang, "Center (0,0)")).clicked()
+                                {
+                                    spec.offset_x = 0;
+                                    spec.offset_y = 0;
+                                }
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        if icon_small_button(
+                            ui,
+                            UiIcon::Edit,
+                            palette.accent_secondary,
+                            tr_str(ui_lang, "Edit This Shape on Draw Canvas"),
+                        )
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Copies this shape onto the 32x32 pixel canvas so you can paint or erase freely on top of it.",
+                        ))
+                        .clicked()
+                        {
+                            if !spec.canvas_rle.is_empty() {
+                                push_maker_undo(&mut qol.cursor_maker_undo_stack, &spec.canvas_rle);
+                            }
+                            let stamped = cursor_studio::stamp_shape_to_canvas(spec);
+                            spec.canvas_rle = cursor_studio::encode_canvas_pixels(&stamped);
+                            spec.rotation_deg = 0;
+                            spec.offset_x = 0;
+                            spec.offset_y = 0;
+                            spec.add_outer_ring = false;
+                            spec.mode = CursorMakerMode::FreehandDraw;
+                            qol.cursor_maker_draw_prev_px = None;
+                            qol.cursor_maker_line_start = None;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // STEP 3: Optional Animation (9 animations)
+                        render_maker_animation_step(ui, ui_lang, &palette, spec);
+                    } else {
+                        // =========================================================
+                        // FREEHAND 32x32 PIXEL-ART DRAW CANVAS MODE
+                        // =========================================================
+                        ui.label(
+                            egui::RichText::new(tr_str(
+                                ui_lang,
+                                "Left-click & drag to paint pixels, right-click to erase. Your drawing can still use Auto-Outline, Glow, and Animations below!",
+                            ))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                        );
+                        ui.add_space(4.0);
+
+                        // Compact Tool Strip
+                        let prev_tool = qol.cursor_maker_tool;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Tool:"))
+                                    .strong()
+                                    .size(11.0),
+                            );
+                            ui.selectable_value(
+                                &mut qol.cursor_maker_tool,
+                                0,
+                                tr_str(ui_lang, "Pencil"),
+                            );
+                            ui.selectable_value(
+                                &mut qol.cursor_maker_tool,
+                                1,
+                                tr_str(ui_lang, "Eraser"),
+                            );
+                            ui.selectable_value(
+                                &mut qol.cursor_maker_tool,
+                                2,
+                                tr_str(ui_lang, "Line"),
+                            );
+                            ui.selectable_value(
+                                &mut qol.cursor_maker_tool,
+                                3,
+                                tr_str(ui_lang, "Fill"),
+                            );
+                            ui.selectable_value(
+                                &mut qol.cursor_maker_tool,
+                                4,
+                                tr_str(ui_lang, "Pick Color"),
+                            );
+
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Brush:"))
+                                    .size(10.5)
+                                    .color(palette.text_muted),
+                            );
+                            ui.selectable_value(&mut qol.cursor_maker_brush_size, 1, "1px");
+                            ui.selectable_value(&mut qol.cursor_maker_brush_size, 2, "2px");
+                            ui.selectable_value(&mut qol.cursor_maker_brush_size, 3, "3px");
+
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Mirror:"))
+                                    .size(10.5)
+                                    .color(palette.text_muted),
+                            );
+                            ui.selectable_value(
+                                &mut qol.cursor_maker_symmetry,
+                                0,
+                                tr_str(ui_lang, "Off"),
+                            );
+                            ui.selectable_value(
+                                &mut qol.cursor_maker_symmetry,
+                                1,
+                                tr_str(ui_lang, "L-R"),
+                            );
+                            ui.selectable_value(
+                                &mut qol.cursor_maker_symmetry,
+                                2,
+                                tr_str(ui_lang, "4-Way"),
+                            );
+                        });
+                        if qol.cursor_maker_tool != prev_tool {
+                            qol.cursor_maker_line_start = None;
+                            qol.cursor_maker_draw_prev_px = None;
+                        }
+
+                        ui.add_space(4.0);
+                        render_maker_color_swatches(ui, ui_lang, &palette, &mut spec.color_rgb);
+                        ui.add_space(6.0);
+
+                        // Responsive interactive 32x32 Crisp Pixel Canvas (scales down & stacks actions cleanly when narrow)
+                        let grid = CURSOR_MAKER_DRAW_GRID;
+                        let canvas_avail_w = ui.available_width();
+                        let side_by_side = canvas_avail_w >= 420.0;
+                        let cell_px = if side_by_side {
+                            8.0_f32
+                        } else {
+                            ((canvas_avail_w - 8.0) / grid as f32)
+                                .floor()
+                                .clamp(4.0, 8.0)
+                        };
+                        let canvas_side = grid as f32 * cell_px;
+                        let mut pixels = cursor_studio::decode_canvas_pixels(&spec.canvas_rle);
+                        let mut canvas_modified = false;
+                        let brush = qol.cursor_maker_brush_size.clamp(1, 3);
+                        let sym = qol.cursor_maker_symmetry;
+
+                        let render_draw_canvas = |ui: &mut egui::Ui,
+                                                  spec: &mut CursorMakerSpec,
+                                                  qol: &mut crate::ui::tabs::QolUiState,
+                                                  pixels: &mut Vec<[u8; 4]>,
+                                                  canvas_modified: &mut bool| {
+                            let (canvas_rect, canvas_resp) = ui.allocate_exact_size(
+                                egui::vec2(canvas_side, canvas_side),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let pos_to_cell = |pos: egui::Pos2| -> (i32, i32) {
+                                let gx = ((pos.x - canvas_rect.left()) / cell_px).floor() as i32;
+                                let gy = ((pos.y - canvas_rect.top()) / cell_px).floor() as i32;
+                                (gx.clamp(0, grid as i32 - 1), gy.clamp(0, grid as i32 - 1))
+                            };
+
+                            let (
+                                primary_pressed,
+                                primary_down,
+                                primary_released,
+                                secondary_pressed,
+                                secondary_down,
+                                interact_pos,
+                            ) = ui.input(|i| {
+                                (
+                                    i.pointer.primary_pressed(),
+                                    i.pointer.primary_down(),
+                                    i.pointer.primary_released(),
+                                    i.pointer.secondary_pressed(),
+                                    i.pointer.secondary_down(),
+                                    i.pointer.interact_pos(),
+                                )
+                            });
+
+                            let paint_rgba =
+                                [spec.color_rgb[0], spec.color_rgb[1], spec.color_rgb[2], 255];
+
+                            // Right-click instant erase (works in any tool!)
+                            if secondary_pressed && canvas_resp.hovered() {
+                                if let Some(pos) = interact_pos {
+                                    let (gx, gy) = pos_to_cell(pos);
+                                    push_maker_undo(
+                                        &mut qol.cursor_maker_undo_stack,
+                                        &spec.canvas_rle,
+                                    );
+                                    cursor_studio::draw_line_on_canvas(
+                                        pixels,
+                                        gx,
+                                        gy,
+                                        gx,
+                                        gy,
+                                        brush,
+                                        [0, 0, 0, 0],
+                                        sym,
+                                    );
+                                    qol.cursor_maker_draw_prev_px = Some((gx, gy));
+                                    *canvas_modified = true;
+                                }
+                            } else if secondary_down && !primary_down {
+                                if let (Some((px, py)), Some(pos)) =
+                                    (qol.cursor_maker_draw_prev_px, interact_pos)
+                                {
+                                    let (gx, gy) = pos_to_cell(pos);
+                                    if (gx, gy) != (px, py) {
+                                        cursor_studio::draw_line_on_canvas(
+                                            pixels,
+                                            px,
+                                            py,
+                                            gx,
+                                            gy,
+                                            brush,
+                                            [0, 0, 0, 0],
+                                            sym,
+                                        );
+                                        qol.cursor_maker_draw_prev_px = Some((gx, gy));
+                                        *canvas_modified = true;
+                                    }
+                                }
+                            } else {
+                                // Left-click tools
+                                match qol.cursor_maker_tool {
+                                    0 | 1 => {
+                                        let tool_rgba = if qol.cursor_maker_tool == 1 {
+                                            [0, 0, 0, 0]
+                                        } else {
+                                            paint_rgba
+                                        };
+                                        if primary_pressed && canvas_resp.hovered() {
+                                            if let Some(pos) = interact_pos {
+                                                let (gx, gy) = pos_to_cell(pos);
+                                                push_maker_undo(
+                                                    &mut qol.cursor_maker_undo_stack,
+                                                    &spec.canvas_rle,
+                                                );
+                                                cursor_studio::draw_line_on_canvas(
+                                                    pixels,
+                                                    gx,
+                                                    gy,
+                                                    gx,
+                                                    gy,
+                                                    brush,
+                                                    tool_rgba,
+                                                    sym,
+                                                );
+                                                qol.cursor_maker_draw_prev_px = Some((gx, gy));
+                                                *canvas_modified = true;
+                                            }
+                                        } else if primary_down {
+                                            if let (Some((px, py)), Some(pos)) =
+                                                (qol.cursor_maker_draw_prev_px, interact_pos)
+                                            {
+                                                let (gx, gy) = pos_to_cell(pos);
+                                                if (gx, gy) != (px, py) {
+                                                    cursor_studio::draw_line_on_canvas(
+                                                        pixels,
+                                                        px,
+                                                        py,
+                                                        gx,
+                                                        gy,
+                                                        brush,
+                                                        tool_rgba,
+                                                        sym,
+                                                    );
+                                                    qol.cursor_maker_draw_prev_px = Some((gx, gy));
+                                                    *canvas_modified = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    2 => {
+                                        // Straight-line tool (drag preview, release commit)
+                                        if primary_pressed && canvas_resp.hovered() {
+                                            if let Some(pos) = interact_pos {
+                                                qol.cursor_maker_line_start =
+                                                    Some(pos_to_cell(pos));
+                                            }
+                                        } else if primary_released {
+                                            if let Some((sx, sy)) =
+                                                qol.cursor_maker_line_start.take()
+                                            {
+                                                if let Some(pos) = interact_pos {
+                                                    let (gx, gy) = pos_to_cell(pos);
+                                                    push_maker_undo(
+                                                        &mut qol.cursor_maker_undo_stack,
+                                                        &spec.canvas_rle,
+                                                    );
+                                                    cursor_studio::draw_line_on_canvas(
+                                                        pixels,
+                                                        sx,
+                                                        sy,
+                                                        gx,
+                                                        gy,
+                                                        brush,
+                                                        paint_rgba,
+                                                        sym,
+                                                    );
+                                                    *canvas_modified = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    3 => {
+                                        // Flood fill
+                                        if primary_pressed && canvas_resp.hovered() {
+                                            if let Some(pos) = interact_pos {
+                                                let (gx, gy) = pos_to_cell(pos);
+                                                push_maker_undo(
+                                                    &mut qol.cursor_maker_undo_stack,
+                                                    &spec.canvas_rle,
+                                                );
+                                                cursor_studio::flood_fill_canvas(
+                                                    pixels,
+                                                    gx as usize,
+                                                    gy as usize,
+                                                    paint_rgba,
+                                                );
+                                                *canvas_modified = true;
+                                            }
+                                        }
+                                    }
+                                    4 => {
+                                        // Eyedropper / Pick Color
+                                        if primary_pressed && canvas_resp.hovered() {
+                                            if let Some(pos) = interact_pos {
+                                                let (gx, gy) = pos_to_cell(pos);
+                                                let picked =
+                                                    pixels[(gy as usize) * grid + (gx as usize)];
+                                                if picked[3] > 0 {
+                                                    spec.color_rgb =
+                                                        [picked[0], picked[1], picked[2]];
+                                                    qol.cursor_maker_tool = 0;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            if !primary_down && !secondary_down {
+                                qol.cursor_maker_draw_prev_px = None;
+                            }
+
+                            // Paint canvas surface
+                            let cp = ui.painter_at(canvas_rect);
+                            cp.rect_filled(canvas_rect, 4.0, bg_col);
+                            let checker = cell_px * 2.0;
+                            for cy in 0..(grid / 2) {
+                                for cx in 0..(grid / 2) {
+                                    if (cx + cy) % 2 == 1 {
+                                        let r = egui::Rect::from_min_size(
+                                            egui::pos2(
+                                                canvas_rect.left() + cx as f32 * checker,
+                                                canvas_rect.top() + cy as f32 * checker,
+                                            ),
+                                            egui::vec2(checker, checker),
+                                        );
+                                        cp.rect_filled(r, 0.0, grid_col);
+                                    }
+                                }
+                            }
+
+                            // Painted pixels
+                            for y in 0..grid {
+                                for x in 0..grid {
+                                    let p = pixels[y * grid + x];
+                                    if p[3] > 0 {
+                                        let r = egui::Rect::from_min_size(
+                                            egui::pos2(
+                                                canvas_rect.left() + x as f32 * cell_px,
+                                                canvas_rect.top() + y as f32 * cell_px,
+                                            ),
+                                            egui::vec2(cell_px, cell_px),
+                                        );
+                                        cp.rect_filled(
+                                            r,
+                                            0.0,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                p[0], p[1], p[2], p[3],
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Live straight-line preview overlay
+                            if qol.cursor_maker_tool == 2 && primary_down {
+                                if let (Some((sx, sy)), Some(pos)) =
+                                    (qol.cursor_maker_line_start, interact_pos)
+                                {
+                                    let (gx, gy) = pos_to_cell(pos);
+                                    let mut preview_buf = vec![[0u8; 4]; grid * grid];
+                                    cursor_studio::draw_line_on_canvas(
+                                        &mut preview_buf,
+                                        sx,
+                                        sy,
+                                        gx,
+                                        gy,
+                                        brush,
+                                        [spec.color_rgb[0], spec.color_rgb[1], spec.color_rgb[2], 190],
+                                        sym,
+                                    );
+                                    for y in 0..grid {
+                                        for x in 0..grid {
+                                            let p = preview_buf[y * grid + x];
+                                            if p[3] > 0 {
+                                                let r = egui::Rect::from_min_size(
+                                                    egui::pos2(
+                                                        canvas_rect.left() + x as f32 * cell_px,
+                                                        canvas_rect.top() + y as f32 * cell_px,
+                                                    ),
+                                                    egui::vec2(cell_px, cell_px),
+                                                );
+                                                cp.rect_filled(
+                                                    r,
+                                                    0.0,
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        p[0], p[1], p[2], p[3],
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Subtle pixel grid lines
+                            let grid_line_col = if qol.cursor_maker_bg == 1 {
+                                egui::Color32::from_rgba_unmultiplied(30, 40, 56, 26)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                            };
+                            let grid_stroke = egui::Stroke::new(0.75_f32, grid_line_col);
+                            for i in 1..grid {
+                                let off = i as f32 * cell_px;
+                                cp.line_segment(
+                                    [
+                                        egui::pos2(canvas_rect.left() + off, canvas_rect.top()),
+                                        egui::pos2(canvas_rect.left() + off, canvas_rect.bottom()),
+                                    ],
+                                    grid_stroke,
+                                );
+                                cp.line_segment(
+                                    [
+                                        egui::pos2(canvas_rect.left(), canvas_rect.top() + off),
+                                        egui::pos2(canvas_rect.right(), canvas_rect.top() + off),
+                                    ],
+                                    grid_stroke,
+                                );
+                            }
+
+                            // Mirror symmetry guide lines
+                            if sym >= 1 {
+                                let sym_stroke = egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgba_unmultiplied(0, 225, 255, 110),
+                                );
+                                let cx = canvas_rect.center().x;
+                                cp.line_segment(
+                                    [
+                                        egui::pos2(cx, canvas_rect.top()),
+                                        egui::pos2(cx, canvas_rect.bottom()),
+                                    ],
+                                    sym_stroke,
+                                );
+                                if sym >= 2 {
+                                    let cy = canvas_rect.center().y;
+                                    cp.line_segment(
+                                        [
+                                            egui::pos2(canvas_rect.left(), cy),
+                                            egui::pos2(canvas_rect.right(), cy),
+                                        ],
+                                        sym_stroke,
+                                    );
+                                }
+                            }
+
+                            // Red center click-point crosshair guide
+                            if qol.cursor_maker_show_hotspot {
+                                let c = canvas_rect.center();
+                                let hs_stroke = egui::Stroke::new(
+                                    1.2_f32,
+                                    egui::Color32::from_rgba_unmultiplied(255, 70, 85, 210),
+                                );
+                                cp.line_segment(
+                                    [egui::pos2(c.x - 10.0, c.y), egui::pos2(c.x - 2.0, c.y)],
+                                    hs_stroke,
+                                );
+                                cp.line_segment(
+                                    [egui::pos2(c.x + 2.0, c.y), egui::pos2(c.x + 10.0, c.y)],
+                                    hs_stroke,
+                                );
+                                cp.line_segment(
+                                    [egui::pos2(c.x, c.y - 10.0), egui::pos2(c.x, c.y - 2.0)],
+                                    hs_stroke,
+                                );
+                                cp.line_segment(
+                                    [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x, c.y + 10.0)],
+                                    hs_stroke,
+                                );
+                            }
+
+                            // Hover brush outline preview
+                            if let Some(hpos) = canvas_resp.hover_pos() {
+                                let (hx, hy) = pos_to_cell(hpos);
+                                let (min_c, span) = if qol.cursor_maker_tool <= 2 {
+                                    match brush {
+                                        2 => ((hx, hy), 2),
+                                        3 => ((hx - 1, hy - 1), 3),
+                                        _ => ((hx, hy), 1),
+                                    }
+                                } else {
+                                    ((hx, hy), 1)
+                                };
+                                let hrect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        canvas_rect.left() + min_c.0 as f32 * cell_px,
+                                        canvas_rect.top() + min_c.1 as f32 * cell_px,
+                                    ),
+                                    egui::vec2(span as f32 * cell_px, span as f32 * cell_px),
+                                );
+                                cp.rect_stroke(
+                                    hrect,
+                                    0.0,
+                                    egui::Stroke::new(1.2_f32, palette.accent_primary),
+                                );
+                            }
+
+                            cp.rect_stroke(
+                                canvas_rect,
+                                4.0,
+                                egui::Stroke::new(1.2_f32, palette.card_border),
+                            );
+                        };
+
+                        let render_canvas_actions = |ui: &mut egui::Ui,
+                                                     stacked: bool,
+                                                     spec: &mut CursorMakerSpec,
+                                                     qol: &mut crate::ui::tabs::QolUiState,
+                                                     pixels: &mut Vec<[u8; 4]>,
+                                                     canvas_modified: &mut bool,
+                                                     pending_status: &mut Option<(String, bool)>| {
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Canvas Actions"))
+                                    .strong()
+                                    .size(11.0),
+                            );
+                            ui.add_space(2.0);
+                            let mut trigger_undo = false;
+                            let mut trigger_stamp = false;
+                            let mut trigger_import = false;
+                            let can_undo = !qol.cursor_maker_undo_stack.is_empty();
+                            if stacked {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            can_undo,
+                                            egui::Button::new(tr_str(ui_lang, "Undo")),
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_undo = true;
+                                    }
+                                    if ui
+                                        .small_button(tr_str(ui_lang, "Stamp Current Shape"))
+                                        .on_hover_text(tr_str(
+                                            ui_lang,
+                                            "Copies your Shape Builder design onto this canvas so you can draw on top of it.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        trigger_stamp = true;
+                                    }
+                                    if ui
+                                        .small_button(tr_str(ui_lang, "Import Image..."))
+                                        .on_hover_text(tr_str(
+                                            ui_lang,
+                                            "Import any PNG, GIF, CUR, ICO, JPEG, or WebP onto the 32x32 canvas to edit or animate.",
+                                        ))
+                                        .clicked()
+                                    {
+                                        trigger_import = true;
+                                    }
+                                });
+                            } else {
+                                if ui
+                                    .add_enabled(
+                                        can_undo,
+                                        egui::Button::new(tr_str(ui_lang, "Undo")),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_undo = true;
+                                }
+                                if ui
+                                    .small_button(tr_str(ui_lang, "Stamp Current Shape"))
+                                    .on_hover_text(tr_str(
+                                        ui_lang,
+                                        "Copies your Shape Builder design onto this canvas so you can draw on top of it.",
+                                    ))
+                                    .clicked()
+                                {
+                                    trigger_stamp = true;
+                                }
+                                if ui
+                                    .small_button(tr_str(ui_lang, "Import Image..."))
+                                    .on_hover_text(tr_str(
+                                        ui_lang,
+                                        "Import any PNG, GIF, CUR, ICO, JPEG, or WebP onto the 32x32 canvas to edit or animate.",
+                                    ))
+                                    .clicked()
+                                {
+                                    trigger_import = true;
+                                }
+                            }
+
+                            if trigger_undo {
+                                if let Some(prev_rle) = qol.cursor_maker_undo_stack.pop() {
+                                    spec.canvas_rle = prev_rle;
+                                    *pixels =
+                                        cursor_studio::decode_canvas_pixels(&spec.canvas_rle);
+                                    *canvas_modified = false;
+                                }
+                            }
+                            if trigger_stamp {
+                                push_maker_undo(
+                                    &mut qol.cursor_maker_undo_stack,
+                                    &spec.canvas_rle,
+                                );
+                                *pixels = cursor_studio::stamp_shape_to_canvas(spec);
+                                *canvas_modified = true;
+                            }
+                            if trigger_import {
+                                if let Some(path) = super::pick_cursor_file() {
+                                    match std::fs::metadata(&path) {
+                                        Ok(meta)
+                                            if meta.len() as usize
+                                                > cursor_decoder::MAX_CURSOR_FILE_BYTES =>
+                                        {
+                                            *pending_status = Some((
+                                                tr_str(
+                                                    ui_lang,
+                                                    "Selected image is too large (max 16 MB).",
+                                                )
+                                                .to_string(),
+                                                true,
+                                            ));
+                                        }
+                                        Ok(_) => match std::fs::read(&path) {
+                                            Ok(bytes) => {
+                                                match cursor_studio::import_image_bytes_to_canvas(
+                                                    &bytes,
+                                                ) {
+                                                    Ok(imported) => {
+                                                        push_maker_undo(
+                                                            &mut qol.cursor_maker_undo_stack,
+                                                            &spec.canvas_rle,
+                                                        );
+                                                        *pixels = imported;
+                                                        *canvas_modified = true;
+                                                        *pending_status = Some((
+                                                            tr_str(
+                                                                ui_lang,
+                                                                "Imported image onto the 32x32 draw canvas!",
+                                                            )
+                                                            .to_string(),
+                                                            false,
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        *pending_status = Some((e, true));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                *pending_status = Some((
+                                                    format!("Could not read image: {}", e),
+                                                    true,
+                                                ));
+                                            }
+                                        },
+                                        Err(e) => {
+                                            *pending_status = Some((
+                                                format!("Could not open image: {}", e),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button(tr_str(ui_lang, "Flip H")).clicked() {
+                                    push_maker_undo(
+                                        &mut qol.cursor_maker_undo_stack,
+                                        &spec.canvas_rle,
+                                    );
+                                    cursor_studio::transform_canvas(
+                                        pixels,
+                                        CanvasTransform::FlipHorizontal,
+                                    );
+                                    *canvas_modified = true;
+                                }
+                                if ui.small_button(tr_str(ui_lang, "Flip V")).clicked() {
+                                    push_maker_undo(
+                                        &mut qol.cursor_maker_undo_stack,
+                                        &spec.canvas_rle,
+                                    );
+                                    cursor_studio::transform_canvas(
+                                        pixels,
+                                        CanvasTransform::FlipVertical,
+                                    );
+                                    *canvas_modified = true;
+                                }
+                                if ui.small_button(tr_str(ui_lang, "Rotate 90")).clicked() {
+                                    push_maker_undo(
+                                        &mut qol.cursor_maker_undo_stack,
+                                        &spec.canvas_rle,
+                                    );
+                                    cursor_studio::transform_canvas(
+                                        pixels,
+                                        CanvasTransform::Rotate90Cw,
+                                    );
+                                    *canvas_modified = true;
+                                }
+                                if stacked
+                                    && icon_small_button(
+                                        ui,
+                                        UiIcon::Trash,
+                                        egui::Color32::from_rgb(255, 115, 115),
+                                        tr_str(ui_lang, "Clear Canvas"),
+                                    )
+                                    .clicked()
+                                    && !spec.canvas_rle.is_empty()
+                                {
+                                    push_maker_undo(
+                                        &mut qol.cursor_maker_undo_stack,
+                                        &spec.canvas_rle,
+                                    );
+                                    cursor_studio::transform_canvas(pixels, CanvasTransform::Clear);
+                                    *canvas_modified = true;
+                                }
+                            });
+
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr_str(ui_lang, "Nudge Canvas:"))
+                                        .size(10.5)
+                                        .color(palette.text_muted),
+                                );
+                                for (lbl, op) in [
+                                    ("Left", CanvasTransform::NudgeLeft),
+                                    ("Up", CanvasTransform::NudgeUp),
+                                    ("Down", CanvasTransform::NudgeDown),
+                                    ("Right", CanvasTransform::NudgeRight),
+                                ] {
+                                    if ui.small_button(tr_str(ui_lang, lbl)).clicked() {
+                                        push_maker_undo(
+                                            &mut qol.cursor_maker_undo_stack,
+                                            &spec.canvas_rle,
+                                        );
+                                        cursor_studio::transform_canvas(pixels, op);
+                                        *canvas_modified = true;
+                                    }
+                                }
+                            });
+
+                            if !stacked {
+                                ui.add_space(4.0);
+                                if icon_small_button(
+                                    ui,
+                                    UiIcon::Trash,
+                                    egui::Color32::from_rgb(255, 115, 115),
+                                    tr_str(ui_lang, "Clear Canvas"),
+                                )
+                                .clicked()
+                                    && !spec.canvas_rle.is_empty()
+                                {
+                                    push_maker_undo(
+                                        &mut qol.cursor_maker_undo_stack,
+                                        &spec.canvas_rle,
+                                    );
+                                    cursor_studio::transform_canvas(pixels, CanvasTransform::Clear);
+                                    *canvas_modified = true;
+                                }
+                            }
+                        };
+
+                        if side_by_side {
+                            let actions_w = (canvas_avail_w - canvas_side - 12.0).max(120.0);
+                            ui.horizontal_top(|ui| {
+                                render_draw_canvas(
+                                    ui,
+                                    spec,
+                                    qol,
+                                    &mut pixels,
+                                    &mut canvas_modified,
+                                );
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(actions_w);
+                                    render_canvas_actions(
+                                        ui,
+                                        false,
+                                        spec,
+                                        qol,
+                                        &mut pixels,
+                                        &mut canvas_modified,
+                                        pending_status,
+                                    );
+                                });
+                            });
+                        } else {
+                            render_draw_canvas(ui, spec, qol, &mut pixels, &mut canvas_modified);
+                            ui.add_space(6.0);
+                            render_canvas_actions(
+                                ui,
+                                true,
+                                spec,
+                                qol,
+                                &mut pixels,
+                                &mut canvas_modified,
+                                pending_status,
+                            );
+                        }
+
+                        if canvas_modified {
+                            spec.canvas_rle = cursor_studio::encode_canvas_pixels(&pixels);
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Outline, Soft Glow & Optional Tilt on top of Freehand art
+                        render_maker_outline_row(ui, ui_lang, &palette, spec);
+                        render_maker_glow_row(ui, ui_lang, &palette, spec);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut spec.rotation_deg, -180..=180)
+                                    .text(tr_str(ui_lang, "Tilt / Angle"))
+                                    .suffix(" deg"),
+                            );
+                            if spec.rotation_deg != 0 && ui.small_button("0 deg").clicked() {
+                                spec.rotation_deg = 0;
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // STEP 3: Optional Animation on top of hand-drawn pixel art!
+                        render_maker_animation_step(ui, ui_lang, &palette, spec);
+                    }
+            };
+
+            let maker_avail_w = ui.available_width();
+            if maker_avail_w >= 590.0 {
+                let right_col_w = (maker_avail_w - 202.0).max(200.0);
+                ui.horizontal_top(|ui| {
+                    // --- LEFT COLUMN: Live Zoomed Preview + Apply Button ---
+                    ui.vertical(|ui| {
+                        ui.set_width(188.0);
+                        ui.label(
+                            egui::RichText::new(tr_str(ui_lang, "Live Preview (2x Zoom)"))
+                                .strong()
+                                .size(11.5),
+                        );
+                        ui.add_space(4.0);
+                        paint_maker_preview_box(
+                            ui,
+                            128.0,
+                            window.qol.cursor_maker_show_hotspot,
+                        );
+                        ui.add_space(4.0);
+                        render_maker_preview_controls(
+                            ui,
+                            false,
+                            &mut window.qol,
+                            &mut apply_clicked,
+                            &mut reset_clicked,
+                        );
                     });
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
 
-                    // STEP 3: Optional Animation
+                    // --- RIGHT COLUMN: Shape Builder OR Freehand Draw Canvas ---
+                    ui.vertical(|ui| {
+                        ui.set_max_width(right_col_w);
+                        render_maker_editor(
+                            ui,
+                            &mut window.config.cursor_maker_spec,
+                            &mut window.qol,
+                            &mut pending_status,
+                        );
+                    });
+                });
+            } else {
+                // Stacked narrow layout: compact preview + Apply header row above full-width editor
+                if maker_avail_w >= 320.0 {
+                    let ctrl_w = (maker_avail_w - 112.0).max(140.0);
+                    ui.horizontal_top(|ui| {
+                        paint_maker_preview_box(
+                            ui,
+                            96.0,
+                            window.qol.cursor_maker_show_hotspot,
+                        );
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(ctrl_w);
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Live Preview (2x Zoom)"))
+                                    .strong()
+                                    .size(11.5),
+                            );
+                            render_maker_preview_controls(
+                                ui,
+                                true,
+                                &mut window.qol,
+                                &mut apply_clicked,
+                                &mut reset_clicked,
+                            );
+                        });
+                    });
+                } else {
                     ui.label(
-                        egui::RichText::new(tr_str(ui_lang, "Step 3: Animate It (Optional)"))
+                        egui::RichText::new(tr_str(ui_lang, "Live Preview (2x Zoom)"))
                             .strong()
                             .size(11.5),
                     );
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for anim in CursorMakerAnimation::ALL {
-                            ui.selectable_value(
-                                &mut spec.animation,
-                                anim,
-                                tr_str(ui_lang, anim.label()),
-                            )
-                            .on_hover_text(tr_str(ui_lang, anim.hint()));
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new(tr_str(ui_lang, spec.animation.hint()))
-                            .size(10.5)
-                            .color(palette.text_muted),
+                    ui.add_space(4.0);
+                    paint_maker_preview_box(
+                        ui,
+                        96.0_f32.min(maker_avail_w.max(64.0)),
+                        window.qol.cursor_maker_show_hotspot,
                     );
+                    ui.add_space(4.0);
+                    render_maker_preview_controls(
+                        ui,
+                        true,
+                        &mut window.qol,
+                        &mut apply_clicked,
+                        &mut reset_clicked,
+                    );
+                }
 
-                    if spec.is_animated() {
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Slider::new(&mut spec.anim_speed, 0.5..=2.5)
-                                .step_by(0.1)
-                                .text(tr_str(ui_lang, "Animation Speed"))
-                                .suffix("x"),
-                        );
-                        if spec.animation.uses_strength() {
-                            let mut strength_pct =
-                                (spec.anim_strength * 100.0).round().clamp(20.0, 150.0) as u32;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut strength_pct, 20..=150)
-                                        .text(tr_str(ui_lang, "Effect Strength"))
-                                        .suffix("%"),
-                                )
-                                .changed()
-                            {
-                                spec.anim_strength = (strength_pct as f32) / 100.0;
-                            }
-                        }
-                    }
-                });
-            });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                render_maker_editor(
+                    ui,
+                    &mut window.config.cursor_maker_spec,
+                    &mut window.qol,
+                    &mut pending_status,
+                );
+            }
 
             if reset_clicked {
                 window.config.cursor_maker_spec = CursorMakerSpec::default();
+                window.qol.cursor_maker_draw_prev_px = None;
+                window.qol.cursor_maker_line_start = None;
             }
 
             if apply_clicked {
@@ -2106,11 +3500,15 @@ impl MainWindow {
                         applied_cursor = true;
                     }
                     Err(e) => {
-                        window.status_msg = Some((e, true, Instant::now()));
+                        pending_status = Some((e, true));
                     }
                 }
             }
         });
+
+        if let Some((msg, is_err)) = pending_status {
+            window.status_msg = Some((msg, is_err, Instant::now()));
+        }
 
         applied_cursor
     }
@@ -2287,8 +3685,13 @@ impl MainWindow {
                         ui.ctx().request_repaint_after(Duration::from_millis(60));
                     }
 
-                    // Row 1: Dark & Light Hover + Live Click-Accuracy Test Pads
-                    ui.horizontal_wrapped(|ui| {
+                    // Row 1: Dark & Light Hover + Live Click-Accuracy Test Pads (responsive side-by-side or stacked)
+                    let row1_avail = ui.available_width();
+                    let pad_size = egui::vec2(
+                        (draw_size.x + 88.0).max(152.0).min(row1_avail.max(110.0)),
+                        (draw_size.y + 46.0).max(112.0),
+                    );
+                    let render_test_pads = |ui: &mut egui::Ui, data: &mut CursorPreviewData| {
                         let swatches = [
                             (
                                 tr_str(ui_lang, "Dark (Hover & Click Target)"),
@@ -2301,10 +3704,6 @@ impl MainWindow {
                                 egui::Color32::from_rgb(140, 152, 174),
                             ),
                         ];
-                        let pad_size = egui::vec2(
-                            (draw_size.x + 88.0).max(152.0),
-                            (draw_size.y + 46.0).max(112.0),
-                        );
                         for (swatch_label, fill, border) in swatches {
                             let (rect, resp) =
                                 ui.allocate_exact_size(pad_size, egui::Sense::click());
@@ -2390,68 +3789,85 @@ impl MainWindow {
                             let img_rect = egui::Rect::from_min_size(min_pos, draw_size);
                             painter.image(tex_id, img_rect, uv_full, egui::Color32::WHITE);
                         }
+                    };
 
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(tr_owned(
+                    let render_preview_meta = |ui: &mut egui::Ui, data: &CursorPreviewData| {
+                        ui.label(
+                            egui::RichText::new(tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Live Cursor Preview - {} ({})",
+                                    tr_str(ui_lang, active_role.label()),
+                                    data.format_label
+                                ),
+                            ))
+                            .strong()
+                            .size(12.0)
+                            .color(palette.accent_primary),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({} x {} px)",
+                                data.source_label, fw, fh
+                            ))
+                            .size(11.0),
+                        );
+                        if is_custom {
+                            let baked_info = if data.is_animated {
+                                tr_owned(
                                     ui_lang,
                                     &format!(
-                                        "Live Cursor Preview - {} ({})",
-                                        tr_str(ui_lang, active_role.label()),
-                                        data.format_label
+                                        "Live Animated Overlay: Auto-enabled for Player & Studio ({} frames, Windowed & Fullscreen)",
+                                        data.frames.len()
                                     ),
-                                ))
-                                .strong()
-                                .size(12.0)
-                                .color(palette.accent_primary),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} ({} x {} px)",
-                                    data.source_label, fw, fh
-                                ))
-                                .size(11.0),
-                            );
-                            if is_custom {
-                                let baked_info = if data.is_animated {
-                                    tr_owned(
-                                        ui_lang,
-                                        &format!(
-                                            "Live Animated Overlay: Auto-enabled for Player & Studio ({} frames, Windowed & Fullscreen)",
-                                            data.frames.len()
-                                        ),
-                                    )
-                                } else if data.theme_has_overlay {
-                                    tr_str(
-                                        ui_lang,
-                                        "Live Multi-State Overlay: Switches cleanly between slots in Player & Studio",
-                                    )
-                                    .to_string()
-                                } else {
-                                    tr_owned(
-                                        ui_lang,
-                                        &format!(
-                                            "Baked Roblox PNG: {} x {} px (click tip centered at {}, {})",
-                                            baked_canvas, baked_canvas, baked_half, baked_half
-                                        ),
-                                    )
-                                };
-                                ui.label(
-                                    egui::RichText::new(baked_info)
-                                        .size(10.5)
-                                        .color(egui::Color32::from_rgb(140, 235, 185)),
-                                );
-                            }
-                            ui.label(
-                                egui::RichText::new(tr_str(
+                                )
+                            } else if data.theme_has_overlay {
+                                tr_str(
                                     ui_lang,
-                                    "Hover Dark or Light and aim your cursor tip at 'Click Me' to verify alignment live!",
-                                ))
-                                .size(10.5)
-                                .color(palette.text_muted),
+                                    "Live Multi-State Overlay: Switches cleanly between slots in Player & Studio",
+                                )
+                                .to_string()
+                            } else {
+                                tr_owned(
+                                    ui_lang,
+                                    &format!(
+                                        "Baked Roblox PNG: {} x {} px (click tip centered at {}, {})",
+                                        baked_canvas, baked_canvas, baked_half, baked_half
+                                    ),
+                                )
+                            };
+                            ui.label(
+                                egui::RichText::new(baked_info)
+                                    .size(10.5)
+                                    .color(egui::Color32::from_rgb(140, 235, 185)),
                             );
+                        }
+                        ui.label(
+                            egui::RichText::new(tr_str(
+                                ui_lang,
+                                "Hover Dark or Light and aim your cursor tip at 'Click Me' to verify alignment live!",
+                            ))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                        );
+                    };
+
+                    if row1_avail >= (pad_size.x * 2.0 + 180.0).max(520.0) {
+                        let meta_w = (row1_avail - pad_size.x * 2.0 - 24.0).max(140.0);
+                        ui.horizontal_top(|ui| {
+                            render_test_pads(ui, data);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(meta_w);
+                                render_preview_meta(ui, data);
+                            });
                         });
-                    });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            render_test_pads(ui, data);
+                        });
+                        ui.add_space(6.0);
+                        render_preview_meta(ui, data);
+                    }
 
                     // Row 2: Interactive Click-Point (Hotspot), Size & Frame Adjuster (Custom Cursor only)
                     if is_custom {
@@ -2474,129 +3890,134 @@ impl MainWindow {
 
                         let mut pending_custom_px: Option<(u32, u32)> = None;
 
-                        ui.horizontal_wrapped(|ui| {
-                            // Zoomed interactive 144x144 checkerboard alignment canvas
-                            let editor_box = 144.0_f32;
-                            let (ed_rect, ed_resp) = ui.allocate_exact_size(
-                                egui::vec2(editor_box, editor_box),
-                                egui::Sense::click_and_drag(),
-                            );
-                            let ed_painter = ui.painter().with_clip_rect(ed_rect);
+                        let render_align_canvas =
+                            |ui: &mut egui::Ui, pending_custom_px: &mut Option<(u32, u32)>| {
+                                // Zoomed interactive 144x144 checkerboard alignment canvas
+                                let editor_box = 144.0_f32;
+                                let (ed_rect, ed_resp) = ui.allocate_exact_size(
+                                    egui::vec2(editor_box, editor_box),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                let ed_painter = ui.painter().with_clip_rect(ed_rect);
 
-                            // Checkerboard transparency grid
-                            let cell = 12.0_f32;
-                            let cols = (editor_box / cell).ceil() as usize;
-                            for r in 0..cols {
-                                for c in 0..cols {
-                                    let col = if (r + c) % 2 == 0 {
-                                        egui::Color32::from_rgb(38, 44, 56)
-                                    } else {
-                                        egui::Color32::from_rgb(54, 62, 78)
-                                    };
-                                    let cell_rect = egui::Rect::from_min_size(
-                                        ed_rect.min
-                                            + egui::vec2(c as f32 * cell, r as f32 * cell),
-                                        egui::vec2(cell, cell),
-                                    );
-                                    ed_painter.rect_filled(cell_rect, egui::Rounding::ZERO, col);
+                                // Checkerboard transparency grid
+                                let cell = 12.0_f32;
+                                let cols = (editor_box / cell).ceil() as usize;
+                                for r in 0..cols {
+                                    for c in 0..cols {
+                                        let col = if (r + c) % 2 == 0 {
+                                            egui::Color32::from_rgb(38, 44, 56)
+                                        } else {
+                                            egui::Color32::from_rgb(54, 62, 78)
+                                        };
+                                        let cell_rect = egui::Rect::from_min_size(
+                                            ed_rect.min
+                                                + egui::vec2(c as f32 * cell, r as f32 * cell),
+                                            egui::vec2(cell, cell),
+                                        );
+                                        ed_painter.rect_filled(cell_rect, egui::Rounding::ZERO, col);
+                                    }
                                 }
-                            }
 
-                            // Fit cursor frame cleanly inside padded alignment square
-                            let inner_max = editor_box - 12.0;
-                            let fit_scale = (inner_max / fw as f32).min(inner_max / fh as f32);
-                            let sprite_rect = egui::Rect::from_center_size(
-                                ed_rect.center(),
-                                egui::vec2(fw as f32 * fit_scale, fh as f32 * fit_scale),
-                            );
-                            ed_painter.image(tex_id, sprite_rect, uv_full, egui::Color32::WHITE);
-                            ed_painter.rect_stroke(
-                                sprite_rect,
-                                egui::Rounding::ZERO,
-                                egui::Stroke::new(1.0_f32, palette.button_stroke),
-                            );
+                                // Fit cursor frame cleanly inside padded alignment square
+                                let inner_max = editor_box - 12.0;
+                                let fit_scale = (inner_max / fw as f32).min(inner_max / fh as f32);
+                                let sprite_rect = egui::Rect::from_center_size(
+                                    ed_rect.center(),
+                                    egui::vec2(fw as f32 * fit_scale, fh as f32 * fit_scale),
+                                );
+                                ed_painter.image(tex_id, sprite_rect, uv_full, egui::Color32::WHITE);
+                                ed_painter.rect_stroke(
+                                    sprite_rect,
+                                    egui::Rounding::ZERO,
+                                    egui::Stroke::new(1.0_f32, palette.button_stroke),
+                                );
 
-                            // Click or drag anywhere inside editor box to place the exact click tip
-                            if ed_resp.clicked() || ed_resp.dragged() {
-                                if let Some(pos) = ed_resp.interact_pointer_pos() {
-                                    let rx = ((pos.x - sprite_rect.left()) / sprite_rect.width())
-                                        .clamp(0.0, 1.0);
-                                    let ry = ((pos.y - sprite_rect.top()) / sprite_rect.height())
-                                        .clamp(0.0, 1.0);
-                                    let px = (rx * fw.saturating_sub(1) as f32).round() as u32;
-                                    let py = (ry * fh.saturating_sub(1) as f32).round() as u32;
-                                    pending_custom_px = Some((px, py));
+                                // Click or drag anywhere inside editor box to place the exact click tip
+                                if ed_resp.clicked() || ed_resp.dragged() {
+                                    if let Some(pos) = ed_resp.interact_pointer_pos() {
+                                        let rx = ((pos.x - sprite_rect.left()) / sprite_rect.width())
+                                            .clamp(0.0, 1.0);
+                                        let ry = ((pos.y - sprite_rect.top()) / sprite_rect.height())
+                                            .clamp(0.0, 1.0);
+                                        let px = (rx * fw.saturating_sub(1) as f32).round() as u32;
+                                        let py = (ry * fh.saturating_sub(1) as f32).round() as u32;
+                                        *pending_custom_px = Some((px, py));
+                                    }
                                 }
-                            }
 
-                            // Draw bright high-contrast click-point crosshair on top of the zoomed sprite
-                            let cur_x_frac = if fw > 1 {
-                                src_hx as f32 / (fw - 1) as f32
-                            } else {
-                                0.5
-                            };
-                            let cur_y_frac = if fh > 1 {
-                                src_hy as f32 / (fh - 1) as f32
-                            } else {
-                                0.5
-                            };
-                            let cross_pos = egui::pos2(
-                                sprite_rect.left() + cur_x_frac * sprite_rect.width(),
-                                sprite_rect.top() + cur_y_frac * sprite_rect.height(),
-                            );
-                            let cross_shadow = egui::Stroke::new(3.0_f32, egui::Color32::BLACK);
-                            let cross_fg =
-                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 65, 95));
-                            let arm = 10.0_f32;
-                            ed_painter.line_segment(
-                                [
-                                    cross_pos - egui::vec2(arm, 0.0),
-                                    cross_pos + egui::vec2(arm, 0.0),
-                                ],
-                                cross_shadow,
-                            );
-                            ed_painter.line_segment(
-                                [
-                                    cross_pos - egui::vec2(0.0, arm),
-                                    cross_pos + egui::vec2(0.0, arm),
-                                ],
-                                cross_shadow,
-                            );
-                            ed_painter.line_segment(
-                                [
-                                    cross_pos - egui::vec2(arm, 0.0),
-                                    cross_pos + egui::vec2(arm, 0.0),
-                                ],
-                                cross_fg,
-                            );
-                            ed_painter.line_segment(
-                                [
-                                    cross_pos - egui::vec2(0.0, arm),
-                                    cross_pos + egui::vec2(0.0, arm),
-                                ],
-                                cross_fg,
-                            );
-                            ed_painter.circle_stroke(
-                                cross_pos,
-                                4.0,
-                                egui::Stroke::new(1.5_f32, palette.accent_primary),
-                            );
-                            ed_painter.rect_stroke(
-                                ed_rect,
-                                egui::Rounding::same(4.0),
-                                egui::Stroke::new(1.2_f32, palette.card_border),
-                            );
-
-                            ui.vertical(|ui| {
-                                let native_note = if slot_cfg.hotspot_mode
-                                    == CursorHotspotMode::Auto
-                                    && native_hs.is_some()
-                                {
-                                    " (Native .cur/.ani header)"
+                                // Draw bright high-contrast click-point crosshair on top of the zoomed sprite
+                                let cur_x_frac = if fw > 1 {
+                                    src_hx as f32 / (fw - 1) as f32
                                 } else {
-                                    ""
+                                    0.5
                                 };
-                                ui.monospace(
+                                let cur_y_frac = if fh > 1 {
+                                    src_hy as f32 / (fh - 1) as f32
+                                } else {
+                                    0.5
+                                };
+                                let cross_pos = egui::pos2(
+                                    sprite_rect.left() + cur_x_frac * sprite_rect.width(),
+                                    sprite_rect.top() + cur_y_frac * sprite_rect.height(),
+                                );
+                                let cross_shadow = egui::Stroke::new(3.0_f32, egui::Color32::BLACK);
+                                let cross_fg =
+                                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 65, 95));
+                                let arm = 10.0_f32;
+                                ed_painter.line_segment(
+                                    [
+                                        cross_pos - egui::vec2(arm, 0.0),
+                                        cross_pos + egui::vec2(arm, 0.0),
+                                    ],
+                                    cross_shadow,
+                                );
+                                ed_painter.line_segment(
+                                    [
+                                        cross_pos - egui::vec2(0.0, arm),
+                                        cross_pos + egui::vec2(0.0, arm),
+                                    ],
+                                    cross_shadow,
+                                );
+                                ed_painter.line_segment(
+                                    [
+                                        cross_pos - egui::vec2(arm, 0.0),
+                                        cross_pos + egui::vec2(arm, 0.0),
+                                    ],
+                                    cross_fg,
+                                );
+                                ed_painter.line_segment(
+                                    [
+                                        cross_pos - egui::vec2(0.0, arm),
+                                        cross_pos + egui::vec2(0.0, arm),
+                                    ],
+                                    cross_fg,
+                                );
+                                ed_painter.circle_stroke(
+                                    cross_pos,
+                                    4.0,
+                                    egui::Stroke::new(1.5_f32, palette.accent_primary),
+                                );
+                                ed_painter.rect_stroke(
+                                    ed_rect,
+                                    egui::Rounding::same(4.0),
+                                    egui::Stroke::new(1.2_f32, palette.card_border),
+                                );
+                            };
+
+                        let render_hotspot_controls = |ui: &mut egui::Ui,
+                                                       slot_cfg: &mut CursorSlotConfig,
+                                                       data: &mut CursorPreviewData,
+                                                       pending_custom_px: &mut Option<(u32, u32)>| {
+                            let native_note = if slot_cfg.hotspot_mode == CursorHotspotMode::Auto
+                                && native_hs.is_some()
+                            {
+                                " (Native .cur/.ani header)"
+                            } else {
+                                ""
+                            };
+                            ui.add(
+                                egui::Label::new(
                                     egui::RichText::new(tr_owned(
                                         ui_lang,
                                         &format!(
@@ -2604,133 +4025,156 @@ impl MainWindow {
                                             src_hx, src_hy, native_note
                                         ),
                                     ))
+                                    .monospace()
                                     .size(11.0),
+                                )
+                                .wrap(),
+                            );
+
+                            // Preset buttons
+                            ui.horizontal_wrapped(|ui| {
+                                ui.selectable_value(
+                                    &mut slot_cfg.hotspot_mode,
+                                    CursorHotspotMode::Auto,
+                                    tr_str(ui_lang, "Auto"),
                                 );
-
-                                // Preset buttons
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.selectable_value(
-                                        &mut slot_cfg.hotspot_mode,
-                                        CursorHotspotMode::Auto,
-                                        tr_str(ui_lang, "Auto"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut slot_cfg.hotspot_mode,
-                                        CursorHotspotMode::TopLeft,
-                                        tr_str(ui_lang, "Top-Left (0,0)"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut slot_cfg.hotspot_mode,
-                                        CursorHotspotMode::Center,
-                                        tr_str(ui_lang, "Center"),
-                                    );
-                                    if ui.small_button(tr_str(ui_lang, "Up")).clicked() {
-                                        pending_custom_px =
-                                            Some((src_hx, src_hy.saturating_sub(1)));
-                                    }
-                                    if ui.small_button(tr_str(ui_lang, "Down")).clicked() {
-                                        pending_custom_px =
-                                            Some((src_hx, src_hy.saturating_add(1)));
-                                    }
-                                    if ui.small_button(tr_str(ui_lang, "Left")).clicked() {
-                                        pending_custom_px =
-                                            Some((src_hx.saturating_sub(1), src_hy));
-                                    }
-                                    if ui.small_button(tr_str(ui_lang, "Right")).clicked() {
-                                        pending_custom_px =
-                                            Some((src_hx.saturating_add(1), src_hy));
-                                    }
-                                });
-
-                                // Fine X / Y pixel sliders
-                                let mut edit_hx = src_hx;
-                                let mut edit_hy = src_hy;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut edit_hx, 0..=fw.saturating_sub(1))
-                                            .text(tr_str(ui_lang, "Tip X (px)")),
-                                    )
-                                    .changed()
-                                {
-                                    pending_custom_px = Some((edit_hx, src_hy));
+                                ui.selectable_value(
+                                    &mut slot_cfg.hotspot_mode,
+                                    CursorHotspotMode::TopLeft,
+                                    tr_str(ui_lang, "Top-Left (0,0)"),
+                                );
+                                ui.selectable_value(
+                                    &mut slot_cfg.hotspot_mode,
+                                    CursorHotspotMode::Center,
+                                    tr_str(ui_lang, "Center"),
+                                );
+                                if ui.small_button(tr_str(ui_lang, "Up")).clicked() {
+                                    *pending_custom_px = Some((src_hx, src_hy.saturating_sub(1)));
                                 }
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut edit_hy, 0..=fh.saturating_sub(1))
-                                            .text(tr_str(ui_lang, "Tip Y (px)")),
-                                    )
-                                    .changed()
-                                {
-                                    pending_custom_px = Some((src_hx, edit_hy));
+                                if ui.small_button(tr_str(ui_lang, "Down")).clicked() {
+                                    *pending_custom_px = Some((src_hx, src_hy.saturating_add(1)));
                                 }
-
-                                // Cursor size override (Auto vs 16-96px)
-                                ui.horizontal_wrapped(|ui| {
-                                    let mut auto_size = slot_cfg.size_px == 0;
-                                    if ui
-                                        .checkbox(&mut auto_size, tr_str(ui_lang, "Auto Size"))
-                                        .changed()
-                                    {
-                                        slot_cfg.size_px =
-                                            if auto_size { 0 } else { desired_max.clamp(16, 96) };
-                                    }
-                                    if !auto_size {
-                                        let mut sz_px = slot_cfg.size_px.clamp(16, 96);
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(&mut sz_px, 16..=96).text("px"),
-                                            )
-                                            .changed()
-                                        {
-                                            slot_cfg.size_px = sz_px;
-                                        }
-                                    }
-                                });
-
-                                // Animated .ani / .gif frame controls
-                                if data.is_animated {
-                                    let total_frames = data.frames.len();
-                                    ui.horizontal_wrapped(|ui| {
-                                        let (play_icon, play_lbl) = if data.anim_playing {
-                                            (UiIcon::Pause, tr_str(ui_lang, "Pause"))
-                                        } else {
-                                            (UiIcon::Play, tr_str(ui_lang, "Play"))
-                                        };
-                                        if icon_small_button(
-                                            ui,
-                                            play_icon,
-                                            palette.accent_primary,
-                                            play_lbl,
-                                        )
-                                        .clicked()
-                                        {
-                                            data.anim_playing = !data.anim_playing;
-                                            data.anim_last_step = Instant::now();
-                                        }
-                                        let mut static_frame_1 =
-                                            (slot_cfg.frame_index + 1).clamp(1, total_frames);
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut static_frame_1,
-                                                    1..=total_frames,
-                                                )
-                                                .text(tr_str(ui_lang, "Preview Frame")),
-                                            )
-                                            .on_hover_text(tr_str(
-                                                ui_lang,
-                                                "Inspect individual frames here. Animated .ani and .gif cursors automatically play all frames live in both Roblox Player and Roblox Studio (windowed or fullscreen) with live hot-reload.",
-                                            ))
-                                            .changed()
-                                        {
-                                            slot_cfg.frame_index = static_frame_1 - 1;
-                                            data.anim_playing = false;
-                                            data.anim_idx = static_frame_1 - 1;
-                                        }
-                                    });
+                                if ui.small_button(tr_str(ui_lang, "Left")).clicked() {
+                                    *pending_custom_px = Some((src_hx.saturating_sub(1), src_hy));
+                                }
+                                if ui.small_button(tr_str(ui_lang, "Right")).clicked() {
+                                    *pending_custom_px = Some((src_hx.saturating_add(1), src_hy));
                                 }
                             });
-                        });
+
+                            // Fine X / Y pixel sliders
+                            let mut edit_hx = src_hx;
+                            let mut edit_hy = src_hy;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut edit_hx, 0..=fw.saturating_sub(1))
+                                        .text(tr_str(ui_lang, "Tip X (px)")),
+                                )
+                                .changed()
+                            {
+                                *pending_custom_px = Some((edit_hx, src_hy));
+                            }
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut edit_hy, 0..=fh.saturating_sub(1))
+                                        .text(tr_str(ui_lang, "Tip Y (px)")),
+                                )
+                                .changed()
+                            {
+                                *pending_custom_px = Some((src_hx, edit_hy));
+                            }
+
+                            // Cursor size override (Auto vs 16-96px)
+                            ui.horizontal_wrapped(|ui| {
+                                let mut auto_size = slot_cfg.size_px == 0;
+                                if ui
+                                    .checkbox(&mut auto_size, tr_str(ui_lang, "Auto Size"))
+                                    .changed()
+                                {
+                                    slot_cfg.size_px =
+                                        if auto_size { 0 } else { desired_max.clamp(16, 96) };
+                                }
+                                if !auto_size {
+                                    let mut sz_px = slot_cfg.size_px.clamp(16, 96);
+                                    if ui
+                                        .add(egui::Slider::new(&mut sz_px, 16..=96).text("px"))
+                                        .changed()
+                                    {
+                                        slot_cfg.size_px = sz_px;
+                                    }
+                                }
+                            });
+
+                            // Animated .ani / .gif frame controls
+                            if data.is_animated {
+                                let total_frames = data.frames.len();
+                                ui.horizontal_wrapped(|ui| {
+                                    let (play_icon, play_lbl) = if data.anim_playing {
+                                        (UiIcon::Pause, tr_str(ui_lang, "Pause"))
+                                    } else {
+                                        (UiIcon::Play, tr_str(ui_lang, "Play"))
+                                    };
+                                    if icon_small_button(
+                                        ui,
+                                        play_icon,
+                                        palette.accent_primary,
+                                        play_lbl,
+                                    )
+                                    .clicked()
+                                    {
+                                        data.anim_playing = !data.anim_playing;
+                                        data.anim_last_step = Instant::now();
+                                    }
+                                    let mut static_frame_1 =
+                                        (slot_cfg.frame_index + 1).clamp(1, total_frames);
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut static_frame_1,
+                                                1..=total_frames,
+                                            )
+                                            .text(tr_str(ui_lang, "Preview Frame")),
+                                        )
+                                        .on_hover_text(tr_str(
+                                            ui_lang,
+                                            "Inspect individual frames here. Animated .ani and .gif cursors automatically play all frames live in both Roblox Player and Roblox Studio (windowed or fullscreen) with live hot-reload.",
+                                        ))
+                                        .changed()
+                                    {
+                                        slot_cfg.frame_index = static_frame_1 - 1;
+                                        data.anim_playing = false;
+                                        data.anim_idx = static_frame_1 - 1;
+                                    }
+                                });
+                            }
+                        };
+
+                        let row2_avail = ui.available_width();
+                        if row2_avail >= 430.0 {
+                            let ctrl_w = (row2_avail - 160.0).max(160.0);
+                            ui.horizontal_top(|ui| {
+                                render_align_canvas(ui, &mut pending_custom_px);
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(ctrl_w);
+                                    render_hotspot_controls(
+                                        ui,
+                                        &mut slot_cfg,
+                                        data,
+                                        &mut pending_custom_px,
+                                    );
+                                });
+                            });
+                        } else {
+                            render_align_canvas(ui, &mut pending_custom_px);
+                            ui.add_space(6.0);
+                            render_hotspot_controls(
+                                ui,
+                                &mut slot_cfg,
+                                data,
+                                &mut pending_custom_px,
+                            );
+                        }
 
                         if let Some((new_x, new_y)) = pending_custom_px {
                             let cx = new_x.min(fw.saturating_sub(1));
@@ -3264,6 +4708,123 @@ mod tests {
             crate::mods::asset_manager::AssetModManager::is_animated_custom_cursor(&window.config),
             "Applied animated maker GIF must activate OxideStrap live cursor animation"
         );
+
+        drop(sb);
+    }
+
+    #[test]
+    fn test_cursor_maker_freehand_draw_canvas_and_new_presets_render_and_apply() {
+        let sb = ModsPanelTestSandbox::new("cursor_maker_freehand_ui");
+        let cfg = crate::config::AppConfig::default();
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut window = crate::ui::app::MainWindow::new_fast_with_config(cfg, warm_slot);
+        window.qol.cursor_maker_open = true;
+
+        let ctx = eframe::egui::Context::default();
+
+        // Render all 4 new Shape Builder presets cleanly
+        for preset in [
+            crate::mods::cursor_studio::CursorMakerSpec::preset_neon_diamond_halo(),
+            crate::mods::cursor_studio::CursorMakerSpec::preset_glowing_star(),
+            crate::mods::cursor_studio::CursorMakerSpec::preset_tactical_brackets(),
+            crate::mods::cursor_studio::CursorMakerSpec::preset_pastel_heart(),
+        ] {
+            window.config.cursor_maker_spec = preset;
+            let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    window.render_cursor_theme_section(ui);
+                });
+            });
+            assert!(window.cursor_maker_preview.is_some());
+        }
+
+        // Switch to FreehandDraw mode with pixel art + outline + glow + OrbitSpark animation
+        let mut pixels = vec![[0u8; 4]; 1024];
+        crate::mods::cursor_studio::draw_line_on_canvas(
+            &mut pixels,
+            10,
+            16,
+            21,
+            16,
+            2,
+            [0, 235, 255, 255],
+            2,
+        );
+        window.config.cursor_maker_spec.mode =
+            crate::mods::cursor_studio::CursorMakerMode::FreehandDraw;
+        window.config.cursor_maker_spec.canvas_rle =
+            crate::mods::cursor_studio::encode_canvas_pixels(&pixels);
+        window.config.cursor_maker_spec.outline = true;
+        window.config.cursor_maker_spec.glow_enabled = true;
+        window.config.cursor_maker_spec.animation =
+            crate::mods::cursor_studio::CursorMakerAnimation::OrbitSpark;
+
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                window.render_cursor_theme_section(ui);
+            });
+        });
+        assert_eq!(
+            window.cursor_maker_preview.as_ref().unwrap().frames.len(),
+            crate::mods::cursor_studio::CURSOR_MAKER_ANIM_FRAMES
+        );
+        let rel_gif = window
+            .apply_cursor_maker_to_active_target()
+            .expect("Freehand animated Cursor Maker apply must succeed");
+        assert_eq!(rel_gif, "maker_quick.gif");
+        assert!(crate::config::Paths::cursors_dir().join(&rel_gif).is_file());
+
+        drop(sb);
+    }
+
+    #[test]
+    fn test_cursor_maker_and_live_preview_stay_within_bounds_narrow_to_wide() {
+        let sb = ModsPanelTestSandbox::new("cursor_maker_responsive_bounds");
+        let cfg = crate::config::AppConfig::default();
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut window = crate::ui::app::MainWindow::new_fast_with_config(cfg, warm_slot);
+        window.qol.cursor_maker_open = true;
+        // Apply once so Custom cursor mode + Live Cursor Preview Rows 1 & 2 are active too
+        let _ = window.apply_cursor_maker_to_active_target();
+
+        let ctx = eframe::egui::Context::default();
+        crate::ui::style::StyleManager::setup_fonts(&ctx);
+
+        for mode in [
+            crate::mods::cursor_studio::CursorMakerMode::ShapeBuilder,
+            crate::mods::cursor_studio::CursorMakerMode::FreehandDraw,
+        ] {
+            window.config.cursor_maker_spec.mode = mode;
+            for (vw, vh) in [(512.0_f32, 352.0_f32), (640.0, 440.0), (1920.0, 1080.0)] {
+                let mut content_w = 0.0_f32;
+                for _pass in 0..2 {
+                    let raw = eframe::egui::RawInput {
+                        screen_rect: Some(eframe::egui::Rect::from_min_size(
+                            eframe::egui::Pos2::ZERO,
+                            eframe::egui::vec2(vw, vh),
+                        )),
+                        time: Some(0.5),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(raw, |ctx| {
+                        eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                            let out = eframe::egui::ScrollArea::vertical().show(ui, |ui| {
+                                window.render_cursor_theme_section(ui);
+                            });
+                            content_w = out.content_size.x;
+                        });
+                    });
+                }
+                assert!(
+                    content_w <= vw + 2.0,
+                    "Cursor Maker ({:?}) overflowed horizontally at {}x{}: content_w={}",
+                    mode,
+                    vw,
+                    vh,
+                    content_w
+                );
+            }
+        }
 
         drop(sb);
     }

@@ -596,6 +596,99 @@ fn compute_player_wait_ms(
     }
 }
 
+fn crash_capture_flush_delay(exit_code: Option<u32>) -> Duration {
+    match exit_code {
+        Some(c) if crate::launcher::crash_reports::decode_windows_exit_code(c).2 => {
+            Duration::from_millis(120)
+        }
+        Some(0) => Duration::from_millis(150),
+        _ => Duration::from_millis(400),
+    }
+}
+
+enum PendingCrashNotify {
+    AutoSend {
+        title: &'static str,
+        crash_reason: String,
+        exit_code_hex: String,
+        rx: mpsc::Receiver<Result<crate::launcher::crash_reports::CrashSubmitReceipt, String>>,
+    },
+    ManualOnly {
+        title: &'static str,
+        crash_reason: String,
+        exit_code_hex: String,
+    },
+}
+
+impl PendingCrashNotify {
+    fn start(
+        title: &'static str,
+        report: crate::launcher::crash_reports::CrashReport,
+        auto_send: bool,
+    ) -> Self {
+        let crash_reason = report.crash_reason.clone();
+        let exit_code_hex = report.exit_code_hex.clone();
+        if auto_send {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let mut report_for_upload = report;
+            let _ = thread::Builder::new()
+                .name("oxidestrap-crash-autosend".to_string())
+                .spawn(move || {
+                    let res = crate::launcher::crash_reports::CrashReportManager::submit_report_to_developers(
+                        &mut report_for_upload,
+                    );
+                    let _ = tx.send(res);
+                });
+            Self::AutoSend {
+                title,
+                crash_reason,
+                exit_code_hex,
+                rx,
+            }
+        } else {
+            Self::ManualOnly {
+                title,
+                crash_reason,
+                exit_code_hex,
+            }
+        }
+    }
+
+    fn finish_and_notify(self) {
+        let (title, crash_reason, exit_code_hex, suffix) = match self {
+            Self::AutoSend {
+                title,
+                crash_reason,
+                exit_code_hex,
+                rx,
+            } => {
+                let suffix = match rx.recv_timeout(Duration::from_secs(8)) {
+                    Ok(Ok(receipt)) => format!(" (Auto-sent to developers: {})", receipt.report_id),
+                    Ok(Err(_)) | Err(_) => " (Saved locally & queued for auto-retry)".to_string(),
+                };
+                (title, crash_reason, exit_code_hex, suffix)
+            }
+            Self::ManualOnly {
+                title,
+                crash_reason,
+                exit_code_hex,
+            } => (
+                title,
+                crash_reason,
+                exit_code_hex,
+                " (Open OxideStrap to click Send Report to Developers)".to_string(),
+            ),
+        };
+        let msg = format!("{} ({}){}", crash_reason, exit_code_hex, suffix);
+        crate::launcher::notification::OsNotifier::send_notification_sync(
+            title,
+            &msg,
+            true,
+            true,
+        );
+    }
+}
+
 pub struct DiscordRpc;
 
 impl DiscordRpc {
@@ -698,9 +791,16 @@ impl DiscordRpc {
         Ok(())
     }
 
-    /// Spawns a read-only background worker process to provide Discord Rich Presence for Roblox Studio.
-    /// Never terminates Studio or touches Player session/orphan state.
+    /// Spawns a read-only background worker process to provide Discord Rich Presence and crash
+    /// capture for Roblox Studio. Never terminates Studio or touches Player session/orphan state.
     pub fn spawn_studio_background_watcher(studio_pid: u32) -> std::io::Result<()> {
+        Self::spawn_studio_background_watcher_with_mode(studio_pid, false)
+    }
+
+    pub fn spawn_studio_background_watcher_with_mode(
+        studio_pid: u32,
+        safe_mode: bool,
+    ) -> std::io::Result<()> {
         if cfg!(test) || crate::launcher::gpu_driver::is_test_harness_active() {
             return Ok(());
         }
@@ -715,6 +815,9 @@ impl DiscordRpc {
             .arg(studio_pid.to_string())
             .arg(start_time.to_string())
             .arg("--studio");
+        if safe_mode {
+            cmd.arg("--safe-mode");
+        }
         cmd.spawn()?;
         Ok(())
     }
@@ -2481,46 +2584,39 @@ impl DiscordRpc {
         if timer_active {
             crate::launcher::process::disable_high_resolution_timer_with_mode(timer_sub_ms);
         }
-        // Automatic crash report capture for Roblox Player (runs even if RobloxCrashHandler is disabled)
+        // Automatic crash report capture for Roblox Player (runs even if RobloxCrashHandler is disabled).
+        // When auto-send is enabled, upload runs in parallel while teardown & tray sweep execute.
         let live_exit_cfg = crate::config::AppConfig::load();
+        let mut pending_crash_notify: Option<PendingCrashNotify> = None;
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             if live_exit_cfg.enable_crash_reports {
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(crash_capture_flush_delay(exited_code));
                 let ctx = crate::launcher::crash_reports::CrashCaptureContext {
                     target: crate::launcher::crash_reports::CrashTarget::RobloxPlayer,
                     pid: child_pid,
                     exit_code: exited_code,
                     session_start,
                     was_intentional_cleanup: was_intentional_cleanup
-                        || exit_tracker.should_suppress_handoff(),
+                        || exit_tracker.should_suppress_handoff()
+                        || crate::launcher::process::was_intentional_roblox_kill_recent(
+                            Duration::from_secs(5),
+                        ),
                     safe_mode,
                     place_id: last_detected_place_id,
                     job_id: last_join_job_id.clone(),
+                    known_log_path: log_reader.current_file_path.clone(),
                 };
-                if let Some(mut report) =
+                if let Some(report) =
                     crate::launcher::crash_reports::CrashReportManager::capture_if_crashed(
                         &ctx,
                         &live_exit_cfg,
                     )
                 {
-                    let auto_sent_suffix = if live_exit_cfg.auto_send_crash_reports {
-                        match crate::launcher::crash_reports::CrashReportManager::submit_report_to_developers(&mut report) {
-                            Ok(receipt) => format!(" (Auto-sent to developers: {})", receipt.report_id),
-                            Err(_) => " (Open OxideStrap to click Send Report to Developers)".to_string(),
-                        }
-                    } else {
-                        " - Open OxideStrap and click 'Send Report to Developers' to help us fix it.".to_string()
-                    };
-                    let msg = format!(
-                        "{} ({}){}",
-                        report.crash_reason, report.exit_code_hex, auto_sent_suffix
-                    );
-                    crate::launcher::notification::OsNotifier::send_notification_sync(
+                    pending_crash_notify = Some(PendingCrashNotify::start(
                         "Roblox Player Crash Report Saved",
-                        &msg,
-                        true,
-                        true,
-                    );
+                        report,
+                        live_exit_cfg.auto_send_crash_reports,
+                    ));
                 }
             }
         }
@@ -2626,6 +2722,10 @@ impl DiscordRpc {
         drop(adlx_guard);
         drop(power_guard);
 
+        if let Some(pending) = pending_crash_notify {
+            pending.finish_and_notify();
+        }
+
         if let Some(h) = lock_handle {
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(h);
@@ -2637,12 +2737,22 @@ impl DiscordRpc {
     /// Read-only Discord Rich Presence + zero-downgrade runtime monitor for `RobloxStudioBeta.exe`.
     /// Strictly isolated from Player `ClientExitTracker`, `enforce_clean_orphan_roblox_on_exit`,
     /// `ActiveServerState`, and any process termination.
+    #[allow(dead_code)]
     pub fn run_studio_process_monitor(
         studio_pid: u32,
         start_time_secs: Option<u64>,
         config: &AppConfig,
     ) {
-        if studio_pid == 0 || !Self::is_process_running(studio_pid) {
+        Self::run_studio_process_monitor_with_mode(studio_pid, start_time_secs, config, false);
+    }
+
+    pub fn run_studio_process_monitor_with_mode(
+        studio_pid: u32,
+        start_time_secs: Option<u64>,
+        config: &AppConfig,
+        safe_mode: bool,
+    ) {
+        if studio_pid == 0 {
             return;
         }
         let lock_handle = crate::launcher::process::acquire_watcher_lock(studio_pid);
@@ -2652,6 +2762,70 @@ impl DiscordRpc {
         // Apply EcoQoS strictly to this --watch monitoring thread (never process-wide so the
         // Studio Monitor-Hz cursor overlay thread stays unthrottled on P-cores).
         crate::launcher::process::set_current_thread_eco_qos(true);
+
+        // Handle ultra-fast (<150ms) Studio startup crash where PID already exited before --watch attached.
+        if !Self::is_process_running(studio_pid) {
+            let studio_session_start = start_time_secs
+                .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap_or_else(|| {
+                    SystemTime::now()
+                        .checked_sub(Duration::from_secs(2))
+                        .unwrap_or_else(SystemTime::now)
+                });
+            let studio_exit_cfg = crate::config::AppConfig::load();
+            let mut pending_crash_notify: Option<PendingCrashNotify> = None;
+            if !crate::launcher::gpu_driver::is_test_harness_active()
+                && studio_exit_cfg.enable_crash_reports
+            {
+                thread::sleep(crash_capture_flush_delay(None));
+                let ctx = crate::launcher::crash_reports::CrashCaptureContext {
+                    target: crate::launcher::crash_reports::CrashTarget::RobloxStudio,
+                    pid: studio_pid,
+                    exit_code: None,
+                    session_start: studio_session_start,
+                    was_intentional_cleanup:
+                        crate::launcher::process::was_intentional_roblox_kill_recent(
+                            Duration::from_secs(5),
+                        ),
+                    safe_mode,
+                    place_id: None,
+                    job_id: None,
+                    known_log_path: None,
+                };
+                if let Some(report) =
+                    crate::launcher::crash_reports::CrashReportManager::capture_if_crashed(
+                        &ctx,
+                        &studio_exit_cfg,
+                    )
+                {
+                    pending_crash_notify = Some(PendingCrashNotify::start(
+                        "Roblox Studio Crash Report Saved",
+                        report,
+                        studio_exit_cfg.auto_send_crash_reports,
+                    ));
+                }
+            }
+            crate::launcher::process::invalidate_process_cache();
+            if !crate::launcher::process::is_roblox_studio_running() {
+                for studio_dir in
+                    crate::launcher::updater::RobloxUpdater::get_all_installed_studio_dirs()
+                {
+                    let _ = crate::fastflags::manager::FastFlagManager::restore_version_flags_from_safe_mode(
+                        &studio_dir,
+                        true,
+                    );
+                }
+            }
+            if let Some(pending) = pending_crash_notify {
+                pending.finish_and_notify();
+            }
+            if let Some(h) = lock_handle {
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+            }
+            return;
+        }
 
         let start_time = start_time_secs.unwrap_or_else(|| {
             SystemTime::now()
@@ -2664,8 +2838,8 @@ impl DiscordRpc {
         let studio_monitor_start = Instant::now();
 
         let mut live_cfg = config.clone();
-        let mut prev_high_priority = live_cfg.high_priority_process;
-        let mut prev_pin_p_cores = live_cfg.pin_p_cores_enabled;
+        let mut prev_high_priority = !safe_mode && live_cfg.high_priority_process;
+        let mut prev_pin_p_cores = !safe_mode && live_cfg.pin_p_cores_enabled;
         let mut last_config_mtime = Self::read_config_file_meta();
         let mut last_synced_fps: Option<u32> = Some(live_cfg.target_fps);
         let mut last_synced_config_mtime = last_config_mtime;
@@ -2677,52 +2851,76 @@ impl DiscordRpc {
         // Engage session-scoped zero-downgrade runtime pacing for Studio & Play-Solo child processes
         // while preserving any active bounded startup HIGH_PRIORITY_CLASS burst until Studio finishes booting.
         let mut startup_burst_active = Self::should_activate_startup_burst(
-            false,
+            safe_mode,
             live_cfg.high_priority_process,
             crate::launcher::perf_runtime::logical_processor_count(),
         );
         let mut startup_burst_step_down_attempts: u8 = 0;
-        crate::launcher::process::apply_lossless_process_qos_with_burst(
-            studio_pid,
-            &live_cfg,
-            startup_burst_active,
-        );
-        let mut power_guard_attempted = live_cfg.auto_best_performance_power;
-        let mut power_guard = crate::launcher::perf_runtime::SessionPowerGuard::enter(
-            live_cfg.auto_best_performance_power,
-        );
-        let adlx_guard = crate::launcher::gpu_driver::amd_adlx::AmdAdlxSessionGuard::enter(
-            &live_cfg,
-            crate::launcher::display::DisplayManager::get_max_refresh_rate(),
-        );
-        let mut mouse_guard_attempted = live_cfg.disable_mouse_accel_while_playing;
-        let mut mouse_guard = crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(
-            live_cfg.disable_mouse_accel_while_playing,
-        );
-        let mut gamemode_guard_attempted = live_cfg.auto_windows_game_mode;
-        let mut game_mode_guard = crate::launcher::perf_runtime::SessionGameModeGuard::enter(
-            live_cfg.auto_windows_game_mode,
-        );
+        if safe_mode {
+            crate::launcher::process::apply_process_qos(studio_pid, false);
+        } else {
+            crate::launcher::process::apply_lossless_process_qos_with_burst(
+                studio_pid,
+                &live_cfg,
+                startup_burst_active,
+            );
+        }
+        let mut power_guard_attempted = !safe_mode && live_cfg.auto_best_performance_power;
+        let mut power_guard = if !safe_mode {
+            Some(crate::launcher::perf_runtime::SessionPowerGuard::enter(
+                live_cfg.auto_best_performance_power,
+            ))
+        } else {
+            None
+        };
+        let adlx_guard = if !safe_mode {
+            Some(
+                crate::launcher::gpu_driver::amd_adlx::AmdAdlxSessionGuard::enter(
+                    &live_cfg,
+                    crate::launcher::display::DisplayManager::get_max_refresh_rate(),
+                ),
+            )
+        } else {
+            None
+        };
+        let mut mouse_guard_attempted = !safe_mode && live_cfg.disable_mouse_accel_while_playing;
+        let mut mouse_guard = if !safe_mode {
+            Some(
+                crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(
+                    live_cfg.disable_mouse_accel_while_playing,
+                ),
+            )
+        } else {
+            None
+        };
+        let mut gamemode_guard_attempted = !safe_mode && live_cfg.auto_windows_game_mode;
+        let mut game_mode_guard = if !safe_mode {
+            Some(crate::launcher::perf_runtime::SessionGameModeGuard::enter(
+                live_cfg.auto_windows_game_mode,
+            ))
+        } else {
+            None
+        };
         let mut timer_active = false;
-        let mut timer_sub_ms = live_cfg.sub_ms_timer_enabled;
-        if live_cfg.high_res_timer_enabled {
+        let mut timer_sub_ms = !safe_mode && live_cfg.sub_ms_timer_enabled;
+        if !safe_mode && live_cfg.high_res_timer_enabled {
             crate::launcher::process::enable_high_resolution_timer_with_mode(timer_sub_ms);
             timer_active = true;
         }
         let mut cursor_overlay_sig =
             crate::ui::cursor_overlay::cursor_overlay_config_signature(&live_cfg);
-        let mut cursor_overlay =
-            if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
+        let mut cursor_overlay = if !safe_mode
+            && crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
                 &live_cfg, true,
             ) {
-                crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
-                    studio_pid,
-                    crate::ui::cursor_overlay::CursorOverlayTarget::Studio,
-                    &live_cfg,
-                )
-            } else {
-                None
-            };
+            crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
+                studio_pid,
+                crate::ui::cursor_overlay::CursorOverlayTarget::Studio,
+                &live_cfg,
+            )
+        } else {
+            None
+        };
 
         let mut rpc_worker = DiscordRpcWorker::new();
         let mut rpc_active = false;
@@ -2792,20 +2990,22 @@ impl DiscordRpc {
                     last_config_mtime = current_meta;
                     live_cfg = AppConfig::load();
                     config_changed = true;
-                    let next_sig =
-                        crate::ui::cursor_overlay::cursor_overlay_config_signature(&live_cfg);
-                    if next_sig != cursor_overlay_sig {
-                        cursor_overlay_sig = next_sig;
-                        cursor_overlay = None;
-                        if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
-                            &live_cfg, true,
-                        ) {
-                            cursor_overlay =
-                                crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
-                                    studio_pid,
-                                    crate::ui::cursor_overlay::CursorOverlayTarget::Studio,
-                                    &live_cfg,
-                                );
+                    if !safe_mode {
+                        let next_sig =
+                            crate::ui::cursor_overlay::cursor_overlay_config_signature(&live_cfg);
+                        if next_sig != cursor_overlay_sig {
+                            cursor_overlay_sig = next_sig;
+                            cursor_overlay = None;
+                            if crate::mods::asset_manager::AssetModManager::should_use_cursor_overlay(
+                                &live_cfg, true,
+                            ) {
+                                cursor_overlay =
+                                    crate::ui::cursor_overlay::CursorOverlayHandle::start_for_target(
+                                        studio_pid,
+                                        crate::ui::cursor_overlay::CursorOverlayTarget::Studio,
+                                        &live_cfg,
+                                    );
+                            }
                         }
                     }
                 }
@@ -2829,7 +3029,7 @@ impl DiscordRpc {
                 }
             }
 
-            if config_changed {
+            if config_changed && !safe_mode {
                 let reset_prio = prev_high_priority && !live_cfg.high_priority_process;
                 let reset_cpu = prev_pin_p_cores && !live_cfg.pin_p_cores_enabled;
                 if reset_prio || reset_cpu {
@@ -2851,7 +3051,7 @@ impl DiscordRpc {
             } else {
                 Duration::from_secs(15)
             };
-            if config_changed || last_qos_guard.elapsed() >= studio_qos_interval {
+            if !safe_mode && (config_changed || last_qos_guard.elapsed() >= studio_qos_interval) {
                 last_qos_guard = Instant::now();
                 let allow_full = crate::launcher::process::should_run_full_qos_discovery(
                     Some(studio_pid),
@@ -2874,32 +3074,41 @@ impl DiscordRpc {
                 if live_cfg.auto_best_performance_power {
                     if !power_guard_attempted {
                         power_guard_attempted = true;
-                        power_guard =
-                            crate::launcher::perf_runtime::SessionPowerGuard::enter(true);
+                        power_guard = Some(
+                            crate::launcher::perf_runtime::SessionPowerGuard::enter(true),
+                        );
                     }
                 } else {
                     power_guard_attempted = false;
-                    power_guard.release_now();
+                    if let Some(ref mut g) = power_guard {
+                        g.release_now();
+                    }
                 }
                 if live_cfg.disable_mouse_accel_while_playing {
                     if !mouse_guard_attempted {
                         mouse_guard_attempted = true;
-                        mouse_guard =
-                            crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(true);
+                        mouse_guard = Some(
+                            crate::launcher::perf_runtime::SessionMouseAccelGuard::enter(true),
+                        );
                     }
                 } else {
                     mouse_guard_attempted = false;
-                    mouse_guard.release_now();
+                    if let Some(ref mut g) = mouse_guard {
+                        g.release_now();
+                    }
                 }
                 if live_cfg.auto_windows_game_mode {
                     if !gamemode_guard_attempted {
                         gamemode_guard_attempted = true;
-                        game_mode_guard =
-                            crate::launcher::perf_runtime::SessionGameModeGuard::enter(true);
+                        game_mode_guard = Some(
+                            crate::launcher::perf_runtime::SessionGameModeGuard::enter(true),
+                        );
                     }
                 } else {
                     gamemode_guard_attempted = false;
-                    game_mode_guard.release_now();
+                    if let Some(ref mut g) = game_mode_guard {
+                        g.release_now();
+                    }
                 }
                 if live_cfg.high_res_timer_enabled {
                     if !timer_active || timer_sub_ms != live_cfg.sub_ms_timer_enabled {
@@ -2955,42 +3164,36 @@ impl DiscordRpc {
             crate::launcher::process::disable_high_resolution_timer_with_mode(timer_sub_ms);
         }
         let studio_exit_cfg = crate::config::AppConfig::load();
-        if !crate::launcher::gpu_driver::is_test_harness_active() && studio_exit_cfg.enable_crash_reports {
-            thread::sleep(Duration::from_millis(250));
+        let mut pending_crash_notify: Option<PendingCrashNotify> = None;
+        if !crate::launcher::gpu_driver::is_test_harness_active()
+            && studio_exit_cfg.enable_crash_reports
+        {
+            thread::sleep(crash_capture_flush_delay(studio_exit_code));
             let ctx = crate::launcher::crash_reports::CrashCaptureContext {
                 target: crate::launcher::crash_reports::CrashTarget::RobloxStudio,
                 pid: studio_pid,
                 exit_code: studio_exit_code,
                 session_start: studio_session_start,
-                was_intentional_cleanup: false,
-                safe_mode: false,
+                was_intentional_cleanup:
+                    crate::launcher::process::was_intentional_roblox_kill_recent(
+                        Duration::from_secs(5),
+                    ),
+                safe_mode,
                 place_id: None,
                 job_id: None,
+                known_log_path: None,
             };
-            if let Some(mut report) =
+            if let Some(report) =
                 crate::launcher::crash_reports::CrashReportManager::capture_if_crashed(
                     &ctx,
                     &studio_exit_cfg,
                 )
             {
-                let auto_sent_suffix = if studio_exit_cfg.auto_send_crash_reports {
-                    match crate::launcher::crash_reports::CrashReportManager::submit_report_to_developers(&mut report) {
-                        Ok(receipt) => format!(" (Auto-sent to developers: {})", receipt.report_id),
-                        Err(_) => " (Open OxideStrap to click Send Report to Developers)".to_string(),
-                    }
-                } else {
-                    " - Open OxideStrap and click 'Send Report to Developers' to help us fix it.".to_string()
-                };
-                let msg = format!(
-                    "{} ({}){}",
-                    report.crash_reason, report.exit_code_hex, auto_sent_suffix
-                );
-                crate::launcher::notification::OsNotifier::send_notification_sync(
+                pending_crash_notify = Some(PendingCrashNotify::start(
                     "Roblox Studio Crash Report Saved",
-                    &msg,
-                    true,
-                    true,
-                );
+                    report,
+                    studio_exit_cfg.auto_send_crash_reports,
+                ));
             }
         }
         rpc_worker.shutdown(if rpc_active { Some(studio_pid) } else { None });
@@ -3007,6 +3210,9 @@ impl DiscordRpc {
         drop(mouse_guard);
         drop(adlx_guard);
         drop(power_guard);
+        if let Some(pending) = pending_crash_notify {
+            pending.finish_and_notify();
+        }
         if let Some(h) = lock_handle {
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(h);

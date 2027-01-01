@@ -276,15 +276,189 @@ pub fn evaluate_anywhere_window_drag(
     false
 }
 
+/// Hit-test width along the 4 straight edges of a borderless window (logical pixels).
+pub const BORDER_RESIZE_EDGE_PX: f32 = 6.0;
+
+/// Hit-test corner square size for diagonal borderless window resizing (logical pixels).
+pub const BORDER_RESIZE_CORNER_PX: f32 = 12.0;
+
+/// Outer rim thickness along the top-right corner so resizing never steals clicks from the Close button.
+const TOP_RIGHT_RESIZE_RIM_PX: f32 = 4.5;
+
+/// Detects which of the 8 borderless window resize edges or corners `pos` lies on.
+/// Returns `None` when maximized, blocked by a modal, on degenerate windows, outside `screen_rect`,
+/// or inside the protected inner Close-button area of the top-right corner.
+pub fn detect_window_resize_direction(
+    screen_rect: eframe::egui::Rect,
+    pos: eframe::egui::Pos2,
+    is_maximized: bool,
+    modal_blocking: bool,
+) -> Option<eframe::egui::ResizeDirection> {
+    if is_maximized
+        || modal_blocking
+        || !(screen_rect.width() > 40.0 && screen_rect.height() > 40.0)
+        || !screen_rect.contains(pos)
+    {
+        return None;
+    }
+
+    let left_dist = pos.x - screen_rect.left();
+    let right_dist = screen_rect.right() - pos.x;
+    let top_dist = pos.y - screen_rect.top();
+    let bottom_dist = screen_rect.bottom() - pos.y;
+
+    if left_dist <= BORDER_RESIZE_CORNER_PX && top_dist <= BORDER_RESIZE_CORNER_PX {
+        return Some(eframe::egui::ResizeDirection::NorthWest);
+    }
+    if right_dist <= BORDER_RESIZE_CORNER_PX && top_dist <= BORDER_RESIZE_CORNER_PX {
+        // Protect the inner top-right Close button: only the outer 4.5px rim triggers NorthEast.
+        if right_dist <= TOP_RIGHT_RESIZE_RIM_PX || top_dist <= TOP_RIGHT_RESIZE_RIM_PX {
+            return Some(eframe::egui::ResizeDirection::NorthEast);
+        }
+        return None;
+    }
+    if left_dist <= BORDER_RESIZE_CORNER_PX && bottom_dist <= BORDER_RESIZE_CORNER_PX {
+        return Some(eframe::egui::ResizeDirection::SouthWest);
+    }
+    if right_dist <= BORDER_RESIZE_CORNER_PX && bottom_dist <= BORDER_RESIZE_CORNER_PX {
+        return Some(eframe::egui::ResizeDirection::SouthEast);
+    }
+
+    if left_dist <= BORDER_RESIZE_EDGE_PX {
+        return Some(eframe::egui::ResizeDirection::West);
+    }
+    if right_dist <= BORDER_RESIZE_EDGE_PX {
+        return Some(eframe::egui::ResizeDirection::East);
+    }
+    if top_dist <= BORDER_RESIZE_EDGE_PX {
+        return Some(eframe::egui::ResizeDirection::North);
+    }
+    if bottom_dist <= BORDER_RESIZE_EDGE_PX {
+        return Some(eframe::egui::ResizeDirection::South);
+    }
+
+    None
+}
+
+/// Maps a borderless window `ResizeDirection` to the matching OS resize cursor icon.
+pub fn resize_direction_cursor_icon(
+    dir: eframe::egui::ResizeDirection,
+) -> eframe::egui::CursorIcon {
+    match dir {
+        eframe::egui::ResizeDirection::North | eframe::egui::ResizeDirection::South => {
+            eframe::egui::CursorIcon::ResizeVertical
+        }
+        eframe::egui::ResizeDirection::East | eframe::egui::ResizeDirection::West => {
+            eframe::egui::CursorIcon::ResizeHorizontal
+        }
+        eframe::egui::ResizeDirection::NorthWest | eframe::egui::ResizeDirection::SouthEast => {
+            eframe::egui::CursorIcon::ResizeNwSe
+        }
+        eframe::egui::ResizeDirection::NorthEast | eframe::egui::ResizeDirection::SouthWest => {
+            eframe::egui::CursorIcon::ResizeNeSw
+        }
+    }
+}
+
+/// Handles 8-edge native OS resizing for borderless windows, setting the resize cursor on hover,
+/// disarming window drag, and emitting `ViewportCommand::BeginResize` on primary press.
+/// Returns `true` when the pointer is active on a resize edge and callers should skip window drag.
+pub fn handle_borderless_window_resize(
+    ctx: &eframe::egui::Context,
+    is_maximized: bool,
+    modal_blocking: bool,
+    drag_armed: &mut bool,
+) -> bool {
+    if is_maximized || modal_blocking {
+        return false;
+    }
+
+    let (pointer_pos, primary_pressed) = ctx.input(|i| {
+        let pos = i.pointer.hover_pos().or_else(|| {
+            if i.pointer.primary_pressed() {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        });
+        (pos, i.pointer.primary_pressed())
+    });
+    let Some(pos) = pointer_pos else {
+        return false;
+    };
+    let Some(dir) =
+        detect_window_resize_direction(ctx.screen_rect(), pos, is_maximized, modal_blocking)
+    else {
+        return false;
+    };
+
+    if ctx.is_using_pointer() {
+        return false;
+    }
+
+    ctx.set_cursor_icon(resize_direction_cursor_icon(dir));
+    *drag_armed = false;
+    if primary_pressed {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::BeginResize(dir));
+    }
+    true
+}
+
+/// Paints a subtle 3-line diagonal corner resize grip in the bottom-right corner of the window.
+/// No-op when `is_maximized` is true or the window rect is degenerate.
+pub fn paint_window_resize_grip(
+    painter: &eframe::egui::Painter,
+    screen_rect: eframe::egui::Rect,
+    color: eframe::egui::Color32,
+    is_maximized: bool,
+) {
+    if is_maximized || !(screen_rect.width() > 40.0 && screen_rect.height() > 40.0) {
+        return;
+    }
+    let corner = screen_rect.max - eframe::egui::vec2(4.0, 4.0);
+    let stroke = eframe::egui::Stroke::new(1.2_f32, color);
+    for offset in [4.0_f32, 8.0, 12.0] {
+        painter.line_segment(
+            [
+                eframe::egui::pos2(corner.x - offset, corner.y),
+                eframe::egui::pos2(corner.x, corner.y - offset),
+            ],
+            stroke,
+        );
+    }
+}
+
 /// Allows dragging the main window from any non-interactive surface while keeping
 /// buttons, sliders, text inputs, scrollbars, and top-bar double-click maximize intact.
+#[allow(dead_code)]
 pub fn handle_anywhere_window_drag(
     ctx: &eframe::egui::Context,
     drag_armed: &mut bool,
     is_maximized: &mut bool,
     modal_blocking: bool,
 ) {
-    let top_drag_rect = titlebar_drag_rect(ctx.screen_rect(), 42.0, 152.0);
+    handle_anywhere_window_drag_with_bounds(
+        ctx,
+        drag_armed,
+        is_maximized,
+        modal_blocking,
+        42.0,
+        152.0,
+    );
+}
+
+/// Allows dragging the main window from any non-interactive surface with caller-specified
+/// live titlebar height and right-side control cluster width for double-click maximize exclusion.
+pub fn handle_anywhere_window_drag_with_bounds(
+    ctx: &eframe::egui::Context,
+    drag_armed: &mut bool,
+    is_maximized: &mut bool,
+    modal_blocking: bool,
+    titlebar_height: f32,
+    reserved_right_width: f32,
+) {
+    let top_drag_rect =
+        titlebar_drag_rect(ctx.screen_rect(), titlebar_height, reserved_right_width);
     let (primary_pressed, primary_down, press_origin, latest_pos, double_clicked_in_rect) =
         ctx.input(|i| {
             let dbl = i
@@ -778,6 +952,350 @@ mod tests {
             "Double-clicking empty draggable titlebar space should toggle maximize"
         );
         assert!(is_maximized);
+    }
+
+    #[test]
+    fn test_detect_window_resize_direction_all_8_edges_and_close_button_safety() {
+        use eframe::egui::{self, ResizeDirection};
+
+        let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+
+        // 4 corners
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(2.0, 2.0), false, false),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(10.0, 10.0), false, false),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(2.0, 598.0), false, false),
+            Some(ResizeDirection::SouthWest)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(10.0, 590.0), false, false),
+            Some(ResizeDirection::SouthWest)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(798.0, 598.0), false, false),
+            Some(ResizeDirection::SouthEast)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(790.0, 590.0), false, false),
+            Some(ResizeDirection::SouthEast)
+        );
+
+        // Top-right corner: outer 4.5px rim triggers NorthEast, inner Close-button area stays None
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(798.0, 2.0), false, false),
+            Some(ResizeDirection::NorthEast)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(797.0, 10.0), false, false),
+            Some(ResizeDirection::NorthEast)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(790.0, 2.0), false, false),
+            Some(ResizeDirection::NorthEast)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(792.0, 8.0), false, false),
+            None,
+            "Inner top-right Close-button region must never be hijacked by NorthEast resize"
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(795.0, 10.0), false, false),
+            None,
+            "Top-right interior edge inside 12px corner must not fall through to East resize"
+        );
+
+        // 4 straight edges
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(400.0, 3.0), false, false),
+            Some(ResizeDirection::North)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(400.0, 597.0), false, false),
+            Some(ResizeDirection::South)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(3.0, 300.0), false, false),
+            Some(ResizeDirection::West)
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(797.0, 300.0), false, false),
+            Some(ResizeDirection::East)
+        );
+
+        // Interior, outside, degenerate, maximized, and modal-blocked cases
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(400.0, 300.0), false, false),
+            None
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(-1.0, 300.0), false, false),
+            None
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(801.0, 300.0), false, false),
+            None
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(798.0, 598.0), true, false),
+            None
+        );
+        assert_eq!(
+            detect_window_resize_direction(rect, pos2(798.0, 598.0), false, true),
+            None
+        );
+        let tiny = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(40.0, 40.0));
+        assert_eq!(
+            detect_window_resize_direction(tiny, pos2(2.0, 2.0), false, false),
+            None
+        );
+
+        // Cursor icon mapping for all 8 directions
+        assert_eq!(
+            resize_direction_cursor_icon(ResizeDirection::North),
+            egui::CursorIcon::ResizeVertical
+        );
+        assert_eq!(
+            resize_direction_cursor_icon(ResizeDirection::South),
+            egui::CursorIcon::ResizeVertical
+        );
+        assert_eq!(
+            resize_direction_cursor_icon(ResizeDirection::East),
+            egui::CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(
+            resize_direction_cursor_icon(ResizeDirection::West),
+            egui::CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(
+            resize_direction_cursor_icon(ResizeDirection::NorthWest),
+            egui::CursorIcon::ResizeNwSe
+        );
+        assert_eq!(
+            resize_direction_cursor_icon(ResizeDirection::SouthEast),
+            egui::CursorIcon::ResizeNwSe
+        );
+        assert_eq!(
+            resize_direction_cursor_icon(ResizeDirection::NorthEast),
+            egui::CursorIcon::ResizeNeSw
+        );
+        assert_eq!(
+            resize_direction_cursor_icon(ResizeDirection::SouthWest),
+            egui::CursorIcon::ResizeNeSw
+        );
+    }
+
+    #[test]
+    fn test_handle_borderless_window_resize_disarms_drag_and_emits_begin_resize() {
+        use eframe::egui::{self, ResizeDirection};
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(780.0, 580.0));
+        let mut drag_armed = true;
+        let mut slider_val = 50.0_f32;
+
+        let mut run_step = |is_maximized: bool,
+                            modal_blocking: bool,
+                            drag_armed: &mut bool,
+                            events: Vec<egui::Event>|
+         -> (bool, egui::CursorIcon, Vec<egui::ViewportCommand>, egui::Rect) {
+            let mut active = false;
+            let mut slider_rect = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    slider_rect = ui.add(egui::Slider::new(&mut slider_val, 0.0..=100.0)).rect;
+                });
+                active =
+                    handle_borderless_window_resize(ctx, is_maximized, modal_blocking, drag_armed);
+            });
+            let cmds = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.commands.clone())
+                .unwrap_or_default();
+            (active, out.platform_output.cursor_icon, cmds, slider_rect)
+        };
+
+        // Warm up layout and capture slider rect
+        let _ = run_step(false, false, &mut drag_armed, vec![]);
+        let (_, _, _, slider_rect) = run_step(false, false, &mut drag_armed, vec![]);
+
+        // 1. Hovering SouthEast corner sets ResizeNwSe, disarms drag_armed, does NOT emit BeginResize
+        drag_armed = true;
+        let (active, cursor, cmds, _) = run_step(
+            false,
+            false,
+            &mut drag_armed,
+            vec![egui::Event::PointerMoved(pos2(775.0, 575.0))],
+        );
+        assert!(active);
+        assert!(!drag_armed, "Border resize hover must disarm window drag");
+        assert_eq!(cursor, egui::CursorIcon::ResizeNwSe);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))),
+            "Hover alone must not emit BeginResize"
+        );
+
+        // 2. Primary press on SouthEast corner emits BeginResize(SouthEast) and disarms drag
+        drag_armed = true;
+        let (active, cursor, cmds, _) = run_step(
+            false,
+            false,
+            &mut drag_armed,
+            vec![egui::Event::PointerButton {
+                pos: pos2(775.0, 575.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(active);
+        assert!(!drag_armed);
+        assert_eq!(cursor, egui::CursorIcon::ResizeNwSe);
+        assert!(
+            cmds.contains(&egui::ViewportCommand::BeginResize(
+                ResizeDirection::SouthEast
+            )),
+            "Press on SouthEast corner must emit BeginResize(SouthEast), got {:?}",
+            cmds
+        );
+        let _ = run_step(
+            false,
+            false,
+            &mut drag_armed,
+            vec![egui::Event::PointerButton {
+                pos: pos2(775.0, 575.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        // 3. Maximized and modal-blocked states suppress resize completely
+        let (active_max, _, cmds_max, _) = run_step(
+            true,
+            false,
+            &mut drag_armed,
+            vec![egui::Event::PointerButton {
+                pos: pos2(775.0, 575.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!active_max);
+        assert!(cmds_max.is_empty());
+
+        let (active_modal, _, cmds_modal, _) = run_step(
+            false,
+            true,
+            &mut drag_armed,
+            vec![egui::Event::PointerButton {
+                pos: pos2(775.0, 575.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!active_modal);
+        assert!(cmds_modal.is_empty());
+
+        // Release mouse before widget drag test
+        let _ = run_step(
+            false,
+            false,
+            &mut drag_armed,
+            vec![egui::Event::PointerButton {
+                pos: pos2(400.0, 300.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        // 4. Active widget drag (slider) crossing onto window edge must NOT trigger resize
+        let slider_pt = slider_rect.center();
+        let _ = run_step(
+            false,
+            false,
+            &mut drag_armed,
+            vec![egui::Event::PointerMoved(slider_pt)],
+        );
+        let _ = run_step(
+            false,
+            false,
+            &mut drag_armed,
+            vec![egui::Event::PointerButton {
+                pos: slider_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (active_mid_drag, _, cmds_mid_drag, _) = run_step(
+            false,
+            false,
+            &mut drag_armed,
+            vec![egui::Event::PointerMoved(pos2(778.0, 300.0))],
+        );
+        assert!(
+            !active_mid_drag,
+            "Mid-widget drag crossing an edge must not be hijacked by window resize"
+        );
+        assert!(
+            !cmds_mid_drag
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_)))
+        );
+
+        // 5. Corner resize grip paints 3 diagonal segments when normal, 0 when maximized
+        let grip_out_normal = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("test_resize_grip_normal"),
+                ));
+                paint_window_resize_grip(&painter, screen, egui::Color32::GRAY, false);
+            },
+        );
+        assert_eq!(grip_out_normal.shapes.len(), 3);
+        for clipped in &grip_out_normal.shapes {
+            assert!(
+                screen.contains_rect(clipped.shape.visual_bounding_rect()),
+                "Resize grip line must stay inside window rect"
+            );
+        }
+
+        let grip_out_max = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("test_resize_grip_max"),
+                ));
+                paint_window_resize_grip(&painter, screen, egui::Color32::GRAY, true);
+            },
+        );
+        assert!(grip_out_max.shapes.is_empty());
     }
 }
 

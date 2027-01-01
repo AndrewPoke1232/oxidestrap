@@ -183,6 +183,45 @@ pub fn pick_place_file() -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+pub fn pick_rustudio_exe() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST,
+    };
+
+    let mut file_buf = [0u16; 1024];
+    let filter: Vec<u16> = "RuStudio Executable (rustudio.exe)\0rustudio.exe;*.exe\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Select RuStudio Executable (rustudio.exe)\0"
+        .encode_utf16()
+        .collect();
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+
+    let success = unsafe { GetOpenFileNameW(&mut ofn) };
+    if success != 0 {
+        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let os_str = OsString::from_wide(&file_buf[..len]);
+        Some(PathBuf::from(os_str))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_rustudio_exe() -> Option<PathBuf> {
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum ActiveTab {
     Dashboard,
@@ -290,6 +329,7 @@ pub(in crate::ui) struct StartupWarmData {
     model_assoc_status: crate::installer::registry::ModelAssociationStatus,
     installed_version: Option<String>,
     installed_studio_version: Option<String>,
+    cached_rustudio_exe: Option<PathBuf>,
     desktop_shortcut_exists: bool,
     taskbar_shortcut_exists: bool,
     hw_specs: HardwareFpsSpecs,
@@ -391,6 +431,7 @@ pub struct MainWindow {
     last_auto_launcher_check: Instant,
     pub(in crate::ui) cached_roblox_running: bool,
     cached_studio_running: bool,
+    pub(in crate::ui) cached_rustudio_exe: Option<PathBuf>,
     cached_discord_pipe_available: bool,
     pub(in crate::ui) cached_active_sessions: Vec<crate::launcher::server_tracker::RobloxSession>,
     custom_version_hash_input: String,
@@ -459,7 +500,7 @@ pub struct MainWindow {
         usize,
         Result<std::sync::Arc<crate::fastflags::manager::FlagSyncDiffReport>, String>,
     )>,
-    cached_titlebar_tier: Option<(u32, u32, bool, bool, usize)>,
+    cached_titlebar_tier: Option<(u32, u32, u64, bool, bool, usize)>,
     boot_instant: Instant,
     startup_ws_trimmed: bool,
     last_interaction_at: Instant,
@@ -531,6 +572,9 @@ pub struct MainWindow {
     first_install_connect_studio: bool,
     first_install_desktop_shortcut: bool,
     first_install_taskbar_shortcut: bool,
+    pub(in crate::ui) post_update_notes_modal: Option<crate::config::PostUpdateReleaseNotes>,
+    post_update_notes_show_full: bool,
+    post_update_notes_checked: bool,
 }
 
 impl MainWindow {
@@ -743,6 +787,7 @@ impl MainWindow {
             false,
         );
         win.model_assoc_status = model_assoc_status;
+        win.maybe_check_post_update_notes_after_state_ready();
         if !crate::launcher::gpu_driver::is_test_harness_active() {
             std::thread::spawn(move || {
                 crate::launcher::perf_runtime::recover_stale_power_mode_if_idle();
@@ -811,6 +856,7 @@ impl MainWindow {
             model_assoc_status,
             installed_version,
             installed_studio_version,
+            warm_rustudio_exe,
             cached_desktop_shortcut_exists,
             cached_taskbar_shortcut_exists,
             cached_hw_specs,
@@ -831,6 +877,7 @@ impl MainWindow {
                 w.model_assoc_status,
                 w.installed_version,
                 w.installed_studio_version,
+                w.cached_rustudio_exe,
                 w.desktop_shortcut_exists,
                 w.taskbar_shortcut_exists,
                 w.hw_specs,
@@ -859,6 +906,7 @@ impl MainWindow {
                 crate::installer::registry::ModelAssociationStatus::NotRegistered,
                 installed_version,
                 installed_studio_version,
+                None,
                 false,
                 false,
                 Self::placeholder_hw_specs(),
@@ -918,7 +966,13 @@ impl MainWindow {
             !crate::launcher::gpu_driver::is_test_harness_active(),
         );
         win.model_assoc_status = model_assoc_status;
+        if let Some(p) = warm_rustudio_exe {
+            win.cached_rustudio_exe = Some(p);
+        }
         win.startup_warm_slot = still_warming;
+        if win.startup_warm_slot.is_none() {
+            win.maybe_check_post_update_notes_after_state_ready();
+        }
         win
     }
 
@@ -973,6 +1027,7 @@ impl MainWindow {
             && !crate::launcher::gpu_driver::is_test_harness_active();
         let last_display_power_gen = crate::launcher::process::start_display_power_on_watcher()
             .load(std::sync::atomic::Ordering::Relaxed);
+        let cached_rustudio_exe = config.rustudio_exe_path.clone().filter(|p| p.is_file());
         Self {
             config,
             last_saved_config,
@@ -1061,6 +1116,7 @@ impl MainWindow {
             last_auto_launcher_check: Instant::now(),
             cached_roblox_running,
             cached_studio_running,
+            cached_rustudio_exe,
             cached_discord_pipe_available,
             cached_active_sessions,
             custom_version_hash_input,
@@ -1184,6 +1240,9 @@ impl MainWindow {
             first_install_connect_studio: true,
             first_install_desktop_shortcut: true,
             first_install_taskbar_shortcut: true,
+            post_update_notes_modal: None,
+            post_update_notes_show_full: false,
+            post_update_notes_checked: false,
         }
     }
 
@@ -1203,6 +1262,68 @@ impl MainWindow {
             return None;
         }
         Some((x.round(), y.round(), w.round(), h.round()))
+    }
+
+    /// Converts egui viewport coordinates (which `egui-winit` divides by `ctx.zoom_factor()`)
+    /// back into unscaled OS logical points before persisting so `ui_scale != 1.0` never
+    /// compounds shrink/grow drift across restarts.
+    pub fn capture_window_geometry_for_zoom(
+        outer_min_x: f32,
+        outer_min_y: f32,
+        inner_w: f32,
+        inner_h: f32,
+        zoom_factor: f32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let zoom = if zoom_factor.is_finite() {
+            zoom_factor.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        Self::sanitize_captured_window_geometry(
+            outer_min_x * zoom,
+            outer_min_y * zoom,
+            inner_w * zoom,
+            inner_h * zoom,
+        )
+    }
+
+    #[cfg(windows)]
+    fn query_system_dpi_scale() -> f32 {
+        unsafe {
+            use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+            let user32: [u16; 11] = [
+                b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16,
+                b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
+            let hmod = GetModuleHandleW(user32.as_ptr());
+            if !hmod.is_null() {
+                if let Some(proc_addr) = GetProcAddress(hmod, b"GetDpiForSystem\0".as_ptr()) {
+                    let get_dpi_for_system: unsafe extern "system" fn() -> u32 =
+                        std::mem::transmute(proc_addr);
+                    let dpi = get_dpi_for_system();
+                    if (96..=480).contains(&dpi) {
+                        return (dpi as f32 / 96.0).clamp(1.0, 4.0);
+                    }
+                }
+            }
+
+            let hdc = GetDC(std::ptr::null_mut());
+            if !hdc.is_null() {
+                let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32);
+                ReleaseDC(std::ptr::null_mut(), hdc);
+                if (96..=480).contains(&dpi) {
+                    return (dpi as f32 / 96.0).clamp(1.0, 4.0);
+                }
+            }
+        }
+        1.0
+    }
+
+    #[cfg(not(windows))]
+    fn query_system_dpi_scale() -> f32 {
+        1.0
     }
 
     pub fn resolve_restored_window_geometry_in_bounds(
@@ -1320,6 +1441,7 @@ impl MainWindow {
                 let cached_roblox_running = crate::launcher::process::is_roblox_running();
                 let cached_studio_running = crate::launcher::process::is_roblox_studio_running();
                 let state = Self::clean_transient_state_if_idle(cached_roblox_running);
+                let prev_unread_crash_id = state.last_unread_crash_report_id.clone();
                 let is_registered = Installer::is_installed();
                 let mut is_studio_registered = Installer::is_studio_registered();
                 let mut model_assoc_status = Installer::model_file_association_status();
@@ -1344,6 +1466,8 @@ impl MainWindow {
                     .or_else(RobloxUpdater::get_installed_version_fast)
                     .map(|(v, _)| v);
                 let installed_studio_version = RobloxUpdater::find_local_studio().map(|s| s.version_name);
+                let cached_rustudio_exe =
+                    crate::launcher::fast_launch::FastLaunchEngine::resolve_rustudio_exe(&cfg_bg);
                 let desktop_shortcut_exists = Installer::has_desktop_shortcut();
                 let taskbar_shortcut_exists = Installer::has_taskbar_shortcut();
                 let hw_specs = SmartFpsOptimizer::detect_hardware_specs();
@@ -1368,6 +1492,7 @@ impl MainWindow {
                         model_assoc_status,
                         installed_version,
                         installed_studio_version,
+                        cached_rustudio_exe,
                         desktop_shortcut_exists,
                         taskbar_shortcut_exists,
                         hw_specs,
@@ -1389,6 +1514,18 @@ impl MainWindow {
                 // Reload fresh config and re-check running Roblox processes right before writing XML/mods.
                 crate::launcher::process::clean_orphan_roblox_zombies();
                 let fresh_cfg = AppConfig::load();
+                let flushed = crate::launcher::crash_reports::CrashReportManager::flush_pending_auto_sends(
+                    &fresh_cfg,
+                );
+                let unread_changed =
+                    AppState::load_raw().last_unread_crash_report_id != prev_unread_crash_id;
+                if flushed > 0 || unread_changed {
+                    if let Ok(guard) = ctx_bg.lock() {
+                        if let Some(ref ctx) = *guard {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 let _ = crate::launcher::process::configure_crash_handler_for_installed(
                     fresh_cfg.disable_crash_handler,
                 );
@@ -1414,6 +1551,7 @@ impl MainWindow {
             });
         }
 
+        let dpi_scale = Self::query_system_dpi_scale();
         let (screen_w, screen_h) = unsafe {
             let w = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
                 windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
@@ -1421,9 +1559,12 @@ impl MainWindow {
             let h = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
                 windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
             );
-            (w as f32, h as f32)
+            (w as f32 / dpi_scale, h as f32 / dpi_scale)
         };
-        let work_rects = Self::query_monitor_work_rects();
+        let work_rects: Vec<(f32, f32, f32, f32)> = Self::query_monitor_work_rects()
+            .into_iter()
+            .map(|(l, t, r, b)| (l / dpi_scale, t / dpi_scale, r / dpi_scale, b / dpi_scale))
+            .collect();
         let (pos_x, pos_y, win_w, win_h) =
             Self::resolve_restored_window_geometry_in_bounds(&config, screen_w, screen_h, &work_rects);
 
@@ -1432,6 +1573,7 @@ impl MainWindow {
                 .with_inner_size([win_w, win_h])
                 .with_min_inner_size([640.0, 440.0])
                 .with_position([pos_x, pos_y])
+                .with_resizable(true)
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_icon(crate::assets::icon_data::get_icon_data())
@@ -1829,6 +1971,7 @@ impl MainWindow {
 
     pub(crate) fn studio_watcher_pids_to_attach<F, G>(
         cached_studio_running: bool,
+        enable_crash_reports: bool,
         enable_discord_rpc: bool,
         discord_enable_studio_rpc: bool,
         get_studio_pids: F,
@@ -1838,7 +1981,9 @@ impl MainWindow {
         F: FnOnce() -> Vec<u32>,
         G: Fn(u32) -> bool,
     {
-        if !cached_studio_running || !enable_discord_rpc || !discord_enable_studio_rpc {
+        if !cached_studio_running
+            || (!enable_crash_reports && (!enable_discord_rpc || !discord_enable_studio_rpc))
+        {
             return Vec::new();
         }
         get_studio_pids()
@@ -2133,12 +2278,14 @@ impl MainWindow {
         self.config.window_width = None;
         self.config.window_height = None;
         let (vp_outer, vp_inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+        let vp_zoom = ctx.zoom_factor();
         self.qol.last_geometry_snapshot = vp_outer.zip(vp_inner).and_then(|(outer, inner)| {
-            Self::sanitize_captured_window_geometry(
+            Self::capture_window_geometry_for_zoom(
                 outer.min.x,
                 outer.min.y,
                 inner.width(),
                 inner.height(),
+                vp_zoom,
             )
         });
         self.qol.geometry_dirty_since = None;
@@ -2199,12 +2346,14 @@ impl MainWindow {
             {
                 self.show_first_install_modal = true;
             }
+            self.maybe_check_post_update_notes_after_state_ready();
             if warm.installed_version.is_some() {
                 self.installed_version = warm.installed_version;
             }
             if warm.installed_studio_version.is_some() {
                 self.installed_studio_version = warm.installed_studio_version;
             }
+            self.cached_rustudio_exe = warm.cached_rustudio_exe;
             self.cached_desktop_shortcut_exists = warm.desktop_shortcut_exists;
             self.cached_taskbar_shortcut_exists = warm.taskbar_shortcut_exists;
             self.cached_hw_specs = warm.hw_specs;
@@ -3446,7 +3595,7 @@ impl MainWindow {
         screen_rect: egui::Rect,
         match_count: usize,
     ) -> (egui::Pos2, egui::Pos2, f32, f32, f32) {
-        let list_width = 288.0_f32;
+        let list_width = 288.0_f32.min((screen_rect.width() - 20.0).max(160.0));
         let doc_width = 244.0_f32;
         let item_height = 23.0_f32;
         let header_height = 28.0_f32;
@@ -3460,13 +3609,13 @@ impl MainWindow {
         let space_below = (screen_rect.max.y - edge_pad) - below_y;
         let space_above = (caret_screen_pos.y - caret_clearance) - (screen_rect.min.y + edge_pad);
 
+        let max_list_y = (screen_rect.max.y - total_list_height - edge_pad)
+            .max(screen_rect.min.y + edge_pad);
         let list_y = if space_below >= total_list_height || space_below >= space_above {
-            below_y
-                .min(screen_rect.max.y - total_list_height - edge_pad)
-                .max(below_y)
+            below_y.clamp(screen_rect.min.y + edge_pad, max_list_y)
         } else {
             (caret_screen_pos.y - total_list_height - caret_clearance)
-                .max(screen_rect.min.y + edge_pad)
+                .clamp(screen_rect.min.y + edge_pad, max_list_y)
         };
 
         let min_x = editor_rect.min.x.max(screen_rect.min.x + edge_pad);
@@ -3701,72 +3850,98 @@ impl MainWindow {
                     });
             });
 
-        // Side-by-Side Documentation Card (never bloats vertical popup over code lines)
+        // Side-by-Side Documentation Card (skip if neither side nor non-overlapping vertical space fits)
+        let total_list_h = 28.0 + list_height + 10.0;
+        let doc_height_est = 132.0_f32;
+        let list_rect = egui::Rect::from_min_size(list_pos, egui::vec2(list_width, total_list_h));
+        let doc_rect = egui::Rect::from_min_size(doc_pos, egui::vec2(doc_width, doc_height_est));
+        let doc_fits_cleanly = !list_rect.intersects(doc_rect)
+            && doc_rect.min.x >= screen_rect.min.x + 4.0
+            && doc_rect.max.x <= screen_rect.max.x - 4.0
+            && doc_rect.min.y >= screen_rect.min.y + 4.0
+            && doc_rect.max.y <= screen_rect.max.y - 4.0;
         let selected_flag = matches[selected_idx];
-        egui::Area::new(egui::Id::new("autocomplete_doc_area"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(doc_pos)
-            .interactable(false)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::none()
-                    .fill(menu_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, accent_blue))
-                    .rounding(egui::Rounding::same(8.0))
-                    .inner_margin(egui::Margin::same(0.0))
-                    .show(ui, |ui| {
-                        ui.set_width(doc_width);
+        if doc_fits_cleanly {
+            egui::Area::new(egui::Id::new("autocomplete_doc_area"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(doc_pos)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::none()
+                        .fill(menu_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, accent_blue))
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(0.0))
+                        .show(ui, |ui| {
+                            ui.set_width(doc_width);
 
-                        egui::Frame::none()
-                            .fill(container_bg)
-                            .rounding(egui::Rounding {
-                                nw: 8.0,
-                                ne: 8.0,
-                                sw: 0.0,
-                                se: 0.0,
-                            })
-                            .inner_margin(egui::Margin::symmetric(9.0, 5.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(selected_flag.category.as_str())
-                                            .size(10.0)
-                                            .color(accent_cyan)
-                                            .strong(),
+                            egui::Frame::none()
+                                .fill(container_bg)
+                                .rounding(egui::Rounding {
+                                    nw: 8.0,
+                                    ne: 8.0,
+                                    sw: 0.0,
+                                    se: 0.0,
+                                })
+                                .inner_margin(egui::Margin::symmetric(9.0, 5.0))
+                                .show(ui, |ui| {
+                                    let default_hint = Self::format_autocomplete_default_hint(
+                                        selected_flag.default_val_str,
                                     );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new(format!("Default: {}", selected_flag.default_val_str))
-                                                .size(9.5)
-                                                .color(egui::Color32::from_rgb(135, 200, 255)),
+                                            egui::RichText::new(selected_flag.category.as_str())
+                                                .size(10.0)
+                                                .color(accent_cyan)
+                                                .strong(),
                                         );
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!("Default: {}", default_hint))
+                                                        .size(9.5)
+                                                        .color(egui::Color32::from_rgb(135, 200, 255)),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
                                     });
                                 });
-                            });
 
-                        egui::Frame::none()
-                            .inner_margin(egui::Margin::symmetric(9.0, 7.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(selected_flag.name)
-                                        .font(egui::FontId::monospace(10.5))
-                                        .color(egui::Color32::WHITE)
-                                        .strong(),
-                                );
-                                ui.add_space(3.0);
-                                ui.label(
-                                    egui::RichText::new(selected_flag.description)
-                                        .size(10.5)
-                                        .color(text_primary),
-                                );
-                                ui.add_space(5.0);
-                                ui.label(
-                                    egui::RichText::new("Tab/Enter Insert | Esc Close | Ctrl+Space")
-                                        .size(9.0)
-                                        .color(text_muted),
-                                );
-                            });
-                    });
-            });
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin::symmetric(9.0, 7.0))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(selected_flag.name)
+                                                .font(egui::FontId::monospace(10.5))
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(selected_flag.description)
+                                                .size(10.5)
+                                                .color(text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(5.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("Tab/Enter Insert | Esc Close | Ctrl+Space")
+                                                .size(9.0)
+                                                .color(text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                });
+        }
 
         if close_clicked {
             self.autocomplete_dismissed_token = Some(context.token().to_string());
@@ -4199,20 +4374,34 @@ impl MainWindow {
             vk_suffix
         );
 
-        ui.horizontal_wrapped(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-            if ui.is_rect_visible(icon_rect) {
-                paint_ui_icon(ui.painter(), icon_rect, UiIcon::CpuGpu, palette.accent_primary);
-            }
-            ui.label(
-                egui::RichText::new(gpu_line)
-                    .size(10.8)
-                    .monospace()
-                    .color(palette.text_primary),
-            );
-            let rec_icon = crate::ui::icons::icon_for_rendering_api(&specs.recommended_api);
-            let rec_icon_color =
-                crate::ui::icons::color_for_rendering_api(&specs.recommended_api, palette);
+        let rec_icon = crate::ui::icons::icon_for_rendering_api(&specs.recommended_api);
+        let rec_icon_color =
+            crate::ui::icons::color_for_rendering_api(&specs.recommended_api, palette);
+        let avail_w = ui.available_width().max(120.0);
+        let gpu_text_w = ui
+            .fonts(|f| {
+                f.layout_no_wrap(
+                    gpu_line.clone(),
+                    egui::FontId::monospace(10.8),
+                    palette.text_primary,
+                )
+                .size()
+                .x
+            });
+        let pill_text_w = ui
+            .fonts(|f| {
+                f.layout_no_wrap(
+                    rec_badge.to_string(),
+                    egui::FontId::proportional(10.5),
+                    rec_color,
+                )
+                .size()
+                .x
+            });
+        let pill_total_w = 12.0 + 4.0 + pill_text_w + 14.0;
+        let inline_pill_fits = (14.0 + 8.0 + gpu_text_w + 8.0 + pill_total_w) <= avail_w;
+
+        let render_rec_pill = |ui: &mut egui::Ui| {
             let pill = egui::Frame::none()
                 .fill(palette.pill_bg)
                 .stroke(egui::Stroke::new(1.0_f32, rec_color))
@@ -4236,18 +4425,55 @@ impl MainWindow {
                     });
                 })
                 .response;
-            if !specs.recommended_api_reason.is_empty() {
-                if show_reason_inline {
-                    ui.label(
-                        egui::RichText::new(&specs.recommended_api_reason)
-                            .size(10.5)
-                            .color(palette.text_muted),
-                    );
-                } else {
-                    pill_resp.on_hover_text(&specs.recommended_api_reason);
-                }
+            if !specs.recommended_api_reason.is_empty() && !show_reason_inline {
+                pill_resp.on_hover_text(&specs.recommended_api_reason);
+            }
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            if ui.is_rect_visible(icon_rect) {
+                paint_ui_icon(ui.painter(), icon_rect, UiIcon::CpuGpu, palette.accent_primary);
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(gpu_line)
+                        .size(10.8)
+                        .monospace()
+                        .color(palette.text_primary),
+                )
+                .wrap(),
+            );
+            if inline_pill_fits {
+                render_rec_pill(ui);
             }
         });
+        if !inline_pill_fits {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                render_rec_pill(ui);
+                if show_reason_inline && !specs.recommended_api_reason.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&specs.recommended_api_reason)
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        } else if show_reason_inline && !specs.recommended_api_reason.is_empty() {
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&specs.recommended_api_reason)
+                        .size(10.5)
+                        .color(palette.text_muted),
+                )
+                .wrap(),
+            );
+        }
     }
 
     fn render_smart_fps_card(&mut self, ui: &mut egui::Ui) {
@@ -4309,7 +4535,7 @@ impl MainWindow {
                             &self.config.rendering_api,
                             &palette,
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (api_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(13.0, 13.0),
@@ -4356,8 +4582,9 @@ impl MainWindow {
                 );
 
                 ui.add_space(6.0);
-                let cta_max_w = ui.available_width().min(360.0);
-                let restore_max_w = ui.available_width().min(190.0);
+                let avail_cta_w = ui.available_width().max(120.0);
+                let cta_max_w = avail_cta_w.min(360.0);
+                let restore_max_w = avail_cta_w.min(190.0);
                 ui.horizontal_wrapped(|ui| {
                     let unified_btn = egui::Button::new(
                         egui::RichText::new(format!(
@@ -4369,6 +4596,7 @@ impl MainWindow {
                         .strong()
                         .color(egui::Color32::from_rgb(16, 16, 22)),
                     )
+                    .wrap()
                     .fill(cta_fill)
                     .min_size(egui::vec2(cta_max_w, 32.0));
 
@@ -4387,6 +4615,7 @@ impl MainWindow {
                         if ui
                             .add(
                                 egui::Button::new(tr_str(ui_lang, "Undo / Restore Previous Settings"))
+                                    .wrap()
                                     .min_size(egui::vec2(restore_max_w, 32.0)),
                             )
                             .on_hover_text(tr_str(
@@ -4478,6 +4707,7 @@ impl MainWindow {
                             .strong()
                             .color(egui::Color32::from_rgb(16, 16, 22)),
                     )
+                    .wrap()
                     .fill(cta_fill);
                     if ui
                         .add(unified_btn)
@@ -4997,7 +5227,24 @@ impl MainWindow {
         }
     }
 
+    pub(in crate::ui) fn refresh_rustudio_detection(&mut self) {
+        self.cached_rustudio_exe =
+            crate::launcher::fast_launch::FastLaunchEngine::resolve_rustudio_exe(&self.config);
+    }
+
+    pub(in crate::ui) fn is_rustudio_active(&self) -> bool {
+        self.config.use_rustudio_for_studio && self.cached_rustudio_exe.is_some()
+    }
+
     pub(in crate::ui) fn launch_roblox_studio(&mut self, place: Option<&std::path::Path>) {
+        self.launch_roblox_studio_with_mode(place, &[]);
+    }
+
+    pub(in crate::ui) fn launch_roblox_studio_with_mode(
+        &mut self,
+        place: Option<&std::path::Path>,
+        extra_flags: &[&str],
+    ) {
         if self.config != self.last_saved_config {
             self.save_config_checked();
         }
@@ -5012,26 +5259,81 @@ impl MainWindow {
                 self.refresh_flags_disk_timestamp();
             }
         }
+        let forced_official = extra_flags
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("--official-studio"));
+        let forced_rustudio = extra_flags
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("--rustudio"));
+        let using_rustudio = !forced_official && (forced_rustudio || self.is_rustudio_active());
+
         if crate::launcher::gpu_driver::is_test_harness_active() {
             self.cached_studio_running = true;
+            let msg = if using_rustudio {
+                "RuStudio launcher started (test harness)!"
+            } else {
+                "Roblox Studio splash launcher started (test harness)!"
+            };
+            self.status_msg = Some((msg.to_string(), false, Instant::now()));
+            return;
+        }
+        match crate::ui::splash::SplashApp::spawn_studio_loader_process_with_flags(place, extra_flags) {
+            Ok(_) => {
+                self.cached_studio_running = true;
+                let msg = if using_rustudio {
+                    "Launching RuStudio (fast native editor)!"
+                } else {
+                    "Roblox Studio splash launcher started with Studio FastFlags!"
+                };
+                self.status_msg = Some((msg.to_string(), false, Instant::now()));
+            }
+            Err(err) => {
+                self.status_msg = Some((
+                    format!("Failed to start Studio launcher: {}", err),
+                    true,
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
+    pub(in crate::ui) fn launch_rustudio_place_id(&mut self, place_id: u64) {
+        if self.config != self.last_saved_config {
+            self.save_config_checked();
+        }
+        if self.cached_rustudio_exe.is_none() {
+            self.refresh_rustudio_detection();
+        }
+        if self.cached_rustudio_exe.is_none() {
             self.status_msg = Some((
-                "Roblox Studio splash launcher started (test harness)!".to_string(),
+                "RuStudio not found -- install RuStudio or pick rustudio.exe in Setup & Maintenance.".to_string(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        }
+        if crate::launcher::gpu_driver::is_test_harness_active() {
+            self.status_msg = Some((
+                format!("Opening Place #{} in RuStudio (test harness)!", place_id),
                 false,
                 Instant::now(),
             ));
             return;
         }
-        match crate::ui::splash::SplashApp::spawn_studio_loader_process(place) {
+        match crate::ui::splash::SplashApp::spawn_rustudio_place_loader(place_id) {
             Ok(_) => {
-                self.cached_studio_running = true;
                 self.status_msg = Some((
-                    "Roblox Studio splash launcher started with Studio FastFlags!".to_string(),
+                    format!("Opening Place #{} directly in RuStudio...", place_id),
                     false,
                     Instant::now(),
                 ));
             }
             Err(err) => {
-                self.status_msg = Some((format!("Failed to start Roblox Studio launcher: {}", err), true, Instant::now()));
+                self.status_msg = Some((
+                    format!("Failed to launch RuStudio for Place #{}: {}", place_id, err),
+                    true,
+                    Instant::now(),
+                ));
             }
         }
     }
@@ -5149,7 +5451,11 @@ impl MainWindow {
         }
     }
 
-    fn render_control_button(ui: &mut egui::Ui, control: WindowControl) -> egui::Response {
+    fn render_control_button(
+        ui: &mut egui::Ui,
+        control: WindowControl,
+        is_maximized: bool,
+    ) -> egui::Response {
         let size = egui::vec2(26.0, 22.0);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         let painter = ui.painter();
@@ -5178,8 +5484,23 @@ impl MainWindow {
                 painter.line_segment([p1, p2], stroke);
             }
             WindowControl::Maximize => {
-                let box_rect = egui::Rect::from_center_size(center, egui::vec2(8.5, 8.5));
-                painter.rect_stroke(box_rect, 0.0, stroke);
+                if is_maximized {
+                    let front = egui::Rect::from_center_size(
+                        egui::pos2(center.x - 1.0, center.y + 1.0),
+                        egui::vec2(7.0, 7.0),
+                    );
+                    painter.rect_stroke(front, 0.0, stroke);
+                    let back_tl = egui::pos2(front.min.x + 2.0, front.min.y - 2.0);
+                    let back_tr = egui::pos2(front.max.x + 2.0, front.min.y - 2.0);
+                    let back_br = egui::pos2(front.max.x + 2.0, front.max.y - 2.0);
+                    painter.line_segment([egui::pos2(back_tl.x, front.min.y), back_tl], stroke);
+                    painter.line_segment([back_tl, back_tr], stroke);
+                    painter.line_segment([back_tr, back_br], stroke);
+                    painter.line_segment([back_br, egui::pos2(front.max.x, back_br.y)], stroke);
+                } else {
+                    let box_rect = egui::Rect::from_center_size(center, egui::vec2(8.5, 8.5));
+                    painter.rect_stroke(box_rect, 0.0, stroke);
+                }
             }
             WindowControl::Close => {
                 let r = 4.0;
@@ -5243,6 +5564,7 @@ impl MainWindow {
         }
         self.poll_startup_warm_and_shortcuts();
         self.poll_history_join_check_result();
+        self.poll_crash_submit_result();
         self.handle_global_shortcuts(ctx);
         let active_ui_lang = crate::ui::i18n::effective_language(&self.config);
         crate::ui::style::StyleManager::ensure_fonts_for_language(ctx, active_ui_lang);
@@ -5264,6 +5586,7 @@ impl MainWindow {
             || self.studio_install_active.load(std::sync::atomic::Ordering::SeqCst)
             || self.studio_update_check_active.load(std::sync::atomic::Ordering::SeqCst)
             || self.launcher_update_active.load(std::sync::atomic::Ordering::SeqCst)
+            || self.qol.crash_submit_active.load(std::sync::atomic::Ordering::Relaxed)
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -5764,79 +6087,87 @@ impl MainWindow {
             let mut do_notes = false;
             let mut auto_check_pref = self.config.auto_check_launcher_updates;
 
+            let modal_max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 470.0);
+            let modal_max_h = (ctx.screen_rect().height() - 96.0).clamp(120.0, 520.0);
             egui::Window::new("OxideStrap Update Available")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_max_width(470.0);
-                    ui.colored_label(
-                        egui::Color32::from_rgb(0, 210, 255),
-                        egui::RichText::new(format!("OxideStrap {} is ready to install!", info.tag_name))
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(format!(
-                        "You are running {}. This release is fully published and OxideStrap verifies its file size and SHA-256 before installing anything. OxideStrap restarts itself when the update finishes. Your settings are kept.",
-                        OxideStrapUpdater::CURRENT_VERSION
-                    ));
-                    if let Some(ref name) = info.asset_name {
-                        let size_txt = info
-                            .asset_size
-                            .map(|s| format!(" ({:.1} MB)", s as f64 / 1_048_576.0))
-                            .unwrap_or_default();
-                        ui.add_space(3.0);
-                        ui.weak(format!("Download: {}{}", name, size_txt));
-                    }
-                    ui.add_space(10.0);
-
-                    if is_self_updating {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
+                    ui.set_max_width(modal_max_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("modal_update_available_scroll")
+                        .max_height(modal_max_h)
+                        .show(ui, |ui| {
+                            ui.set_max_width(modal_max_w);
                             ui.colored_label(
-                                egui::Color32::from_rgb(0, 215, 255),
-                                "Downloading, verifying & installing update...",
+                                egui::Color32::from_rgb(0, 210, 255),
+                                egui::RichText::new(format!("OxideStrap {} is ready to install!", info.tag_name))
+                                    .strong()
+                                    .size(15.0),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(format!(
+                                "You are running {}. This release is fully published and OxideStrap verifies its file size and SHA-256 before installing anything. OxideStrap restarts itself when the update finishes. Your settings are kept.",
+                                OxideStrapUpdater::CURRENT_VERSION
+                            ));
+                            if let Some(ref name) = info.asset_name {
+                                let size_txt = info
+                                    .asset_size
+                                    .map(|s| format!(" ({:.1} MB)", s as f64 / 1_048_576.0))
+                                    .unwrap_or_default();
+                                ui.add_space(3.0);
+                                ui.weak(format!("Download: {}{}", name, size_txt));
+                            }
+                            ui.add_space(10.0);
+
+                            if is_self_updating {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spinner();
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(0, 215, 255),
+                                        "Downloading, verifying & installing update...",
+                                    );
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Update Now")
+                                                    .strong()
+                                                    .color(egui::Color32::BLACK),
+                                            )
+                                            .fill(egui::Color32::from_rgb(75, 238, 155))
+                                            .min_size(egui::vec2(120.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        do_update = true;
+                                    }
+                                    if ui
+                                        .add_sized([130.0, 28.0], egui::Button::new("Remind Me Later"))
+                                        .clicked()
+                                    {
+                                        do_later = true;
+                                    }
+                                    if ui
+                                        .add_sized([130.0, 28.0], egui::Button::new("Skip This Version"))
+                                        .clicked()
+                                    {
+                                        do_skip = true;
+                                    }
+                                    if ui.small_button("Release Notes").clicked() {
+                                        do_notes = true;
+                                    }
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.checkbox(
+                                &mut auto_check_pref,
+                                "Check for updates automatically (always asks before installing)",
                             );
                         });
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Update Now")
-                                            .strong()
-                                            .color(egui::Color32::BLACK),
-                                    )
-                                    .fill(egui::Color32::from_rgb(75, 238, 155))
-                                    .min_size(egui::vec2(120.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                do_update = true;
-                            }
-                            if ui
-                                .add_sized([130.0, 28.0], egui::Button::new("Remind Me Later"))
-                                .clicked()
-                            {
-                                do_later = true;
-                            }
-                            if ui
-                                .add_sized([130.0, 28.0], egui::Button::new("Skip This Version"))
-                                .clicked()
-                            {
-                                do_skip = true;
-                            }
-                            if ui.small_button("Release Notes").clicked() {
-                                do_notes = true;
-                            }
-                        });
-                    }
-                    ui.add_space(8.0);
-                    ui.checkbox(
-                        &mut auto_check_pref,
-                        "Check for updates automatically (always asks before installing)",
-                    );
                 });
 
             if auto_check_pref != self.config.auto_check_launcher_updates {
@@ -5868,116 +6199,124 @@ impl MainWindow {
             let mut exec_pair: Option<(bool, bool)> = None;
             let mut close_prompt = false;
 
+            let modal_max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 450.0);
+            let modal_max_h = (ctx.screen_rect().height() - 96.0).clamp(120.0, 520.0);
             egui::Window::new("Shortcut Already Exists")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_max_width(450.0);
-                    match prompt {
-                        PendingShortcutPrompt::Desktop => {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 200, 80),
-                                egui::RichText::new("OxideStrap is already on your Desktop!")
-                                    .strong()
-                                    .size(14.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                "An OxideStrap shortcut already exists on your Windows Desktop. Would you like to replace/refresh it anyway, or keep the existing shortcut?",
-                            );
-                            ui.add_space(12.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .button(
-                                        egui::RichText::new("Yes, Replace Desktop Shortcut")
+                    ui.set_max_width(modal_max_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("modal_shortcut_exists_scroll")
+                        .max_height(modal_max_h)
+                        .show(ui, |ui| {
+                            ui.set_max_width(modal_max_w);
+                            match prompt {
+                                PendingShortcutPrompt::Desktop => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 200, 80),
+                                        egui::RichText::new("OxideStrap is already on your Desktop!")
                                             .strong()
-                                            .color(egui::Color32::from_rgb(80, 240, 150)),
-                                    )
-                                    .clicked()
-                                {
-                                    exec_pair = Some((true, false));
+                                            .size(14.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        "An OxideStrap shortcut already exists on your Windows Desktop. Would you like to replace/refresh it anyway, or keep the existing shortcut?",
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("Yes, Replace Desktop Shortcut")
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(80, 240, 150)),
+                                            )
+                                            .clicked()
+                                        {
+                                            exec_pair = Some((true, false));
+                                        }
+                                        if ui.button("No, Keep Existing").clicked() {
+                                            close_prompt = true;
+                                        }
+                                    });
                                 }
-                                if ui.button("No, Keep Existing").clicked() {
-                                    close_prompt = true;
-                                }
-                            });
-                        }
-                        PendingShortcutPrompt::Taskbar => {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 200, 80),
-                                egui::RichText::new("OxideStrap is already on your Taskbar!")
-                                    .strong()
-                                    .size(14.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                "An OxideStrap shortcut is already pinned in your Windows Taskbar folder. Would you like to replace/refresh it anyway, or keep the existing shortcut?",
-                            );
-                            ui.add_space(12.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .button(
-                                        egui::RichText::new("Yes, Replace Taskbar Shortcut")
+                                PendingShortcutPrompt::Taskbar => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 200, 80),
+                                        egui::RichText::new("OxideStrap is already on your Taskbar!")
                                             .strong()
-                                            .color(egui::Color32::from_rgb(80, 240, 150)),
-                                    )
-                                    .clicked()
-                                {
-                                    exec_pair = Some((false, true));
+                                            .size(14.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        "An OxideStrap shortcut is already pinned in your Windows Taskbar folder. Would you like to replace/refresh it anyway, or keep the existing shortcut?",
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("Yes, Replace Taskbar Shortcut")
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(80, 240, 150)),
+                                            )
+                                            .clicked()
+                                        {
+                                            exec_pair = Some((false, true));
+                                        }
+                                        if ui.button("No, Keep Existing").clicked() {
+                                            close_prompt = true;
+                                        }
+                                    });
                                 }
-                                if ui.button("No, Keep Existing").clicked() {
-                                    close_prompt = true;
+                                PendingShortcutPrompt::Both {
+                                    desktop_exists,
+                                    taskbar_exists,
+                                } => {
+                                    let loc_label = match (desktop_exists, taskbar_exists) {
+                                        (true, true) => "both your Desktop and Taskbar",
+                                        (true, false) => "your Desktop",
+                                        (false, true) => "your Taskbar",
+                                        (false, false) => "your Desktop/Taskbar",
+                                    };
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 200, 80),
+                                        egui::RichText::new(format!(
+                                            "OxideStrap is already on {}!",
+                                            loc_label
+                                        ))
+                                        .strong()
+                                        .size(14.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(format!(
+                                        "OxideStrap already has a shortcut on {}. Would you like to replace/refresh both shortcuts, or only add what is missing?",
+                                        loc_label
+                                    ));
+                                    ui.add_space(12.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("Replace & Refresh Both")
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(80, 240, 150)),
+                                            )
+                                            .clicked()
+                                        {
+                                            exec_pair = Some((true, true));
+                                        }
+                                        if !(desktop_exists && taskbar_exists) {
+                                            if ui.button("Only Add Missing Shortcut").clicked() {
+                                                exec_pair = Some((!desktop_exists, !taskbar_exists));
+                                            }
+                                        }
+                                        if ui.button("Cancel (Keep Existing)").clicked() {
+                                            close_prompt = true;
+                                        }
+                                    });
                                 }
-                            });
-                        }
-                        PendingShortcutPrompt::Both {
-                            desktop_exists,
-                            taskbar_exists,
-                        } => {
-                            let loc_label = match (desktop_exists, taskbar_exists) {
-                                (true, true) => "both your Desktop and Taskbar",
-                                (true, false) => "your Desktop",
-                                (false, true) => "your Taskbar",
-                                (false, false) => "your Desktop/Taskbar",
-                            };
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 200, 80),
-                                egui::RichText::new(format!(
-                                    "OxideStrap is already on {}!",
-                                    loc_label
-                                ))
-                                .strong()
-                                .size(14.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(format!(
-                                "OxideStrap already has a shortcut on {}. Would you like to replace/refresh both shortcuts, or only add what is missing?",
-                                loc_label
-                            ));
-                            ui.add_space(12.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .button(
-                                        egui::RichText::new("Replace & Refresh Both")
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(80, 240, 150)),
-                                    )
-                                    .clicked()
-                                {
-                                    exec_pair = Some((true, true));
-                                }
-                                if !(desktop_exists && taskbar_exists) {
-                                    if ui.button("Only Add Missing Shortcut").clicked() {
-                                        exec_pair = Some((!desktop_exists, !taskbar_exists));
-                                    }
-                                }
-                                if ui.button("Cancel (Keep Existing)").clicked() {
-                                    close_prompt = true;
-                                }
-                            });
-                        }
-                    }
+                            }
+                        });
                 });
 
             if let Some((do_d, do_t)) = exec_pair {
@@ -6023,232 +6362,258 @@ impl MainWindow {
                 let is_busy = self
                     .vc_runtime_installing
                     .load(std::sync::atomic::Ordering::SeqCst);
+                let modal_max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 450.0);
+                let modal_max_h = (ctx.screen_rect().height() - 96.0).clamp(120.0, 520.0);
                 egui::Window::new("Install Microsoft Visual C++ Runtime?")
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                     .show(ctx, |ui| {
-                        ui.set_max_width(450.0);
-                        ui.label(
-                            egui::RichText::new("VCRUNTIME140.dll was not found on this PC")
-                                .color(egui::Color32::from_rgb(120, 200, 255))
-                                .strong()
-                                .size(14.0),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            "OxideStrap runs standalone without it, but Roblox and other apps may require \
-                            Microsoft's Visual C++ 2015-2022 Redistributable.\n\n\
-                            Would you like OxideStrap to download and install it silently in the background?",
-                        );
-                        if let Some(ref status) = self.vc_runtime_status {
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(status)
-                                    .color(egui::Color32::from_rgb(255, 190, 110))
-                                    .size(12.0),
-                            );
-                        }
-                        ui.add_space(12.0);
-                        if is_busy {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Downloading and installing Microsoft Visual C++ Runtime silently...");
-                            });
-                        } else {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button(
-                                        egui::RichText::new("Yes, Install Silently")
-                                            .color(egui::Color32::from_rgb(110, 235, 150))
-                                            .strong(),
-                                    )
-                                    .clicked()
-                                {
-                                    if !self
-                                        .vc_runtime_installing
-                                        .swap(true, std::sync::atomic::Ordering::SeqCst)
-                                    {
-                                        self.vc_runtime_status = None;
-                                        let flag = std::sync::Arc::clone(&self.vc_runtime_installing);
-                                        let slot = std::sync::Arc::clone(&self.vc_runtime_result);
-                                        let ctx_clone = ctx.clone();
-                                        std::thread::spawn(move || {
-                                            let _guard = ResetBoolOnDrop(flag);
-                                            let res =
-                                                crate::launcher::os_compat::install_vc_redist_headlessly();
-                                            if let Ok(mut g) = slot.lock() {
-                                                *g = Some(res);
-                                            }
-                                            drop(_guard);
-                                            ctx_clone.request_repaint();
-                                        });
-                                    }
+                        ui.set_max_width(modal_max_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt("modal_vc_runtime_scroll")
+                            .max_height(modal_max_h)
+                            .show(ui, |ui| {
+                                ui.set_max_width(modal_max_w);
+                                ui.label(
+                                    egui::RichText::new("VCRUNTIME140.dll was not found on this PC")
+                                        .color(egui::Color32::from_rgb(120, 200, 255))
+                                        .strong()
+                                        .size(14.0),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    "OxideStrap runs standalone without it, but Roblox and other apps may require \
+                                    Microsoft's Visual C++ 2015-2022 Redistributable.\n\n\
+                                    Would you like OxideStrap to download and install it silently in the background?",
+                                );
+                                if let Some(ref status) = self.vc_runtime_status {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(status)
+                                            .color(egui::Color32::from_rgb(255, 190, 110))
+                                            .size(12.0),
+                                    );
                                 }
-                                ui.add_space(8.0);
-                                if ui.button("No, Skip").clicked() {
-                                    self.show_vc_runtime_modal = false;
-                                    self.state.vc_runtime_prompt_dismissed = true;
-                                    self.user_mutated_state = true;
-                                    let _ = AppState::update_atomic(|state| {
-                                        state.vc_runtime_prompt_dismissed = true;
+                                ui.add_space(12.0);
+                                if is_busy {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spinner();
+                                        ui.label("Downloading and installing Microsoft Visual C++ Runtime silently...");
                                     });
-                                    self.state_disk_cache = None;
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("Yes, Install Silently")
+                                                    .color(egui::Color32::from_rgb(110, 235, 150))
+                                                    .strong(),
+                                            )
+                                            .clicked()
+                                        {
+                                            if !self
+                                                .vc_runtime_installing
+                                                .swap(true, std::sync::atomic::Ordering::SeqCst)
+                                            {
+                                                self.vc_runtime_status = None;
+                                                let flag = std::sync::Arc::clone(&self.vc_runtime_installing);
+                                                let slot = std::sync::Arc::clone(&self.vc_runtime_result);
+                                                let ctx_clone = ctx.clone();
+                                                std::thread::spawn(move || {
+                                                    let _guard = ResetBoolOnDrop(flag);
+                                                    let res =
+                                                        crate::launcher::os_compat::install_vc_redist_headlessly();
+                                                    if let Ok(mut g) = slot.lock() {
+                                                        *g = Some(res);
+                                                    }
+                                                    drop(_guard);
+                                                    ctx_clone.request_repaint();
+                                                });
+                                            }
+                                        }
+                                        ui.add_space(8.0);
+                                        if ui.button("No, Skip").clicked() {
+                                            self.show_vc_runtime_modal = false;
+                                            self.state.vc_runtime_prompt_dismissed = true;
+                                            self.user_mutated_state = true;
+                                            let _ = AppState::update_atomic(|state| {
+                                                state.vc_runtime_prompt_dismissed = true;
+                                            });
+                                            self.state_disk_cache = None;
+                                        }
+                                    });
                                 }
                             });
-                        }
                     });
             }
         }
 
         // Render OS Compatibility Warning modal if triggered on Windows 7/8
         if self.show_os_warning_modal {
+            let modal_max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 440.0);
+            let modal_max_h = (ctx.screen_rect().height() - 96.0).clamp(120.0, 520.0);
             egui::Window::new("Windows OS Compatibility Advisory")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_max_width(440.0);
-                    ui.label(
-                        egui::RichText::new("Roblox Corporation Dropped Windows 7/8 Support")
-                            .color(egui::Color32::from_rgb(255, 180, 50))
-                            .strong()
-                            .size(14.0),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        "Roblox Corporation officially deprecated Windows 7, 8, and 8.1 in 2024. \
-                        The Roblox 64-bit client with Hyperion (Byfron) Anti-Cheat strictly mandates 64-bit Windows 10 or Windows 11.\n\n\
-                        Running Roblox on this version of Windows will likely cause it to crash immediately or fail to launch."
-                    );
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(egui::RichText::new("Launch Anyway").color(egui::Color32::from_rgb(255, 200, 100))).clicked() {
-                            self.show_os_warning_modal = false;
-                            if self.evaluate_prelaunch_crash_guard() {
-                                self.spawn_loader();
-                            }
-                        }
-                        ui.add_space(8.0);
-                        if ui.button("Dismiss").clicked() {
-                            self.show_os_warning_modal = false;
-                        }
-                    });
+                    ui.set_max_width(modal_max_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("modal_os_warning_scroll")
+                        .max_height(modal_max_h)
+                        .show(ui, |ui| {
+                            ui.set_max_width(modal_max_w);
+                            ui.label(
+                                egui::RichText::new("Roblox Corporation Dropped Windows 7/8 Support")
+                                    .color(egui::Color32::from_rgb(255, 180, 50))
+                                    .strong()
+                                    .size(14.0),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                "Roblox Corporation officially deprecated Windows 7, 8, and 8.1 in 2024. \
+                                The Roblox 64-bit client with Hyperion (Byfron) Anti-Cheat strictly mandates 64-bit Windows 10 or Windows 11.\n\n\
+                                Running Roblox on this version of Windows will likely cause it to crash immediately or fail to launch."
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button(egui::RichText::new("Launch Anyway").color(egui::Color32::from_rgb(255, 200, 100))).clicked() {
+                                    self.show_os_warning_modal = false;
+                                    if self.evaluate_prelaunch_crash_guard() {
+                                        self.spawn_loader();
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                if ui.button("Dismiss").clicked() {
+                                    self.show_os_warning_modal = false;
+                                }
+                            });
+                        });
                 });
         }
 
         // Pre-Launch Crash Doctor Guard modal (blocks launch when critical FastFlag conflicts/deprecated flags exist)
         if let Some(issues) = self.crash_doctor_guard_issues.clone() {
+            let modal_max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 480.0);
+            let modal_max_h = (ctx.screen_rect().height() - 96.0).clamp(120.0, 520.0);
+            let inner_list_h = (modal_max_h * 0.5).clamp(80.0, 180.0);
             egui::Window::new("Pre-Launch Crash Doctor Guard")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_max_width(480.0);
-                    ui.label(
-                        egui::RichText::new("Critical FastFlag Crash Risk Detected Before Launch")
-                            .color(egui::Color32::from_rgb(255, 100, 100))
-                            .strong()
-                            .size(14.0),
-                    );
-                    ui.add_space(6.0);
+                    ui.set_max_width(modal_max_w);
                     egui::ScrollArea::vertical()
-                        .max_height(180.0)
+                        .id_salt("modal_crash_doctor_body_scroll")
+                        .max_height(modal_max_h)
                         .show(ui, |ui| {
-                            for issue in &issues {
-                                ui.label(
-                                    egui::RichText::new(format!("- {}", issue.title))
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(255, 200, 90)),
-                                );
-                                ui.label(&issue.description);
-                                if !issue.affected_keys.is_empty() {
-                                    ui.weak(format!("Affected keys: {}", issue.affected_keys.join(", ")));
-                                }
-                                ui.weak(format!("Recommended: {}", issue.recommended_action));
-                                ui.add_space(6.0);
-                            }
-                        });
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(
-                                egui::RichText::new("1-Click Auto-Repair & Launch")
+                            ui.set_max_width(modal_max_w);
+                            ui.label(
+                                egui::RichText::new("Critical FastFlag Crash Risk Detected Before Launch")
+                                    .color(egui::Color32::from_rgb(255, 100, 100))
                                     .strong()
-                                    .color(egui::Color32::from_rgb(80, 235, 145)),
-                            )
-                            .clicked()
-                        {
-                            let mut player_flags = if !self.editing_studio_flags {
-                                self.flags_editor_text.clone()
-                            } else if let Some((ref cur, _, _)) = self.player_flags_stash {
-                                cur.clone()
-                            } else {
-                                FastFlagManager::get_live_flags_json(&self.config, None).0
-                            };
-                            let report = crate::launcher::crash_doctor::CrashDoctor::auto_repair(
-                                &mut self.config,
-                                &mut player_flags,
+                                    .size(14.0),
                             );
-                            self.save_config_checked();
-                            if let Ok((_, target_path)) = FastFlagManager::save_from_json(
-                                &player_flags,
-                                &mut self.config,
-                                None,
-                            ) {
-                                self.player_flags_stash = Some((
-                                    player_flags.clone(),
-                                    player_flags.clone(),
-                                    Some(target_path.clone()),
-                                ));
-                                if !self.editing_studio_flags {
-                                    self.record_active_flags_mutation(player_flags);
-                                    self.flags_editor_last_clean_text = self.flags_editor_text.clone();
-                                    self.flags_disk_path = Some(target_path);
-                                    self.flags_syntax_error = None;
-                                    self.refresh_flags_disk_timestamp();
-                                } else {
-                                    self.player_undo_history.record(&player_flags);
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("modal_crash_doctor_issues_scroll")
+                                .max_height(inner_list_h)
+                                .show(ui, |ui| {
+                                    for issue in &issues {
+                                        ui.label(
+                                            egui::RichText::new(format!("- {}", issue.title))
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(255, 200, 90)),
+                                        );
+                                        ui.label(&issue.description);
+                                        if !issue.affected_keys.is_empty() {
+                                            ui.weak(format!("Affected keys: {}", issue.affected_keys.join(", ")));
+                                        }
+                                        ui.weak(format!("Recommended: {}", issue.recommended_action));
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new("1-Click Auto-Repair & Launch")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(80, 235, 145)),
+                                    )
+                                    .clicked()
+                                {
+                                    let mut player_flags = if !self.editing_studio_flags {
+                                        self.flags_editor_text.clone()
+                                    } else if let Some((ref cur, _, _)) = self.player_flags_stash {
+                                        cur.clone()
+                                    } else {
+                                        FastFlagManager::get_live_flags_json(&self.config, None).0
+                                    };
+                                    let report = crate::launcher::crash_doctor::CrashDoctor::auto_repair(
+                                        &mut self.config,
+                                        &mut player_flags,
+                                    );
+                                    self.save_config_checked();
+                                    if let Ok((_, target_path)) = FastFlagManager::save_from_json(
+                                        &player_flags,
+                                        &mut self.config,
+                                        None,
+                                    ) {
+                                        self.player_flags_stash = Some((
+                                            player_flags.clone(),
+                                            player_flags.clone(),
+                                            Some(target_path.clone()),
+                                        ));
+                                        if !self.editing_studio_flags {
+                                            self.record_active_flags_mutation(player_flags);
+                                            self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                                            self.flags_disk_path = Some(target_path);
+                                            self.flags_syntax_error = None;
+                                            self.refresh_flags_disk_timestamp();
+                                        } else {
+                                            self.player_undo_history.record(&player_flags);
+                                        }
+                                    }
+                                    self.crash_doctor_guard_issues = None;
+                                    self.spawn_loader();
+                                    self.cached_roblox_running = true;
+                                    self.last_state_refresh = None;
+                                    self.status_msg = Some((
+                                        format!(
+                                            "Crash Doctor repaired {} issue(s); launching Roblox...",
+                                            report.repaired_issues
+                                        ),
+                                        false,
+                                        Instant::now(),
+                                    ));
                                 }
-                            }
-                            self.crash_doctor_guard_issues = None;
-                            self.spawn_loader();
-                            self.cached_roblox_running = true;
-                            self.last_state_refresh = None;
-                            self.status_msg = Some((
-                                format!(
-                                    "Crash Doctor repaired {} issue(s); launching Roblox...",
-                                    report.repaired_issues
-                                ),
-                                false,
-                                Instant::now(),
-                            ));
-                        }
-                        if ui
-                            .button(
-                                egui::RichText::new("Launch Anyway")
-                                    .color(egui::Color32::from_rgb(255, 200, 100)),
-                            )
-                            .clicked()
-                        {
-                            self.crash_doctor_guard_issues = None;
-                            self.save_config_checked();
-                            if self.config.autosave_enabled && !self.editing_studio_flags {
-                                if let Ok((_, target_path)) = self.save_active_editor_flags() {
-                                    self.flags_disk_path = Some(target_path);
-                                    self.flags_editor_last_clean_text = self.flags_editor_text.clone();
-                                    self.last_saved_config = self.config.clone();
-                                    self.refresh_flags_disk_timestamp();
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Launch Anyway")
+                                            .color(egui::Color32::from_rgb(255, 200, 100)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.crash_doctor_guard_issues = None;
+                                    self.save_config_checked();
+                                    if self.config.autosave_enabled && !self.editing_studio_flags {
+                                        if let Ok((_, target_path)) = self.save_active_editor_flags() {
+                                            self.flags_disk_path = Some(target_path);
+                                            self.flags_editor_last_clean_text = self.flags_editor_text.clone();
+                                            self.last_saved_config = self.config.clone();
+                                            self.refresh_flags_disk_timestamp();
+                                        }
+                                    }
+                                    self.spawn_loader_with_args(&["--splash", "--skip-crash-guard"]);
+                                    self.cached_roblox_running = true;
+                                    self.last_state_refresh = None;
                                 }
-                            }
-                            self.spawn_loader_with_args(&["--splash", "--skip-crash-guard"]);
-                            self.cached_roblox_running = true;
-                            self.last_state_refresh = None;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.crash_doctor_guard_issues = None;
-                        }
-                    });
+                                if ui.button("Cancel").clicked() {
+                                    self.crash_doctor_guard_issues = None;
+                                }
+                            });
+                        });
                 });
         }
 
@@ -6264,121 +6629,131 @@ impl MainWindow {
             let mut do_confirm = false;
             let mut do_cancel = false;
 
+            let modal_max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 620.0);
+            let modal_min_w = modal_max_w.min(480.0);
+            let modal_max_h = (ctx.screen_rect().height() - 96.0).clamp(120.0, 520.0);
+            let inner_diff_h = (modal_max_h * 0.55).clamp(80.0, 260.0);
             egui::Window::new("FastFlags Import Diff Preview")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_min_width(480.0);
-                    ui.set_max_width(620.0);
-                    ui.label(
-                        egui::RichText::new(format!("Previewing merge from: {}", source_label))
-                            .strong()
-                            .size(13.5)
-                            .color(egui::Color32::from_rgb(0, 215, 255)),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(80, 235, 145),
-                            format!("+{} Added", added.len()),
-                        );
-                        ui.label("|");
-                        ui.colored_label(
-                            egui::Color32::from_rgb(255, 200, 85),
-                            format!("~{} Modified", modified.len()),
-                        );
-                        ui.label("|");
-                        ui.colored_label(
-                            egui::Color32::from_rgb(255, 115, 115),
-                            format!("-{} Removed", removed.len()),
-                        );
-                        ui.label("|");
-                        ui.weak(format!("={} Unchanged ({} imported key(s))", unchanged_count, imported_count));
-                    });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
+                    ui.set_min_width(modal_min_w);
+                    ui.set_max_width(modal_max_w);
                     egui::ScrollArea::vertical()
-                        .id_salt("import_diff_preview_scroll")
-                        .max_height(260.0)
+                        .id_salt("modal_import_diff_body_scroll")
+                        .max_height(modal_max_h)
                         .show(ui, |ui| {
-                            if added.is_empty() && modified.is_empty() && removed.is_empty() {
-                                ui.weak("No flag changes detected (all imported keys already match current values).");
-                            } else {
-                                for (k, val) in &added {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                                        crate::ui::icons::paint_ui_icon(
-                                            ui.painter(),
-                                            r,
-                                            crate::ui::icons::UiIcon::Plus,
-                                            egui::Color32::from_rgb(80, 235, 145),
-                                        );
-                                        ui.monospace(k);
-                                        ui.weak("=");
-                                        ui.monospace(
-                                            egui::RichText::new(val.to_string())
-                                                .color(egui::Color32::from_rgb(80, 235, 145)),
-                                        );
-                                    });
-                                }
-                                for ch in &modified {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                                        crate::ui::icons::paint_ui_icon(
-                                            ui.painter(),
-                                            r,
-                                            crate::ui::icons::UiIcon::Edit,
-                                            egui::Color32::from_rgb(255, 200, 85),
-                                        );
-                                        ui.monospace(&ch.key);
-                                        ui.weak(":");
-                                        ui.monospace(
-                                            egui::RichText::new(ch.old_value.to_string())
-                                                .color(egui::Color32::from_rgb(255, 130, 130)),
-                                        );
-                                        ui.weak("->");
-                                        ui.monospace(
-                                            egui::RichText::new(ch.new_value.to_string())
-                                                .color(egui::Color32::from_rgb(80, 235, 145)),
-                                        );
-                                    });
-                                }
-                                for (k, val) in &removed {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                                        crate::ui::icons::paint_ui_icon(
-                                            ui.painter(),
-                                            r,
-                                            crate::ui::icons::UiIcon::Minus,
-                                            egui::Color32::from_rgb(255, 115, 115),
-                                        );
-                                        ui.monospace(k);
-                                        ui.weak("=");
-                                        ui.monospace(val.to_string());
-                                    });
-                                }
-                            }
-                        });
-
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(
-                                egui::RichText::new("Confirm Merge")
+                            ui.set_max_width(modal_max_w);
+                            ui.label(
+                                egui::RichText::new(format!("Previewing merge from: {}", source_label))
                                     .strong()
-                                    .color(egui::Color32::from_rgb(80, 235, 145)),
-                            )
-                            .clicked()
-                        {
-                            do_confirm = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            do_cancel = true;
-                        }
-                    });
+                                    .size(13.5)
+                                    .color(egui::Color32::from_rgb(0, 215, 255)),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(80, 235, 145),
+                                    format!("+{} Added", added.len()),
+                                );
+                                ui.label("|");
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 200, 85),
+                                    format!("~{} Modified", modified.len()),
+                                );
+                                ui.label("|");
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 115, 115),
+                                    format!("-{} Removed", removed.len()),
+                                );
+                                ui.label("|");
+                                ui.weak(format!("={} Unchanged ({} imported key(s))", unchanged_count, imported_count));
+                            });
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("import_diff_preview_scroll")
+                                .max_height(inner_diff_h)
+                                .show(ui, |ui| {
+                                    if added.is_empty() && modified.is_empty() && removed.is_empty() {
+                                        ui.weak("No flag changes detected (all imported keys already match current values).");
+                                    } else {
+                                        for (k, val) in &added {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                                                crate::ui::icons::paint_ui_icon(
+                                                    ui.painter(),
+                                                    r,
+                                                    crate::ui::icons::UiIcon::Plus,
+                                                    egui::Color32::from_rgb(80, 235, 145),
+                                                );
+                                                ui.monospace(k);
+                                                ui.weak("=");
+                                                ui.monospace(
+                                                    egui::RichText::new(val.to_string())
+                                                        .color(egui::Color32::from_rgb(80, 235, 145)),
+                                                );
+                                            });
+                                        }
+                                        for ch in &modified {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                                                crate::ui::icons::paint_ui_icon(
+                                                    ui.painter(),
+                                                    r,
+                                                    crate::ui::icons::UiIcon::Edit,
+                                                    egui::Color32::from_rgb(255, 200, 85),
+                                                );
+                                                ui.monospace(&ch.key);
+                                                ui.weak(":");
+                                                ui.monospace(
+                                                    egui::RichText::new(ch.old_value.to_string())
+                                                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                                                );
+                                                ui.weak("->");
+                                                ui.monospace(
+                                                    egui::RichText::new(ch.new_value.to_string())
+                                                        .color(egui::Color32::from_rgb(80, 235, 145)),
+                                                );
+                                            });
+                                        }
+                                        for (k, val) in &removed {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                                                crate::ui::icons::paint_ui_icon(
+                                                    ui.painter(),
+                                                    r,
+                                                    crate::ui::icons::UiIcon::Minus,
+                                                    egui::Color32::from_rgb(255, 115, 115),
+                                                );
+                                                ui.monospace(k);
+                                                ui.weak("=");
+                                                ui.monospace(val.to_string());
+                                            });
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Confirm Merge")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(80, 235, 145)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_confirm = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    do_cancel = true;
+                                }
+                            });
+                        });
                 });
 
             if do_confirm {
@@ -6486,7 +6861,8 @@ impl MainWindow {
             || self.launcher_update_active.load(std::sync::atomic::Ordering::Relaxed)
             || self.self_update_active.load(std::sync::atomic::Ordering::Relaxed)
             || self.is_syncing_online_flags.load(std::sync::atomic::Ordering::Relaxed)
-            || self.qol.history_join_check_active.load(std::sync::atomic::Ordering::Relaxed);
+            || self.qol.history_join_check_active.load(std::sync::atomic::Ordering::Relaxed)
+            || self.qol.crash_submit_active.load(std::sync::atomic::Ordering::Relaxed);
 
         let next_idle_wake = if any_bg_task_active {
             Duration::from_millis(120)
@@ -6583,6 +6959,7 @@ impl MainWindow {
             }
             for studio_pid in Self::studio_watcher_pids_to_attach(
                 self.cached_studio_running,
+                self.config.enable_crash_reports,
                 self.config.enable_discord_rpc,
                 self.config.discord_enable_studio_rpc,
                 crate::launcher::process::get_cached_roblox_studio_pids,
@@ -6711,6 +7088,7 @@ impl MainWindow {
             }
         }
         let target_scale = crate::config::sanitize_ui_scale(self.config.ui_scale);
+        let mut zoom_changed = false;
         if (self.active_ui_scale - target_scale).abs() > 1e-4
             || self.active_compact_density != self.config.compact_density
             || !crate::ui::style::StyleManager::is_ui_scale_and_density_applied(
@@ -6719,6 +7097,7 @@ impl MainWindow {
                 self.config.compact_density,
             )
         {
+            zoom_changed = (ctx.zoom_factor() - target_scale).abs() > 1e-4;
             self.active_ui_scale = target_scale;
             self.active_compact_density = self.config.compact_density;
             crate::ui::style::StyleManager::apply_ui_scale_and_density(
@@ -6726,6 +7105,10 @@ impl MainWindow {
                 self.active_ui_scale,
                 self.active_compact_density,
             );
+            if zoom_changed {
+                // Re-run this frame immediately at the new zoom_factor so scale changes take effect without a stale-zoom frame.
+                ctx.request_discard("ui_scale zoom changed");
+            }
             ctx.request_repaint();
         }
 
@@ -6736,24 +7119,31 @@ impl MainWindow {
             self.persist_window_ergonomics(true);
         }
         let (vp_outer, vp_inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
-        if !is_minimized && !self.is_maximized {
+        let vp_zoom = ctx.zoom_factor();
+        if !is_minimized && !self.is_maximized && !zoom_changed {
             if let (Some(outer), Some(inner)) = (vp_outer, vp_inner) {
-                if let Some(snap) = Self::sanitize_captured_window_geometry(
+                if let Some(snap) = Self::capture_window_geometry_for_zoom(
                     outer.min.x,
                     outer.min.y,
                     inner.width(),
                     inner.height(),
+                    vp_zoom,
                 ) {
                     if self.qol.last_geometry_snapshot != Some(snap) {
                         self.qol.last_geometry_snapshot = Some(snap);
                         self.qol.geometry_dirty_since = Some(Instant::now());
+                        ctx.request_repaint_after(Duration::from_millis(800));
                     }
                 }
             }
         }
         if let Some(dirty_at) = self.qol.geometry_dirty_since {
-            if dirty_at.elapsed() >= Duration::from_millis(750) {
+            let elapsed = dirty_at.elapsed();
+            if elapsed >= Duration::from_millis(750) {
                 self.persist_window_ergonomics(true);
+            } else {
+                let wait = Duration::from_millis(800).saturating_sub(elapsed);
+                ctx.request_repaint_after(wait.max(Duration::from_millis(50)));
             }
         }
         let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
@@ -6826,8 +7216,12 @@ impl MainWindow {
         let compact = self.config.compact_density;
         let ui_lang = active_ui_lang;
 
-        // Guard micro/narrow viewports (< 460px) to TopTabs so CentralPanel never starves
-        let effective_layout = if ctx.screen_rect().width() < 460.0 {
+        // Only auto-collapse wide LeftSidebar to TopTabs on narrow viewports (< 540px);
+        // keep SlimIconDock intact since its 54px rail works cleanly even on narrow windows.
+        let effective_layout = if self.config.window_layout
+            == crate::config::WindowLayout::LeftSidebar
+            && ctx.screen_rect().width() < 540.0
+        {
             crate::config::WindowLayout::TopTabs
         } else {
             self.config.window_layout
@@ -6888,16 +7282,19 @@ impl MainWindow {
                     bottom: 0.0,
                 })
         };
+        let mut titlebar_right_reserve_w = 152.0_f32;
         let titlebar_resp = egui::TopBottomPanel::top("main_titlebar")
             .frame(titlebar_frame)
             .show_separator_line(false)
             .show(ctx, |ui| {
-                self.render_custom_titlebar(ui, ctx, &theme_palette);
+                titlebar_right_reserve_w =
+                    self.render_custom_titlebar(ui, ctx, &theme_palette);
                 if !has_chrome_shell {
                     ui.add_space(if compact { 4.0 } else { 6.0 });
                     ui.separator();
                 }
             });
+        let titlebar_h = titlebar_resp.response.rect.height().max(32.0);
         if has_chrome_shell {
             let tr = titlebar_resp.response.rect;
             ctx.layer_painter(titlebar_resp.response.layer_id).hline(
@@ -6958,9 +7355,8 @@ impl MainWindow {
                     ui.add_space(3.0);
                 }
 
-                // Reserve the exact width of the right-hand system info first, then give the status message only
-                // the space that is left. Long messages/errors truncate with "..." (full text on hover) instead of
-                // ever overlapping the "Native Rust (...)" info on the right.
+                // Tiered right-hand system info so narrow/scaled windows never collide with the
+                // left-hand status message; left text strictly truncates inside the remaining width.
                 let auto_status = if self.config.autosave_enabled {
                     crate::ui::i18n::tr_str(active_ui_lang, "Auto-Save: ON")
                 } else {
@@ -6972,17 +7368,41 @@ impl MainWindow {
                     "aarch64" => "ARM64",
                     other => other,
                 };
-                let right_text = format!("Native Rust ({}) | Win7-Win11 (x32/x64/ARM) | {}", arch_tag, auto_status);
-                let right_w = ui
-                    .painter()
-                    .layout_no_wrap(
-                        right_text.clone(),
-                        egui::TextStyle::Body.resolve(ui.style()),
-                        egui::Color32::WHITE,
-                    )
-                    .size()
-                    .x;
-                let left_w = (ui.available_width() - right_w - 18.0).max(60.0);
+                let avail_w = ui.available_width().max(0.0);
+                let body_font = egui::TextStyle::Body.resolve(ui.style());
+                let measure_w = |txt: &str| -> f32 {
+                    ui.painter()
+                        .layout_no_wrap(txt.to_string(), body_font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x
+                };
+                let full_right = format!(
+                    "Native Rust ({}) | Win7-Win11 (x32/x64/ARM) | {}",
+                    arch_tag, auto_status
+                );
+                let compact_right = format!("Native Rust ({}) | {}", arch_tag, auto_status);
+                let min_right = auto_status.to_string();
+
+                let full_w = measure_w(&full_right);
+                let compact_w = measure_w(&compact_right);
+                let min_w = measure_w(&min_right);
+
+                let (shown_right, shown_right_w): (Option<String>, f32) =
+                    if avail_w >= full_w + 150.0 {
+                        (Some(full_right), full_w)
+                    } else if avail_w >= compact_w + 120.0 {
+                        (Some(compact_right), compact_w)
+                    } else if avail_w >= min_w + 90.0 {
+                        (Some(min_right), min_w)
+                    } else {
+                        (None, 0.0)
+                    };
+                let left_w = if shown_right.is_some() {
+                    (avail_w - shown_right_w - 16.0).max(0.0)
+                } else {
+                    avail_w
+                };
+                let row_h = ui.text_style_height(&egui::TextStyle::Body).max(20.0);
 
                 let (left_text, left_color) = if let Some((ref msg, is_err, _)) = self.status_msg {
                     crate::ui::style::StyleManager::ensure_unicode_fonts_if_needed(ctx, msg);
@@ -7003,26 +7423,38 @@ impl MainWindow {
                 };
 
                 ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left_w, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_width(left_w);
-                            let status_resp = ui.add(
-                                egui::Label::new(egui::RichText::new(&left_text).color(left_color))
-                                    .truncate()
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text(format!("{}\nClick to copy status message", left_text));
-                            if status_resp.clicked() {
-                                ui.output_mut(|o| o.copied_text = left_text.clone());
-                            }
-                        },
-                    );
+                    if left_w > 4.0 {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(left_w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(left_w);
+                                ui.set_max_width(left_w);
+                                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                                let status_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&left_text).color(left_color),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\nClick to copy status message",
+                                        left_text
+                                    ));
+                                if status_resp.clicked() {
+                                    ui.output_mut(|o| o.copied_text = left_text.clone());
+                                }
+                            },
+                        );
+                    }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(right_text);
-                    });
+                    if let Some(right_text) = shown_right {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.weak(right_text);
+                        });
+                    }
                 });
             });
         if has_chrome_shell {
@@ -7154,45 +7586,73 @@ impl MainWindow {
                 .frame(sidebar_frame)
                 .show_separator_line(false)
                 .show(ctx, |ui| {
-                    ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 3.0 };
-                    // Dashboard MUST be the very first text rendered inside the sidebar.
-                    for &(tab, icon, label, text_override, _) in &nav_tabs {
-                        if crate::ui::icons::icon_sidebar_tab(
-                            ui,
-                            &theme_palette,
-                            self.current_tab == tab,
-                            icon,
-                            label,
-                            text_override,
-                            compact,
-                        )
-                        .clicked()
-                        {
-                            self.current_tab = tab;
-                        }
-                    }
+                    let item_gap_y = if compact { 2.0 } else { 3.0 };
+                    ui.spacing_mut().item_spacing.y = item_gap_y;
+                    let total_avail_h = ui.available_height();
+                    let full_footer_h = if compact { 74.0 } else { 84.0 };
+                    let single_footer_h = if compact { 42.0 } else { 48.0 };
+                    let (show_footer, show_studio_btn, chosen_footer_h) =
+                        if total_avail_h >= full_footer_h + 72.0 {
+                            (true, true, full_footer_h)
+                        } else if total_avail_h >= single_footer_h + 72.0 {
+                            (true, false, single_footer_h)
+                        } else {
+                            (false, false, 0.0)
+                        };
+                    let nav_max_h = if show_footer {
+                        (total_avail_h - chosen_footer_h - item_gap_y).max(72.0)
+                    } else {
+                        total_avail_h.max(72.0)
+                    };
 
-                    let full_footer_h = if compact { 64.0 } else { 72.0 };
-                    let single_footer_h = if compact { 32.0 } else { 36.0 };
-                    let rem_h = ui.available_height();
-                    if rem_h >= single_footer_h {
-                        let show_studio_btn = rem_h >= full_footer_h;
+                    // Dashboard MUST be the very first text rendered inside the sidebar.
+                    egui::ScrollArea::vertical()
+                        .id_salt("sidebar_nav_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(nav_max_h)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = item_gap_y;
+                            for &(tab, icon, label, text_override, _) in &nav_tabs {
+                                if crate::ui::icons::icon_sidebar_tab(
+                                    ui,
+                                    &theme_palette,
+                                    self.current_tab == tab,
+                                    icon,
+                                    label,
+                                    text_override,
+                                    compact,
+                                )
+                                .clicked()
+                                {
+                                    self.current_tab = tab;
+                                }
+                            }
+                        });
+
+                    if show_footer {
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                             let btn_w = ui.available_width();
                             if show_studio_btn {
                                 let studio_h = if compact { 25.0 } else { 28.0 };
+                                let studio_btn_lbl = if self.is_rustudio_active() {
+                                    "Open RuStudio"
+                                } else {
+                                    "Open Studio"
+                                };
+                                let studio_btn_tip = if self.is_rustudio_active() {
+                                    "Launch RuStudio directly for faster Roblox place editing"
+                                } else {
+                                    "Launch Roblox Studio with pre-injected FastFlags"
+                                };
                                 if Self::render_sidebar_action_button(
                                     ui,
                                     &theme_palette,
                                     crate::ui::icons::UiIcon::Code,
-                                    crate::ui::i18n::tr_str(ui_lang, "Open Studio"),
+                                    crate::ui::i18n::tr_str(ui_lang, studio_btn_lbl),
                                     false,
                                     egui::vec2(btn_w, studio_h),
                                 )
-                                .on_hover_text(crate::ui::i18n::tr_str(
-                                    ui_lang,
-                                    "Launch Roblox Studio with pre-injected FastFlags",
-                                ))
+                                .on_hover_text(crate::ui::i18n::tr_str(ui_lang, studio_btn_tip))
                                 .clicked()
                                 {
                                     launch_studio = true;
@@ -7255,25 +7715,46 @@ impl MainWindow {
                 .frame(dock_frame)
                 .show_separator_line(false)
                 .show(ctx, |ui| {
-                    ui.spacing_mut().item_spacing.y = if compact { 3.0 } else { 5.0 };
-                    ui.vertical_centered(|ui| {
-                        for &(tab, icon, label, _, dot_color) in &nav_tabs {
-                            if crate::ui::icons::icon_dock_button(
-                                ui,
-                                &theme_palette,
-                                self.current_tab == tab,
-                                icon,
-                                dot_color,
-                            )
-                            .on_hover_text(label)
-                            .clicked()
-                            {
-                                self.current_tab = tab;
-                            }
-                        }
-                    });
+                    let item_gap_y = if compact { 3.0 } else { 5.0 };
+                    ui.spacing_mut().item_spacing.y = item_gap_y;
+                    let total_avail_h = ui.available_height();
+                    let dock_footer_h = if compact { 50.0 } else { 56.0 };
+                    let (show_footer, chosen_footer_h) = if total_avail_h >= dock_footer_h + 72.0 {
+                        (true, dock_footer_h)
+                    } else {
+                        (false, 0.0)
+                    };
+                    let nav_max_h = if show_footer {
+                        (total_avail_h - chosen_footer_h - item_gap_y).max(72.0)
+                    } else {
+                        total_avail_h.max(72.0)
+                    };
 
-                    if ui.available_height() >= 38.0 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sidebar_nav_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(nav_max_h)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = item_gap_y;
+                            ui.vertical_centered(|ui| {
+                                for &(tab, icon, label, _, dot_color) in &nav_tabs {
+                                    if crate::ui::icons::icon_dock_button(
+                                        ui,
+                                        &theme_palette,
+                                        self.current_tab == tab,
+                                        icon,
+                                        dot_color,
+                                    )
+                                    .on_hover_text(label)
+                                    .clicked()
+                                    {
+                                        self.current_tab = tab;
+                                    }
+                                }
+                            });
+                        });
+
+                    if show_footer {
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                             let play_btn_size = egui::vec2(36.0, 32.0);
                             let (rect, resp) =
@@ -7439,6 +7920,8 @@ impl MainWindow {
         self.render_command_palette_and_shortcuts_modals(ctx);
         if self.show_first_install_modal {
             self.render_first_install_protocol_modal(ctx, &theme_palette);
+        } else if self.update_prompt.is_none() && self.post_update_notes_modal.is_some() {
+            self.render_post_update_notes_modal(ctx, &theme_palette);
         }
 
         let modal_blocking = self.qol.command_palette_open
@@ -7447,14 +7930,36 @@ impl MainWindow {
             || self.show_os_warning_modal
             || self.show_vc_runtime_modal
             || self.show_first_install_modal
+            || self.post_update_notes_modal.is_some()
             || self.crash_doctor_guard_issues.is_some()
             || self.pending_import_diff.is_some()
             || self.update_prompt.is_some();
-        crate::ui::handle_anywhere_window_drag(
+        let resize_active = crate::ui::handle_borderless_window_resize(
             ctx,
-            &mut self.qol.window_drag_armed,
-            &mut self.is_maximized,
+            self.is_maximized,
             modal_blocking,
+            &mut self.qol.window_drag_armed,
+        );
+        if !resize_active {
+            crate::ui::handle_anywhere_window_drag_with_bounds(
+                ctx,
+                &mut self.qol.window_drag_armed,
+                &mut self.is_maximized,
+                modal_blocking,
+                titlebar_h,
+                titlebar_right_reserve_w,
+            );
+        }
+
+        let fg_painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("oxidestrap_window_resize_grip"),
+        ));
+        crate::ui::paint_window_resize_grip(
+            &fg_painter,
+            ctx.screen_rect(),
+            theme_palette.text_muted,
+            self.is_maximized,
         );
 
         // Flush debounced text edits once their 350ms quiet window expires (even after tab switch)
@@ -7502,88 +8007,97 @@ impl MainWindow {
         let mut do_connect = false;
         let mut do_skip = false;
 
+        let modal_max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 470.0);
+        let modal_min_w = modal_max_w.min(440.0);
+        let modal_max_h = (ctx.screen_rect().height() - 96.0).clamp(120.0, 520.0);
         egui::Window::new(tr_str(ui_lang, "Connect OxideStrap to Roblox?"))
             .collapsible(false)
             .resizable(false)
             .frame(crate::ui::style::StyleManager::card_frame(theme_palette))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_min_width(440.0);
-                ui.set_max_width(470.0);
-                icon_heading(
-                    ui,
-                    theme_palette,
-                    UiIcon::Link,
-                    tr_str(ui_lang, "Connect OxideStrap to Roblox?"),
-                );
-                ui.add_space(6.0);
-                ui.label(tr_str(
-                    ui_lang,
-                    "When you click Play on the Roblox website or open Roblox Studio, OxideStrap can automatically apply your FPS boost, custom mods, and updates. You can also add quick Desktop and Taskbar shortcuts below.",
-                ));
-                ui.add_space(10.0);
+                ui.set_min_width(modal_min_w);
+                ui.set_max_width(modal_max_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("modal_first_install_scroll")
+                    .max_height(modal_max_h)
+                    .show(ui, |ui| {
+                        ui.set_max_width(modal_max_w);
+                        icon_heading(
+                            ui,
+                            theme_palette,
+                            UiIcon::Link,
+                            tr_str(ui_lang, "Connect OxideStrap to Roblox?"),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(tr_str(
+                            ui_lang,
+                            "When you click Play on the Roblox website or open Roblox Studio, OxideStrap can automatically apply your FPS boost, custom mods, and updates. You can also add quick Desktop and Taskbar shortcuts below.",
+                        ));
+                        ui.add_space(10.0);
 
-                crate::ui::style::StyleManager::inset_frame(theme_palette).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new(tr_str(ui_lang, "Roblox Integration"))
-                            .strong()
-                            .color(theme_palette.accent_primary),
-                    );
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.first_install_connect_player,
-                        tr_str(ui_lang, "Connect to Roblox Player (Recommended)"),
-                    );
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.first_install_connect_studio,
-                        tr_str(ui_lang, "Connect to Roblox Studio (Optional)"),
-                    );
-                });
+                        crate::ui::style::StyleManager::inset_frame(theme_palette).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Roblox Integration"))
+                                    .strong()
+                                    .color(theme_palette.accent_primary),
+                            );
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.first_install_connect_player,
+                                tr_str(ui_lang, "Connect to Roblox Player (Recommended)"),
+                            );
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.first_install_connect_studio,
+                                tr_str(ui_lang, "Connect to Roblox Studio (Optional)"),
+                            );
+                        });
 
-                ui.add_space(8.0);
+                        ui.add_space(8.0);
 
-                crate::ui::style::StyleManager::inset_frame(theme_palette).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new(tr_str(ui_lang, "Shortcuts"))
-                            .strong()
-                            .color(theme_palette.accent_primary),
-                    );
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.first_install_desktop_shortcut,
-                        tr_str(ui_lang, "Create Desktop Shortcut"),
-                    );
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.first_install_taskbar_shortcut,
-                        tr_str(ui_lang, "Pin OxideStrap to Taskbar"),
-                    );
-                });
+                        crate::ui::style::StyleManager::inset_frame(theme_palette).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(tr_str(ui_lang, "Shortcuts"))
+                                    .strong()
+                                    .color(theme_palette.accent_primary),
+                            );
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.first_install_desktop_shortcut,
+                                tr_str(ui_lang, "Create Desktop Shortcut"),
+                            );
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.first_install_taskbar_shortcut,
+                                tr_str(ui_lang, "Pin OxideStrap to Taskbar"),
+                            );
+                        });
 
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    if icon_button_colored(
-                        ui,
-                        UiIcon::Check,
-                        egui::Color32::from_rgb(80, 235, 145),
-                        tr_str(ui_lang, "Yes, Connect & Optimize"),
-                        theme_palette.text_primary,
-                    )
-                    .clicked()
-                    {
-                        do_connect = true;
-                    }
-                    ui.add_space(6.0);
-                    if ui
-                        .button(tr_str(ui_lang, "Skip for Now"))
-                        .clicked()
-                    {
-                        do_skip = true;
-                    }
-                });
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if icon_button_colored(
+                                ui,
+                                UiIcon::Check,
+                                egui::Color32::from_rgb(80, 235, 145),
+                                tr_str(ui_lang, "Yes, Connect & Optimize"),
+                                theme_palette.text_primary,
+                            )
+                            .clicked()
+                            {
+                                do_connect = true;
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .button(tr_str(ui_lang, "Skip for Now"))
+                                .clicked()
+                            {
+                                do_skip = true;
+                            }
+                        });
+                    });
             });
 
         if do_connect {
@@ -7658,12 +8172,367 @@ impl MainWindow {
         }
     }
 
+    /// Pure startup trigger decision for post-update plain-English release notes.
+    /// Returns `(Some(notes), false)` to pop up What's New now, or `(None, true)` when a fresh
+    /// first-time install should quietly stamp `last_seen_oxidestrap_version` without popping up.
+    pub(in crate::ui) fn resolve_post_update_notes_on_startup(
+        state: &AppState,
+        is_registered: bool,
+        current_version: &str,
+        github_repo: &str,
+        is_test_harness: bool,
+    ) -> (Option<crate::config::PostUpdateReleaseNotes>, bool) {
+        if is_test_harness {
+            return (None, false);
+        }
+
+        if let Some(ref pending) = state.pending_post_update_notes {
+            let cur_t = OxideStrapUpdater::parse_version_tuple(current_version);
+            let target_t = OxideStrapUpdater::parse_version_tuple(&pending.to_version);
+            let matches_or_older = match (cur_t, target_t) {
+                (Some(c), Some(t)) => c >= t,
+                _ => pending.to_version.eq_ignore_ascii_case(current_version),
+            };
+            if matches_or_older {
+                let mut notes = pending.clone();
+                if notes.items.is_empty() {
+                    notes = OxideStrapUpdater::build_post_update_release_notes(
+                        notes.from_version.as_deref(),
+                        &notes.to_version,
+                        &notes.release_url,
+                        Some(&notes.raw_body),
+                    );
+                }
+                return (Some(notes), false);
+            }
+            return (None, false);
+        }
+
+        let releases_url = OxideStrapUpdater::releases_url_for_repo(github_repo);
+        if let Some(ref prev) = state.last_seen_oxidestrap_version {
+            if OxideStrapUpdater::is_newer_version(current_version, prev) {
+                let notes = OxideStrapUpdater::build_post_update_release_notes(
+                    Some(prev.as_str()),
+                    current_version,
+                    &releases_url,
+                    None,
+                );
+                return (Some(notes), false);
+            }
+            return (None, false);
+        }
+
+        // Upgrade from a pre-tracking release (e.g. v0.8.0 -> v0.9.0) vs brand-new first install.
+        let is_existing_user = is_registered
+            || state.first_install_prompt_completed
+            || state.is_installed
+            || state.cached_version_guid.is_some()
+            || !state.server_history.is_empty();
+        if is_existing_user {
+            let notes = OxideStrapUpdater::build_post_update_release_notes(
+                None,
+                current_version,
+                &releases_url,
+                None,
+            );
+            return (Some(notes), false);
+        }
+
+        (None, true)
+    }
+
+    fn maybe_check_post_update_notes_after_state_ready(&mut self) {
+        if self.post_update_notes_checked {
+            return;
+        }
+        self.post_update_notes_checked = true;
+        let current = OxideStrapUpdater::CURRENT_VERSION;
+        let (notes_opt, stamp_fresh) = Self::resolve_post_update_notes_on_startup(
+            &self.state,
+            self.is_registered,
+            current,
+            &self.config.github_repo,
+            crate::launcher::gpu_driver::is_test_harness_active(),
+        );
+        if let Some(notes) = notes_opt {
+            self.post_update_notes_modal = Some(notes);
+            self.post_update_notes_show_full = false;
+        } else if stamp_fresh {
+            self.state.last_seen_oxidestrap_version = Some(current.to_string());
+            let ver = current.to_string();
+            let _ = AppState::update_atomic(|state| {
+                if state.last_seen_oxidestrap_version.is_none() {
+                    state.last_seen_oxidestrap_version = Some(ver);
+                }
+            });
+            self.state_disk_cache = None;
+        }
+    }
+
+    pub(in crate::ui) fn open_current_release_notes_modal(&mut self) {
+        let current = OxideStrapUpdater::CURRENT_VERSION;
+        let notes = if let Some(ref cached) = self.state.last_release_notes_cache {
+            if cached.to_version.eq_ignore_ascii_case(current) && !cached.items.is_empty() {
+                cached.clone()
+            } else {
+                let url = OxideStrapUpdater::releases_url_for_repo(&self.config.github_repo);
+                OxideStrapUpdater::build_post_update_release_notes(None, current, &url, None)
+            }
+        } else {
+            let url = OxideStrapUpdater::releases_url_for_repo(&self.config.github_repo);
+            OxideStrapUpdater::build_post_update_release_notes(None, current, &url, None)
+        };
+        self.post_update_notes_modal = Some(notes);
+        self.post_update_notes_show_full = false;
+    }
+
+    fn dismiss_post_update_notes_modal(&mut self) {
+        let current = OxideStrapUpdater::CURRENT_VERSION.to_string();
+        let dismissed = self.post_update_notes_modal.take();
+        self.post_update_notes_show_full = false;
+        self.state.pending_post_update_notes = None;
+        self.state.last_seen_oxidestrap_version = Some(current.clone());
+        if let Some(ref notes) = dismissed {
+            self.state.last_release_notes_cache = Some(notes.clone());
+        }
+        self.user_mutated_state = true;
+        if !crate::launcher::gpu_driver::is_test_harness_active() {
+            let _ = AppState::update_atomic(|state| {
+                state.pending_post_update_notes = None;
+                state.last_seen_oxidestrap_version = Some(current);
+                if let Some(notes) = dismissed {
+                    state.last_release_notes_cache = Some(notes);
+                }
+            });
+        }
+        self.state_disk_cache = None;
+    }
+
+    fn render_post_update_notes_modal(
+        &mut self,
+        ctx: &egui::Context,
+        theme_palette: &crate::ui::themes::ThemePalette,
+    ) {
+        use crate::ui::i18n::{effective_language, tr_str};
+        use crate::ui::icons::{icon_heading, UiIcon};
+
+        let Some(notes) = self.post_update_notes_modal.clone() else {
+            return;
+        };
+        let ui_lang = effective_language(&self.config);
+        let mut do_dismiss = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut open_github = false;
+
+        let modal_max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 480.0);
+        let modal_min_w = modal_max_w.min(430.0);
+        let modal_max_h = (ctx.screen_rect().height() - 96.0).clamp(120.0, 480.0);
+
+        let mut open_flag = true;
+        egui::Window::new(tr_str(ui_lang, "What's New in OxideStrap"))
+            .open(&mut open_flag)
+            .collapsible(false)
+            .resizable(false)
+            .frame(crate::ui::style::StyleManager::card_frame(theme_palette))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(modal_min_w);
+                ui.set_max_width(modal_max_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("modal_post_update_notes_scroll")
+                    .max_height(modal_max_h)
+                    .show(ui, |ui| {
+                        ui.set_max_width(modal_max_w);
+                        let headline = if let Some(ref prev) = notes.from_version {
+                            format!(
+                                "{} {} -> {}",
+                                tr_str(ui_lang, "OxideStrap Updated:"),
+                                prev,
+                                notes.to_version
+                            )
+                        } else {
+                            format!(
+                                "{} {}",
+                                tr_str(ui_lang, "OxideStrap Updated to"),
+                                notes.to_version
+                            )
+                        };
+                        icon_heading(ui, theme_palette, UiIcon::Sparkles, &headline);
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(tr_str(
+                                    ui_lang,
+                                    "Quick plain-English summary -- takes 5 seconds to skim.",
+                                ))
+                                .size(11.5)
+                                .color(theme_palette.text_muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+
+                        crate::ui::style::StyleManager::inset_frame(theme_palette).show(ui, |ui| {
+                            let inner_w = ui.available_width().max(180.0);
+                            let side_by_side = inner_w >= 330.0;
+                            for (idx, item) in notes.items.iter().take(5).enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(7.0);
+                                }
+                                let (badge_label, badge_color) = match item.tag.as_str() {
+                                    "NEW" => (tr_str(ui_lang, "NEW"), theme_palette.accent_primary),
+                                    "FASTER" => (
+                                        tr_str(ui_lang, "FASTER"),
+                                        egui::Color32::from_rgb(70, 215, 255),
+                                    ),
+                                    "FIXED" => (
+                                        tr_str(ui_lang, "FIXED"),
+                                        egui::Color32::from_rgb(80, 235, 145),
+                                    ),
+                                    _ => (tr_str(ui_lang, "CHANGE"), theme_palette.text_muted),
+                                };
+
+                                let paint_tag_pill = |ui: &mut egui::Ui| {
+                                    egui::Frame::none()
+                                        .fill(theme_palette.pill_bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, badge_color))
+                                        .rounding(4.0)
+                                        .inner_margin(egui::Margin::symmetric(5.0, 1.5))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(badge_label)
+                                                    .size(9.8)
+                                                    .strong()
+                                                    .color(badge_color),
+                                            );
+                                        });
+                                };
+
+                                let paint_item_text = |ui: &mut egui::Ui| {
+                                    if !item.title.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.title)
+                                                    .size(12.2)
+                                                    .strong()
+                                                    .color(theme_palette.text_primary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if !item.detail.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.detail)
+                                                    .size(11.6)
+                                                    .color(theme_palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                };
+
+                                if side_by_side {
+                                    let badge_col_w = 60.0_f32;
+                                    let gap = 8.0_f32;
+                                    let text_col_w = (inner_w - badge_col_w - gap).max(140.0);
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(badge_col_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_width(badge_col_w);
+                                                paint_tag_pill(ui);
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(text_col_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_width(text_col_w);
+                                                paint_item_text(ui);
+                                            },
+                                        );
+                                    });
+                                } else {
+                                    paint_tag_pill(ui);
+                                    ui.add_space(2.0);
+                                    paint_item_text(ui);
+                                }
+                            }
+                        });
+
+                        if self.post_update_notes_show_full && !notes.raw_body.trim().is_empty() {
+                            ui.add_space(8.0);
+                            crate::ui::style::StyleManager::inset_frame(theme_palette).show(
+                                ui,
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&notes.raw_body)
+                                                .size(11.0)
+                                                .color(theme_palette.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(tr_str(ui_lang, "Got it!"))
+                                            .strong()
+                                            .color(egui::Color32::BLACK),
+                                    )
+                                    .fill(egui::Color32::from_rgb(75, 238, 155))
+                                    .min_size(egui::vec2(104.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                do_dismiss = true;
+                            }
+
+                            if !notes.raw_body.trim().is_empty() {
+                                let toggle_lbl = if self.post_update_notes_show_full {
+                                    tr_str(ui_lang, "Hide full notes")
+                                } else {
+                                    tr_str(ui_lang, "Show full notes")
+                                };
+                                if ui.small_button(toggle_lbl).clicked() {
+                                    self.post_update_notes_show_full =
+                                        !self.post_update_notes_show_full;
+                                }
+                            }
+
+                            if Self::is_safe_https_url(&notes.release_url)
+                                && ui
+                                    .small_button(tr_str(ui_lang, "Open on GitHub"))
+                                    .clicked()
+                            {
+                                open_github = true;
+                            }
+                        });
+                    });
+            });
+
+        if open_github {
+            let _ = open::that(&notes.release_url);
+        }
+        if do_dismiss || !open_flag {
+            self.dismiss_post_update_notes_modal();
+        }
+    }
+
     fn render_custom_titlebar(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         theme_palette: &crate::ui::themes::ThemePalette,
-    ) {
+    ) -> f32 {
         struct TitlebarTier {
             badge_text: Option<String>,
             badge_pad_x: f32,
@@ -7766,7 +8635,7 @@ impl MainWindow {
                 .x
                 + 2.0 * btn_pad_x;
 
-            let right_gap_count = if show_dirty_manual { 7.0 } else { 6.0 };
+            let right_gap_count = if show_dirty_manual { 8.0 } else { 7.0 };
             let right_w = 3.0 * 26.0
                 + tray_w
                 + save_w
@@ -7854,14 +8723,16 @@ impl MainWindow {
         ];
 
         let mut selected = None;
+        let font_epoch = crate::ui::style::StyleManager::current_font_epoch();
         let tb_cache_key = (
             avail_w.to_bits(),
             self.active_ui_scale.to_bits() ^ ((ui_lang.as_index() as u32) << 24),
+            font_epoch,
             show_dirty_manual,
             self.active_compact_density,
         );
-        if let Some((cw, cs, cd, cc, cached_idx)) = self.cached_titlebar_tier {
-            if (cw, cs, cd, cc) == tb_cache_key {
+        if let Some((cw, cs, ce, cd, cc, cached_idx)) = self.cached_titlebar_tier {
+            if (cw, cs, ce, cd, cc) == tb_cache_key {
                 if cached_idx < candidates.len() {
                     selected = Some(candidates.into_iter().nth(cached_idx).unwrap());
                 } else {
@@ -7884,6 +8755,7 @@ impl MainWindow {
                     tb_cache_key.1,
                     tb_cache_key.2,
                     tb_cache_key.3,
+                    tb_cache_key.4,
                     picked_idx,
                 ));
             }
@@ -7904,6 +8776,7 @@ impl MainWindow {
                 tb_cache_key.1,
                 tb_cache_key.2,
                 tb_cache_key.3,
+                tb_cache_key.4,
                 picked_idx,
             ));
         }
@@ -7955,48 +8828,53 @@ impl MainWindow {
             })
             .id();
 
-        let render_action_controls = |this: &mut Self, ui: &mut egui::Ui| {
+        let render_action_controls = |this: &mut Self, ui: &mut egui::Ui, min_x_out: &mut f32| {
             let save_label = if show_dirty_manual {
                 egui::RichText::new(tier.save_label).color(egui::Color32::from_rgb(255, 195, 75))
             } else {
                 egui::RichText::new(tier.save_label)
             };
-            if ui
+            let save_resp = ui
                 .button(save_label)
-                .on_hover_text("Save Settings & Sync FastFlags Now (Ctrl+S)")
-                .clicked()
-            {
+                .on_hover_text("Save Settings & Sync FastFlags Now (Ctrl+S)");
+            *min_x_out = (*min_x_out).min(save_resp.rect.min.x);
+            if save_resp.clicked() {
                 this.save_settings();
             }
             if show_dirty_manual {
-                if ui
+                let rev_resp = ui
                     .small_button(revert_label)
                     .on_hover_text(crate::ui::i18n::tr_str(
                         ui_lang,
                         "Discard unsaved UI and FastFlag changes back to last saved state",
-                    ))
-                    .clicked()
-                {
+                    ));
+                *min_x_out = (*min_x_out).min(rev_resp.rect.min.x);
+                if rev_resp.clicked() {
                     this.revert_unsaved_changes(ctx);
                 }
             }
 
             ui.add_space(tier.save_gap);
-            ui.checkbox(&mut this.config.autosave_enabled, tier.autosave_label)
+            let auto_resp = ui
+                .checkbox(&mut this.config.autosave_enabled, tier.autosave_label)
                 .on_hover_text("Automatically save settings when modifying options, sliders, or buttons");
+            *min_x_out = (*min_x_out).min(auto_resp.rect.min.x);
 
             ui.add_space(tier.auto_gap);
-            if ui
+            let search_resp = ui
                 .small_button(tier.search_label)
-                .on_hover_text("Open Quick Command & Settings Palette (Ctrl+K) | Shortcuts: F1")
-                .clicked()
-            {
+                .on_hover_text("Open Quick Command & Settings Palette (Ctrl+K) | Shortcuts: F1");
+            *min_x_out = (*min_x_out).min(search_resp.rect.min.x);
+            if search_resp.clicked() {
                 this.qol.command_palette_open = true;
                 this.qol.command_palette_query.clear();
                 this.qol.command_palette_sel = 0;
                 this.qol.command_palette_just_opened = true;
             }
         };
+
+        let titlebar_right_x = ui.max_rect().right();
+        let mut right_min_x = titlebar_right_x;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = tier.item_spacing_x;
@@ -8027,7 +8905,10 @@ impl MainWindow {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = tier.item_spacing_x;
-                if Self::render_control_button(ui, WindowControl::Close).clicked() {
+                let close_resp = Self::render_control_button(ui, WindowControl::Close, self.is_maximized)
+                    .on_hover_text(crate::ui::i18n::tr_str(ui_lang, "Close Window"));
+                right_min_x = right_min_x.min(close_resp.rect.min.x);
+                if close_resp.clicked() {
                     if self.config.close_to_tray && !self.qol.force_quit_requested {
                         let _ = crate::tray::TrayCompanion::spawn_background_tray();
                     }
@@ -8035,24 +8916,35 @@ impl MainWindow {
                     return;
                 }
 
-                if Self::render_control_button(ui, WindowControl::Maximize).clicked() {
+                let max_tip = if self.is_maximized {
+                    crate::ui::i18n::tr_str(ui_lang, "Restore Window")
+                } else {
+                    crate::ui::i18n::tr_str(ui_lang, "Maximize Window")
+                };
+                let max_resp = Self::render_control_button(ui, WindowControl::Maximize, self.is_maximized)
+                    .on_hover_text(max_tip);
+                right_min_x = right_min_x.min(max_resp.rect.min.x);
+                if max_resp.clicked() {
                     self.is_maximized = !self.is_maximized;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
                 }
 
-                if Self::render_control_button(ui, WindowControl::Minimize).clicked() {
+                let min_resp = Self::render_control_button(ui, WindowControl::Minimize, self.is_maximized)
+                    .on_hover_text(crate::ui::i18n::tr_str(ui_lang, "Minimize Window"));
+                right_min_x = right_min_x.min(min_resp.rect.min.x);
+                if min_resp.clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
 
                 ui.add_space(tier.ctrl_gap);
-                if ui
+                let tray_resp = ui
                     .small_button(tray_label)
                     .on_hover_text(crate::ui::i18n::tr_str(
                         ui_lang,
                         "Start System Tray Companion & minimize OxideStrap",
-                    ))
-                    .clicked()
-                {
+                    ));
+                right_min_x = right_min_x.min(tray_resp.rect.min.x);
+                if tray_resp.clicked() {
                     let _ = crate::tray::TrayCompanion::spawn_background_tray();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     self.status_msg = Some((
@@ -8064,21 +8956,21 @@ impl MainWindow {
 
                 if !tier.two_row {
                     ui.add_space(tier.tray_gap);
-                    render_action_controls(self, ui);
+                    render_action_controls(self, ui, &mut right_min_x);
                 }
             });
         });
 
         if tier.two_row && !self.is_closing {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = tier.item_spacing_x;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = tier.item_spacing_x;
-                    render_action_controls(self, ui);
-                });
+                let mut row2_min_x = titlebar_right_x;
+                render_action_controls(self, ui, &mut row2_min_x);
             });
         }
+
+        (titlebar_right_x - right_min_x + 8.0).clamp(112.0, avail_w.max(112.0))
     }
 
     #[allow(dead_code)]
@@ -8189,22 +9081,38 @@ impl MainWindow {
             let painter = ui.painter();
             painter.rect(rect, egui::Rounding::same(6.0), fill, stroke);
 
-            let font_id = egui::FontId::proportional(12.0);
-            let galley = painter.layout_no_wrap(label.to_string(), font_id, text_color);
             let icon_size = 13.0_f32;
             let gap = 6.0_f32;
+            let max_content_w = (rect.width() - 14.0).max(20.0);
+            let max_text_w = (max_content_w - icon_size - gap).max(10.0);
+            let base_font_size = 12.0_f32;
+            let mut galley = painter.layout_no_wrap(
+                label.to_string(),
+                egui::FontId::proportional(base_font_size),
+                text_color,
+            );
+            if icon_size + gap + galley.size().x > max_content_w && galley.size().x > 1.0 {
+                let fitted =
+                    (base_font_size * (max_text_w / galley.size().x)).clamp(9.5, base_font_size);
+                galley = painter.layout_no_wrap(
+                    label.to_string(),
+                    egui::FontId::proportional(fitted),
+                    text_color,
+                );
+            }
             let content_w = icon_size + gap + galley.size().x;
-            let start_x = (rect.center().x - content_w * 0.5).max(rect.left() + 8.0);
+            let start_x = (rect.center().x - content_w * 0.5).max(rect.left() + 7.0);
             let icon_rect = egui::Rect::from_center_size(
                 egui::pos2(start_x + icon_size * 0.5, rect.center().y),
                 egui::vec2(icon_size, icon_size),
             );
-            crate::ui::icons::paint_ui_icon(painter, icon_rect, icon, icon_color);
+            let clipped_painter = painter.with_clip_rect(rect.intersect(ui.clip_rect()));
+            crate::ui::icons::paint_ui_icon(&clipped_painter, icon_rect, icon, icon_color);
             let text_pos = egui::pos2(
                 icon_rect.right() + gap,
                 rect.center().y - galley.size().y * 0.5,
             );
-            painter.galley(text_pos, galley, text_color);
+            clipped_painter.galley(text_pos, galley, text_color);
         }
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
@@ -8218,14 +9126,27 @@ impl MainWindow {
         text_color: egui::Color32,
         min_size: egui::Vec2,
     ) -> egui::Response {
-        let font_id = egui::FontId::proportional(13.5);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label.to_string(), font_id, text_color);
+        let avail_cap = ui.available_width().max(100.0);
         let icon_size = 14.5_f32;
         let gap = 7.0_f32;
         let pad_x = 12.0_f32;
-        let desired_w = (pad_x * 2.0 + icon_size + gap + galley.size().x).max(min_size.x);
+        let max_text_w = (avail_cap - pad_x * 2.0 - icon_size - gap).max(40.0);
+        let mut galley = ui.painter().layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(13.5),
+            text_color,
+        );
+        if galley.size().x > max_text_w {
+            galley = ui.painter().layout(
+                label.to_string(),
+                egui::FontId::proportional(12.5),
+                text_color,
+                max_text_w,
+            );
+        }
+        let desired_w = (pad_x * 2.0 + icon_size + gap + galley.size().x)
+            .max(min_size.x.min(avail_cap))
+            .min(avail_cap);
         let desired_h = (galley.size().y + 14.0).max(min_size.y);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(desired_w, desired_h), egui::Sense::click());
@@ -8250,18 +9171,260 @@ impl MainWindow {
                 egui::pos2(start_x + icon_size * 0.5, rect.center().y),
                 egui::vec2(icon_size, icon_size),
             );
-            crate::ui::icons::paint_ui_icon(painter, icon_rect, icon, icon_color);
+            let clipped_painter = painter.with_clip_rect(rect.intersect(ui.clip_rect()));
+            crate::ui::icons::paint_ui_icon(&clipped_painter, icon_rect, icon, icon_color);
             let text_pos = egui::pos2(
                 icon_rect.right() + gap,
                 rect.center().y - galley.size().y * 0.5,
             );
-            painter.galley(text_pos, galley, text_color);
+            clipped_painter.galley(text_pos, galley, text_color);
         }
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
+    fn render_dashboard_summary_row_value(
+        &mut self,
+        ui: &mut egui::Ui,
+        row_idx: usize,
+        ui_lang: crate::ui::i18n::AppLanguage,
+        theme_palette: &crate::ui::themes::ThemePalette,
+        studio_info_opt: &Option<crate::launcher::updater::RobloxStudioInfo>,
+    ) {
+        use crate::ui::i18n::{tr_owned, tr_str};
+
+        match row_idx {
+            0 => {
+                if self.is_registered {
+                    ui.colored_label(
+                        egui::Color32::GREEN,
+                        tr_str(ui_lang, "OxideStrap Active"),
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        tr_str(ui_lang, "Not Registered"),
+                    );
+                    if ui
+                        .small_button(tr_str(ui_lang, "Open Protocols & Shortcuts ->"))
+                        .clicked()
+                    {
+                        self.current_tab = ActiveTab::Installation;
+                        self.qol.setup_sub_tab =
+                            crate::ui::tabs::SetupSubTab::ProtocolsShortcuts;
+                    }
+                }
+            }
+            1 => {
+                if let Some(ref ver) = self.installed_version {
+                    ui.label(egui::RichText::new(ver).monospace());
+                    if ui
+                        .small_button(tr_str(ui_lang, "Copy"))
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Copy Roblox Player build version GUID",
+                        ))
+                        .clicked()
+                    {
+                        let copied = ver.clone();
+                        ui.output_mut(|o| o.copied_text = copied.clone());
+                        self.status_msg = Some((
+                            format!("Copied Player build ID: {}", copied),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                } else {
+                    ui.colored_label(
+                        egui::Color32::GRAY,
+                        tr_str(ui_lang, "No local version detected"),
+                    );
+                }
+                if let Some(Ok(ref latest_hash)) = self.roblox_update_checked {
+                    if self.installed_version.as_deref() != Some(latest_hash.as_str()) {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 200, 80),
+                            tr_owned(
+                                ui_lang,
+                                &format!("Update available ({})", latest_hash),
+                            ),
+                        );
+                        if ui
+                            .small_button(tr_str(ui_lang, "Manage Updates ->"))
+                            .clicked()
+                        {
+                            self.current_tab = ActiveTab::Installation;
+                            self.qol.setup_sub_tab =
+                                crate::ui::tabs::SetupSubTab::UpdatesInstall;
+                        }
+                    }
+                }
+                if let Some(ref pinned) = self.config.pinned_player_version {
+                    if !pinned.trim().is_empty() {
+                        ui.colored_label(
+                            theme_palette.accent_primary,
+                            tr_owned(ui_lang, &format!("[Pinned: {}]", pinned.trim())),
+                        );
+                    }
+                }
+            }
+            2 => {
+                if self.config.use_rustudio_for_studio {
+                    if self.cached_rustudio_exe.is_some() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(80, 235, 165),
+                            tr_str(ui_lang, "RuStudio Active (Fast Native Editor)"),
+                        );
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 200, 80),
+                            tr_str(ui_lang, "RuStudio Not Found (Official Fallback)"),
+                        );
+                    }
+                    if ui
+                        .small_button(tr_str(ui_lang, "Configure ->"))
+                        .clicked()
+                    {
+                        self.current_tab = ActiveTab::Installation;
+                        self.qol.setup_sub_tab =
+                            crate::ui::tabs::SetupSubTab::UpdatesInstall;
+                    }
+                    ui.weak("|");
+                }
+                if let Some(ref studio_info) = studio_info_opt {
+                    let studio_state = if self.cached_studio_running {
+                        format!(
+                            "{} | {} ({})",
+                            tr_str(ui_lang, "Running"),
+                            tr_str(ui_lang, "Installed"),
+                            studio_info.version_name
+                        )
+                    } else {
+                        format!(
+                            "{} ({})",
+                            tr_str(ui_lang, "Installed"),
+                            studio_info.version_name
+                        )
+                    };
+                    ui.colored_label(egui::Color32::from_rgb(80, 220, 120), studio_state);
+                    if ui
+                        .small_button(tr_str(ui_lang, "Copy"))
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Copy Roblox Studio build version GUID",
+                        ))
+                        .clicked()
+                    {
+                        let copied = studio_info.version_name.clone();
+                        ui.output_mut(|o| o.copied_text = copied.clone());
+                        self.status_msg = Some((
+                            format!("Copied Studio build ID: {}", copied),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                } else {
+                    ui.colored_label(
+                        theme_palette.text_muted,
+                        tr_str(ui_lang, "Not installed locally"),
+                    );
+                }
+                if !self.config.use_rustudio_for_studio && self.cached_rustudio_exe.is_some() {
+                    if ui
+                        .small_button(tr_str(ui_lang, "Use RuStudio"))
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "RuStudio was detected on this PC. Click to route Studio launches and website Edit links to RuStudio for faster startup.",
+                        ))
+                        .clicked()
+                    {
+                        self.config.use_rustudio_for_studio = true;
+                        self.save_config_if_autosave();
+                        self.status_msg = Some((
+                            "RuStudio enabled for Roblox Studio & website Edit links!".to_string(),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
+                if let Some(Ok(ref latest_studio)) = self.studio_update_checked {
+                    let local_ver =
+                        studio_info_opt.as_ref().map(|s| s.version_name.as_str());
+                    if local_ver != Some(latest_studio.as_str()) {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 200, 80),
+                            tr_owned(
+                                ui_lang,
+                                &format!("Studio update available ({})", latest_studio),
+                            ),
+                        );
+                        if ui
+                            .small_button(tr_str(ui_lang, "Update Studio ->"))
+                            .clicked()
+                        {
+                            self.current_tab = ActiveTab::Installation;
+                            self.qol.setup_sub_tab =
+                                crate::ui::tabs::SetupSubTab::UpdatesInstall;
+                        }
+                    }
+                }
+            }
+            3 => {
+                let fps_lbl = if self.config.target_fps >= crate::config::UNLIMITED_FPS {
+                    format!(
+                        "{} ({} FPS)",
+                        tr_str(ui_lang, "Uncapped"),
+                        self.config.target_fps
+                    )
+                } else {
+                    format!("{} FPS", self.config.target_fps)
+                };
+                ui.label(fps_lbl);
+                ui.weak("|");
+                ui.colored_label(
+                    theme_palette.accent_secondary,
+                    tr_owned(
+                        ui_lang,
+                        &format!(
+                            "Profile: {}",
+                            self.config
+                                .active_profile_name
+                                .as_deref()
+                                .unwrap_or("Default")
+                        ),
+                    ),
+                );
+                if ui
+                    .small_button(tr_str(ui_lang, "Switch Profile ->"))
+                    .clicked()
+                {
+                    self.current_tab = ActiveTab::Integrations;
+                    self.qol.social_sub_tab =
+                        crate::ui::tabs::SocialProfilesSubTab::ProfilesBackups;
+                }
+            }
+            _ => {
+                let arch_detail = match std::env::consts::ARCH {
+                    "x86_64" => "x86_64 (64-bit)",
+                    "x86" => "x86 (32-bit)",
+                    "aarch64" => "ARM64",
+                    other => other,
+                };
+                ui.colored_label(theme_palette.accent_primary, arch_detail);
+                ui.weak("|");
+                if self.os_info.is_roblox_supported() {
+                    ui.colored_label(egui::Color32::GREEN, self.os_info.badge_text());
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 180, 50),
+                        self.os_info.badge_text(),
+                    );
+                }
+            }
+        }
+    }
+
     fn render_dashboard(&mut self, ui: &mut egui::Ui) {
-        use crate::ui::i18n::{effective_language, tr, tr_owned, tr_str, UiKey};
+        use crate::ui::i18n::{effective_language, tr, tr_str, UiKey};
         use crate::ui::icons::{icon_heading, UiIcon};
 
         let ui_lang = effective_language(&self.config);
@@ -8323,19 +9486,32 @@ impl MainWindow {
                 self.launch_roblox_safe_mode();
             }
 
+            let studio_action_lbl = if self.is_rustudio_active() {
+                tr_str(ui_lang, "Launch RuStudio")
+            } else {
+                tr(ui_lang, UiKey::LaunchRobloxStudio)
+            };
+            let studio_action_tip = if self.is_rustudio_active() {
+                tr_str(
+                    ui_lang,
+                    "Launch RuStudio directly for faster native Roblox place editing",
+                )
+            } else {
+                tr_str(
+                    ui_lang,
+                    "Launch Roblox Studio with pre-injected FastFlags",
+                )
+            };
             if Self::render_dashboard_action_button(
                 ui,
                 &theme_palette,
                 UiIcon::Code,
                 theme_palette.accent_secondary,
-                tr(ui_lang, UiKey::LaunchRobloxStudio),
+                studio_action_lbl,
                 theme_palette.text_primary,
                 action_min_size,
             )
-            .on_hover_text(tr_str(
-                ui_lang,
-                "Launch Roblox Studio with pre-injected FastFlags",
-            ))
+            .on_hover_text(studio_action_tip)
             .clicked()
             {
                 self.launch_roblox_studio(None);
@@ -8431,213 +9607,70 @@ impl MainWindow {
                 self.installed_studio_version = Some(info.version_name.clone());
             }
 
-            egui::Grid::new("dash_grid")
-                .num_columns(2)
-                .min_col_width(170.0)
-                .spacing([18.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(tr_str(ui_lang, "Default Protocol Handler:"));
+            let summary_rows: [(usize, &str); 5] = [
+                (0, "Default Protocol Handler:"),
+                (1, "Installed Roblox Build:"),
+                (2, "Roblox Studio Status:"),
+                (3, "Target FPS / Profile:"),
+                (4, "System:"),
+            ];
+            let card_avail = ui.available_width().max(120.0);
+            if card_avail < 560.0 {
+                for &(row_idx, label_key) in &summary_rows {
+                    if row_idx > 0 {
+                        ui.add_space(6.0);
+                    }
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(tr_str(ui_lang, label_key)).strong())
+                            .wrap(),
+                    );
                     ui.horizontal_wrapped(|ui| {
-                        if self.is_registered {
-                            ui.colored_label(
-                                egui::Color32::GREEN,
-                                tr_str(ui_lang, "OxideStrap Active"),
-                            );
-                        } else {
-                            ui.colored_label(
-                                egui::Color32::YELLOW,
-                                tr_str(ui_lang, "Not Registered"),
-                            );
-                            if ui
-                                .small_button(tr_str(ui_lang, "Open Protocols & Shortcuts ->"))
-                                .clicked()
-                            {
-                                self.current_tab = ActiveTab::Installation;
-                                self.qol.setup_sub_tab =
-                                    crate::ui::tabs::SetupSubTab::ProtocolsShortcuts;
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(tr_str(ui_lang, "Installed Roblox Build:"));
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(ref ver) = self.installed_version {
-                            ui.label(egui::RichText::new(ver).monospace());
-                            if ui
-                                .small_button(tr_str(ui_lang, "Copy"))
-                                .on_hover_text(tr_str(
-                                    ui_lang,
-                                    "Copy Roblox Player build version GUID",
-                                ))
-                                .clicked()
-                            {
-                                let copied = ver.clone();
-                                ui.output_mut(|o| o.copied_text = copied.clone());
-                                self.status_msg = Some((
-                                    format!("Copied Player build ID: {}", copied),
-                                    false,
-                                    Instant::now(),
-                                ));
-                            }
-                        } else {
-                            ui.colored_label(
-                                egui::Color32::GRAY,
-                                tr_str(ui_lang, "No local version detected"),
-                            );
-                        }
-                        if let Some(Ok(ref latest_hash)) = self.roblox_update_checked {
-                            if self.installed_version.as_deref() != Some(latest_hash.as_str()) {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 200, 80),
-                                    tr_owned(
-                                        ui_lang,
-                                        &format!("Update available ({})", latest_hash),
-                                    ),
-                                );
-                                if ui
-                                    .small_button(tr_str(ui_lang, "Manage Updates ->"))
-                                    .clicked()
-                                {
-                                    self.current_tab = ActiveTab::Installation;
-                                    self.qol.setup_sub_tab =
-                                        crate::ui::tabs::SetupSubTab::UpdatesInstall;
-                                }
-                            }
-                        }
-                        if let Some(ref pinned) = self.config.pinned_player_version {
-                            if !pinned.trim().is_empty() {
-                                ui.colored_label(
-                                    theme_palette.accent_primary,
-                                    tr_owned(ui_lang, &format!("[Pinned: {}]", pinned.trim())),
-                                );
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(tr_str(ui_lang, "Roblox Studio Status:"));
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(ref studio_info) = studio_info_opt {
-                            let studio_state = if self.cached_studio_running {
-                                format!(
-                                    "{} | {} ({})",
-                                    tr_str(ui_lang, "Running"),
-                                    tr_str(ui_lang, "Installed"),
-                                    studio_info.version_name
-                                )
-                            } else {
-                                format!(
-                                    "{} ({})",
-                                    tr_str(ui_lang, "Installed"),
-                                    studio_info.version_name
-                                )
-                            };
-                            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), studio_state);
-                            if ui
-                                .small_button(tr_str(ui_lang, "Copy"))
-                                .on_hover_text(tr_str(
-                                    ui_lang,
-                                    "Copy Roblox Studio build version GUID",
-                                ))
-                                .clicked()
-                            {
-                                let copied = studio_info.version_name.clone();
-                                ui.output_mut(|o| o.copied_text = copied.clone());
-                                self.status_msg = Some((
-                                    format!("Copied Studio build ID: {}", copied),
-                                    false,
-                                    Instant::now(),
-                                ));
-                            }
-                        } else {
-                            ui.colored_label(
-                                theme_palette.text_muted,
-                                tr_str(ui_lang, "Not installed locally"),
-                            );
-                        }
-                        if let Some(Ok(ref latest_studio)) = self.studio_update_checked {
-                            let local_ver =
-                                studio_info_opt.as_ref().map(|s| s.version_name.as_str());
-                            if local_ver != Some(latest_studio.as_str()) {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 200, 80),
-                                    tr_owned(
-                                        ui_lang,
-                                        &format!("Studio update available ({})", latest_studio),
-                                    ),
-                                );
-                                if ui
-                                    .small_button(tr_str(ui_lang, "Update Studio ->"))
-                                    .clicked()
-                                {
-                                    self.current_tab = ActiveTab::Installation;
-                                    self.qol.setup_sub_tab =
-                                        crate::ui::tabs::SetupSubTab::UpdatesInstall;
-                                }
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(tr_str(ui_lang, "Target FPS / Profile:"));
-                    ui.horizontal_wrapped(|ui| {
-                        let fps_lbl = if self.config.target_fps >= crate::config::UNLIMITED_FPS {
-                            format!(
-                                "{} ({} FPS)",
-                                tr_str(ui_lang, "Uncapped"),
-                                self.config.target_fps
-                            )
-                        } else {
-                            format!("{} FPS", self.config.target_fps)
-                        };
-                        ui.label(fps_lbl);
-                        ui.weak("|");
-                        ui.colored_label(
-                            theme_palette.accent_secondary,
-                            tr_owned(
-                                ui_lang,
-                                &format!(
-                                    "Profile: {}",
-                                    self.config
-                                        .active_profile_name
-                                        .as_deref()
-                                        .unwrap_or("Default")
-                                ),
-                            ),
+                        self.render_dashboard_summary_row_value(
+                            ui,
+                            row_idx,
+                            ui_lang,
+                            &theme_palette,
+                            &studio_info_opt,
                         );
-                        if ui
-                            .small_button(tr_str(ui_lang, "Switch Profile ->"))
-                            .clicked()
-                        {
-                            self.current_tab = ActiveTab::Integrations;
-                            self.qol.social_sub_tab =
-                                crate::ui::tabs::SocialProfilesSubTab::ProfilesBackups;
-                        }
                     });
-                    ui.end_row();
-
-                    ui.label(tr_str(ui_lang, "System:"));
-                    ui.horizontal_wrapped(|ui| {
-                        let arch_detail = match std::env::consts::ARCH {
-                            "x86_64" => "x86_64 (64-bit)",
-                            "x86" => "x86 (32-bit)",
-                            "aarch64" => "ARM64",
-                            other => other,
-                        };
-                        ui.colored_label(theme_palette.accent_primary, arch_detail);
-                        ui.weak("|");
-                        if self.os_info.is_roblox_supported() {
-                            ui.colored_label(egui::Color32::GREEN, self.os_info.badge_text());
-                        } else {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 180, 50),
-                                self.os_info.badge_text(),
-                            );
-                        }
+                }
+            } else {
+                let col_gap = 12.0_f32;
+                let col0_w = 155.0_f32.min(card_avail * 0.34);
+                let col1_w = (card_avail - col0_w - col_gap).max(160.0);
+                for &(row_idx, label_key) in &summary_rows {
+                    if row_idx > 0 {
+                        ui.add_space(5.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col0_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(col0_w);
+                                ui.add(egui::Label::new(tr_str(ui_lang, label_key)).wrap());
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col1_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(col1_w);
+                                ui.horizontal_wrapped(|ui| {
+                                    self.render_dashboard_summary_row_value(
+                                        ui,
+                                        row_idx,
+                                        ui_lang,
+                                        &theme_palette,
+                                        &studio_info_opt,
+                                    );
+                                });
+                            },
+                        );
                     });
-                    ui.end_row();
-                });
+                }
+            }
         });
 
         // Background installer feedback if active
@@ -8647,7 +9680,7 @@ impl MainWindow {
             crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
                 let pct = *self.install_progress_pct.lock().unwrap_or_else(|e| e.into_inner());
                 let msg = self.install_status_msg.lock().map(|m| m.clone()).unwrap_or_default();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.label(
                         egui::RichText::new(tr_str(
@@ -8671,7 +9704,7 @@ impl MainWindow {
             crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
                 let pct = *self.studio_install_pct.lock().unwrap_or_else(|e| e.into_inner());
                 let msg = self.studio_install_msg.lock().map(|m| m.clone()).unwrap_or_default();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.label(
                         egui::RichText::new(tr_str(
@@ -8942,6 +9975,7 @@ impl MainWindow {
                 });
 
                 ui.add_space(6.0);
+                let sync_search_w = ui.available_width().clamp(110.0, 170.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Filter:");
                     for (mode, lbl) in [
@@ -8963,7 +9997,7 @@ impl MainWindow {
                         egui::TextEdit::singleline(&mut self.qol.studio_sync_search)
                             .id(egui::Id::new("studio_sync_search_input"))
                             .hint_text("Filter diff keys...")
-                            .desired_width(170.0),
+                            .desired_width(sync_search_w),
                     );
                     if !self.qol.studio_sync_search.is_empty() && ui.small_button("Clear").clicked() {
                         self.qol.studio_sync_search.clear();
@@ -9089,7 +10123,7 @@ impl MainWindow {
                 });
 
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::both()
                     .id_salt("studio_player_sync_diff_scroll")
                     .max_height(220.0)
                     .auto_shrink([false, false])
@@ -9551,6 +10585,7 @@ impl MainWindow {
                 || self.show_os_warning_modal
                 || self.show_vc_runtime_modal
                 || self.show_first_install_modal
+                || self.post_update_notes_modal.is_some()
                 || self.crash_doctor_guard_issues.is_some()
                 || self.pending_import_diff.is_some()
                 || self.update_prompt.is_some();
@@ -10178,28 +11213,41 @@ impl MainWindow {
 
             if sec1_slider_match {
                 ui.add_space(8.0);
-                let target_fps_ref = &mut self.config.target_fps;
-                let slider_resp = ui.add(
-                    egui::Slider::from_get_set(
-                        (Self::FPS_SLIDER_MIN as f64)..=Self::FPS_SLIDER_UNCAPPED_POS,
-                        |new_pos| {
-                            if let Some(pos) = new_pos {
-                                *target_fps_ref = Self::slider_pos_to_fps(pos);
-                            }
-                            Self::fps_to_slider_pos(*target_fps_ref)
-                        },
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("Target FPS (0-500, rightmost = Uncapped)")
+                            .size(12.0)
+                            .strong(),
                     )
-                    .step_by(1.0)
-                    .custom_formatter(|pos, _| {
-                        if pos >= (Self::FPS_SLIDER_MAX_FINITE as f64) + 0.5 {
-                            "Uncapped (9999)".to_string()
-                        } else {
-                            format!("{} FPS", Self::slider_pos_to_fps(pos))
-                        }
-                    })
-                    .custom_parser(Self::parse_fps_slider_text)
-                    .text("Target FPS (0-500, rightmost = Uncapped)"),
+                    .wrap(),
                 );
+                let slider_track_w = (ui.available_width() - 120.0).clamp(110.0, 260.0);
+                let target_fps_ref = &mut self.config.target_fps;
+                let slider_resp = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().slider_width = slider_track_w;
+                        ui.add(
+                            egui::Slider::from_get_set(
+                                (Self::FPS_SLIDER_MIN as f64)..=Self::FPS_SLIDER_UNCAPPED_POS,
+                                |new_pos| {
+                                    if let Some(pos) = new_pos {
+                                        *target_fps_ref = Self::slider_pos_to_fps(pos);
+                                    }
+                                    Self::fps_to_slider_pos(*target_fps_ref)
+                                },
+                            )
+                            .step_by(1.0)
+                            .custom_formatter(|pos, _| {
+                                if pos >= (Self::FPS_SLIDER_MAX_FINITE as f64) + 0.5 {
+                                    "Uncapped (9999)".to_string()
+                                } else {
+                                    format!("{} FPS", Self::slider_pos_to_fps(pos))
+                                }
+                            })
+                            .custom_parser(Self::parse_fps_slider_text),
+                        )
+                    })
+                    .inner;
                 if self.config.target_fps == 0 {
                     ui.colored_label(
                         egui::Color32::from_rgb(245, 180, 60),
@@ -10266,7 +11314,7 @@ impl MainWindow {
                     ),
                 ];
                 for (api_val, api_label, hover_opt) in backend_rows {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (icon_rect, _) =
                             ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
@@ -10630,7 +11678,7 @@ impl MainWindow {
             ui.add_space(4.0);
 
             if sec5_menu_match {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("In-Game Menu Style:").size(12.0).strong());
                     ui.label(egui::RichText::new("(Roblox Enforces Chrome UI)").size(11.0).color(egui::Color32::from_rgb(220, 160, 40)))
                         .on_hover_text("Roblox permanently removed the legacy 2020 menu codebase from the client binary in 2024. This FastFlag writes to ClientAppSettings.json, but modern Roblox ignores it and forces Chrome UI.");
@@ -10795,7 +11843,7 @@ impl MainWindow {
         let theme_palette = crate::ui::themes::ThemePalette::for_config(&self.config);
 
         // --- Live FastFlags Code Editor Section ---
-        let editor_header_resp = ui.horizontal(|ui| {
+        let editor_header_resp = ui.horizontal_wrapped(|ui| {
             crate::ui::icons::icon_heading(
                 ui,
                 &theme_palette,
@@ -11112,7 +12160,7 @@ impl MainWindow {
             let sel_min = s.min(e);
             let sel_max = s.max(e);
             let count = sel_max - sel_min + 1;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
                     egui::Color32::from_rgb(0, 210, 255),
                     format!("Multi-Line Selection: Lines {}-{} ({} lines)", sel_min, sel_max, count),
@@ -11211,7 +12259,7 @@ impl MainWindow {
         ui.add_space(6.0);
 
         // FastFlag Library & Autocompletion Section (uses Unified FastFlags Search above)
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("FastFlag Library & Autocomplete:").strong().size(11.5));
             let online_count = self.online_flags.read().map(|f| f.len()).unwrap_or(0);
             let toggle_label = if self.show_catalog_library {
@@ -11323,25 +12371,69 @@ impl MainWindow {
                                     for row_idx in row_range {
                                         if let Some(flag_idx) = self.flags_filter_state.get_flag_index(row_idx) {
                                             if let Some(flag) = flags.get_view(flag_idx) {
+                                                let row_avail = ui.available_width();
+                                                let add_btn_w = 88.0_f32.min((row_avail * 0.35).max(64.0));
+                                                let left_w = (row_avail - add_btn_w - 8.0).max(80.0);
+                                                let hover_details = format!(
+                                                    "{} [{}] [{}]\nDefault: {}\n{}",
+                                                    flag.name,
+                                                    flag.flag_type,
+                                                    flag.scope.as_str(),
+                                                    flag.default_val_str,
+                                                    flag.description
+                                                );
                                                 ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(flag.name)
-                                                            .color(crate::ui::highlighter::OneDarkPro::KEY)
-                                                            .strong(),
+                                                    let left_resp = ui.allocate_ui_with_layout(
+                                                        egui::vec2(left_w, 18.0),
+                                                        egui::Layout::left_to_right(egui::Align::Center),
+                                                        |ui| {
+                                                            ui.set_min_width(left_w);
+                                                            ui.set_max_width(left_w);
+                                                            ui.set_clip_rect(
+                                                                ui.clip_rect().intersect(ui.max_rect()),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(flag.name)
+                                                                        .color(crate::ui::highlighter::OneDarkPro::KEY)
+                                                                        .strong(),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                            ui.colored_label(
+                                                                egui::Color32::from_rgb(86, 182, 194),
+                                                                format!("[{}]", flag.flag_type),
+                                                            );
+                                                            let scope_color = match flag.scope {
+                                                                crate::fastflags::catalog::FlagScope::Player => egui::Color32::from_rgb(97, 175, 239),
+                                                                crate::fastflags::catalog::FlagScope::Studio => egui::Color32::from_rgb(224, 108, 117),
+                                                                crate::fastflags::catalog::FlagScope::Shared => egui::Color32::from_rgb(152, 195, 121),
+                                                            };
+                                                            ui.colored_label(scope_color, format!("[{}]", flag.scope.as_str()));
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(flag.description)
+                                                                        .size(11.0)
+                                                                        .weak(),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
                                                     );
-                                                    ui.colored_label(
-                                                        egui::Color32::from_rgb(86, 182, 194),
-                                                        format!("[{}]", flag.flag_type),
-                                                    );
-                                                    let scope_color = match flag.scope {
-                                                        crate::fastflags::catalog::FlagScope::Player => egui::Color32::from_rgb(97, 175, 239),
-                                                        crate::fastflags::catalog::FlagScope::Studio => egui::Color32::from_rgb(224, 108, 117),
-                                                        crate::fastflags::catalog::FlagScope::Shared => egui::Color32::from_rgb(152, 195, 121),
-                                                    };
-                                                    ui.colored_label(scope_color, format!("[{}]", flag.scope.as_str()));
-                                                    ui.label(egui::RichText::new(flag.description).size(11.0).weak());
+                                                    left_resp
+                                                        .response
+                                                        .interact(egui::Sense::hover())
+                                                        .on_hover_text(hover_details);
                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                        if ui.small_button("+ Add Flag").clicked() {
+                                                        let btn_lbl = if add_btn_w < 78.0 {
+                                                            "+ Add"
+                                                        } else {
+                                                            "+ Add Flag"
+                                                        };
+                                                        if ui
+                                                            .add_sized([add_btn_w, 18.0], egui::Button::new(btn_lbl).small())
+                                                            .clicked()
+                                                        {
                                                             flag_to_add = Some((flag.name.to_string(), flag.parsed_default()));
                                                         }
                                                     });
@@ -12003,20 +13095,22 @@ impl MainWindow {
                         egui::Color32::from_rgba_unmultiplied(15, 25, 35, border_alpha.max(180)),
                     );
                     let badge_w = badge_galley.size().x + 8.0;
-                    let badge_rect = egui::Rect::from_min_max(
-                        egui::pos2(first_r.right() - badge_w - 8.0, first_r.min.y + 1.5),
-                        egui::pos2(first_r.right() - 8.0, first_r.max.y - 1.5),
-                    );
-                    overlay_painter.rect_filled(
-                        badge_rect,
-                        egui::Rounding::same(4.0),
-                        egui::Color32::from_rgba_unmultiplied(70, 240, 185, border_alpha),
-                    );
-                    overlay_painter.galley(
-                        egui::pos2(badge_rect.min.x + 4.0, badge_rect.center().y - badge_galley.size().y * 0.5),
-                        badge_galley,
-                        egui::Color32::BLACK,
-                    );
+                    if first_r.width() >= badge_w + 260.0 {
+                        let badge_rect = egui::Rect::from_min_max(
+                            egui::pos2(first_r.right() - badge_w - 8.0, first_r.min.y + 1.5),
+                            egui::pos2(first_r.right() - 8.0, first_r.max.y - 1.5),
+                        );
+                        overlay_painter.rect_filled(
+                            badge_rect,
+                            egui::Rounding::same(4.0),
+                            egui::Color32::from_rgba_unmultiplied(70, 240, 185, border_alpha),
+                        );
+                        overlay_painter.galley(
+                            egui::pos2(badge_rect.min.x + 4.0, badge_rect.center().y - badge_galley.size().y * 0.5),
+                            badge_galley,
+                            egui::Color32::BLACK,
+                        );
+                    }
                 }
 
                 if self.flags_pending_scroll_to_editor {
@@ -12446,6 +13540,7 @@ impl MainWindow {
                                 egui::Color32::from_rgb(165, 175, 195)
                             }),
                     )
+                    .wrap()
                     .fill(if is_auto {
                         egui::Color32::from_rgb(45, 85, 145)
                     } else {
@@ -12484,6 +13579,7 @@ impl MainWindow {
                             egui::Color32::from_rgb(155, 165, 185)
                         }),
                     )
+                    .wrap()
                     .fill(if is_player_only {
                         egui::Color32::from_rgb(22, 68, 45)
                     } else {
@@ -12522,6 +13618,7 @@ impl MainWindow {
                             egui::Color32::from_rgb(155, 165, 185)
                         }),
                     )
+                    .wrap()
                     .fill(if is_studio_only {
                         egui::Color32::from_rgb(20, 62, 88)
                     } else {
@@ -12665,6 +13762,7 @@ impl MainWindow {
         self.refresh_dev_console_cache();
 
         // Control Toolbar
+        let dev_search_w = ui.available_width().clamp(110.0, 170.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Filter:").strong());
 
@@ -12767,7 +13865,7 @@ impl MainWindow {
             let dev_search_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.dev_console_search)
                     .hint_text("Search / -exclude...")
-                    .desired_width(170.0),
+                    .desired_width(dev_search_w),
             );
             if self.qol.focus_tab_search_requested {
                 self.qol.focus_tab_search_requested = false;
@@ -12923,11 +14021,15 @@ impl MainWindow {
                 let pending_scroll_row = self.dev_console_scroll_to_row.take();
                 let row_height = 18.0_f32;
 
-                let mut scroll = egui::ScrollArea::vertical()
-                    .stick_to_bottom(self.dev_console_auto_scroll)
-                    .max_height(viewport_h)
-                    .auto_shrink([false, false])
-                    .drag_to_scroll(false);
+                let mut scroll = if wrap_lines {
+                    egui::ScrollArea::vertical()
+                } else {
+                    egui::ScrollArea::both()
+                }
+                .stick_to_bottom(self.dev_console_auto_scroll)
+                .max_height(viewport_h)
+                .auto_shrink([false, false])
+                .drag_to_scroll(false);
                 if !wrap_lines {
                     if let Some(target_row) = pending_scroll_row {
                         let row_step = row_height + ui.spacing().item_spacing.y;
@@ -12949,62 +14051,77 @@ impl MainWindow {
                     } else {
                         egui::Color32::TRANSPARENT
                     };
+                    let render_row_content = |ui: &mut egui::Ui, copied_out: &mut Option<String>| {
+                        if let Some(h) = fixed_height {
+                            ui.set_height(h);
+                        }
+                        if !entry.timestamp.is_empty() {
+                            let time_display =
+                                Self::format_dev_console_timestamp(&entry.timestamp);
+                            ui.colored_label(
+                                egui::Color32::from_rgb(110, 120, 140),
+                                egui::RichText::new(time_display).size(10.5).monospace(),
+                            );
+                        }
+
+                        let chan_color = if entry.channel == "[Output]" {
+                            egui::Color32::from_rgb(0, 210, 255)
+                        } else {
+                            egui::Color32::from_rgb(160, 175, 195)
+                        };
+                        let chan_display: std::borrow::Cow<'_, str> =
+                            if fixed_height.is_some() && entry.channel.chars().count() > 28 {
+                                let trunc: String = entry.channel.chars().take(25).collect();
+                                std::borrow::Cow::Owned(format!("{}...", trunc))
+                            } else {
+                                std::borrow::Cow::Borrowed(entry.channel.as_str())
+                            };
+                        ui.colored_label(
+                            chan_color,
+                            egui::RichText::new(chan_display.as_ref()).size(10.5).monospace(),
+                        );
+
+                        let (level_tag, level_color) = match entry.level {
+                            crate::launcher::log_watcher::LogLevel::Error => ("[ERROR]", egui::Color32::from_rgb(255, 90, 90)),
+                            crate::launcher::log_watcher::LogLevel::Warning => ("[WARN]", egui::Color32::from_rgb(255, 205, 75)),
+                            crate::launcher::log_watcher::LogLevel::Info => ("[INFO]", egui::Color32::from_rgb(140, 150, 170)),
+                        };
+                        ui.colored_label(level_color, egui::RichText::new(level_tag).size(10.0).monospace());
+
+                        let msg_color = match entry.level {
+                            crate::launcher::log_watcher::LogLevel::Error => egui::Color32::from_rgb(255, 110, 110),
+                            crate::launcher::log_watcher::LogLevel::Warning => egui::Color32::from_rgb(255, 215, 100),
+                            crate::launcher::log_watcher::LogLevel::Info => {
+                                if entry.channel == "[Output]" {
+                                    egui::Color32::from_rgb(230, 240, 255)
+                                } else {
+                                    egui::Color32::from_rgb(195, 202, 215)
+                                }
+                            }
+                        };
+                        let msg_lbl = egui::Label::new(egui::RichText::new(&entry.message).color(msg_color).monospace())
+                            .sense(egui::Sense::click());
+                        let msg_lbl = if fixed_height.is_some() {
+                            msg_lbl.extend()
+                        } else {
+                            msg_lbl.wrap()
+                        };
+                        let click_resp = ui
+                            .add(msg_lbl)
+                            .on_hover_text(format!("{}\n\nClick line to copy to clipboard", entry.raw));
+                        if click_resp.clicked() {
+                            *copied_out = Some(entry.format_display());
+                        }
+                    };
                     let frame_resp = egui::Frame::none()
                         .fill(row_bg)
                         .rounding(3.0)
                         .show(ui, |ui| {
-                            let row_resp = ui.horizontal(|ui| {
-                                if let Some(h) = fixed_height {
-                                    ui.set_height(h);
-                                }
-                                if !entry.timestamp.is_empty() {
-                                    let time_display =
-                                        Self::format_dev_console_timestamp(&entry.timestamp);
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(110, 120, 140),
-                                        egui::RichText::new(time_display).size(10.5).monospace(),
-                                    );
-                                }
-
-                                let chan_color = if entry.channel == "[Output]" {
-                                    egui::Color32::from_rgb(0, 210, 255)
-                                } else {
-                                    egui::Color32::from_rgb(160, 175, 195)
-                                };
-                                ui.colored_label(chan_color, egui::RichText::new(&entry.channel).size(10.5).monospace());
-
-                                let (level_tag, level_color) = match entry.level {
-                                    crate::launcher::log_watcher::LogLevel::Error => ("[ERROR]", egui::Color32::from_rgb(255, 90, 90)),
-                                    crate::launcher::log_watcher::LogLevel::Warning => ("[WARN]", egui::Color32::from_rgb(255, 205, 75)),
-                                    crate::launcher::log_watcher::LogLevel::Info => ("[INFO]", egui::Color32::from_rgb(140, 150, 170)),
-                                };
-                                ui.colored_label(level_color, egui::RichText::new(level_tag).size(10.0).monospace());
-
-                                let msg_color = match entry.level {
-                                    crate::launcher::log_watcher::LogLevel::Error => egui::Color32::from_rgb(255, 110, 110),
-                                    crate::launcher::log_watcher::LogLevel::Warning => egui::Color32::from_rgb(255, 215, 100),
-                                    crate::launcher::log_watcher::LogLevel::Info => {
-                                        if entry.channel == "[Output]" {
-                                            egui::Color32::from_rgb(230, 240, 255)
-                                        } else {
-                                            egui::Color32::from_rgb(195, 202, 215)
-                                        }
-                                    }
-                                };
-                                let msg_lbl = egui::Label::new(egui::RichText::new(&entry.message).color(msg_color).monospace())
-                                    .sense(egui::Sense::click());
-                                let msg_lbl = if fixed_height.is_some() {
-                                    msg_lbl.truncate()
-                                } else {
-                                    msg_lbl.wrap()
-                                };
-                                let click_resp = ui
-                                    .add(msg_lbl)
-                                    .on_hover_text(format!("{}\n\nClick line to copy to clipboard", entry.raw));
-                                if click_resp.clicked() {
-                                    *copied_out = Some(entry.format_display());
-                                }
-                            });
+                            let row_resp = if fixed_height.is_some() {
+                                ui.horizontal(|ui| render_row_content(ui, copied_out))
+                            } else {
+                                ui.horizontal_wrapped(|ui| render_row_content(ui, copied_out))
+                            };
                             if row_resp.response.interact(egui::Sense::click()).clicked() && copied_out.is_none() {
                                 *copied_out = Some(entry.format_display());
                             }
@@ -13216,9 +14333,17 @@ impl MainWindow {
             if self.config.font_theme == FontTheme::Custom {
                 if let Some(ref path) = self.config.custom_font_path {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Selected Font Path:").size(11.0).strong());
-                        ui.monospace(egui::RichText::new(path).size(10.5).color(egui::Color32::from_rgb(0, 210, 255)));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(egui::Color32::from_rgb(0, 210, 255)),
+                            )
+                            .wrap(),
+                        );
                     });
                 } else {
                     ui.horizontal_wrapped(|ui| {
@@ -13256,7 +14381,7 @@ impl MainWindow {
                 FontTheme::Custom => ("Custom Font File Theme Active", egui::Color32::from_rgb(0, 210, 255)),
             };
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.5, status_color);
                 ui.colored_label(
@@ -13285,20 +14410,36 @@ impl MainWindow {
                     ui.label(egui::RichText::new(format!("[{}]", font_name)).size(11.0).color(egui::Color32::from_rgb(0, 210, 255)));
                 });
                 ui.add_space(4.0);
+                let sample_row_w = ui.available_width();
+                let sample_w = (sample_row_w - 90.0).clamp(110.0, 220.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Sample Text:").size(10.5).weak());
                     ui.add(
                         egui::TextEdit::singleline(&mut self.qol.custom_font_sample)
-                            .desired_width(240.0)
+                            .desired_width(sample_w)
                             .hint_text("Type custom preview text..."),
                     );
-                    ui.add(
-                        egui::Slider::new(&mut self.qol.custom_font_size, 10.0..=24.0)
-                            .step_by(1.0)
-                            .suffix(" pt")
-                            .fixed_decimals(0),
-                    );
+                    if sample_row_w >= 480.0 {
+                        ui.add(
+                            egui::Slider::new(&mut self.qol.custom_font_size, 10.0..=24.0)
+                                .step_by(1.0)
+                                .suffix(" pt")
+                                .fixed_decimals(0),
+                        );
+                    }
                 });
+                if sample_row_w < 480.0 {
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Size:").size(10.5).weak());
+                        ui.add(
+                            egui::Slider::new(&mut self.qol.custom_font_size, 10.0..=24.0)
+                                .step_by(1.0)
+                                .suffix(" pt")
+                                .fixed_decimals(0),
+                        );
+                    });
+                }
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
@@ -13412,9 +14553,17 @@ impl MainWindow {
             if self.config.sound_theme == SoundTheme::Custom {
                 if let Some(ref path) = self.config.custom_sound_path {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Selected Audio Path:").size(11.0).strong());
-                        ui.monospace(egui::RichText::new(path).size(10.5).color(egui::Color32::from_rgb(0, 210, 255)));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(egui::Color32::from_rgb(0, 210, 255)),
+                            )
+                            .wrap(),
+                        );
                     });
                 } else {
                     ui.horizontal_wrapped(|ui| {
@@ -13445,7 +14594,7 @@ impl MainWindow {
                 SoundTheme::Custom => ("Custom Audio File Active", egui::Color32::from_rgb(0, 210, 255)),
             };
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.5, sound_status_color);
                 ui.colored_label(
@@ -13909,6 +15058,7 @@ impl MainWindow {
                         });
 
                         ui.add_space(4.0);
+                        let hud_row_w = ui.available_width();
                         ui.horizontal_wrapped(|ui| {
                             ui.add_space(16.0);
                             ui.label(
@@ -13937,20 +15087,22 @@ impl MainWindow {
                                 notif_changed = true;
                             }
 
-                            if let Some(ref mut zoom_val) = self.config.overlay_map_custom_zoom {
-                                if ui
-                                    .add(
-                                        egui::Slider::new(zoom_val, 1.0..=12.0)
-                                            .step_by(0.1)
-                                            .suffix("x")
-                                            .fixed_decimals(1),
-                                    )
-                                    .on_hover_text(
-                                        "Set how far zoomed-in the globe is around your game server (1.0x = wide view, 12.0x = very close).",
-                                    )
-                                    .changed()
-                                {
-                                    notif_changed = true;
+                            if hud_row_w >= 540.0 {
+                                if let Some(ref mut zoom_val) = self.config.overlay_map_custom_zoom {
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(zoom_val, 1.0..=12.0)
+                                                .step_by(0.1)
+                                                .suffix("x")
+                                                .fixed_decimals(1),
+                                        )
+                                        .on_hover_text(
+                                            "Set how far zoomed-in the globe is around your game server (1.0x = wide view, 12.0x = very close).",
+                                        )
+                                        .changed()
+                                    {
+                                        notif_changed = true;
+                                    }
                                 }
                             }
 
@@ -13970,6 +15122,28 @@ impl MainWindow {
                                 }
                             }
                         });
+                        if hud_row_w < 540.0 {
+                            if let Some(ref mut zoom_val) = self.config.overlay_map_custom_zoom {
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(16.0);
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(zoom_val, 1.0..=12.0)
+                                                .step_by(0.1)
+                                                .suffix("x")
+                                                .fixed_decimals(1),
+                                        )
+                                        .on_hover_text(
+                                            "Set how far zoomed-in the globe is around your game server (1.0x = wide view, 12.0x = very close).",
+                                        )
+                                        .changed()
+                                    {
+                                        notif_changed = true;
+                                    }
+                                });
+                            }
+                        }
 
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -14002,6 +15176,7 @@ impl MainWindow {
                         });
 
                         ui.add_space(4.0);
+                        let beacon_row_w = ui.available_width();
                         ui.horizontal_wrapped(|ui| {
                             ui.add_space(16.0);
                             ui.label(
@@ -14026,28 +15201,56 @@ impl MainWindow {
                             {
                                 notif_changed = true;
                             }
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new(tr(lang, UiKey::HudGlowingDotSize))
-                                    .size(11.0)
-                                    .weak(),
-                            );
-                            if ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.config.overlay_beacon_scale,
-                                        0.7..=1.6,
+                            if beacon_row_w >= 580.0 {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(tr(lang, UiKey::HudGlowingDotSize))
+                                        .size(11.0)
+                                        .weak(),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.config.overlay_beacon_scale,
+                                            0.7..=1.6,
+                                        )
+                                        .step_by(0.05)
+                                        .suffix("x")
+                                        .fixed_decimals(2),
                                     )
-                                    .step_by(0.05)
-                                    .suffix("x")
-                                    .fixed_decimals(2),
-                                )
-                                .on_hover_text("Adjusts the size of the glowing location beacon.")
-                                .changed()
-                            {
-                                notif_changed = true;
+                                    .on_hover_text("Adjusts the size of the glowing location beacon.")
+                                    .changed()
+                                {
+                                    notif_changed = true;
+                                }
                             }
                         });
+                        if beacon_row_w < 580.0 {
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(16.0);
+                                ui.label(
+                                    egui::RichText::new(tr(lang, UiKey::HudGlowingDotSize))
+                                        .size(11.0)
+                                        .weak(),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.config.overlay_beacon_scale,
+                                            0.7..=1.6,
+                                        )
+                                        .step_by(0.05)
+                                        .suffix("x")
+                                        .fixed_decimals(2),
+                                    )
+                                    .on_hover_text("Adjusts the size of the glowing location beacon.")
+                                    .changed()
+                                {
+                                    notif_changed = true;
+                                }
+                            });
+                        }
                     }
 
                     ui.add_space(8.0);
@@ -15154,7 +16357,7 @@ impl MainWindow {
                 crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
                     let pct = *self.install_progress_pct.lock().unwrap_or_else(|e| e.into_inner());
                     let msg = self.install_status_msg.lock().map(|m| m.clone()).unwrap_or_default();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spinner();
                         ui.label(egui::RichText::new("Downloading & Extracting Roblox Packages...").strong());
                     });
@@ -15276,7 +16479,7 @@ impl MainWindow {
                 crate::ui::style::StyleManager::inset_frame(&theme_palette).show(ui, |ui| {
                     let pct = *self.studio_install_pct.lock().unwrap_or_else(|e| e.into_inner());
                     let msg = self.studio_install_msg.lock().map(|m| m.clone()).unwrap_or_default();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spinner();
                         ui.label(egui::RichText::new("Downloading & Extracting Roblox Studio Packages...").strong());
                     });
@@ -15377,6 +16580,200 @@ impl MainWindow {
         if spawn_inst_studio_splash {
             self.spawn_install_and_play_splash(true);
         }
+
+        ui.add_space(10.0);
+
+        let ui_lang = crate::ui::i18n::effective_language(&self.config);
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::Lightning,
+                crate::ui::i18n::tr_str(ui_lang, "RuStudio Fast Editor Mode (Optional)"),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(crate::ui::i18n::tr_str(
+                    ui_lang,
+                    "Use RuStudio (native Rust editor) instead of official Roblox Studio for much faster launches. When enabled, clicking Edit on any Roblox game on the website automatically opens that game in RuStudio (including Team Create), and local .rbxl/.rbxm files open directly.",
+                ))
+                .wrap(),
+            );
+            ui.add_space(6.0);
+
+            let prev_use_rustudio = self.config.use_rustudio_for_studio;
+            ui.checkbox(
+                &mut self.config.use_rustudio_for_studio,
+                crate::ui::i18n::tr_str(
+                    ui_lang,
+                    "Launch Roblox Studio & Website Edit Links with RuStudio (Faster)",
+                ),
+            );
+            if self.config.use_rustudio_for_studio != prev_use_rustudio {
+                self.refresh_rustudio_detection();
+                self.save_config_if_autosave();
+                self.status_msg = Some((
+                    if self.config.use_rustudio_for_studio {
+                        if self.cached_rustudio_exe.is_some() {
+                            "Enabled RuStudio for Roblox Studio & website Edit links!".to_string()
+                        } else {
+                            "Enabled RuStudio mode (browse for rustudio.exe or OxideStrap will fall back to official Studio).".to_string()
+                        }
+                    } else {
+                        "Switched back to official Roblox Studio.".to_string()
+                    },
+                    false,
+                    Instant::now(),
+                ));
+            }
+
+            ui.add_space(4.0);
+            if let Some(ref exe_path) = self.cached_rustudio_exe {
+                let path_text = format!(
+                    "{}: {}",
+                    crate::ui::i18n::tr_str(ui_lang, "Detected RuStudio"),
+                    exe_path.display()
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(path_text)
+                            .color(egui::Color32::from_rgb(80, 230, 145))
+                            .size(11.5),
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(crate::ui::i18n::tr_str(
+                            ui_lang,
+                            "RuStudio (rustudio.exe) not found automatically. Install RuStudio or click Browse to pick rustudio.exe (OxideStrap safely falls back to official Roblox Studio if missing).",
+                        ))
+                        .color(egui::Color32::from_rgb(255, 200, 80))
+                        .size(11.5),
+                    )
+                    .wrap(),
+                );
+            }
+
+            ui.add_space(6.0);
+            let mut launch_rustudio_now = false;
+            let mut launch_official_now = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(crate::ui::i18n::tr_str(ui_lang, "Browse rustudio.exe..."))
+                    .clicked()
+                {
+                    if let Some(picked) = pick_rustudio_exe() {
+                        self.config.rustudio_exe_path = Some(picked.clone());
+                        self.refresh_rustudio_detection();
+                        self.save_config_if_autosave();
+                        self.status_msg = Some((
+                            format!("Set RuStudio executable: {}", picked.display()),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
+                if ui
+                    .button(crate::ui::i18n::tr_str(ui_lang, "Auto-Detect"))
+                    .clicked()
+                {
+                    self.refresh_rustudio_detection();
+                    self.status_msg = Some((
+                        if let Some(ref p) = self.cached_rustudio_exe {
+                            format!("Found RuStudio at {}", p.display())
+                        } else {
+                            "Could not find rustudio.exe in default folders or PATH.".to_string()
+                        },
+                        self.cached_rustudio_exe.is_none(),
+                        Instant::now(),
+                    ));
+                }
+                if self.config.rustudio_exe_path.is_some()
+                    && ui
+                        .button(crate::ui::i18n::tr_str(ui_lang, "Clear Custom Path"))
+                        .clicked()
+                {
+                    self.config.rustudio_exe_path = None;
+                    self.refresh_rustudio_detection();
+                    self.save_config_if_autosave();
+                }
+                if ui
+                    .add_enabled(
+                        self.cached_rustudio_exe.is_some(),
+                        egui::Button::new(crate::ui::i18n::tr_str(ui_lang, "Launch RuStudio")),
+                    )
+                    .clicked()
+                {
+                    launch_rustudio_now = true;
+                }
+                if ui
+                    .button(crate::ui::i18n::tr_str(ui_lang, "Launch Official Studio"))
+                    .on_hover_text(crate::ui::i18n::tr_str(
+                        ui_lang,
+                        "Open official RobloxStudioBeta.exe once without turning off RuStudio mode",
+                    ))
+                    .clicked()
+                {
+                    launch_official_now = true;
+                }
+            });
+
+            if launch_rustudio_now {
+                self.launch_roblox_studio_with_mode(None, &["--rustudio"]);
+            } else if launch_official_now {
+                self.launch_roblox_studio_with_mode(None, &["--official-studio"]);
+            }
+
+            if self.config.use_rustudio_for_studio && !self.is_studio_registered {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 200, 80),
+                        crate::ui::i18n::tr_str(
+                            ui_lang,
+                            "Website Edit links need OxideStrap's roblox-studio:// protocol registered:",
+                        ),
+                    );
+                    if ui
+                        .button(crate::ui::i18n::tr_str(
+                            ui_lang,
+                            "Register Website Edit Protocol",
+                        ))
+                        .clicked()
+                    {
+                        let target_exe = Installer::get_target_exe_path();
+                        if crate::installer::registry::RegistryManager::register_studio_protocols(
+                            &target_exe,
+                        )
+                        .is_ok()
+                        {
+                            self.is_studio_registered = Installer::is_studio_registered();
+                            self.model_assoc_status = Installer::model_file_association_status();
+                            self.status_msg = Some((
+                                "Registered roblox-studio:// website Edit links to OxideStrap -> RuStudio!".to_string(),
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(crate::ui::i18n::tr_str(
+                        ui_lang,
+                        "Tip: Sign in once inside RuStudio so website Edit links load your published games directly. Official Studio OAuth login links (roblox-studio-auth://) and Safe Mode always route to official Roblox Studio.",
+                    ))
+                    .size(10.5)
+                    .color(theme_palette.text_muted),
+                )
+                .wrap(),
+            );
+        });
     }
 
     fn render_setup_versions_and_rollback(&mut self, ui: &mut egui::Ui) {
@@ -15522,11 +16919,12 @@ impl MainWindow {
             ui.separator();
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Download & Pin Specific Older Roblox Player Version Hash:").strong().size(12.0));
+            let hash_input_w = ui.available_width().clamp(140.0, 230.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.custom_version_hash_input)
                         .hint_text("e.g. version-xxxxxxxxxxxxxxxx")
-                        .desired_width(230.0),
+                        .desired_width(hash_input_w),
                 );
                 let dl_old_btn = egui::Button::new(
                     egui::RichText::new("Download & Pin Older Player Build")
@@ -15701,7 +17099,13 @@ impl MainWindow {
 
         crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Application Data Location: {:?}", Paths::oxidestrap_dir()));
+                ui.add(
+                    egui::Label::new(format!(
+                        "Application Data Location: {:?}",
+                        Paths::oxidestrap_dir()
+                    ))
+                    .wrap(),
+                );
                 if ui.button("Open AppData Folder").clicked() {
                     let _ = open::that(Paths::oxidestrap_dir());
                 }
@@ -15837,6 +17241,7 @@ impl MainWindow {
             );
 
             ui.add_space(6.0);
+            let combo_w = ui.available_width().clamp(140.0, 295.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(tr(lang, UiKey::LangChooseLabel))
@@ -15844,7 +17249,6 @@ impl MainWindow {
                         .strong(),
                 );
                 let shown_lang = effective_language(&self.config);
-                let combo_w = ui.available_width().clamp(180.0, 295.0);
                 egui::ComboBox::from_id_salt("oxidestrap_ui_language_picker")
                     .selected_text(shown_lang.display_label())
                     .width(combo_w)
@@ -15945,6 +17349,10 @@ impl MainWindow {
                     self.start_launcher_update_check();
                 }
 
+                if ui.button(tr_str(ui_lang, "What's New")).clicked() {
+                    self.open_current_release_notes_modal();
+                }
+
                 if ui.button(tr_str(ui_lang, "Open GitHub Releases")).clicked() {
                     let url = OxideStrapUpdater::releases_url_for_repo(&self.config.github_repo);
                     if Self::is_safe_https_url(&url) {
@@ -15966,7 +17374,7 @@ impl MainWindow {
 
             if is_checking_launcher {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.weak(format!("Checking github.com/{} for releases...", self.config.github_repo));
                 });
@@ -15974,7 +17382,7 @@ impl MainWindow {
 
             if is_self_updating {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.colored_label(
                         theme_palette.accent_primary,
@@ -16053,6 +17461,61 @@ impl MainWindow {
             if start_update_now {
                 self.start_self_update_task();
             }
+        });
+
+        ui.add_space(8.0);
+        crate::ui::style::StyleManager::card_frame(&theme_palette).show(ui, |ui| {
+            icon_heading(
+                ui,
+                &theme_palette,
+                UiIcon::BugReport,
+                tr_str(ui_lang, "Crash Reporting Preferences"),
+            );
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut self.config.enable_crash_reports,
+                    tr_str(
+                        ui_lang,
+                        "Automatic Crash Reports (Roblox Player, Studio & OxideStrap Panics)",
+                    ),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Saves privacy-redacted local crash reports (exit code, FastFlags, hardware, Crashpad dump metadata, and log tail) with 1-click Send Report to Developers -- works even when RobloxCrashHandler.exe is disabled.",
+                ))
+                .changed()
+            {
+                self.save_config_if_autosave();
+            }
+            if ui
+                .add_enabled(
+                    self.config.enable_crash_reports,
+                    egui::Checkbox::new(
+                        &mut self.config.auto_send_crash_reports,
+                        tr_str(
+                            ui_lang,
+                            "Auto-Send Crash Reports to OxideStrap Developers (No Account Needed)",
+                        ),
+                    ),
+                )
+                .on_hover_text(tr_str(
+                    ui_lang,
+                    "Enabled by default: automatically sends privacy-redacted crash reports (Roblox Player, Studio, and OxideStrap crashes) to OxideStrap's developer inbox so crashes get fixed faster. Turn this off anytime here -- no account required, and all usernames, paths, cookies, and tokens are stripped.",
+                ))
+                .changed()
+            {
+                self.save_config_if_autosave();
+            }
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(tr_str(
+                    ui_lang,
+                    "Automatic crash capture covers Roblox Player, Roblox Studio, and OxideStrap panics (even if RobloxCrashHandler.exe is disabled). All usernames, cookies, and auth tickets are redacted before saving or submitting.",
+                ))
+                .size(10.5)
+                .color(theme_palette.text_muted),
+            );
         });
 
         ui.add_space(8.0);
@@ -16513,12 +17976,13 @@ mod tests {
                         let logical_w = phys_w as f32 / scale;
                         let logical_h = phys_h as f32 / scale;
 
-                        // Frame 1 applies ctx.set_zoom_factor(scale)
+                        // Frame 1 runs at zoom_factor=1.0 with unscaled OS points (phys_w x phys_h) and calls
+                        // ctx.set_zoom_factor(scale); egui scales screen_rect by 1/scale into logical_w x logical_h on Frame 2.
                         let _ = ctx.run(
                             egui::RawInput {
                                 screen_rect: Some(egui::Rect::from_min_size(
                                     egui::Pos2::ZERO,
-                                    egui::vec2(logical_w, logical_h),
+                                    egui::vec2(phys_w as f32, phys_h as f32),
                                 )),
                                 time: Some(0.5),
                                 ..Default::default()
@@ -16526,7 +17990,7 @@ mod tests {
                             |ctx| win.update_ui(ctx),
                         );
 
-                        // Frame 2 renders with the active zoom_factor == scale
+                        // Frame 2 renders with the active zoom_factor == scale at exact logical_w x logical_h
                         let out = ctx.run(
                             egui::RawInput {
                                 screen_rect: Some(egui::Rect::from_min_size(
@@ -16539,6 +18003,7 @@ mod tests {
                             |ctx| win.update_ui(ctx),
                         );
                         assert!((ctx.zoom_factor() - scale).abs() < 1e-4);
+                        assert!((ctx.screen_rect().width() - logical_w).abs() < 1.0);
 
                         let mut all_texts = Vec::new();
                         let mut icon_rects = Vec::new();
@@ -17027,11 +18492,12 @@ mod tests {
             std::time::Duration::from_millis(1500),
         ));
 
-        // Unwatched Studio PID 4242 attaches when Discord RPC + Studio RPC are enabled,
-        // independent of Player running state; already-watched PIDs are filtered out.
+        // Unwatched Studio PID 4242 attaches when Discord RPC + Studio RPC are enabled OR when
+        // automatic crash reports are enabled, independent of Player running state; already-watched PIDs are filtered out.
         assert_eq!(
             MainWindow::studio_watcher_pids_to_attach(
                 true,
+                false,
                 true,
                 true,
                 || vec![4242],
@@ -17043,7 +18509,19 @@ mod tests {
             MainWindow::studio_watcher_pids_to_attach(
                 true,
                 true,
+                false,
+                false,
+                || vec![4242],
+                |_| false,
+            ),
+            vec![4242]
+        );
+        assert_eq!(
+            MainWindow::studio_watcher_pids_to_attach(
                 true,
+                true,
+                true,
+                false,
                 || vec![4242, 4343],
                 |pid| pid == 4242,
             ),
@@ -17053,30 +18531,34 @@ mod tests {
             true,
             true,
             true,
+            true,
             || vec![4242],
             |_| true,
         )
         .is_empty());
 
-        // Disabled flags or Studio not running must return empty without polling Studio PIDs.
+        // Disabled crash reports + disabled Studio RPC, or Studio not running, must return empty without polling Studio PIDs.
         assert!(MainWindow::studio_watcher_pids_to_attach(
             true,
+            false,
             true,
             false,
-            || panic!("must not query Studio PIDs when discord_enable_studio_rpc is false"),
+            || panic!("must not query Studio PIDs when crash reports and Studio RPC are both disabled"),
             |_| false,
         )
         .is_empty());
         assert!(MainWindow::studio_watcher_pids_to_attach(
             true,
             false,
+            false,
             true,
-            || panic!("must not query Studio PIDs when enable_discord_rpc is false"),
+            || panic!("must not query Studio PIDs when crash reports and Discord RPC are both disabled"),
             |_| false,
         )
         .is_empty());
         assert!(MainWindow::studio_watcher_pids_to_attach(
             false,
+            true,
             true,
             true,
             || panic!("must not query Studio PIDs when cached_studio_running is false"),
@@ -17308,6 +18790,7 @@ mod tests {
         let cr_txt = render(&mut win);
         assert!(cr_txt.contains("Crash Reporting Preferences"));
         assert!(cr_txt.contains("Automatic Crash Reports"));
+        assert!(cr_txt.contains("Auto-Send Crash Reports"));
 
         // 4. Mods & Assets (all 3 sub-tabs)
         win.current_tab = ActiveTab::Mods;
@@ -17358,6 +18841,7 @@ mod tests {
         assert!(about_txt.contains("OxideStrap Self-Updater & GitHub Releases"));
         assert!(about_txt.contains("Automatically update OxideStrap"));
         assert!(about_txt.contains("Automatically update Roblox Player"));
+        assert!(about_txt.contains("Auto-Send Crash Reports"));
         assert!(about_txt.contains("Automatically update Roblox Studio"));
         assert!(about_txt.contains("Launch automatically after it's done"));
         assert!(!about_txt.contains("Early Testing"));
@@ -17726,5 +19210,871 @@ mod tests {
         assert!(!MainWindow::is_safe_https_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!MainWindow::is_safe_https_url("\\\\evil-server\\share\\payload.exe"));
         assert!(!MainWindow::is_safe_https_url("https://"));
+    }
+
+    #[test]
+    fn test_ui_scale_window_geometry_capture_restore_zero_drift() {
+        let work_rects = [(0.0_f32, 0.0_f32, 1920.0_f32, 1080.0_f32)];
+        let scales = [0.90_f32, 1.0, 1.10, 1.25, 1.50];
+        let initial_geoms = [
+            (240.0_f32, 120.0_f32, 920.0_f32, 640.0_f32),
+            (100.0_f32, 80.0_f32, 640.0_f32, 440.0_f32),
+        ];
+
+        for &(x0, y0, w0, h0) in &initial_geoms {
+            for &scale in &scales {
+                let mut cfg = crate::config::AppConfig::default();
+                cfg.ui_scale = scale;
+                cfg.window_x = Some(x0);
+                cfg.window_y = Some(y0);
+                cfg.window_width = Some(w0);
+                cfg.window_height = Some(h0);
+
+                for cycle in 0..5 {
+                    let (rx, ry, rw, rh) = MainWindow::resolve_restored_window_geometry_in_bounds(
+                        &cfg,
+                        1920.0,
+                        1080.0,
+                        &work_rects,
+                    );
+                    assert_eq!(
+                        (rx, ry, rw, rh),
+                        (x0, y0, w0, h0),
+                        "Restore drift at cycle={} scale={} start=({}, {}, {}, {})",
+                        cycle,
+                        scale,
+                        x0,
+                        y0,
+                        w0,
+                        h0
+                    );
+
+                    // Simulate egui-winit dividing outer/inner viewport rects by ctx.zoom_factor()
+                    let captured = MainWindow::capture_window_geometry_for_zoom(
+                        rx / scale,
+                        ry / scale,
+                        rw / scale,
+                        rh / scale,
+                        scale,
+                    )
+                    .expect("valid scaled viewport geometry must capture cleanly");
+                    assert_eq!(
+                        captured,
+                        (x0, y0, w0, h0),
+                        "Capture drift at cycle={} scale={} start=({}, {}, {}, {})",
+                        cycle,
+                        scale,
+                        x0,
+                        y0,
+                        w0,
+                        h0
+                    );
+
+                    cfg.window_x = Some(captured.0);
+                    cfg.window_y = Some(captured.1);
+                    cfg.window_width = Some(captured.2);
+                    cfg.window_height = Some(captured.3);
+                }
+            }
+        }
+
+        // Minimized off-screen coords remain rejected even when scaled
+        assert_eq!(
+            MainWindow::capture_window_geometry_for_zoom(-32000.0, -32000.0, 624.0, 464.0, 1.25),
+            None
+        );
+        // Non-finite zoom falls back cleanly to 1.0
+        assert_eq!(
+            MainWindow::capture_window_geometry_for_zoom(100.0, 80.0, 780.0, 580.0, f32::NAN),
+            Some((100.0, 80.0, 780.0, 580.0))
+        );
+    }
+
+    #[test]
+    fn test_all_layouts_tabs_and_bars_zero_collision_across_resize_matrix() {
+        use std::time::Instant;
+        use crate::config::{AppConfig, WindowLayout};
+        use crate::ui::app::ActiveTab;
+
+        fn walk_shapes(
+            shape: &egui::epaint::Shape,
+            clip: egui::Rect,
+            texts: &mut Vec<(String, egui::Rect, egui::Rect)>,
+            rects: &mut Vec<(egui::Rect, egui::Rect)>,
+        ) {
+            assert!(
+                !clip.min.x.is_nan()
+                    && !clip.min.y.is_nan()
+                    && !clip.max.x.is_nan()
+                    && !clip.max.y.is_nan(),
+                "NaN clip_rect: {:?}",
+                clip
+            );
+            match shape {
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        walk_shapes(child, clip, texts, rects);
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let r = t.visual_bounding_rect();
+                    if r.is_positive() {
+                        assert!(
+                            r.min.x.is_finite()
+                                && r.min.y.is_finite()
+                                && r.max.x.is_finite()
+                                && r.max.y.is_finite(),
+                            "Non-finite text bounds for '{}': {:?}",
+                            t.galley.text(),
+                            r
+                        );
+                    }
+                    texts.push((t.galley.text().to_string(), r, clip));
+                }
+                egui::epaint::Shape::Rect(rs) => {
+                    let r = rs.rect;
+                    assert!(
+                        r.min.x.is_finite()
+                            && r.min.y.is_finite()
+                            && r.max.x.is_finite()
+                            && r.max.y.is_finite(),
+                        "Non-finite rect shape: {:?}",
+                        r
+                    );
+                    rects.push((r, clip));
+                }
+                egui::epaint::Shape::Mesh(m) => {
+                    for v in &m.vertices {
+                        assert!(
+                            v.pos.x.is_finite() && v.pos.y.is_finite(),
+                            "Non-finite mesh vertex: {:?}",
+                            v.pos
+                        );
+                    }
+                }
+                egui::epaint::Shape::Path(p) => {
+                    for pt in &p.points {
+                        assert!(
+                            pt.x.is_finite() && pt.y.is_finite(),
+                            "Non-finite path point: {:?}",
+                            pt
+                        );
+                    }
+                }
+                egui::epaint::Shape::LineSegment { points, .. } => {
+                    for pt in points {
+                        assert!(
+                            pt.x.is_finite() && pt.y.is_finite(),
+                            "Non-finite line segment point: {:?}",
+                            pt
+                        );
+                    }
+                }
+                egui::epaint::Shape::Circle(c) => {
+                    assert!(
+                        c.center.x.is_finite() && c.center.y.is_finite() && c.radius.is_finite(),
+                        "Non-finite circle: {:?} r={}",
+                        c.center,
+                        c.radius
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let _sb = UiAppTestSandbox::new("resize_collision_matrix");
+        let matrix: [(f32, f32, f32); 6] = [
+            (640.0, 440.0, 1.0),
+            (720.0, 520.0, 1.0),
+            (780.0, 580.0, 1.0),
+            (1280.0, 800.0, 1.0),
+            (1920.0, 1080.0, 1.0),
+            (640.0, 440.0, 1.25),
+        ];
+        let all_tabs = [
+            ActiveTab::Dashboard,
+            ActiveTab::FastFlags,
+            ActiveTab::DeveloperConsole,
+            ActiveTab::Mods,
+            ActiveTab::Themes,
+            ActiveTab::Integrations,
+            ActiveTab::Installation,
+            ActiveTab::AboutDonate,
+        ];
+        let nav_labels = [
+            "Dashboard",
+            "Performance & FastFlags",
+            "Console & Crashes",
+            "Mods & Assets",
+            "Themes",
+            "Social & Profiles",
+            "Setup & Maintenance",
+            "Settings & About",
+        ];
+
+        for &(phys_w, phys_h, scale) in &matrix {
+            let logical_w = phys_w / scale;
+            let logical_h = phys_h / scale;
+
+            for &layout in WindowLayout::all() {
+                let ctx = egui::Context::default();
+                crate::ui::style::StyleManager::setup_fonts(&ctx);
+                crate::ui::style::StyleManager::apply_theme_variant(
+                    &ctx,
+                    crate::config::UiTheme::OxideMidnight,
+                );
+
+                let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let mut cfg = AppConfig::default();
+                cfg.window_layout = layout;
+                cfg.ui_scale = scale;
+                let mut win = MainWindow::new_fast_with_config(cfg, warm_slot);
+                win.status_msg = Some((
+                    "ResizeStatusSentinel: Long live status notification verifying clean truncation with zero overlap against right footer text"
+                        .to_string(),
+                    false,
+                    Instant::now(),
+                ));
+
+                // Frame 1 calls ctx.set_zoom_factor(scale); Frame 2 applies it at begin_pass
+                for frame_t in [0.4_f64, 0.5_f64] {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(logical_w, logical_h),
+                            )),
+                            time: Some(frame_t),
+                            ..Default::default()
+                        },
+                        |c| win.update_ui(c),
+                    );
+                }
+                assert!((ctx.zoom_factor() - scale).abs() < 1e-4);
+
+                for (tab_idx, &tab) in all_tabs.iter().enumerate() {
+                    win.current_tab = tab;
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(logical_w, logical_h),
+                            )),
+                            time: Some(1.0 + tab_idx as f64 * 0.1),
+                            ..Default::default()
+                        },
+                        |c| win.update_ui(c),
+                    );
+                    assert!(
+                        !out.shapes.is_empty(),
+                        "Empty paint output at {}x{} scale={} layout={:?} tab={:?}",
+                        phys_w,
+                        phys_h,
+                        scale,
+                        layout,
+                        tab
+                    );
+
+                    let mut texts = Vec::new();
+                    let mut rects = Vec::new();
+                    for clipped in &out.shapes {
+                        walk_shapes(&clipped.shape, clipped.clip_rect, &mut texts, &mut rects);
+                    }
+
+                    // 1. Bottom status bar: left text and right text must have ZERO horizontal overlap
+                    let bottom_y_cutoff = logical_h - 36.0;
+                    let mut left_status_rects = Vec::new();
+                    let mut right_status_rects = Vec::new();
+                    for (txt, r, clip) in &texts {
+                        let painted = r.intersect(*clip);
+                        if !painted.is_positive() || painted.min.y < bottom_y_cutoff {
+                            continue;
+                        }
+                        if txt.starts_with("ResizeStatusSentinel:") {
+                            left_status_rects.push((txt.as_str(), painted));
+                        } else if txt.contains("Auto-Save:") {
+                            right_status_rects.push((txt.as_str(), painted));
+                        }
+                    }
+                    assert!(
+                        !left_status_rects.is_empty(),
+                        "Status bar left text missing at {}x{} scale={} layout={:?} tab={:?}",
+                        phys_w,
+                        phys_h,
+                        scale,
+                        layout,
+                        tab
+                    );
+                    for &(lt, lr) in &left_status_rects {
+                        for &(rt, rr) in &right_status_rects {
+                            assert!(
+                                !lr.intersects(rr) && lr.max.x <= rr.min.x + 0.5,
+                                "Status bar overlap at {}x{} scale={} layout={:?} tab={:?}: left '{}' {:?} vs right '{}' {:?}",
+                                phys_w,
+                                phys_h,
+                                scale,
+                                layout,
+                                tab,
+                                lt,
+                                lr,
+                                rt,
+                                rr
+                            );
+                        }
+                    }
+
+                    // 2. Sidebar nav tabs and bottom Play/Studio footer buttons must have ZERO vertical overlap
+                    if layout == WindowLayout::LeftSidebar && logical_w >= 540.0 {
+                        let mut nav_painted = Vec::new();
+                        let mut footer_painted = Vec::new();
+                        for (txt, r, clip) in &texts {
+                            let painted = r.intersect(*clip);
+                            if !painted.is_positive()
+                                || painted.max.x > 205.0
+                                || painted.min.y < 30.0
+                                || painted.max.y > logical_h - 20.0
+                            {
+                                continue;
+                            }
+                            if txt == "Play Roblox" || txt == "Open Studio" {
+                                footer_painted.push((txt.as_str(), painted));
+                            } else if nav_labels.iter().any(|lbl| txt.starts_with(lbl)) {
+                                nav_painted.push((txt.as_str(), painted));
+                            }
+                        }
+                        assert!(
+                            !nav_painted.is_empty(),
+                            "Sidebar nav tabs missing at {}x{} scale={} tab={:?}",
+                            phys_w,
+                            phys_h,
+                            scale,
+                            tab
+                        );
+                        for &(nt, nr) in &nav_painted {
+                            for &(ft, fr) in &footer_painted {
+                                assert!(
+                                    !nr.intersects(fr) && nr.max.y <= fr.min.y + 0.5,
+                                    "Sidebar nav/footer vertical overlap at {}x{} scale={} tab={:?}: nav '{}' {:?} vs footer '{}' {:?}",
+                                    phys_w,
+                                    phys_h,
+                                    scale,
+                                    tab,
+                                    nt,
+                                    nr,
+                                    ft,
+                                    fr
+                                );
+                            }
+                        }
+                    } else if layout == WindowLayout::SlimIconDock {
+                        let dock_btns: Vec<egui::Rect> = rects
+                            .iter()
+                            .filter_map(|(r, clip)| {
+                                if r.min.x >= 0.0
+                                    && r.max.x <= 56.0
+                                    && r.min.y >= 30.0
+                                    && r.max.y <= logical_h - 20.0
+                                    && r.width() >= 28.0
+                                    && r.width() <= 44.0
+                                    && r.height() >= 26.0
+                                    && r.height() <= 40.0
+                                {
+                                    let p = r.intersect(*clip);
+                                    if p.is_positive() {
+                                        return Some(p);
+                                    }
+                                }
+                                None
+                            })
+                            .collect();
+                        for i in 0..dock_btns.len() {
+                            for j in (i + 1)..dock_btns.len() {
+                                assert!(
+                                    !dock_btns[i].intersects(dock_btns[j]),
+                                    "SlimIconDock button overlap at {}x{} scale={} tab={:?}: {:?} vs {:?}",
+                                    phys_w,
+                                    phys_h,
+                                    scale,
+                                    tab,
+                                    dock_btns[i],
+                                    dock_btns[j]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_tabs_and_subtabs_zero_right_clip_or_text_overlap_when_resized() {
+        use super::{ActiveTab, AppConfig, PathBuf, RenderingApi};
+        use crate::config::{ServerHistoryEntry, SmartFpsBackup, WindowLayout};
+        use crate::ui::tabs::{
+            ModsSubTab, PerformanceSubTab, SettingsSubTab, SetupSubTab, SocialProfilesSubTab,
+        };
+
+        fn collect_row_texts_and_rects(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            out_texts: &mut Vec<(String, egui::Rect, egui::Rect)>,
+            out_rects: &mut Vec<(egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let origin = t.pos.to_vec2();
+                    for row in &t.galley.rows {
+                        let raw_row = row.text();
+                        let rtxt = raw_row.trim();
+                        if rtxt.is_empty() {
+                            continue;
+                        }
+                        let rr = row.rect.translate(origin);
+                        if rr.is_positive() {
+                            out_texts.push((rtxt.to_string(), rr, clip));
+                        }
+                    }
+                }
+                egui::Shape::Rect(rs) => {
+                    if rs.rect.is_positive() {
+                        out_rects.push((rs.rect, clip));
+                    }
+                }
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        collect_row_texts_and_rects(c, clip, out_texts, out_rects);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut cfg = AppConfig::default();
+        cfg.window_layout = WindowLayout::LeftSidebar;
+        cfg.smart_fps_backup = Some(SmartFpsBackup::default());
+        let mut win = MainWindow::new_fast_with_config(cfg, warm_slot);
+        win.cached_hw_specs.gpu_name = "NVIDIA GeForce RTX 5060 Ti".to_string();
+        win.cached_hw_specs.gpu_vram_mb = 8192;
+        win.cached_hw_specs.vulkan_hw_verified = true;
+        win.cached_hw_specs.vulkan_api_major = 1;
+        win.cached_hw_specs.vulkan_api_minor = 4;
+        win.cached_hw_specs.recommended_api = RenderingApi::Vulkan;
+        win.cached_studio_running = true;
+        win.installed_version = Some("version-dad5a61e875c45b3".to_string());
+        win.installed_studio_version = Some("version-0f7d2691d8c34f57".to_string());
+        win.cached_rustudio_exe = Some(PathBuf::from(r"C:\Users\Admin\AppData\Local\Programs\rustudio\rustudio.exe"));
+        win.config.overlay_map_custom_zoom = Some(3.0);
+        win.available_profiles = vec!["Competitive".to_string(), "Balanced".to_string()];
+        win.state.server_history = vec![
+            ServerHistoryEntry {
+                place_id: Some(101225787418195),
+                job_id: Some("580235a4-ec1d-4f66-b3ab-33a29f021f22".to_string()),
+                game_name: Some("World Mandate [GAME]".to_string()),
+                username: Some("@AndrewPoke1232lol".to_string()),
+                server_ip: "128.116.33.33".to_string(),
+                location: "San Mateo, California, United States".to_string(),
+                ping_ms: Some(28),
+                best_ping_ms: Some(24),
+                visit_count: 4,
+                timestamp: 1_798_750_000,
+            },
+            ServerHistoryEntry {
+                place_id: Some(118452137375795),
+                job_id: Some("94febb3a-3a62-41fb-93e2-ea16094f3e9a".to_string()),
+                game_name: Some("Sleep Paralysis [HORROR]".to_string()),
+                username: Some("@AndrewPoke1232lol".to_string()),
+                server_ip: "35.156.247.212".to_string(),
+                location: "Frankfurt, Hesse, Germany".to_string(),
+                ping_ms: Some(92),
+                best_ping_ms: Some(88),
+                visit_count: 2,
+                timestamp: 1_798_740_000,
+            },
+        ];
+
+        // All 19 distinct tab / sub-tab views
+        let views: Vec<(&str, fn(&mut MainWindow))> = vec![
+            ("Dashboard", |w| {
+                w.current_tab = ActiveTab::Dashboard;
+                w.config.use_rustudio_for_studio = false;
+            }),
+            ("Dashboard::RuStudioActive", |w| {
+                w.current_tab = ActiveTab::Dashboard;
+                w.config.use_rustudio_for_studio = true;
+            }),
+            ("Perf::VisualTuning", |w| {
+                w.current_tab = ActiveTab::FastFlags;
+                w.qol.perf_sub_tab = PerformanceSubTab::VisualTuning;
+            }),
+            ("Perf::OsGpuLatency", |w| {
+                w.current_tab = ActiveTab::FastFlags;
+                w.qol.perf_sub_tab = PerformanceSubTab::OsGpuLatency;
+            }),
+            ("Perf::FastFlagsEditor", |w| {
+                w.current_tab = ActiveTab::FastFlags;
+                w.qol.perf_sub_tab = PerformanceSubTab::FastFlagsEditor;
+            }),
+            ("Console::LiveLogs", |w| {
+                w.current_tab = ActiveTab::DeveloperConsole;
+                w.qol.dev_console_show_crash_reports = false;
+            }),
+            ("Console::CrashReports", |w| {
+                w.current_tab = ActiveTab::DeveloperConsole;
+                w.qol.dev_console_show_crash_reports = true;
+            }),
+            ("Mods::Cursors", |w| {
+                w.current_tab = ActiveTab::Mods;
+                w.qol.mods_sub_tab = ModsSubTab::Cursors;
+            }),
+            ("Mods::FontsSounds", |w| {
+                w.current_tab = ActiveTab::Mods;
+                w.qol.mods_sub_tab = ModsSubTab::FontsSounds;
+            }),
+            ("Mods::ModPacks", |w| {
+                w.current_tab = ActiveTab::Mods;
+                w.qol.mods_sub_tab = ModsSubTab::ModPacks;
+            }),
+            ("Themes", |w| {
+                w.current_tab = ActiveTab::Themes;
+            }),
+            ("Social::DiscordRpc", |w| {
+                w.current_tab = ActiveTab::Integrations;
+                w.qol.social_sub_tab = SocialProfilesSubTab::DiscordRpc;
+            }),
+            ("Social::ServerHud", |w| {
+                w.current_tab = ActiveTab::Integrations;
+                w.qol.social_sub_tab = SocialProfilesSubTab::ServerHud;
+            }),
+            ("Social::ProfilesBackups", |w| {
+                w.current_tab = ActiveTab::Integrations;
+                w.qol.social_sub_tab = SocialProfilesSubTab::ProfilesBackups;
+            }),
+            ("Setup::UpdatesInstall", |w| {
+                w.current_tab = ActiveTab::Installation;
+                w.qol.setup_sub_tab = SetupSubTab::UpdatesInstall;
+            }),
+            ("Setup::VersionsRollback", |w| {
+                w.current_tab = ActiveTab::Installation;
+                w.qol.setup_sub_tab = SetupSubTab::VersionsRollback;
+            }),
+            ("Setup::ProtocolsShortcuts", |w| {
+                w.current_tab = ActiveTab::Installation;
+                w.qol.setup_sub_tab = SetupSubTab::ProtocolsShortcuts;
+            }),
+            ("Setup::CacheStorage", |w| {
+                w.current_tab = ActiveTab::Installation;
+                w.qol.setup_sub_tab = SetupSubTab::CacheStorage;
+            }),
+            ("Settings::AppSettingsTray", |w| {
+                w.current_tab = ActiveTab::AboutDonate;
+                w.qol.settings_sub_tab = SettingsSubTab::AppSettingsTray;
+            }),
+            ("Settings::UpdatesAbout", |w| {
+                w.current_tab = ActiveTab::AboutDonate;
+                w.qol.settings_sub_tab = SettingsSubTab::UpdatesAbout;
+            }),
+        ];
+
+        let mut failures: Vec<String> = Vec::new();
+        // Test narrow resized widths (680 like user screenshot, 640 min width, 512 = 640@125%)
+        // using tall viewport (2400) so EVERY card below the fold on all 19 views is audited too,
+        // plus short 640x440 for minimum-height behavior.
+        for &(vw, vh) in &[
+            (680.0_f32, 2400.0_f32),
+            (640.0, 2400.0),
+            (512.0, 2400.0),
+            (640.0, 440.0),
+        ] {
+            let ctx = egui::Context::default();
+            crate::ui::style::StyleManager::setup_fonts(&ctx);
+            let sidebar_cutoff = if vw >= 540.0 { 198.0 } else { 0.0 };
+
+            for &(view_name, switch_fn) in &views {
+                switch_fn(&mut win);
+                // Render 2 frames so layout settles after shrinking/switching
+                let mut out = egui::FullOutput::default();
+                for pass in 0..2 {
+                    out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(vw, vh),
+                            )),
+                            time: Some(1.0 + pass as f64 * 0.1),
+                            ..Default::default()
+                        },
+                        |c| win.update_ui(c),
+                    );
+                }
+
+                let mut texts = Vec::new();
+                let mut rects = Vec::new();
+                for cs in &out.shapes {
+                    collect_row_texts_and_rects(&cs.shape, cs.clip_rect, &mut texts, &mut rects);
+                }
+
+                let mut central_texts: Vec<(&str, egui::Rect)> = Vec::new();
+                for (txt, r, clip) in &texts {
+                    // Only inspect CentralPanel body (below titlebar, above bottom status bar, right of sidebar)
+                    if r.min.x < sidebar_cutoff || r.min.y < 42.0 || r.max.y > vh - 26.0 {
+                        continue;
+                    }
+                    let vis = r.intersect(*clip);
+                    if !vis.is_positive() {
+                        continue;
+                    }
+                    // 1. Right-edge clipping check: text extending past the window right edge (excluding TextEdit inner clips)
+                    if r.max.x > vw - 1.0 && clip.max.x >= vw - 22.0 && (r.max.x - (vw - 2.0)) > 2.0
+                    {
+                        failures.push(format!(
+                            "[TEXT_RIGHT_OVERFLOW] {} @ {}x{}: text={:?} max_x={:.1} vw={:.0}",
+                            view_name, vw, vh, txt, r.max.x, vw
+                        ));
+                    }
+                    central_texts.push((txt.as_str(), vis));
+                }
+
+                // 2. Card / widget rect right-edge overflow check inside CentralPanel
+                for (r, clip) in &rects {
+                    if r.min.x < sidebar_cutoff + 2.0
+                        || r.min.y < 42.0
+                        || r.max.y > vh - 26.0
+                        || r.width() < 12.0
+                        || r.height() < 10.0
+                    {
+                        continue;
+                    }
+                    // Skip full-window background rects and horizontal-scroll code/diff containers
+                    if r.min.x <= sidebar_cutoff + 4.0 && r.max.x >= vw - 2.0 {
+                        continue;
+                    }
+                    if r.max.x > vw + 1.5 && clip.max.x >= vw - 22.0 {
+                        failures.push(format!(
+                            "[RECT_RIGHT_OVERFLOW] {} @ {}x{}: rect=[{:.1},{:.1}..{:.1},{:.1}] vw={:.0}",
+                            view_name, vw, vh, r.min.x, r.min.y, r.max.x, r.max.y, vw
+                        ));
+                    }
+                }
+
+                // 3. Pairwise per-row text overlap check inside CentralPanel
+                for i in 0..central_texts.len() {
+                    let (t1, r1) = central_texts[i];
+                    for &(t2, r2) in &central_texts[(i + 1)..] {
+                        let inter = r1.intersect(r2);
+                        if inter.width() > 4.0 && inter.height() > 4.0 {
+                            failures.push(format!(
+                                "[TEXT_OVERLAP] {} @ {}x{}: {:?} {:?} vs {:?} {:?} (inter {:.1}x{:.1})",
+                                view_name, vw, vh, t1, r1, t2, r2, inter.width(), inter.height()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "Found {} narrow-resize clip/overlap defect(s):\n{}",
+            failures.len(),
+            failures.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn test_post_update_notes_startup_trigger_matrix_and_narrow_modal_zero_clip() {
+        use super::{AppConfig, AppState, OxideStrapUpdater};
+        use crate::config::PostUpdateReleaseNotes;
+
+        let repo = "AndrewPoke1232/oxidestrap";
+
+        // 1. Test harness always suppresses automatic popup
+        let mut st = AppState::default();
+        st.is_installed = true;
+        assert_eq!(
+            MainWindow::resolve_post_update_notes_on_startup(&st, true, "v0.9.0", repo, true),
+            (None, false)
+        );
+
+        // 2. Brand-new install: no popup, quietly stamps last_seen_oxidestrap_version
+        let fresh_st = AppState::default();
+        assert_eq!(
+            MainWindow::resolve_post_update_notes_on_startup(
+                &fresh_st,
+                false,
+                "v0.9.0",
+                repo,
+                false
+            ),
+            (None, true)
+        );
+
+        // 3. Existing v0.8.0 user (pre-tracking state) upgrading to v0.9.0 pops up builtin plain-English notes
+        let mut legacy_st = AppState::default();
+        legacy_st.first_install_prompt_completed = true;
+        let (legacy_notes, stamp) = MainWindow::resolve_post_update_notes_on_startup(
+            &legacy_st,
+            true,
+            "v0.9.0",
+            repo,
+            false,
+        );
+        assert!(!stamp);
+        let legacy_notes = legacy_notes.expect("Pre-tracking upgrade must show What's New");
+        assert_eq!(legacy_notes.to_version, "v0.9.0");
+        assert!(!legacy_notes.items.is_empty());
+
+        // 4. In-app / Splash self-update payload pops up exact distilled live GitHub notes
+        let mut pending_st = AppState::default();
+        pending_st.last_seen_oxidestrap_version = Some("v0.9.0".to_string());
+        pending_st.pending_post_update_notes = Some(OxideStrapUpdater::build_post_update_release_notes(
+            Some("v0.9.0"),
+            "v0.10.0",
+            "https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.10.0",
+            Some("## Quick Summary\n- [NEW] Instant Themes: Switch themes even faster.\n- [FIXED] Audio glitch: Fixed a brief sound pop on launch."),
+        ));
+        let (pending_notes, _) = MainWindow::resolve_post_update_notes_on_startup(
+            &pending_st,
+            true,
+            "v0.10.0",
+            repo,
+            false,
+        );
+        let pending_notes = pending_notes.expect("Pending post-update notes must open");
+        assert_eq!(pending_notes.from_version.as_deref(), Some("v0.9.0"));
+        assert_eq!(pending_notes.items.len(), 2);
+        assert_eq!(pending_notes.items[0].title, "Instant Themes");
+
+        // 5. Manual / Installer upgrade (last_seen < current) pops up with from_version
+        let mut manual_st = AppState::default();
+        manual_st.last_seen_oxidestrap_version = Some("v0.8.0".to_string());
+        let (manual_notes, _) = MainWindow::resolve_post_update_notes_on_startup(
+            &manual_st,
+            true,
+            "v0.9.0",
+            repo,
+            false,
+        );
+        let manual_notes = manual_notes.expect("Manual upgrade must show What's New");
+        assert_eq!(manual_notes.from_version.as_deref(), Some("v0.8.0"));
+        assert_eq!(manual_notes.to_version, "v0.9.0");
+
+        // 6. Already seen or manual downgrade never triggers
+        let mut seen_st = AppState::default();
+        seen_st.last_seen_oxidestrap_version = Some("v0.9.0".to_string());
+        assert_eq!(
+            MainWindow::resolve_post_update_notes_on_startup(&seen_st, true, "v0.9.0", repo, false),
+            (None, false)
+        );
+        assert_eq!(
+            MainWindow::resolve_post_update_notes_on_startup(&seen_st, true, "v0.8.0", repo, false),
+            (None, false)
+        );
+
+        // 7. Render the modal headlessly across narrow widths (collapsed + expanded) with zero clipping/overlap
+        let warm_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut win = MainWindow::new_fast_with_config(AppConfig::default(), warm_slot);
+        let sample_notes: PostUpdateReleaseNotes = OxideStrapUpdater::build_post_update_release_notes(
+            Some("v0.8.0"),
+            "v0.9.0",
+            "https://github.com/AndrewPoke1232/oxidestrap/releases/tag/v0.9.0",
+            Some("## Quick Summary\n- [NEW] Resizable Window: Drag any edge or corner cleanly.\n- [NEW] Optional RuStudio Mode: Faster editor when enabled.\n- [FIXED] Smarter Crash Reports: Stops false alerts automatically."),
+        );
+        win.post_update_notes_modal = Some(sample_notes);
+
+        for &(vw, vh) in &[(680.0_f32, 580.0_f32), (640.0, 440.0), (512.0, 440.0)] {
+            for show_full in [false, true] {
+                win.post_update_notes_show_full = show_full;
+                let ctx = egui::Context::default();
+                crate::ui::style::StyleManager::setup_fonts(&ctx);
+                let mut out = egui::FullOutput::default();
+                for pass in 0..2 {
+                    out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(vw, vh),
+                            )),
+                            time: Some(1.0 + pass as f64 * 0.1),
+                            ..Default::default()
+                        },
+                        |c| win.update_ui(c),
+                    );
+                }
+
+                let mut got_it_found = false;
+                let mut resize_item_found = false;
+                let mut modal_rows: Vec<(String, egui::Rect)> = Vec::new();
+                fn scan(
+                    shape: &egui::Shape,
+                    clip: egui::Rect,
+                    got_it: &mut bool,
+                    resize_item: &mut bool,
+                    rows: &mut Vec<(String, egui::Rect)>,
+                ) {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            let origin = t.pos.to_vec2();
+                            for row in &t.galley.rows {
+                                let raw_txt = row.text();
+                                let txt = raw_txt.trim();
+                                if txt.is_empty() {
+                                    continue;
+                                }
+                                if txt == "Got it!" {
+                                    *got_it = true;
+                                }
+                                if txt.contains("Resizable Window") {
+                                    *resize_item = true;
+                                }
+                                let r = row.rect.translate(origin).intersect(clip);
+                                if r.is_positive() {
+                                    rows.push((txt.to_string(), r));
+                                }
+                            }
+                        }
+                        egui::Shape::Vec(v) => {
+                            for c in v {
+                                scan(c, clip, got_it, resize_item, rows);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for cs in &out.shapes {
+                    scan(
+                        &cs.shape,
+                        cs.clip_rect,
+                        &mut got_it_found,
+                        &mut resize_item_found,
+                        &mut modal_rows,
+                    );
+                }
+                assert!(resize_item_found, "Modal item missing at {}x{} full={}", vw, vh, show_full);
+                if vh >= 500.0 && !show_full {
+                    assert!(got_it_found, "'Got it!' button must be visible without scrolling at {}x{}", vw, vh);
+                }
+                for (txt, r) in &modal_rows {
+                    assert!(
+                        r.max.x <= vw + 1.0,
+                        "Modal text {:?} overflowed width {} at {}x{} (max_x={:.1})",
+                        txt, vw, vw, vh, r.max.x
+                    );
+                }
+            }
+        }
+
+        // 8. Dismissing persists cache + last_seen and clears pending; reopen restores cached notes
+        win.dismiss_post_update_notes_modal();
+        assert!(win.post_update_notes_modal.is_none());
+        assert!(win.state.pending_post_update_notes.is_none());
+        assert_eq!(
+            win.state.last_seen_oxidestrap_version.as_deref(),
+            Some(OxideStrapUpdater::CURRENT_VERSION)
+        );
+        assert!(win.state.last_release_notes_cache.is_some());
+        win.open_current_release_notes_modal();
+        assert!(win.post_update_notes_modal.is_some());
     }
 }

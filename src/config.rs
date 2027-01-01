@@ -448,6 +448,7 @@ pub enum UiTheme {
     NordicAurora,
     SunsetVapor,
     ObsidianGold,
+    ObsidianSilver,
     AbyssalOcean,
     AmethystVelvet,
     SolarSystem,
@@ -469,7 +470,7 @@ impl Default for UiTheme {
 }
 
 impl UiTheme {
-    pub const ALL: [UiTheme; 20] = [
+    pub const ALL: [UiTheme; 21] = [
         UiTheme::OxideMidnight,
         UiTheme::JapaneseSakura,
         UiTheme::KyotoMatcha,
@@ -478,6 +479,7 @@ impl UiTheme {
         UiTheme::NordicAurora,
         UiTheme::SunsetVapor,
         UiTheme::ObsidianGold,
+        UiTheme::ObsidianSilver,
         UiTheme::AbyssalOcean,
         UiTheme::AmethystVelvet,
         UiTheme::SolarSystem,
@@ -506,6 +508,7 @@ impl UiTheme {
             UiTheme::NordicAurora => "Nordic Aurora",
             UiTheme::SunsetVapor => "Sunset Vaporwave",
             UiTheme::ObsidianGold => "Obsidian & Gold",
+            UiTheme::ObsidianSilver => "Black & Silver",
             UiTheme::AbyssalOcean => "Abyssal Deep Sea",
             UiTheme::AmethystVelvet => "Amethyst Velvet",
             UiTheme::SolarSystem => "Solar System",
@@ -531,6 +534,7 @@ impl UiTheme {
             UiTheme::NordicAurora => "AURORA",
             UiTheme::SunsetVapor => "RETROWAVE",
             UiTheme::ObsidianGold => "LUXURY",
+            UiTheme::ObsidianSilver => "PLATINUM",
             UiTheme::AbyssalOcean => "BIOLUMINESCENT",
             UiTheme::AmethystVelvet => "CELESTIAL",
             UiTheme::SolarSystem => "COSMOS",
@@ -571,6 +575,9 @@ impl UiTheme {
             }
             UiTheme::ObsidianGold => {
                 "Matte carbon-black glass accented with brushed champagne gold & Art-Deco filigree."
+            }
+            UiTheme::ObsidianSilver => {
+                "Matte obsidian-black glass accented with brushed sterling silver prisms & chrome sheen."
             }
             UiTheme::AbyssalOcean => {
                 "Deep ocean trench teal-navy glass with bioluminescent aqua currents & rising sea glow."
@@ -621,6 +628,7 @@ impl UiTheme {
             UiTheme::NordicAurora => ThemeEffectStyle::AuroraCurtains,
             UiTheme::SunsetVapor => ThemeEffectStyle::SunsetDusk,
             UiTheme::ObsidianGold => ThemeEffectStyle::GoldFiligree,
+            UiTheme::ObsidianSilver => ThemeEffectStyle::SilverPrism,
             UiTheme::AbyssalOcean => ThemeEffectStyle::OceanCurrents,
             UiTheme::AmethystVelvet => ThemeEffectStyle::AmethystMist,
             UiTheme::SolarSystem => ThemeEffectStyle::SolarSystem,
@@ -646,6 +654,7 @@ impl UiTheme {
             UiTheme::NordicAurora => ([12, 20, 29], [82, 248, 196], [122, 216, 255], [234, 246, 250]),
             UiTheme::SunsetVapor => ([26, 17, 34], [255, 154, 114], [255, 208, 122], [252, 240, 238]),
             UiTheme::ObsidianGold => ([15, 15, 17], [242, 202, 108], [246, 232, 186], [246, 242, 232]),
+            UiTheme::ObsidianSilver => ([13, 14, 17], [214, 222, 234], [240, 245, 252], [244, 247, 252]),
             UiTheme::AbyssalOcean => ([11, 22, 31], [64, 232, 248], [138, 244, 226], [232, 246, 252]),
             UiTheme::AmethystVelvet => ([21, 16, 32], [198, 156, 255], [156, 198, 255], [242, 238, 252]),
             UiTheme::SolarSystem => ([11, 14, 26], [255, 196, 78], [110, 184, 255], [246, 244, 238]),
@@ -674,6 +683,7 @@ pub enum ThemeEffectStyle {
     CyberGrid,
     SunsetDusk,
     GoldFiligree,
+    SilverPrism,
     OceanCurrents,
     OxidePulse,
     ArcticSnowfall,
@@ -694,7 +704,7 @@ impl Default for ThemeEffectStyle {
 }
 
 impl ThemeEffectStyle {
-    pub const ALL: [ThemeEffectStyle; 21] = [
+    pub const ALL: [ThemeEffectStyle; 22] = [
         ThemeEffectStyle::None,
         ThemeEffectStyle::StarGazer,
         ThemeEffectStyle::SolarSystem,
@@ -705,6 +715,7 @@ impl ThemeEffectStyle {
         ThemeEffectStyle::CyberGrid,
         ThemeEffectStyle::SunsetDusk,
         ThemeEffectStyle::GoldFiligree,
+        ThemeEffectStyle::SilverPrism,
         ThemeEffectStyle::OceanCurrents,
         ThemeEffectStyle::OxidePulse,
         ThemeEffectStyle::ArcticSnowfall,
@@ -730,6 +741,7 @@ impl ThemeEffectStyle {
             ThemeEffectStyle::CyberGrid => "Neo-Tokyo Cyber Grid",
             ThemeEffectStyle::SunsetDusk => "Sunset Horizon Shimmer",
             ThemeEffectStyle::GoldFiligree => "Gold Art-Deco Sparkles",
+            ThemeEffectStyle::SilverPrism => "Silver Prism & Chrome Sheen",
             ThemeEffectStyle::OceanCurrents => "Bioluminescent Ocean",
             ThemeEffectStyle::OxidePulse => "Oxide Tech Streaks",
             ThemeEffectStyle::ArcticSnowfall => "Glacier Crystals & Snowfall",
@@ -1610,9 +1622,20 @@ pub struct AppConfig {
     // Automatic local crash reports for Roblox Player, Roblox Studio, and OxideStrap panics
     #[serde(default = "default_true")]
     pub enable_crash_reports: bool,
-    // Optional opt-in background auto-send of redacted crash reports to OxideStrap's D1 inbox
-    #[serde(default)]
+    // Automatic background submission of privacy-redacted crash reports to OxideStrap's D1 inbox
+    #[serde(default = "default_true")]
     pub auto_send_crash_reports: bool,
+    /// One-time migration flag ensuring existing users upgrading from <= v0.8.0 have
+    /// automatic crash report submission enabled once, while permanently honoring any
+    /// subsequent user opt-out across restarts.
+    #[serde(default)]
+    pub auto_send_crash_reports_migrated_v2: bool,
+
+    // Optional RuStudio Fast Editor integration for Roblox Studio launches & website Edit URIs
+    #[serde(default)]
+    pub use_rustudio_for_studio: bool,
+    #[serde(default)]
+    pub rustudio_exe_path: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -1778,7 +1801,10 @@ impl Default for AppConfig {
             vulkan_dxgi_layered_present: true,
             monitor_hz_cursor_overlay: false,
             enable_crash_reports: true,
-            auto_send_crash_reports: false,
+            auto_send_crash_reports: true,
+            auto_send_crash_reports_migrated_v2: true,
+            use_rustudio_for_studio: false,
+            rustudio_exe_path: None,
         }
     }
 }
@@ -1925,6 +1951,24 @@ pub struct AutoProfileRestoreState {
     pub last_applied_profile: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlainReleaseNoteItem {
+    pub tag: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PostUpdateReleaseNotes {
+    pub from_version: Option<String>,
+    pub to_version: String,
+    pub release_url: String,
+    pub raw_body: String,
+    pub items: Vec<PlainReleaseNoteItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct AppState {
@@ -1987,6 +2031,12 @@ pub struct AppState {
     pub first_install_prompt_completed: bool,
     #[serde(default)]
     pub last_oxidestrap_update_check: u64,
+    #[serde(default)]
+    pub last_seen_oxidestrap_version: Option<String>,
+    #[serde(default)]
+    pub pending_post_update_notes: Option<PostUpdateReleaseNotes>,
+    #[serde(default)]
+    pub last_release_notes_cache: Option<PostUpdateReleaseNotes>,
     #[serde(skip)]
     pub last_server_ip: Option<String>,
     #[serde(skip)]
@@ -2825,7 +2875,8 @@ fn read_text_with_retry(path: &std::path::Path) -> ReadFileOutcome {
     }
 }
 
-fn normalize_loaded_config(config: &mut AppConfig) {
+fn normalize_loaded_config(config: &mut AppConfig) -> bool {
+    let mut migrated = false;
     if config.github_repo.trim().is_empty()
         || config.github_repo.trim().eq_ignore_ascii_case("oxidestrap/oxidestrap")
     {
@@ -2836,17 +2887,23 @@ fn normalize_loaded_config(config: &mut AppConfig) {
     } else if config.gpu_low_latency_mode == GpuLowLatencyMode::Off {
         config.gpu_low_latency_enabled = false;
     }
+    if !config.auto_send_crash_reports_migrated_v2 {
+        config.auto_send_crash_reports = true;
+        config.auto_send_crash_reports_migrated_v2 = true;
+        migrated = true;
+    }
+    migrated
 }
 
 /// Parses `AppConfig` strictly first; if strict deserialization fails on a syntactically valid JSON
 /// object (e.g., an unrecognized future enum variant or single invalid field), merges every valid
 /// field cleanly onto `AppConfig::default()` without quarantining or wiping `config.json`.
-/// Returns `Ok((config, was_lenient_merge))` or `Err(reason)` on genuine JSON syntax corruption.
-fn parse_config_lenient(raw: &str) -> Result<(AppConfig, bool), String> {
+/// Returns `Ok((config, was_lenient_merge, was_migrated))` or `Err(reason)` on genuine JSON syntax corruption.
+fn parse_config_lenient(raw: &str) -> Result<(AppConfig, bool, bool), String> {
     let clean = raw.trim_start_matches('\u{FEFF}');
     if let Ok(mut config) = serde_json::from_str::<AppConfig>(clean) {
-        normalize_loaded_config(&mut config);
-        return Ok((config, false));
+        let migrated = normalize_loaded_config(&mut config);
+        return Ok((config, false, migrated));
     }
 
     let parsed_val = serde_json::from_str::<serde_json::Value>(clean)
@@ -2877,14 +2934,14 @@ fn parse_config_lenient(raw: &str) -> Result<(AppConfig, bool), String> {
 
     let mut config = serde_json::from_value::<AppConfig>(serde_json::Value::Object(merged))
         .map_err(|e| format!("Lenient merge deserialization failed: {}", e))?;
-    normalize_loaded_config(&mut config);
+    let migrated = normalize_loaded_config(&mut config);
     if !fallback_fields.is_empty() {
         eprintln!(
             "[OxideStrap] Preserved config.json via lenient field merge; defaulted incompatible field(s): {}",
             fallback_fields.join(", ")
         );
     }
-    Ok((config, true))
+    Ok((config, true, migrated))
 }
 
 fn quarantine_corrupted_config(path: &std::path::Path, content: &str) {
@@ -2992,9 +3049,16 @@ impl AppConfig {
 
         match read_text_with_retry(&path) {
             ReadFileOutcome::Ok(content) => match parse_config_lenient(&content) {
-                Ok((config, was_lenient)) => {
-                    if !was_lenient && !backup_path.is_file() {
-                        let _ = atomic_write_file_nosync(&backup_path, &content);
+                Ok((config, was_lenient, migrated)) => {
+                    if !was_lenient {
+                        if migrated {
+                            if let Ok(migrated_json) = serde_json::to_string_pretty(&config) {
+                                let _ = atomic_write_file(&path, &migrated_json);
+                                let _ = atomic_write_file_nosync(&backup_path, &migrated_json);
+                            }
+                        } else if !backup_path.is_file() {
+                            let _ = atomic_write_file_nosync(&backup_path, &content);
+                        }
                     }
                     Ok(config)
                 }
@@ -3004,10 +3068,21 @@ impl AppConfig {
                         syntax_err
                     );
                     if let ReadFileOutcome::Ok(backup_content) = read_text_with_retry(&backup_path) {
-                        if let Ok((config, was_lenient)) = parse_config_lenient(&backup_content) {
+                        if let Ok((config, was_lenient, migrated)) =
+                            parse_config_lenient(&backup_content)
+                        {
                             eprintln!("[OxideStrap] Successfully restored configuration from verified backup!");
                             if !was_lenient {
-                                let _ = atomic_write_file(&path, &backup_content);
+                                if migrated {
+                                    if let Ok(migrated_json) = serde_json::to_string_pretty(&config)
+                                    {
+                                        let _ = atomic_write_file(&path, &migrated_json);
+                                        let _ =
+                                            atomic_write_file_nosync(&backup_path, &migrated_json);
+                                    }
+                                } else {
+                                    let _ = atomic_write_file(&path, &backup_content);
+                                }
                             }
                             return Ok(config);
                         }
@@ -3022,7 +3097,7 @@ impl AppConfig {
             ReadFileOutcome::IoTransient(err) => {
                 // Never quarantine or overwrite on transient sharing/access I/O errors.
                 if let ReadFileOutcome::Ok(backup_content) = read_text_with_retry(&backup_path) {
-                    if let Ok((config, _)) = parse_config_lenient(&backup_content) {
+                    if let Ok((config, _, _)) = parse_config_lenient(&backup_content) {
                         return Ok(config);
                     }
                 }
@@ -3030,9 +3105,18 @@ impl AppConfig {
             }
             ReadFileOutcome::Empty => {
                 if let ReadFileOutcome::Ok(backup_content) = read_text_with_retry(&backup_path) {
-                    if let Ok((config, was_lenient)) = parse_config_lenient(&backup_content) {
+                    if let Ok((config, was_lenient, migrated)) =
+                        parse_config_lenient(&backup_content)
+                    {
                         if !was_lenient {
-                            let _ = atomic_write_file(&path, &backup_content);
+                            if migrated {
+                                if let Ok(migrated_json) = serde_json::to_string_pretty(&config) {
+                                    let _ = atomic_write_file(&path, &migrated_json);
+                                    let _ = atomic_write_file_nosync(&backup_path, &migrated_json);
+                                }
+                            } else {
+                                let _ = atomic_write_file(&path, &backup_content);
+                            }
                         }
                         return Ok(config);
                     }
@@ -3041,9 +3125,18 @@ impl AppConfig {
             }
             ReadFileOutcome::Missing => match read_text_with_retry(&backup_path) {
                 ReadFileOutcome::Ok(backup_content) => {
-                    if let Ok((config, was_lenient)) = parse_config_lenient(&backup_content) {
+                    if let Ok((config, was_lenient, migrated)) =
+                        parse_config_lenient(&backup_content)
+                    {
                         if !was_lenient {
-                            let _ = atomic_write_file(&path, &backup_content);
+                            if migrated {
+                                if let Ok(migrated_json) = serde_json::to_string_pretty(&config) {
+                                    let _ = atomic_write_file(&path, &migrated_json);
+                                    let _ = atomic_write_file_nosync(&backup_path, &migrated_json);
+                                }
+                            } else {
+                                let _ = atomic_write_file(&path, &backup_content);
+                            }
                         }
                         Ok(config)
                     } else {
@@ -4294,8 +4387,9 @@ mod tests {
 
     #[test]
     fn test_ui_theme_serialization_and_legacy_config_defaults() {
-        assert_eq!(UiTheme::all().len(), 20);
+        assert_eq!(UiTheme::all().len(), 21);
         assert!(UiTheme::all().contains(&UiTheme::JapaneseSakura));
+        assert!(UiTheme::all().contains(&UiTheme::ObsidianSilver));
         assert!(UiTheme::all().contains(&UiTheme::SolarSystem));
         assert!(UiTheme::all().contains(&UiTheme::StarGazer));
         assert!(UiTheme::all().contains(&UiTheme::GlacierFrost));
@@ -4949,5 +5043,78 @@ mod tests {
             serde_json::from_str(r#"{"target_fps": 144}"#).unwrap();
         assert_eq!(partial_backup.target_fps, 144);
         assert_eq!(partial_backup.custom_flags, None);
+    }
+
+    #[test]
+    fn test_auto_send_crash_reports_defaults_one_time_migration_and_permanent_opt_out() {
+        // 1. Fresh AppConfig::default() starts enabled and already migrated
+        let fresh = AppConfig::default();
+        assert!(fresh.enable_crash_reports);
+        assert!(fresh.auto_send_crash_reports);
+        assert!(fresh.auto_send_crash_reports_migrated_v2);
+
+        // Minimal empty JSON defaults auto_send_crash_reports to true while migrated flag starts false
+        let minimal: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(minimal.enable_crash_reports);
+        assert!(minimal.auto_send_crash_reports);
+        assert!(!minimal.auto_send_crash_reports_migrated_v2);
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oxidestrap_auto_send_mig_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let cfg_path = temp_dir.join("config.json");
+        let bak_path = temp_dir.join("config.json.bak");
+
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                Paths::set_test_config_path(None);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(temp_dir.clone());
+        Paths::set_test_config_path(Some(cfg_path.clone()));
+
+        // 2. Old pre-upgrade config.json with auto_send_crash_reports=false and no migrated_v2 key
+        //    automatically migrates once and persists both flags to disk immediately.
+        let legacy_json = r#"{
+            "target_fps": 165,
+            "enable_crash_reports": true,
+            "auto_send_crash_reports": false
+        }"#;
+        fs::write(&cfg_path, legacy_json).unwrap();
+
+        let migrated = AppConfig::try_load().expect("Legacy config migration load must succeed");
+        assert_eq!(migrated.target_fps, 165);
+        assert!(migrated.enable_crash_reports);
+        assert!(migrated.auto_send_crash_reports);
+        assert!(migrated.auto_send_crash_reports_migrated_v2);
+
+        // Verify disk file and backup were persisted immediately with migration flags set
+        let persisted_raw: AppConfig =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(persisted_raw.auto_send_crash_reports);
+        assert!(persisted_raw.auto_send_crash_reports_migrated_v2);
+        assert!(bak_path.is_file());
+        let persisted_bak: AppConfig =
+            serde_json::from_str(&fs::read_to_string(&bak_path).unwrap()).unwrap();
+        assert!(persisted_bak.auto_send_crash_reports);
+        assert!(persisted_bak.auto_send_crash_reports_migrated_v2);
+
+        // 3. User disables auto_send_crash_reports and saves -> opt-out persists permanently across reloads
+        let mut opted_out = migrated;
+        opted_out.auto_send_crash_reports = false;
+        opted_out.save().unwrap();
+
+        let reloaded_1 = AppConfig::try_load().unwrap();
+        assert!(!reloaded_1.auto_send_crash_reports);
+        assert!(reloaded_1.auto_send_crash_reports_migrated_v2);
+
+        let reloaded_2 = AppConfig::load();
+        assert!(!reloaded_2.auto_send_crash_reports);
+        assert!(reloaded_2.auto_send_crash_reports_migrated_v2);
     }
 }

@@ -490,38 +490,43 @@ impl MainWindow {
                     egui::RichText::new(tr_str(ui_lang, "| Live Ping, Favorites & Notes"))
                         .size(11.0),
                 );
+            });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.state.server_history.is_empty() {
-                        if ui
-                            .small_button(tr_str(ui_lang, "Clear All"))
-                            .on_hover_text(tr_str(
-                                ui_lang,
-                                "Remove all recorded servers from history",
-                            ))
-                            .clicked()
-                        {
-                            self.state.clear_server_history();
-                            self.state_disk_cache = None;
-                            self.user_mutated_state = true;
+            if !self.state.server_history.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if selected_count < history_len
+                        && ui.small_button(tr_str(ui_lang, "Select All")).clicked()
+                    {
+                        for e in &self.state.server_history {
+                            self.selected_server_history.insert(e.entry_key());
+                        }
+                    }
+
+                    if selected_count > 0 {
+                        if ui.small_button(tr_str(ui_lang, "Deselect")).clicked() {
                             self.selected_server_history.clear();
-                            self.status_msg = Some((
-                                tr_str(ui_lang, "Game server history cleared.").to_string(),
-                                false,
-                                Instant::now(),
-                            ));
                         }
 
-                        if !self.state.favorite_servers.is_empty()
-                            && ui
-                                .small_button(tr_str(ui_lang, "Clear Unstarred"))
-                                .on_hover_text(tr_str(
-                                    ui_lang,
-                                    "Clear recent servers while preserving all Starred favorites",
-                                ))
-                                .clicked()
+                        let del_sel_lbl = tr_owned(
+                            ui_lang,
+                            &format!("Delete Selected ({})", selected_count),
+                        );
+                        if icon_small_button(
+                            ui,
+                            UiIcon::Trash,
+                            egui::Color32::from_rgb(255, 110, 110),
+                            &del_sel_lbl,
+                        )
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Delete all checked game servers from history",
+                        ))
+                        .clicked()
                         {
-                            let removed = self.state.clear_unstarred_server_history();
+                            let keys_to_remove = self.selected_server_history.clone();
+                            let removed_n =
+                                self.state.remove_selected_server_history(&keys_to_remove);
                             self.state_disk_cache = None;
                             self.user_mutated_state = true;
                             self.selected_server_history.clear();
@@ -529,189 +534,187 @@ impl MainWindow {
                                 tr_owned(
                                     ui_lang,
                                     &format!(
-                                        "Cleared {} unstarred server(s); favorites preserved.",
-                                        removed
+                                        "Deleted {} selected game server(s) from history.",
+                                        removed_n
                                     ),
                                 ),
                                 false,
                                 Instant::now(),
                             ));
                         }
+                    }
 
-                        if selected_count > 0 {
-                            let del_sel_lbl = tr_owned(
-                                ui_lang,
-                                &format!("Delete Selected ({})", selected_count),
-                            );
-                            if icon_small_button(
+                    let probing = self
+                        .history_probe_active
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let probe_label = if probing {
+                        tr_str(ui_lang, "Probing...")
+                    } else {
+                        tr_str(ui_lang, "Refresh Ping")
+                    };
+                    if ui
+                        .add_enabled_ui(!probing, |ui| {
+                            icon_small_button(
                                 ui,
-                                UiIcon::Trash,
-                                egui::Color32::from_rgb(255, 110, 110),
-                                &del_sel_lbl,
+                                UiIcon::Refresh,
+                                palette.accent_primary,
+                                probe_label,
                             )
-                            .on_hover_text(tr_str(
-                                ui_lang,
-                                "Delete all checked game servers from history",
-                            ))
-                            .clicked()
-                            {
-                                let keys_to_remove = self.selected_server_history.clone();
-                                let removed_n =
-                                    self.state.remove_selected_server_history(&keys_to_remove);
-                                self.state_disk_cache = None;
-                                self.user_mutated_state = true;
-                                self.selected_server_history.clear();
-                                self.status_msg = Some((
-                                    tr_owned(
-                                        ui_lang,
-                                        &format!(
-                                            "Deleted {} selected game server(s) from history.",
-                                            removed_n
+                        })
+                        .inner
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Probe all recent servers now for live ping (ms) and remove any closed servers",
+                        ))
+                        .clicked()
+                    {
+                        self.spawn_server_history_probe();
+                    }
+
+                    let scope_lbl = if self.qol.history_export_favorites_only {
+                        tr_str(ui_lang, "Export: Favorites")
+                    } else {
+                        tr_str(ui_lang, "Export: All")
+                    };
+                    if ui
+                        .selectable_label(self.qol.history_export_favorites_only, scope_lbl)
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Toggle export scope between All servers and Favorites Only",
+                        ))
+                        .clicked()
+                    {
+                        self.qol.history_export_favorites_only =
+                            !self.qol.history_export_favorites_only;
+                    }
+
+                    if ui
+                        .small_button(tr_str(ui_lang, "Export JSON..."))
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Export full or favorites server history as JSON",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_server_history_json_save_file(
+                            self.qol.history_export_favorites_only,
+                        ) {
+                            match export_server_history_to_file(
+                                &path,
+                                &self.state,
+                                self.qol.history_export_favorites_only,
+                                self.config.hide_server_ip,
+                                false,
+                            ) {
+                                Ok(n) => {
+                                    self.status_msg = Some((
+                                        tr_owned(
+                                            ui_lang,
+                                            &format!(
+                                                "Exported {} server(s) to JSON: {:?}",
+                                                n, path
+                                            ),
                                         ),
-                                    ),
-                                    false,
-                                    Instant::now(),
-                                ));
-                            }
-
-                            if ui.small_button(tr_str(ui_lang, "Deselect")).clicked() {
-                                self.selected_server_history.clear();
-                            }
-                        }
-
-                        if selected_count < history_len
-                            && ui.small_button(tr_str(ui_lang, "Select All")).clicked()
-                        {
-                            for e in &self.state.server_history {
-                                self.selected_server_history.insert(e.entry_key());
-                            }
-                        }
-
-                        let probing = self
-                            .history_probe_active
-                            .load(std::sync::atomic::Ordering::SeqCst);
-                        let probe_label = if probing {
-                            tr_str(ui_lang, "Probing...")
-                        } else {
-                            tr_str(ui_lang, "Refresh Ping")
-                        };
-                        if ui
-                            .add_enabled_ui(!probing, |ui| {
-                                icon_small_button(
-                                    ui,
-                                    UiIcon::Refresh,
-                                    palette.accent_primary,
-                                    probe_label,
-                                )
-                            })
-                            .inner
-                            .on_hover_text(tr_str(
-                                ui_lang,
-                                "Probe all recent servers now for live ping (ms) and remove any closed servers",
-                            ))
-                            .clicked()
-                        {
-                            self.spawn_server_history_probe();
-                        }
-
-                        if ui
-                            .small_button(tr_str(ui_lang, "Export CSV..."))
-                            .on_hover_text(tr_str(
-                                ui_lang,
-                                "Export full or favorites server history as RFC 4180 CSV",
-                            ))
-                            .clicked()
-                        {
-                            if let Some(path) = pick_server_history_csv_save_file(
-                                self.qol.history_export_favorites_only,
-                            ) {
-                                match export_server_history_to_file(
-                                    &path,
-                                    &self.state,
-                                    self.qol.history_export_favorites_only,
-                                    self.config.hide_server_ip,
-                                    true,
-                                ) {
-                                    Ok(n) => {
-                                        self.status_msg = Some((
-                                            tr_owned(
-                                                ui_lang,
-                                                &format!(
-                                                    "Exported {} server(s) to CSV: {:?}",
-                                                    n, path
-                                                ),
-                                            ),
-                                            false,
-                                            Instant::now(),
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        self.status_msg = Some((err, true, Instant::now()));
-                                    }
+                                        false,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.status_msg = Some((err, true, Instant::now()));
                                 }
                             }
-                        }
-
-                        if ui
-                            .small_button(tr_str(ui_lang, "Export JSON..."))
-                            .on_hover_text(tr_str(
-                                ui_lang,
-                                "Export full or favorites server history as JSON",
-                            ))
-                            .clicked()
-                        {
-                            if let Some(path) = pick_server_history_json_save_file(
-                                self.qol.history_export_favorites_only,
-                            ) {
-                                match export_server_history_to_file(
-                                    &path,
-                                    &self.state,
-                                    self.qol.history_export_favorites_only,
-                                    self.config.hide_server_ip,
-                                    false,
-                                ) {
-                                    Ok(n) => {
-                                        self.status_msg = Some((
-                                            tr_owned(
-                                                ui_lang,
-                                                &format!(
-                                                    "Exported {} server(s) to JSON: {:?}",
-                                                    n, path
-                                                ),
-                                            ),
-                                            false,
-                                            Instant::now(),
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        self.status_msg = Some((err, true, Instant::now()));
-                                    }
-                                }
-                            }
-                        }
-
-                        let scope_lbl = if self.qol.history_export_favorites_only {
-                            tr_str(ui_lang, "Export: Favorites")
-                        } else {
-                            tr_str(ui_lang, "Export: All")
-                        };
-                        if ui
-                            .selectable_label(self.qol.history_export_favorites_only, scope_lbl)
-                            .on_hover_text(tr_str(
-                                ui_lang,
-                                "Toggle export scope between All servers and Favorites Only",
-                            ))
-                            .clicked()
-                        {
-                            self.qol.history_export_favorites_only =
-                                !self.qol.history_export_favorites_only;
                         }
                     }
+
+                    if ui
+                        .small_button(tr_str(ui_lang, "Export CSV..."))
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Export full or favorites server history as RFC 4180 CSV",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_server_history_csv_save_file(
+                            self.qol.history_export_favorites_only,
+                        ) {
+                            match export_server_history_to_file(
+                                &path,
+                                &self.state,
+                                self.qol.history_export_favorites_only,
+                                self.config.hide_server_ip,
+                                true,
+                            ) {
+                                Ok(n) => {
+                                    self.status_msg = Some((
+                                        tr_owned(
+                                            ui_lang,
+                                            &format!(
+                                                "Exported {} server(s) to CSV: {:?}",
+                                                n, path
+                                            ),
+                                        ),
+                                        false,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.status_msg = Some((err, true, Instant::now()));
+                                }
+                            }
+                        }
+                    }
+
+                    if !self.state.favorite_servers.is_empty()
+                        && ui
+                            .small_button(tr_str(ui_lang, "Clear Unstarred"))
+                            .on_hover_text(tr_str(
+                                ui_lang,
+                                "Clear recent servers while preserving all Starred favorites",
+                            ))
+                            .clicked()
+                    {
+                        let removed = self.state.clear_unstarred_server_history();
+                        self.state_disk_cache = None;
+                        self.user_mutated_state = true;
+                        self.selected_server_history.clear();
+                        self.status_msg = Some((
+                            tr_owned(
+                                ui_lang,
+                                &format!(
+                                    "Cleared {} unstarred server(s); favorites preserved.",
+                                    removed
+                                ),
+                            ),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+
+                    if ui
+                        .small_button(tr_str(ui_lang, "Clear All"))
+                        .on_hover_text(tr_str(
+                            ui_lang,
+                            "Remove all recorded servers from history",
+                        ))
+                        .clicked()
+                    {
+                        self.state.clear_server_history();
+                        self.state_disk_cache = None;
+                        self.user_mutated_state = true;
+                        self.selected_server_history.clear();
+                        self.status_msg = Some((
+                            tr_str(ui_lang, "Game server history cleared.").to_string(),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
                 });
-            });
+            }
 
             if !self.state.server_history.is_empty() {
                 ui.add_space(4.0);
+                let search_avail = ui.available_width().max(120.0);
+                let search_w = (search_avail - 105.0).clamp(110.0, 210.0).min((search_avail - 12.0).max(80.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(tr_str(ui_lang, "Search / Sort:"))
@@ -724,7 +727,7 @@ impl MainWindow {
                                 ui_lang,
                                 "Filter by game, region, username, note, or Place ID...",
                             ))
-                            .desired_width(210.0),
+                            .desired_width(search_w),
                     );
                     if self.qol.focus_tab_search_requested {
                         search_resp.request_focus();
@@ -737,7 +740,7 @@ impl MainWindow {
                         self.qol.history_page = 0;
                     }
 
-                    ui.separator();
+                    ui.add_space(6.0);
                     for sort_mode in [
                         ServerHistorySort::FavoritesFirst,
                         ServerHistorySort::Newest,
@@ -755,7 +758,7 @@ impl MainWindow {
                         }
                     }
 
-                    ui.separator();
+                    ui.add_space(6.0);
                     if ui
                         .selectable_label(
                             self.qol.history_favorites_only,
@@ -818,20 +821,18 @@ impl MainWindow {
                                     .color(warn_amber),
                             );
                             if let Some((latest_msg, _)) = self.removed_closed_servers_log.last() {
-                                ui.label(
-                                    egui::RichText::new(tr_owned(ui_lang, latest_msg))
-                                        .size(11.0)
-                                        .color(palette.text_primary),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(tr_owned(ui_lang, latest_msg))
+                                            .size(11.0)
+                                            .color(palette.text_primary),
+                                    )
+                                    .wrap(),
                                 );
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button(tr_str(ui_lang, "Dismiss")).clicked() {
-                                        clear_notices = true;
-                                    }
-                                },
-                            );
+                            if ui.small_button(tr_str(ui_lang, "Dismiss")).clicked() {
+                                clear_notices = true;
+                            }
                         });
                     });
                 if clear_notices {
@@ -1165,8 +1166,9 @@ impl MainWindow {
                                         == Some(stable.as_str())
                                     {
                                         ui.add_space(3.0);
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.add_space(22.0);
+                                            let note_w = ui.available_width().clamp(120.0, 240.0);
                                             let note_resp = ui.add(
                                                 egui::TextEdit::singleline(
                                                     &mut self.qol.editing_note_buf,
@@ -1175,7 +1177,7 @@ impl MainWindow {
                                                     ui_lang,
                                                     "Custom server label (empty clears)...",
                                                 ))
-                                                .desired_width(240.0),
+                                                .desired_width(note_w),
                                             );
                                             let submit = note_resp.lost_focus()
                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
